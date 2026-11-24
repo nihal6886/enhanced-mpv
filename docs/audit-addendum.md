@@ -42,3 +42,7 @@ Example sampler: `node scripts/mpv-measure.js --ipc=\\.\pipe\enhanced-mpv-socket
 ## Browser paths / known UNKNOWNs
 
 The extension declares MV3 for Chromium and Gecko metadata but there is no separate browser-specific background implementation. `chrome.runtime.sendNativeMessage` is one-call messaging in [background.js:1876-1895](../browser-extension/background.js#L1876). No Firefox automation was available; MV3 event-page/service-worker wake behavior, `webRequest` permissions, cookies, and `world: MAIN` support need Chrome/Firefox integration runs.
+
+## Phase 5 update (supersedes the token/UI snapshot above)
+
+Phase 0 found no shared token source; Phase 5 adds [shared/tokens.json](../shared/tokens.json), a generator in [build-tokens.js](../scripts/build-tokens.js), and generated CSS, Lua and Inno constants. See [phase5-ui-tokens.md](phase5-ui-tokens.md) for telemetry coverage, accessibility checks, exact benchmark results and remaining browser/device UNKNOWNs. The Phase 0 statement describes the baseline before Phase 5.

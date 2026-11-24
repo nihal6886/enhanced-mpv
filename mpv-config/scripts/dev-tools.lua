@@ -20,18 +20,19 @@
 local mp = require("mp")
 local utils = require("mp.utils")
 local msg = require("mp.msg")
+local TOKENS = require("design-tokens")
 
 local render
 
 
-local NEON_GREEN = "4ADE80"
-local DARK_BG = "0D1117"
-local TEXT_WHITE = "E6EDF3"
-local TEXT_MUTED = "8B949E"
-local BORDER_COLOR = "30363D"
-local RED = "FF453A"
-local ORANGE = "FFA500"
-local AMBER = "FBBF24"
+local NEON_GREEN = TOKENS.ass.accent
+local DARK_BG = TOKENS.ass.canvas
+local TEXT_WHITE = TOKENS.ass.text
+local TEXT_MUTED = TOKENS.ass.muted
+local BORDER_COLOR = TOKENS.ass.border
+local RED = TOKENS.ass.danger
+local ORANGE = TOKENS.ass.warning
+local AMBER = TOKENS.ass.warning
 
 local overlay = mp.create_osd_overlay("ass-events")
 local visible = false
@@ -105,6 +106,11 @@ local function get_stream_info()
   info.width = mp.get_property_number("width") or 0
   info.height = mp.get_property_number("height") or 0
   info.fps = mp.get_property_number("container-fps") or 0
+  info.video_bitrate = mp.get_property_number("video-bitrate") or 0
+  info.audio_bitrate = mp.get_property_number("audio-bitrate") or 0
+  info.hwdec = mp.get_property("hwdec-current") or ""
+  info.frame_drops = mp.get_property_number("frame-drop-count") or 0
+  info.vo_delayed = mp.get_property_number("vo-delayed-frame-count") or 0
   info.demuxer_cache = mp.get_property_number("demuxer-cache-duration") or 0
   info.cache_buffering = mp.get_property_number("cache-buffering-state") or 0
   info.idle_active = mp.get_property_bool("idle-active")
@@ -353,6 +359,13 @@ render = function()
      TEXT_WHITE)
   add_row("Video Codec:", stream_info.video_codec, TEXT_WHITE)
   add_row("Audio Codec:", stream_info.audio_codec, TEXT_WHITE)
+  local video_rate = stream_info.video_bitrate > 0
+      and string.format("%.1f Mb/s", stream_info.video_bitrate / 1000000) or "—"
+  local audio_rate = stream_info.audio_bitrate > 0
+      and string.format("%.1f Mb/s", stream_info.audio_bitrate / 1000000) or "—"
+  add_row("Bitrate V/A:", video_rate .. " / " .. audio_rate, TEXT_WHITE)
+  add_row("HW Decode:", stream_info.hwdec ~= "" and stream_info.hwdec or "—", TEXT_WHITE)
+  add_row("Drops / delayed:", string.format("%d / %d", stream_info.frame_drops, stream_info.vo_delayed), TEXT_WHITE)
 
   -- Stream info (local properties for comparison)
   row_y = row_y + 8

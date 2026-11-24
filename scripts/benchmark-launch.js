@@ -323,21 +323,9 @@ async function benchmarkLoopbackToPipe() {
   const url = "http://127.0.0.1:" + daemon.port + "/dispatch";
   const payload = JSON.stringify({ action: "play", url: "https://example.com/video.mp4" });
   const values = [];
-  let persistentSock = null;
-  
-  async function connectPersistent() {
-    return new Promise((resolve, reject) => {
-      const sock = net.connect(PERSISTENT_SOCKET_PATH);
-      sock.setNoDelay(true);
-      sock.on("connect", () => resolve(sock));
-      sock.on("error", reject);
-      sock.setTimeout(1000, () => { sock.destroy(); reject(new Error("persistent socket connect timeout")); });
-    });
-  }
-  
   async function dispatchViaDaemonAndPipe(payload) {
-    // This simulates: HTTP daemon -> persistent pipe -> mpv
-    // We measure the full round-trip: HTTP POST to daemon, then daemon forwards to pipe
+    // The mock daemon parses the HTTP payload and forwards it to the named
+    // pipe through dispatchIpc. Keep this label distinct from a real daemon.
     const response = await fetch(url, {
       method: "POST",
       headers: {
@@ -350,7 +338,6 @@ async function benchmarkLoopbackToPipe() {
     await response.json();
     return true;
   }
-  
   try {
     for (let i = 0; i < runs; i += 1) {
       const start = process.hrtime.bigint();
@@ -361,7 +348,7 @@ async function benchmarkLoopbackToPipe() {
     await daemon.close();
     await ipcServer.close();
   }
-  return summarize("Mock loopback-to-pipe (HTTP + IPC forwarding)", values, 10);
+  return summarize("Mock HTTP daemon -> named-pipe IPC forwarding", values, 10);
 }
 
 function findMpv() {

@@ -902,6 +902,7 @@ function getPrefetchCacheStats() {
       ? prefetchMetrics.firstByteTotalMs / prefetchMetrics.firstByteSamples : null,
     relayFirstByteSamples: prefetchMetrics.firstByteSamples,
     totalRamBytes: TOTAL_RAM_BYTES,
+    activeRelays: activeRelays.size,
     maxBytes: PREFETCH_CACHE_MAX_BYTES,
     ttlMs: PREFETCH_CACHE_TTL_MS,
   };

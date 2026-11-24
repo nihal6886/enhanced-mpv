@@ -7,55 +7,93 @@
   <link rel="stylesheet" href="theme.css" />
   <style>
     :root {
-      --term-font: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
-
-      /* Studio Obsidian & Graphite Surface Tokens */
-      --bg-canvas: #06080B;
-      --surface-base: rgba(13, 16, 22, 0.94);
-      --surface-elevated: rgba(20, 25, 34, 0.72);
-      --surface-card: rgba(18, 22, 30, 0.65);
-      --surface-row: rgba(11, 14, 20, 0.76);
-      --surface-hover: rgba(28, 34, 46, 0.88);
-
-      /* Machined Hairline Borders & Rim Lighting */
-      --border-hairline: rgba(255, 255, 255, 0.08);
-      --border-subtle: rgba(255, 255, 255, 0.045);
-      --border-bright: rgba(255, 255, 255, 0.16);
-      --border-focus: rgba(255, 255, 255, 0.24);
-
-      /* High-Contrast Typography Hierarchy */
-      --text-primary: #F5F7FA;
-      --text-secondary: #CBD5E1;
-      --text-muted: #8492A6;
-      --text-dim: #5A6577;
-
-      /* Precision Telemetry Accents */
-      --emerald: #34D399;
-      --emerald-bright: #6EE7B7;
-      --emerald-vivid: #10B981;
-      --emerald-soft: rgba(52, 211, 153, 0.12);
-      --emerald-border: rgba(52, 211, 153, 0.36);
-      --emerald-glow: rgba(52, 211, 153, 0.28);
-
-      --sky: #38BDF8;
-      --sky-soft: rgba(56, 189, 248, 0.1);
-      --sky-border: rgba(56, 189, 248, 0.28);
-
-      --amber: #FBBF24;
-      --amber-soft: rgba(251, 191, 36, 0.12);
-      --amber-border: rgba(251, 191, 36, 0.32);
-
-      --rose: #FB7185;
-      --rose-soft: rgba(251, 113, 133, 0.12);
-      --rose-border: rgba(251, 113, 133, 0.36);
-
-      /* Consistent Geometry */
-      --radius-window: 16px;
-      --radius-panel: 12px;
-      --radius-item: 8px;
-      --radius-btn: 9px;
-    }
+  color-scheme: dark;
+  --empv-canvas: #06080B;
+  --empv-surface: #0D1016;
+  --empv-surface-elevated: #141922;
+  --empv-surface-card: #12161E;
+  --empv-surface-row: #0B0E14;
+  --empv-surface-hover: #1C222E;
+  --empv-text: #F5F7FA;
+  --empv-text-secondary: #CBD5E1;
+  --empv-muted: #8492A6;
+  --empv-dim: #5A6577;
+  --empv-accent: #34D399;
+  --empv-accent-bright: #6EE7B7;
+  --empv-accent-vivid: #10B981;
+  --empv-info: #38BDF8;
+  --empv-warning: #FBBF24;
+  --empv-danger: #FB7185;
+  --empv-border: #30363D;
+  --empv-outline: #484F58;
+  --bg-canvas: var(--empv-canvas);
+  --bg: var(--empv-canvas);
+  --bg-elev: var(--empv-surface-elevated);
+  --surface-base: var(--empv-surface);
+  --surface-elevated: var(--empv-surface-elevated);
+  --surface-card: var(--empv-surface-card);
+  --surface-row: var(--empv-surface-row);
+  --surface-hover: var(--empv-surface-hover);
+  --fg: var(--empv-text);
+  --text-primary: var(--empv-text);
+  --text-secondary: var(--empv-text-secondary);
+  --text-muted: var(--empv-muted);
+  --text-dim: var(--empv-dim);
+  --muted: var(--empv-muted);
+  --dim: var(--empv-dim);
+  --accent: var(--empv-accent);
+  --emerald: var(--empv-accent);
+  --emerald-bright: var(--empv-accent-bright);
+  --emerald-vivid: var(--empv-accent-vivid);
+  --sky: var(--empv-info);
+  --amber: var(--empv-warning);
+  --rose: var(--empv-danger);
+  --green: var(--empv-accent);
+  --cyan: var(--empv-info);
+  --danger: var(--empv-danger);
+  --border: var(--empv-border);
+  --border-hairline: rgba(255,255,255,.08);
+  --border-subtle: rgba(255,255,255,.045);
+  --border-bright: rgba(255,255,255,.16);
+  --border-focus: rgba(255,255,255,.24);
+  --emerald-soft: rgba(52,211,153,.12);
+  --emerald-border: rgba(52,211,153,.36);
+  --emerald-glow: rgba(52,211,153,.28);
+  --sky-soft: rgba(56,189,248,.1);
+  --sky-border: rgba(56,189,248,.28);
+  --amber-soft: rgba(251,191,36,.12);
+  --amber-border: rgba(251,191,36,.32);
+  --rose-soft: rgba(251,113,133,.12);
+  --rose-border: rgba(251,113,133,.36);
+  --term-black: var(--empv-canvas);
+  --term-elevated: var(--empv-surface-elevated);
+  --term-hover: var(--empv-surface-hover);
+  --titlebar-bg: var(--empv-surface-elevated);
+  --titlebar-border: var(--empv-border);
+  --text: var(--empv-text);
+  --btn: var(--empv-surface-hover);
+  --btn-fg: var(--empv-text);
+  --radius-window: 16px;
+  --radius-panel: 12px;
+  --radius-item: 8px;
+  --radius-btn: 9px;
+  --ui-font: -apple-system, BlinkMacSystemFont, Segoe UI, Inter, system-ui, sans-serif;
+  --term-font: SF Mono, JetBrains Mono, ui-monospace, Menlo, Consolas, monospace;
+  --empv-font-xs: 9px;
+  --empv-font-sm: 11px;
+  --empv-font-base: 12px;
+  --empv-font-label: 13px;
+  --empv-font-lg: 16px;
+  --empv-space-xs: 4px;
+  --empv-space-sm: 8px;
+  --empv-space-md: 12px;
+  --empv-space-lg: 16px;
+  --empv-space-xl: 24px;
+  --empv-stroke-thin: 1px;
+  --empv-stroke-icon: 1.4px;
+  --empv-stroke-strong: 2px;
+  font-family: var(--ui-font);
+}
 
     *,
     *::before,
@@ -478,6 +516,20 @@
       color: var(--text-dim);
       font-size: 8.5px;
     }
+
+    .telemetry-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 5px 8px;
+      padding: 8px 9px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-item);
+      background: var(--surface-row);
+      font: 10px var(--term-font);
+      font-variant-numeric: tabular-nums;
+    }
+    .telemetry-item { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .telemetry-item b { color: var(--text-dim); font-weight: 500; margin-right: 4px; }
 
     /* Active Page Title / URL Bar */
     .muted {
@@ -1412,6 +1464,14 @@
           <span class="stage-label">IDLE</span>
           <span class="prewarm-ms" id="prewarmMs"></span>
           <span class="relay-stats" id="relayStats"></span>
+        </div>
+        <div class="telemetry-strip" id="telemetryStrip" aria-label="Live playback telemetry">
+          <span class="telemetry-item"><b>V</b><span id="telemetryVideoRate">—</span></span>
+          <span class="telemetry-item"><b>A</b><span id="telemetryAudioRate">—</span></span>
+          <span class="telemetry-item"><b>Cache</b><span id="telemetryCache">—</span></span>
+          <span class="telemetry-item"><b>Video</b><span id="telemetryResolution">—</span></span>
+          <span class="telemetry-item"><b>Codec</b><span id="telemetryCodec">—</span></span>
+          <span class="telemetry-item"><b>Relay</b><span id="telemetryRelay">—</span></span>
         </div>
         <p class="muted" id="pageTitle">Detecting media…</p>
       </header>

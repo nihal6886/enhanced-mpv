@@ -366,8 +366,27 @@ async function executeColdLaunch(candidate, startTime, title) {
 const MPV_OBSERVED_PROPS = [
   "time-pos", "pause", "width", "height",
   "demuxer-cache-duration", "media-title", "path", "duration",
-  "video-out-params", "core-idle",
+  "video-out-params", "core-idle", "video-bitrate", "audio-bitrate",
+  "video-codec", "audio-codec", "container-fps", "hwdec-current",
+  "frame-drop-count", "vo-delayed-frame-count", "decoder-frame-drop-count",
 ];
+const telemetryValues = {};
+let lastTelemetryPublishedAt = 0;
+let telemetryPublishTimer = null;
+
+function scheduleTelemetryPublish() {
+  const delay = Math.max(0, 500 - (Date.now() - lastTelemetryPublishedAt));
+  if (delay === 0) {
+    lastTelemetryPublishedAt = Date.now();
+    updatePipelineState({ telemetry: { ...telemetryValues } });
+  } else if (!telemetryPublishTimer) {
+    telemetryPublishTimer = setTimeout(() => {
+      telemetryPublishTimer = null;
+      lastTelemetryPublishedAt = Date.now();
+      updatePipelineState({ telemetry: { ...telemetryValues } });
+    }, delay);
+  }
+}
 
 function buildHeaderOption(candidate) {
   const parts = headerFields({ headers: candidate.videoHeaders || candidate.headers || {} });
@@ -626,9 +645,16 @@ function handleMpvIpcResponse(data) {
       continue;
     }
     if (msg.event !== "property-change" || !msg.name) continue;
+    if (MPV_OBSERVED_PROPS.includes(msg.name) && msg.name !== "video-out-params" && msg.name !== "core-idle") {
+      telemetryValues[msg.name] = msg.data;
+      scheduleTelemetryPublish();
+    }
     if (msg.name === "video-out-params" && msg.data && typeof msg.data === "object") {
       lastVideoWidth = Number(msg.data.w || msg.data.width || 0) || 0;
       lastVideoHeight = Number(msg.data.h || msg.data.height || 0) || 0;
+      telemetryValues.width = lastVideoWidth;
+      telemetryValues.height = lastVideoHeight;
+      scheduleTelemetryPublish();
       maybeMarkFrameReady();
     } else if (msg.name === "core-idle") {
       coreIdle = msg.data === true;

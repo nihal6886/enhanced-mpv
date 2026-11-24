@@ -9,14 +9,15 @@
 local mp = require("mp")
 local msg = require("mp.msg")
 local utils = require("mp.utils")
+local TOKENS = require("design-tokens")
 
-local NEON_GREEN = "4ADE80"
-local DARK_BG = "0D1117"
-local DARK_CARD = "161B22"
-local TEXT_WHITE = "E6EDF3"
-local TEXT_MUTED = "8B949E"
-local BORDER_COLOR = "30363D"
-local HOVER_BG = "1F2937"
+local NEON_GREEN = TOKENS.ass.accent
+local DARK_BG = TOKENS.ass.canvas
+local DARK_CARD = TOKENS.ass.surfaceElevated
+local TEXT_WHITE = TOKENS.ass.text
+local TEXT_MUTED = TOKENS.ass.muted
+local BORDER_COLOR = TOKENS.ass.border
+local HOVER_BG = TOKENS.ass.surfaceHover
 
 local menu_overlay = mp.create_osd_overlay("ass-events")
 local active_menu = nil
@@ -189,6 +190,21 @@ local function get_subtitle_tracks()
   return sub_tracks
 end
 
+local function live_telemetry_label()
+  local w, h = mp.get_property_number("width") or 0, mp.get_property_number("height") or 0
+  local video_rate = mp.get_property_number("video-bitrate") or 0
+  local audio_rate = mp.get_property_number("audio-bitrate") or 0
+  local cache = mp.get_property_number("demuxer-cache-duration")
+  local codec = mp.get_property("video-codec") or ""
+  local hwdec = mp.get_property("hwdec-current") or ""
+  local resolution = (w > 0 and h > 0) and string.format("%dx%d", w, h) or "—"
+  local rates = (video_rate > 0 and string.format("%.1f", video_rate / 1000000) or "—") .. "/" ..
+    (audio_rate > 0 and string.format("%.1f", audio_rate / 1000000) or "—") .. " Mb/s"
+  local cache_text = cache and string.format("%.1fs", cache) or "—"
+  return string.format("LIVE  %s  %s  %s  %s  %s", resolution, codec ~= "" and codec or "—", rates,
+    cache_text, hwdec ~= "" and hwdec or "—")
+end
+
 local function ass_rgb(rgb)
   return string.format("&H%s&", rgb)
 end
@@ -353,6 +369,11 @@ local function show_menu(menu_type)
     end
   end
 
+  if menu_type == "quality" or menu_type == "sources" then
+    table.insert(menu_items, 1, { label = live_telemetry_label(), info = true })
+    selected_index = (#menu_items > 1) and 2 or 1
+  end
+
   local title = menu_type == "sources" and "Scraped Sources" or (menu_type:sub(1,1):upper() .. menu_type:sub(2))
   menu_overlay.res_x = 1920
   menu_overlay.res_y = 1080
@@ -398,6 +419,7 @@ activate_menu_item = function()
     mp.set_property("sid", item.id)
     mp.osd_message("Subtitles: " .. item.label, 1.5)
   end
+  if item.info then return end
   hide_menu()
 end
 

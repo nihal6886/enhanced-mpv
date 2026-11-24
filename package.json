@@ -12,6 +12,8 @@
     "lint:lua": "luacheck mpv-config/scripts",
     "lint": "npm run lint:js && npm run lint:lua",
     "doctor": "node native-host/doctor.js",
+    "tokens:build": "node scripts/build-tokens.js",
+    "tokens:check": "node scripts/build-tokens.js --check",
     "package": "node scripts/package-extension.js",
     "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1",
     "build:installer": "iscc installer\\setup.iss",

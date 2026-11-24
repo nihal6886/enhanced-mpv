@@ -19,6 +19,29 @@
 #define HostName "com.enhanced.mpv.host"
 #define GeckoId "enhanced-mpv@enhanced-mpv.local"
 
+; EMPV GENERATED TOKENS BEGIN
+#define EmpvCanvas "$06080B"
+#define EmpvSurface "$0D1016"
+#define EmpvSurfaceElevated "$141922"
+#define EmpvSurfaceCard "$12161E"
+#define EmpvSurfaceRow "$0B0E14"
+#define EmpvSurfaceHover "$1C222E"
+#define EmpvText "$F5F7FA"
+#define EmpvTextSecondary "$CBD5E1"
+#define EmpvMuted "$8492A6"
+#define EmpvDim "$5A6577"
+#define EmpvAccent "$34D399"
+#define EmpvAccentBright "$6EE7B7"
+#define EmpvAccentVivid "$10B981"
+#define EmpvInfo "$38BDF8"
+#define EmpvWarning "$FBBF24"
+#define EmpvDanger "$FB7185"
+#define EmpvBorder "$30363D"
+#define EmpvOutline "$484F58"
+#define EmpvRadiusWindow 16
+#define EmpvRadiusPanel 12
+; EMPV GENERATED TOKENS END
+
 [Setup]
 ArchiveExtraction=full
 AppId={{7E4C1A92-6B3D-4F58-9E21-C0A4D5F6B781}

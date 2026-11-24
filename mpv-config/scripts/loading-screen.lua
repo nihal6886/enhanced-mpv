@@ -2,6 +2,7 @@
 -- removed as soon as mpv reports a live video output and an active core.
 local mp = require("mp")
 local assdraw = require("mp.assdraw")
+local TOKENS = require("design-tokens")
 
 local overlay = mp.create_osd_overlay("ass-events")
 local timer, started
@@ -53,7 +54,7 @@ local function burst(ro, ri, count, phase)
     return path(pts, true)
 end
 
-local OUTLINE = "#111318"
+local OUTLINE = "#" .. TOKENS.rgb.canvas
 local function sticker_shape(i)
     if i == 1 then -- lime twin eyes with bright sclera
         return {
@@ -156,7 +157,7 @@ local function add_stickers(out, now, alpha, px, py, hover)
         local transform=string.format("\\frz%.1f\\fscx%d\\fscy%d",b.angle,scale,scale)
         local x,y=math.floor(b.x),math.floor(b.y)
         local drawing=circle(0,0,40)
-        vector_event(out,x,y,"#F2F2EE",alpha,drawing,transform.."\\bord3\\3c&H181311&")
+        vector_event(out,x,y,"#" .. TOKENS.rgb.text,alpha,drawing,transform.."\\bord3\\3c&H181311&")
         for _,shape in ipairs(sticker_shape(i)) do
             local fill, form=shape[1],shape[2]
             vector_event(out,x,y,fill,alpha,form,transform.."\\bord2\\3c&H181311&")
@@ -164,7 +165,7 @@ local function add_stickers(out, now, alpha, px, py, hover)
         -- One continuous crisp outline keeps overlapping fills from reading as black shapes.
         vector_event(out,x,y,OUTLINE,alpha,drawing,transform.."\\bord2\\3c&H181311&\\1a&HFF&")
         if i == 7 then
-            text_event(out,x,y-8,5,10,"#111318",alpha,"PIXEL",transform.."\\b1")
+            text_event(out,x,y-8,5,10,"#" .. TOKENS.rgb.canvas,alpha,"PIXEL",transform.."\\b1")
         end
     end
 end
@@ -195,10 +196,10 @@ local function render(now)
     if hover and px and last_mouse and math.abs(px-last_mouse.x)+math.abs(py-last_mouse.y)>0.7 then mouse_moved=now end
     if px and py then last_mouse={x=px,y=py} end
     local out=assdraw.ass_new()
-    vector_event(out,0,0,"#F2F2EE",0,"m 0 0 l 1920 0 l 1920 1080 l 0 1080 l 0 0")
+    vector_event(out,0,0,"#" .. TOKENS.rgb.text,0,"m 0 0 l 1920 0 l 1920 1080 l 0 1080 l 0 0")
     add_stickers(out,now,0,px,py,hover)
     local counter=math.min(99,math.floor((now-started)*18))
-    text_event(out,1856,1024,3,96,"#A8A8A2",0,string.format("%02d",counter),"\\b1\\fsp-2")
+    text_event(out,1856,1024,3,96,"#" .. TOKENS.rgb.muted,0,string.format("%02d",counter),"\\b1\\fsp-2")
     overlay.res_x,overlay.res_y,overlay.data=1920,1080,out.text
     overlay:update()
 end

@@ -257,32 +257,34 @@ function updatePipelineStateUI(pipelineState) {
   cachedPipelineState = pipelineState;
 
   const stagePill = document.getElementById("stagePill");
+  const stageLabel = stagePill && stagePill.querySelector(".stage-label");
   const prewarmEl = document.getElementById("prewarmMs");
   const relayStatsEl = document.getElementById("relayStats");
 
   if (stagePill) {
-    stagePill.className = "stage-pill";
+    stagePill.className = "pipeline-stage-pill";
+    stagePill.style.display = "flex";
     const stage = pipelineState.stage;
     if (stage === PipelineStage.SHADOW_READY) {
       stagePill.classList.add("shadow-ready");
-      stagePill.textContent = "SHADOW READY";
+      if (stageLabel) stageLabel.textContent = "SHADOW READY";
     } else if (stage === PipelineStage.PREWARMING) {
       stagePill.classList.add("prewarming");
-      stagePill.textContent = "PREWARMING";
+      if (stageLabel) stageLabel.textContent = "PREWARMING";
     } else if (stage === PipelineStage.PROBING) {
       stagePill.classList.add("probing");
-      stagePill.textContent = "PROBING";
+      if (stageLabel) stageLabel.textContent = "PROBING";
     } else if (stage === PipelineStage.SNIFFING) {
       stagePill.classList.add("sniffing");
-      stagePill.textContent = "SNIFFING";
+      if (stageLabel) stageLabel.textContent = "SNIFFING";
     } else if (stage === PipelineStage.LAUNCHING) {
       stagePill.classList.add("launching");
-      stagePill.textContent = "LAUNCHING";
+      if (stageLabel) stageLabel.textContent = "LAUNCHING";
     } else if (stage === PipelineStage.FAILOVER) {
       stagePill.classList.add("failover");
-      stagePill.textContent = "FAILOVER";
+      if (stageLabel) stageLabel.textContent = "FAILOVER";
     } else {
-      stagePill.textContent = stage;
+      if (stageLabel) stageLabel.textContent = stage;
     }
   }
 
@@ -301,6 +303,27 @@ function updatePipelineStateUI(pipelineState) {
   } else if (relayStatsEl) {
     relayStatsEl.style.display = "none";
   }
+
+  const telemetry = pipelineState.telemetry || {};
+  const formatRate = (value) => Number.isFinite(Number(value)) && Number(value) > 0
+    ? (Number(value) / 1000000).toFixed(1) + " Mb/s" : "—";
+  const setTelemetry = (id, value) => {
+    const element = document.getElementById(id);
+    if (element) element.textContent = value == null || value === "" ? "—" : String(value);
+  };
+  setTelemetry("telemetryVideoRate", formatRate(telemetry["video-bitrate"]));
+  setTelemetry("telemetryAudioRate", formatRate(telemetry["audio-bitrate"]));
+  const cacheSeconds = telemetry["demuxer-cache-duration"];
+  setTelemetry("telemetryCache", cacheSeconds != null && Number.isFinite(Number(cacheSeconds))
+    ? Number(cacheSeconds).toFixed(1) + " s" : "—");
+  const width = Number(telemetry.width) || 0;
+  const height = Number(telemetry.height) || 0;
+  setTelemetry("telemetryResolution", width > 0 && height > 0 ? width + "×" + height : "—");
+  setTelemetry("telemetryCodec", telemetry["video-codec"] || "—");
+  const relayCount = pipelineState.relayStats && pipelineState.relayStats.activeRelays;
+  const relays = Number(relayCount);
+  setTelemetry("telemetryRelay", relayCount != null && Number.isFinite(relays)
+    ? (relays > 0 ? relays + " active" : "off") : "—");
 
   // Re-render lists to show PipelineState badges (async, non-blocking)
   if (cachedPipelineState && cachedPipelineState.candidates) {
@@ -361,8 +384,8 @@ function startPipelineStatePolling() {
   if (pipelinePollTimer) return;
   // Initial immediate poll
   pollPipelineState();
-  // Then poll every 400ms
-  pipelinePollTimer = setInterval(pollPipelineState, 400);
+  // PipelineState and telemetry update at 2 Hz.
+  pipelinePollTimer = setInterval(pollPipelineState, 500);
 }
 
 function stopPipelineStatePolling() {
@@ -691,7 +714,12 @@ async function go(action, explicitUrl, forcePageUrl = false) {
     startTimeSource,
     forcePageUrl,
   });
-  const out = await launchTask;
+  let out;
+  try {
+    out = await launchTask;
+  } catch (error) {
+    out = { result: { ok: false, error: error && error.message ? error.message : String(error) } };
+  }
 
   // Step 3: Opening Enhanced MPV
   setStep(progressEl, 2, "done");
