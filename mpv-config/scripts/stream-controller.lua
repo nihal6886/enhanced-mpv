@@ -78,10 +78,26 @@ local function update_loading_screen(status)
   send_state_update("sniffer_state_change", { state = state.sniffer_state, loading = status })
 end
 
+local function is_idle_or_dummy_source(path)
+  local source = (path or mp.get_property("path") or ""):lower()
+  return source == "" or source:find("lavfi", 1, true) ~= nil or
+    mp.get_property_native("idle-active") == true
+end
+
 local function arm_failover()
   if state.failover_timer then
     state.failover_timer:kill()
     state.failover_timer = nil
+  end
+  if is_idle_or_dummy_source() then
+    state.failover_armed = false
+    return false
+  end
+  -- A verified shadow preload is deliberately paused while it waits for a
+  -- click. It is standby work, not a failed foreground launch.
+  if mp.get_property_native("pause") == true then
+    state.failover_armed = false
+    return false
   end
   state.failover_armed = true
   state.sniffer_state = PipelineStage.FAILOVER
@@ -315,6 +331,16 @@ end
 -- Initialize on file load
 mp.register_event("file-loaded", function()
   local loadedPath = mp.get_property("path") or ""
+  if is_idle_or_dummy_source(loadedPath) then
+    disarm_failover()
+    state.current_url = ""
+    state.video_width, state.video_height = 0, 0
+    state.sniffer_state = PipelineStage.IDLE
+    state.zero_wait_ready = false
+    update_loading_screen("IDLE")
+    send_state_update("standby_idle", { url = loadedPath })
+    return
+  end
   if loadedPath ~= state.current_url then
     state.failed_urls = {}
   end
@@ -345,20 +371,34 @@ mp.register_event("file-loaded", function()
 end)
 
 -- Track video-out-params to disarm failover when real frame arrives
+local function mark_stream_ready()
+  if is_idle_or_dummy_source() or mp.get_property_native("core-idle") == true then return end
+  local w = mp.get_property_number("width") or 0
+  local h = mp.get_property_number("height") or 0
+  if w <= 0 or h <= 0 then return end
+  state.video_width, state.video_height = w, h
+  if state.failover_armed then
+    disarm_failover()
+    update_loading_screen("READY")
+    send_state_update("stream_ready", { width = w, height = h })
+  end
+  state.sniffer_state = PipelineStage.PLAYING
+  state.zero_wait_ready = true
+  send_state_update("sniffer_state_change", { state = PipelineStage.PLAYING, zero_wait_ready = true })
+end
+
 mp.observe_property("video-out-params", "native", function(_, value)
+  if is_idle_or_dummy_source() then return end
   if value and value.w and value.h and value.w > 0 and value.h > 0 then
     state.video_width = value.w
     state.video_height = value.h
-    if state.failover_armed then
-      disarm_failover()
-      update_loading_screen("READY")
-      send_state_update("stream_ready", { width = value.w, height = value.h })
-    end
-    state.sniffer_state = PipelineStage.PLAYING
-    state.zero_wait_ready = true
-    send_state_update("sniffer_state_change", { state = PipelineStage.PLAYING, zero_wait_ready = true })
+    mark_stream_ready()
   end
 end)
+
+-- file-loaded may observe dimensions before the VO reports video-out-params;
+-- playback-restart is the reliable point to cancel the failover timer.
+mp.register_event("playback-restart", mark_stream_ready)
 
 -- Track playback position for seamless switching
 mp.observe_property("time-pos", "number", function(_, val)

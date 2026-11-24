@@ -1018,7 +1018,10 @@ function upsert(list, item, keyFn) {
   const key = keyFn(item);
   const idx = list.findIndex((x) => keyFn(x) === key);
   if (idx >= 0) {
-    list[idx] = { ...list[idx], ...item };
+    // Keep a candidate's identity stable as repeated frame scans refresh its
+    // URL metadata. A changing id defeats the prewarm debounce and restarts
+    // the paused standby load on every scan.
+    list[idx] = { ...list[idx], ...item, id: list[idx].id || item.id };
     return;
   }
   if (list.length >= MAX_STREAMS_PER_TAB) {
@@ -1805,9 +1808,14 @@ async function buildPayload(tab, url, extra) {
       cookies = "";
     }
   }
+  const suppliedCandidate = extra?.forcePageUrl !== true && extra?.candidate &&
+    typeof extra.candidate.url === "string" && extra.candidate.url ? extra.candidate : null;
   const selected = extra?.forcePageUrl === true ? pageUrl : (url || (state.videos[0] && state.videos[0].url) || pageUrl);
   const cfg = (await chrome.storage.sync.get("extension")).extension || {};
-  let selectedVideo = state.videos.find(v => v.url.split("?")[0] === selected.split("?")[0]);
+  const storedVideo = state.videos.find(v => v.url.split("?")[0] === selected.split("?")[0]);
+  let selectedVideo = suppliedCandidate
+    ? { ...(storedVideo || {}), ...suppliedCandidate }
+    : storedVideo;
 
   if (selectedVideo && isVideoOnlyVideo(selectedVideo) && !selectedVideo.audioUrl) {
     const bestAudio = bestAudioForVideo(state, selectedVideo);
@@ -1881,6 +1889,8 @@ async function buildPayload(tab, url, extra) {
 
   return {
     action: extra && extra.action ? extra.action : "play",
+    candidateId: candidates[0] && candidates[0].id || selectedVideo?.id || playUrl,
+    tabId: tab && Number.isInteger(tab.id) ? tab.id : 0,
     url: playUrl,
     title,
     referer: requestHeaders.referer || pageUrl,
@@ -2065,7 +2075,7 @@ function scheduleActiveTabPrewarm(tabId) {
         "User-Agent": navigator.userAgent,
         ...(domainCookies ? { Cookie: domainCookies } : {}),
       };
-      const key = String(candidate.id || candidate.url);
+      const key = String(candidate.id || "") + ":" + candidate.url;
       const prev = lastPrewarmByTab.get(tabId);
       if (prev && prev.key === key && Date.now() - prev.at < 15000) return;
       lastPrewarmByTab.set(tabId, { key, at: Date.now() });
@@ -2117,7 +2127,7 @@ async function pushCandidatesUpdate(tabId, candidates, qualities) {
   // Trigger prewarm for the first verified candidate, debounced per tab so
   // repeated sniffer updates do not spam the daemon.
   if (prewarmCandidate) {
-    const key = String(prewarmCandidate.id || prewarmCandidate.url);
+    const key = String(prewarmCandidate.id || "") + ":" + prewarmCandidate.url;
     const previous = lastPrewarmByTab.get(tabId);
     if (!previous || previous.key !== key || Date.now() - previous.at > 15000) {
       lastPrewarmByTab.set(tabId, { key, at: Date.now() });
@@ -2299,6 +2309,8 @@ async function launch(tab, url, action, extra) {
     await sessionRestorePromise;
     payload = await buildPayload(tab, url, {
       action,
+      candidate: extra && extra.candidate,
+      forcePageUrl: extra && extra.forcePageUrl === true,
       startTime: extra && extra.startTime,
       duration: extra && extra.duration,
       startTimeSource: extra && extra.startTimeSource,

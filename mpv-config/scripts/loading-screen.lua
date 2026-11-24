@@ -6,7 +6,7 @@ local TOKENS = require("design-tokens")
 local CORE = require("loading-screen-core")
 
 local overlay = mp.create_osd_overlay("ass-events")
-local timer, started, frame_time
+local timer, started, minimum_visible_until
 local visible, cold_armed, tracks_ready, file_loaded = false, false, false, false
 local current_frame_ready, width, height = false, 1, 1
 local tier, target_progress, shown_progress = 0, 0, 0
@@ -105,12 +105,15 @@ local function set_progress(value)
     target_progress = math.max(target_progress, clamp(value, 0, 100))
 end
 local function frame_arrived()
-    if not cold_armed then return end
+    if not cold_armed or current_frame_ready then return end
+    local w = mp.get_property_number("width", 0) or 0
+    local h = mp.get_property_number("height", 0) or 0
+    if w <= 0 or h <= 0 or mp.get_property_native("core-idle") ~= false then return end
     current_frame_ready = true
-    if not visible then return end
-    frame_time = mp.get_time()
-    set_progress(100)
-    fade_started = frame_time
+    if visible and mp.get_time() >= (minimum_visible_until or 0) then
+        set_progress(100)
+        fade_started = mp.get_time()
+    end
 end
 local function remove_overlay()
     if timer then timer:kill(); timer = nil end
@@ -121,7 +124,7 @@ local function remove_overlay()
 end
 local function cleanup()
     remove_overlay()
-    started, last_time, frame_time = nil, 0, nil
+    started, last_time, minimum_visible_until = nil, 0, nil
     target_progress, shown_progress = 0, 0
     tracks_ready, file_loaded, current_frame_ready = false, false, false
     trail_index, trail_count = 0, 0
@@ -180,8 +183,13 @@ local function tick(now)
     if not visible then return end
     if not started then return end
     if now - started >= 30 then cleanup(); return end
+    frame_arrived()
     local dt = clamp(now - last_time, 0, 0.05)
     last_time = now
+    if current_frame_ready and not fade_started and now >= (minimum_visible_until or 0) then
+        set_progress(100)
+        fade_started = now
+    end
     avg_tick = avg_tick == 0 and dt or avg_tick * 0.9 + dt * 0.1
     if now - started >= 8 and tier < 2 then
         tier, badge_count, cadence = 2, 4, 0.03
@@ -268,6 +276,7 @@ local function tick(now)
 end
 
 local function arm_cold(restart)
+    minimum_visible_until = mp.get_time() + 0.240
     cold_armed = true
     if visible and timer and not restart then return end
     cleanup()
@@ -285,9 +294,6 @@ local function arm_cold(restart)
     end
     local function first_tick()
         if not visible then return end
-        if current_frame_ready then
-            cleanup(); return
-        end
         started, last_time = mp.get_time(), mp.get_time()
         timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end)
         tick(started)
@@ -315,7 +321,7 @@ mp.register_event("end-file", cleanup)
 mp.register_event("shutdown", cleanup)
 
 -- Only cold launch explicitly arms the loader; the hot focus message is a no-op.
-mp.register_script_message("enhanced-mpv-loading", arm_cold)
+mp.register_script_message("enhanced-mpv-loading", function() arm_cold(true) end)
 mp.register_script_message("enhanced-mpv-focus", function() end)
 local function set_tier(value)
     local next_tier = clamp(math.floor(tonumber(value) or 0), 0, 3)

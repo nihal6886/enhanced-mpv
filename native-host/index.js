@@ -1,23 +1,20 @@
 "use strict";
 
-const RELEASE_VERSION = "1.3.0";
-
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
 const { spawnSync } = require("child_process");
 const { encodeMessage, createFramer } = require("./protocol");
-const { fastDispatch, findMpv, attachAudio, ipcAlive, spawnMpv, appendLaunchLog, setRelayInProcess } = require("./mpv-launcher");
+const { fastDispatch, findMpv, attachAudio, appendLaunchLog, setRelayInProcess } = require("./mpv-launcher");
 const { ensureLaunchDaemon, readDaemonEndpoint } = require("./launch-daemon");
 const relay = require("./stream-relay");
-const { readConfig, writeConfig, configDir, ensureDir, ipcPath } = require("./config");
+const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl } = require("./sanitizer");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
 
 const HOST_NAME = "com.enhanced.mpv.host";
-const HOST_USER_AGENT = `EnhancedMPV/${RELEASE_VERSION}`;
 const CHROME_REG_KEYS = [
   "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + HOST_NAME,
   "HKCU\\Software\\Chromium\\NativeMessagingHosts\\" + HOST_NAME,
@@ -253,16 +250,7 @@ async function handle(msg) {
     case "attachAudio":
       return attachAudio(msg);
     case "prewarm": {
-      const warmed = await prewarmMpv();
-      const endpoint = process.env.ENHANCED_MPV_DAEMON === "1"
-        ? readDaemonEndpoint()
-        : await ensureLaunchDaemon(2500);
-      if (endpoint && endpoint.port && endpoint.token) {
-        return { ok: true, port: endpoint.port, token: endpoint.token, daemon: endpoint };
-      }
-      // If prewarm succeeded but no endpoint yet, still include endpoint info if available
-      const daemonInfo = endpoint || readDaemonEndpoint();
-      return { ok: true, error: null, code: "OK", ...warmed, ...(daemonInfo ? { port: daemonInfo.port, token: daemonInfo.token, daemon: daemonInfo } : {}) };
+      return prewarmMpv();
     }
     case "ping": {
       const endpoint = process.env.ENHANCED_MPV_DAEMON === "1"
@@ -301,36 +289,22 @@ async function handle(msg) {
 }
 
 async function prewarmMpv() {
-  const mpvBin = findMpv();
-  if (!mpvBin) {
-    return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
+  let endpoint = await ensureLaunchDaemon(2500);
+  if (!endpoint || !endpoint.port || !endpoint.token) {
+    return { ok: false, error: "Launch daemon unavailable", code: "DAEMON_UNAVAILABLE", command: [] };
   }
-  const cfg = readConfig();
-  if (!cfg.keepWarm) {
-    return { ok: true, error: null, code: "OK", warmed: false, command: [] };
+  try {
+    await requestDaemon(endpoint, "/prewarm", {});
+  } catch {
+    endpoint = await ensureLaunchDaemon(2500);
+    if (!endpoint || !endpoint.port || !endpoint.token) {
+      return { ok: false, error: "Launch daemon unavailable", code: "DAEMON_UNAVAILABLE", command: [] };
+    }
+    try { await requestDaemon(endpoint, "/prewarm", {}); } catch (err) {
+      return { ok: false, error: String(err.message || err), code: "DAEMON_PREWARM_FAILED", command: [] };
+    }
   }
-  if (await ipcAlive()) {
-    const endpoint = readDaemonEndpoint();
-    return { ok: true, error: null, code: "OK", warmed: true, command: [], ...(endpoint ? { port: endpoint.port, token: endpoint.token, daemon: endpoint } : {}) };
-  }
-  const warmArgs = [
-    "--idle=yes",
-    "--force-window=no",
-    "--input-ipc-server=" + ipcPath(),
-    "--demuxer-lavf-analyzeduration=0.25",
-    "--demuxer-lavf-probesize=131072",
-    "--cache=yes",
-    "--cache-secs=15",
-    "--demuxer-readahead-secs=8",
-    "--cache-pause-initial=no",
-    "--cache-pause-wait=0.1",
-    "--vd-lavc-threads=0",
-    "--user-agent=" + HOST_USER_AGENT,
-    "--hls-bitrate=max",
-  ];
-  if (cfg.profile) warmArgs.push("--profile=" + cfg.profile);
-  spawnMpv(mpvBin, warmArgs);
-  return { ok: true, error: null, code: "OK", warmed: true, command: [] };
+  return { ok: true, error: null, code: "OK", warmed: true, port: endpoint.port, token: endpoint.token, daemon: endpoint, command: [] };
 }
 
 function relayLog(message) {

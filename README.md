@@ -184,8 +184,8 @@ If the sniffer finds a verified working link while mpv is buffering or failing o
 
 | Path | Condition | IPC sequence | Result |
 |---|---|---|---|
-| **Hot** | `frameReady === true` and the candidate matches | `seek` (`absolute+exact`) → `pause=no` → `force-window=yes` → `enhanced-mpv-focus` | The loading screen is skipped. First-presented-frame latency requires device-specific end-to-end measurement |
-| **Cold** | `frameReady === false`, or the quality or source changed | `force-window=yes` → `enhanced-mpv-focus` → `enhanced-mpv-loading` → `loadfile` | The loading animation appears during load and fades after the first real frame |
+| **Hot** | `frameReady === true` and the candidate matches | `seek` (`absolute+exact`) → `enhanced-mpv-loading` → reveal/focus → `pause=no` | The sticker and odometer loader appears for at least 240 ms and fades after a real video frame. First-presented-frame latency requires device-specific end-to-end measurement |
+| **Cold** | `frameReady === false`, or the quality or source changed | `force-window=yes` → `enhanced-mpv-loading` → reveal/focus → `loadfile` | The loading animation appears during load and fades after the first real frame |
 
 On the cold path the three setup messages are flushed before `loadfile`, and each reply is checked for `{"error":"success"}`.
 
@@ -405,7 +405,6 @@ Captured WebVTT is repaired on the way in. NOTE, STYLE, and REGION blocks, cue p
 - Preferred subtitle and native audio languages
 - OpenSubtitles credentials
 - yt-dlp format, queue mode, and clipboard watch
-- Optional standby GPU warm-up (`gpuWarmup`, off by default)
 - Custom profiles (Anime Upscale, Battery Saver, Cinema HDR) switchable from the ModernZ menu
 
 The extension **Settings** page reads and writes this file through the native host, so no hand-edited conf is needed for day-to-day use.

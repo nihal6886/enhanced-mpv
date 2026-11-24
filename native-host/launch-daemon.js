@@ -23,14 +23,14 @@ const path = require("path");
 const crypto = require("crypto");
 const net = require("net");
 const { spawn } = require("child_process");
-const { configDir, ensureDir, readConfig } = require("./config");
+const { configDir, ensureDir } = require("./config");
 const { appendLaunchLog, resolveMpvBin, fastDispatch, relayMaster } = require("./mpv-launcher");
 const { prefetchStreamSegments, getPrefetchCacheStats, startRelay } = require("./stream-relay");
 const { headerFields, joinHeaderFields, sanitizeTitle, ytdlSupported } = require("./sanitizer");
 const { buildPerFileOptions } = require("./mpv-options");
 const { prepareCandidateStreams } = require("./stream-prep");
 const { resolveSession, videoIdFromUrl, probePair } = require("./youtube-resolver");
-const { isAllowedLoopbackRequest } = require("./loopback-security");
+const { isAllowedLoopbackRequest, isLoopbackHost } = require("./loopback-security");
 const { isWindows } = require("./platform");
 const {
   PipelineStage,
@@ -38,7 +38,7 @@ const {
   createInitialPipelineState,
   createPipelineStateEvent,
 } = require("./pipeline-state");
-const { shouldHideStandby } = require("./standby-policy");
+const { shouldHideStandby, shouldStartPreload, createSpawnGate } = require("./standby-policy");
 
 let starting = null;
 let activeServer = null;
@@ -51,7 +51,6 @@ let daemonClosing = false;
 let socketConnecting = false;
 const prewarmedStreams = new Map();
 let standbyMpvProcess = null;
-let standbyStarting = null;
 let standbyWatchdog = null;
 
 let ipcReadBuffer = "";
@@ -268,6 +267,7 @@ async function executeZeroWaitLaunch(startTime, _title) {
   updatePipelineState({ stage: PipelineStage.LAUNCHING });
   const commands = [
     ["set_property", "window-minimized", "no"],
+    ["script-message", "enhanced-mpv-loading", _title || pipelineState.candidate.title || "Enhanced MPV"],
     ["script-message", "enhanced-mpv-focus"],
   ];
   if (!flushIpcCommands(commands)) {
@@ -525,11 +525,7 @@ function connectPersistentSocket() {
       if (persistentSocket === sock) {
         persistentSocket = null;
         resetIpcState();
-        if (!daemonClosing) {
-          killStandbyMpv();
-          void ensureStandbyMpv();
-          scheduleSocketReconnect();
-        }
+        if (!daemonClosing) scheduleSocketReconnect();
       }
     });
     sock.on("data", handleMpvIpcResponse);
@@ -705,14 +701,11 @@ function isHealthy(endpoint) {
 // Standby MPV Management
 // ============================================================================
 
-async function spawnStandbyMpv() {
+async function spawnStandbyMpvOnce() {
   const mpvBin = resolveMpvBin();
   if (!mpvBin) {
     appendLaunchLog("[" + new Date().toISOString() + "] cannot spawn standby: mpv not found");
     return null;
-  }
-  if (standbyMpvProcess && standbyMpvProcess.exitCode === null && !standbyMpvProcess.killed) {
-    return standbyMpvProcess;
   }
   const shaderCacheDir = path.join(configDir(), "gpu-shader-cache");
   ensureDir(shaderCacheDir);
@@ -752,7 +745,7 @@ async function spawnStandbyMpv() {
   });
   child.on("exit", (code, signal) => {
     appendLaunchLog("[" + new Date().toISOString() + "] standby mpv exited code=" + code + " signal=" + signal);
-    standbyMpvProcess = null;
+    if (standbyMpvProcess === child) standbyMpvProcess = null;
     // Pipeline returns to IDLE when mpv exits
     if (pipelineState.stage !== PipelineStage.IDLE) {
       setPipelineStage(PipelineStage.IDLE, { candidate: null, frameReady: false });
@@ -761,40 +754,28 @@ async function spawnStandbyMpv() {
   });
   child.on("error", (err) => {
     appendLaunchLog("[" + new Date().toISOString() + "] standby mpv error: " + err.message);
-    standbyMpvProcess = null;
+    if (standbyMpvProcess === child) standbyMpvProcess = null;
     // A failed standby is retried on the next prewarm/launch request.
   });
   await new Promise((resolve) => setTimeout(resolve, 200));
   await connectPersistentSocket().catch(() => {});
-  if (persistentSocket && !persistentSocket.destroyed) {
-    await sendPersistentIpc(["set_property", "force-media-title", "Enhanced MPV standby"], 500).catch(() => null);
-  }
-  if (persistentSocket && !persistentSocket.destroyed && readConfig().gpuWarmup === true) {
-    await sendPersistentIpc(["loadfile", "av://lavfi:color=c=black:s=16x16:r=1", "replace", -1, {
-      pause: "yes",
-      mute: "yes",
-      ytdl: "no",
-      "audio-file": "",
-      "force-media-title": "Enhanced MPV standby",
-    }], 1200).catch(() => null);
-  }
   return child;
 }
 
+const spawnStandbyMpv = createSpawnGate(
+  () => standbyMpvProcess && standbyMpvProcess.exitCode === null ? standbyMpvProcess : null,
+  spawnStandbyMpvOnce,
+);
+
 async function ensureStandbyMpv() {
-  if (!standbyMpvProcess || standbyMpvProcess.killed) {
-    if (!standbyStarting) {
-      standbyStarting = spawnStandbyMpv().finally(() => { standbyStarting = null; });
-    }
-    await standbyStarting;
-  }
+  if (standbyMpvProcess && standbyMpvProcess.exitCode === null) return standbyMpvProcess;
+  return spawnStandbyMpv();
 }
 
 function killStandbyMpv() {
-  if (standbyMpvProcess && !standbyMpvProcess.killed) {
+  if (standbyMpvProcess && standbyMpvProcess.exitCode === null && !standbyMpvProcess.killed) {
     try { standbyMpvProcess.kill("SIGKILL"); } catch { /* ignore */ }
   }
-  standbyMpvProcess = null;
 }
 
 function startStandbyWatchdog() {
@@ -941,8 +922,32 @@ async function startLaunchDaemon(options) {
   const server = http.createServer((req, res) => {
     // Loopback listeners are reachable by browser pages. Validate authority
     // and extension origin before dispatching any endpoint.
+    const isDispatchRequest = req.url === "/dispatch";
+    const hostHeader = req.headers.host || "<missing>";
+    const originHeader = req.headers.origin || "<missing>";
+    if (isDispatchRequest) {
+      const allowed = isAllowedLoopbackRequest(req);
+      const clean = (value) => String(value).replace(/[\r\n]/g, "").slice(0, 512);
+      appendLaunchLog("[" + new Date().toISOString() + "] HTTP " + req.method + " /dispatch " +
+        (allowed ? "accepted" : "rejected") + " host=" + clean(hostHeader) + " origin=" + clean(originHeader) +
+        (allowed ? "" : " reason=" + (!isLoopbackHost(req.headers.host) ? "host" : "origin") + " policy"));
+    }
     if (!isAllowedLoopbackRequest(req)) {
       res.writeHead(403, { "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+    if (typeof req.headers.origin === "string") {
+      res.setHeader("Access-Control-Allow-Origin", req.headers.origin);
+      res.setHeader("Vary", "Origin");
+    }
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "content-type, x-enhanced-mpv-token",
+        "access-control-max-age": "600",
+        "cache-control": "no-store",
+      });
       res.end();
       return;
     }
@@ -976,8 +981,22 @@ async function startLaunchDaemon(options) {
     }
 
     if (!tokenMatches(req.headers["x-enhanced-mpv-token"], token)) {
+      if (isDispatchRequest) appendLaunchLog("[" + new Date().toISOString() + "] HTTP /dispatch rejected reason=token");
       res.writeHead(401);
       res.end();
+      return;
+    }
+    if (req.method === "POST" && req.url === "/prewarm") {
+      req.resume();
+      ensureStandbyMpv().then(() => {
+        startStandbyWatchdog();
+        appendLaunchLog("[" + new Date().toISOString() + "] standby prewarm ensured");
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ ok: true, warmed: true }));
+      }).catch((err) => {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: String((err && err.message) || err) }));
+      });
       return;
     }
     if (req.method === "POST" && req.url === "/prewarm-stream") {
@@ -1014,6 +1033,17 @@ async function startLaunchDaemon(options) {
 
           // If verified candidate, start preload pipeline
           if (verified && candidateId && tabId) {
+            const incomingCandidate = { id: candidateId, url: videoUrl };
+            if (!shouldStartPreload(pipelineState.stage, pipelineState.candidate, incomingCandidate)) {
+              appendLaunchLog("[" + new Date().toISOString() + "] verified prewarm load skipped stage=" +
+                pipelineState.stage + " candidate=" + String(candidateId));
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ ok: true, prewarmed: true, skippedLoad: true, pipelineStage: pipelineState.stage }));
+              return;
+            }
+            if (pipelineState.stage !== PipelineStage.IDLE && pipelineState.stage !== PipelineStage.FAILOVER) {
+              setPipelineStage(PipelineStage.IDLE, { candidate: null, frameReady: false });
+            }
             await ensureStandbyMpv();
             const candidate = {
               id: candidateId,

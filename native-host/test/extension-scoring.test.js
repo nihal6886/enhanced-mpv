@@ -206,3 +206,15 @@ describe("extension stream scoring: root-level manifests are video-only until ve
     assert.equal(bg.getState(tabId).videos[0].url, VIDEO_PROXY);
   });
 });
+
+describe("extension candidate identity", () => {
+  it("keeps ids stable when repeated frame scans refresh one media URL", () => {
+    const tabId = 9182;
+    const url = "https://cdn.example.com/episode.mp4";
+    bg.addVideo(tabId, url, { type: "frame-video", currentTime: 4 });
+    const firstId = bg.getState(tabId).videos[0].id;
+    bg.addVideo(tabId, url, { type: "frame-video", currentTime: 5 });
+    assert.equal(bg.getState(tabId).videos[0].id, firstId);
+    assert.equal(bg.getState(tabId).videos[0].currentTime, 5);
+  });
+});

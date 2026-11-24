@@ -422,13 +422,13 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-async function selectedUrl() {
+async function selectedStream() {
   const tab = await activeTab();
   const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
   const radio = document.querySelector("input[name=stream]:checked");
   const idx = radio ? Number(radio.value) : 0;
-  if (state && state.videos && state.videos[idx]) return state.videos[idx].url;
-  return tab.url;
+  const candidate = state && state.videos && state.videos[idx] || null;
+  return { url: candidate ? candidate.url : tab.url, candidate };
 }
 
 async function pauseBrowserVideos(tabId) {
@@ -670,7 +670,9 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   const takeover = tab && tab.id != null
     ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
     : Promise.resolve(null);
-  const selectedUrlTask = explicitUrl ? Promise.resolve(explicitUrl) : selectedUrl();
+  const selectedStreamTask = explicitUrl
+    ? Promise.resolve({ url: explicitUrl, candidate: null })
+    : selectedStream();
   let startTime;
   let duration;
   let startTimeSource = "none";
@@ -704,10 +706,11 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   setStep(progressEl, 1, "done");
   setStep(progressEl, 2, "active");
 
-  const [url] = await Promise.all([selectedUrlTask, takeover]);
+  const [selection] = await Promise.all([selectedStreamTask, takeover]);
   const launchTask = chrome.runtime.sendMessage({
     type: "launch",
-    url,
+    url: selection.url,
+    candidate: forcePageUrl ? null : selection.candidate,
     action,
     startTime,
     duration,
