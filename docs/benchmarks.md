@@ -69,3 +69,17 @@ Using mpv 0.42.0-38-gbcde6b93c, null outputs, and 250ms IPC sampling, muxed HLS 
 On the same live watch URL (`aqz-KE-bpKQ`), 25 metadata-only v1.2.0 `yt-dlp` runs measured median 4155.9 ms and P95 4424.2 ms. After adding daemon resolver code, 25 `runYtDlp` calls measured median 3935 ms and P95 4134 ms (min 3791 ms, max 4147 ms; 25/25 succeeded). The before/after difference is small and network-dependent; it does not establish a speedup. The command used was `yt-dlp --dump-single-json --simulate --no-playlist --no-warnings https://www.youtube.com/watch?v=aqz-KE-bpKQ`; the daemon uses the same option set via argv.
 
 One live `resolveSession` call took 4088 ms and selected 2 format entries including a split audio/video pair. A same-process cached lookup took 0 ms at `Date.now()` resolution. These are extractor/cache timings only. No end-to-end click-to-first-presented-frame, live A/V, resume-error, or range-probe timing was measured. See `docs/phase3-youtube.md`; do not treat the warm cache lookup time as first-frame latency.
+
+## Phase 4 transport and relay IPC check
+
+`node scripts/benchmark-launch.js --runs=25 --real` was run before and after the transport changes:
+
+| Scenario | Before median / P95 | After median / P95 | Runs |
+|---|---:|---:|---:|
+| Mock named pipe, per connection | 0.20 / 0.61 ms | 0.24 / 0.90 ms | 25 / 25 |
+| Mock persistent socket | 0.05 / 0.09 ms | 0.06 / 0.09 ms | 25 / 25 |
+| Mock loopback HTTP | 0.67 / 3.22 ms | 0.67 / 2.57 ms | 25 / 25 |
+| Mock loopback-to-pipe forwarding | 0.67 / 2.41 ms | 0.71 / 2.36 ms | 25 / 25 |
+| Real mpv IPC dispatch | 3.92 / 30.61 ms | 1.43 / 8.14 ms | 10 / 10 |
+
+These are IPC mock/dispatch results. The real row sends an IPC `loadfile` for `https://example.com/benchmark.mp4` to a benchmark mpv process and measures reply latency; it does not run the daemon cold-launch path, measure window creation, verify a visible window, decode a real frame, or measure first presentation. The difference between real samples is not attributable to the cold-path batch change from this harness alone. The relay test confirms split playlists overlap and a prefetched segment is served from the ring; see the Phase 4 test description. No real split-HLS first-byte network comparison or post-unpause stall test was measured.

@@ -53,3 +53,15 @@ test("authenticated audio HLS is relayed separately", async () => {
   assert.equal(result.playAudioUrl, "http://127.0.0.1:8001/audio.m3u8");
   assert.deepEqual(received[1], { Referer: "https://site.test/" });
 });
+
+test("shared video/audio headers let mpv fetch split HLS directly", async () => {
+  const shared = { Referer: "https://site.test/", Cookie: "session=1" };
+  const result = await prepareCandidateStreams({
+    url: "https://video.test/v.m3u8",
+    audioUrl: "https://audio.test/a.m3u8",
+    videoHeaders: shared,
+    audioHeaders: { referer: shared.Referer, cookie: shared.Cookie },
+  }, { master: async () => { throw new Error("relay should not be used"); } });
+  assert.equal(result.isMasterRelay, false);
+  assert.equal(result.playAudioUrl, "https://audio.test/a.m3u8");
+});

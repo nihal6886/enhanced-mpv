@@ -11,6 +11,9 @@ const {
   parseM3U8,
   rewriteManifestUrls,
   activeRelays,
+  prefetchStreamSegments,
+  prefetchCache,
+  getPrefetchCacheStats,
 } = require("../stream-relay");
 
 function createTestServer(handler) {
@@ -320,6 +323,52 @@ seg2.ts`
   }
 
   server.close();
+});
+
+test("prefetches split audio and video concurrently and serves a ring hit", async () => {
+  let activePlaylists = 0;
+  let maxActivePlaylists = 0;
+  const { server, url: base } = await createTestServer((req, res) => {
+    const isPlaylist = req.url.endsWith(".m3u8");
+    if (isPlaylist) {
+      activePlaylists += 1;
+      maxActivePlaylists = Math.max(maxActivePlaylists, activePlaylists);
+      setTimeout(() => {
+        activePlaylists -= 1;
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+        res.end("#EXTM3U\n#EXTINF:4,\n" + (req.url.includes("audio") ? "audio.ts" : "video.ts") + "\n");
+      }, 20);
+    } else if (req.url.endsWith(".ts")) {
+      res.setHeader("Content-Type", "video/mp2t");
+      res.end("prefetched-segment");
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  const videoUrl = base + "/video.m3u8";
+  const audioUrl = base + "/audio.m3u8";
+  try {
+    await prefetchStreamSegments(videoUrl, {}, audioUrl, {});
+    assert.ok(maxActivePlaylists >= 2, "audio and video playlist fetches overlap");
+    assert.ok(prefetchCache.has("resource:" + base + "/audio.ts"));
+    assert.ok(prefetchCache.has("resource:" + base + "/video.ts"));
+
+    const before = getPrefetchCacheStats();
+    const relayUrl = await startRelay(videoUrl, {});
+    const manifest = await (await fetch(relayUrl)).text();
+    const segmentUrl = manifest.split("\n").find((line) => line.startsWith("http://127.0.0.1"));
+    assert.ok(segmentUrl);
+    assert.equal(await (await fetch(segmentUrl)).text(), "prefetched-segment");
+    const after = getPrefetchCacheStats();
+    assert.ok(after.cacheHits > before.cacheHits);
+    assert.ok(after.relayFirstByteSamples > before.relayFirstByteSamples);
+    assert.ok(after.maxBytes <= 32 * 1024 * 1024);
+  } finally {
+    for (const [token, relay] of activeRelays.entries()) {
+      if (relay.manifestUrl === videoUrl) stopRelay(token);
+    }
+    server.close();
+  }
 });
 
 test("master manifest has correct bandwidth and audio group references", async () => {

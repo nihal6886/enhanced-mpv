@@ -48,6 +48,7 @@ let daemonClosing = false;
 let socketConnecting = false;
 const prewarmedStreams = new Map();
 let standbyMpvProcess = null;
+let standbyStarting = null;
 let isRestarting = false;
 
 let ipcReadBuffer = "";
@@ -195,7 +196,8 @@ async function startPreload(candidate, tabId, startTime) {
       }
     }
     const streams = await prepareStreams(loadCandidate);
-    void prefetchStreamSegments(streams.playUrl, loadCandidate.videoHeaders || loadCandidate.headers || {}).catch(() => {});
+    void prefetchStreamSegments(loadCandidate.url, loadCandidate.videoHeaders || loadCandidate.headers || {},
+      loadCandidate.audioUrl, loadCandidate.audioHeaders || loadCandidate.videoHeaders || {}).catch(() => {});
     await ensureStandbyMpv();
     await connectPersistentSocket();
     const opts = buildPerFileOptions({
@@ -305,26 +307,11 @@ async function executeColdLaunch(candidate, startTime, title) {
   });
   const headerOption = buildHeaderOption(candidate);
   opts["http-header-fields"] = headerOption || "";
-  await sendPersistentIpc(["change-list", "audio-files", "clr", ""], 250).catch(() => {});
-  if (streams.playAudioUrl && !streams.isMasterRelay) {
-    await sendPersistentIpc(["change-list", "demuxer-lavf-o", "append", "allowed_extensions=ALL"], 250).catch(() => {});
-  }
-
-  // A standby process is useful only when mpv has created its native window.
-  // Give the IPC pipe 200 ms to report the HWND before taking the visible
-  // launcher fallback path.
-  let windowReady = false;
-  const windowDeadline = Date.now() + 200;
-  while (Date.now() < windowDeadline) {
-    const windowReply = await sendPersistentIpc(["get_property", "window-id"], 60).catch(() => null);
-    if (windowReply && windowReply.error === "success" && Number(windowReply.data) !== 0) {
-      windowReady = true;
-      break;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 15));
-  }
 
   const ipcCommands = [
+    ["change-list", "audio-files", "clr", ""],
+    ...(streams.playAudioUrl && !streams.isMasterRelay
+      ? [["change-list", "demuxer-lavf-o", "append", "allowed_extensions=ALL"]] : []),
     ["set_property", "force-window", "yes"],
     ["set_property", "window-minimized", "no"],
     ["set_property", "ontop", true],
@@ -333,16 +320,12 @@ async function executeColdLaunch(candidate, startTime, title) {
     ["loadfile", streams.playUrl, "replace", -1, opts],
   ];
 
-  let acked = windowReady;
-  if (!windowReady) {
-    appendLaunchLog("[" + new Date().toISOString() + "] standby window-id unavailable within 200ms");
-  }
-  for (const cmd of ipcCommands) {
-    const reply = await sendPersistentIpc(cmd, cmd[0] === "loadfile" ? 1200 : 250);
-    if (!reply || reply.error !== "success") {
+  const replies = await sendPersistentIpcBatch(ipcCommands);
+  let acked = true;
+  for (let i = 0; i < ipcCommands.length; i += 1) {
+    if (!replies[i] || replies[i].error !== "success") {
       acked = false;
-      appendLaunchLog("[" + new Date().toISOString() + "] cold launch IPC failed on " + cmd[0]);
-      break;
+      appendLaunchLog("[" + new Date().toISOString() + "] cold launch IPC failed on " + ipcCommands[i][0]);
     }
   }
 
@@ -576,6 +559,34 @@ function sendPersistentIpc(command, timeoutMs) {
   });
 }
 
+function sendPersistentIpcBatch(commands) {
+  const sock = persistentSocket;
+  if (!sock || sock.destroyed || !sock.writable) return Promise.resolve(commands.map(() => null));
+  const entries = commands.map((command) => {
+    const requestId = 1000 + (++ipcRequestSeq % 1000000);
+    let resolveReply;
+    const promise = new Promise((resolve) => { resolveReply = resolve; });
+    const timeoutMs = command[0] === "loadfile" ? 1200 : 300;
+    const entry = {
+      timer: null,
+      resolve: (value) => {
+        if (entry.timer) clearTimeout(entry.timer);
+        pendingIpcRequests.delete(requestId);
+        resolveReply(value);
+      },
+    };
+    entry.timer = setTimeout(() => entry.resolve(null), timeoutMs);
+    pendingIpcRequests.set(requestId, entry);
+    return { command, requestId, promise, entry };
+  });
+  try {
+    sock.write(entries.map(({ command, requestId }) => JSON.stringify({ command, request_id: requestId }) + "\n").join(""));
+  } catch {
+    for (const entry of entries) entry.entry.resolve(null);
+  }
+  return Promise.all(entries.map((entry) => entry.promise));
+}
+
 function subscribeToMpvProperties() {
   const sock = persistentSocket;
   if (!sock || sock.destroyed || !sock.writable) return;
@@ -674,6 +685,8 @@ async function spawnStandbyMpv() {
   if (standbyMpvProcess && !standbyMpvProcess.killed) {
     return standbyMpvProcess;
   }
+  const shaderCacheDir = path.join(configDir(), "gpu-shader-cache");
+  ensureDir(shaderCacheDir);
   const args = [
     "--idle=yes",
     "--force-window=yes",
@@ -688,6 +701,7 @@ async function spawnStandbyMpv() {
     "--cache-pause-wait=0.25",
     "--vd-lavc-threads=0",
     "--hls-bitrate=max",
+    "--gpu-shader-cache-dir=" + shaderCacheDir,
     "--log-file=" + path.join(configDir(), "mpv-runtime.log"),
   ];
   ensureDir(configDir());
@@ -727,12 +741,24 @@ async function spawnStandbyMpv() {
   });
   await new Promise((resolve) => setTimeout(resolve, 200));
   await connectPersistentSocket().catch(() => {});
+  if (persistentSocket && !persistentSocket.destroyed) {
+    await sendPersistentIpc(["loadfile", "av://lavfi:color=c=black:s=16x16:r=1", "replace", -1, {
+      pause: "yes",
+      mute: "yes",
+      ytdl: "no",
+      "audio-file": "",
+      "force-media-title": "Enhanced MPV standby",
+    }], 1200).catch(() => null);
+  }
   return child;
 }
 
 async function ensureStandbyMpv() {
   if (!standbyMpvProcess || standbyMpvProcess.killed) {
-    await spawnStandbyMpv();
+    if (!standbyStarting) {
+      standbyStarting = spawnStandbyMpv().finally(() => { standbyStarting = null; });
+    }
+    await standbyStarting;
   }
 }
 
@@ -943,7 +969,8 @@ async function startLaunchDaemon(options) {
           }
 
           // Trigger RAM Segment Ring prefetch
-          void prefetchStreamSegments(videoUrl, videoHeaders || {}).catch(() => {});
+          void prefetchStreamSegments(videoUrl, videoHeaders || {}, audioUrl,
+            audioHeaders && Object.keys(audioHeaders).length ? audioHeaders : videoHeaders || {}).catch(() => {});
 
           // If verified candidate, start preload pipeline
           if (verified && candidateId && tabId) {

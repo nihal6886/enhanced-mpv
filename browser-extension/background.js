@@ -77,6 +77,7 @@ const PROXY_PENALTY = -2000;
 const PAGE_STREAM_LABEL = "Page Stream via yt-dlp (Best Video + Audio + Captions)";
 
 const tabState = new Map();
+const sessionRestorePromise = restoreSessionState();
 const manifestResolution = new Map();
 const preResolveInFlight = new Map();
 const liveTraffic = new Map();
@@ -188,6 +189,26 @@ function emptyState() {
     frameResources: new Map(),
     pageResources: [],
   };
+}
+
+async function restoreSessionState() {
+  try {
+    const stored = await chrome.storage.session.get(null);
+    for (const [key, value] of Object.entries(stored || {})) {
+      if (!key.startsWith("tab:") || !value || typeof value !== "object") continue;
+      const tabId = Number(key.slice(4));
+      if (!Number.isInteger(tabId) || tabId < 0) continue;
+      if (tabState.has(tabId)) continue;
+      const restored = { ...emptyState(), ...value };
+      restored.requestHeaders = new Map(Object.entries(value.requestHeaders || {}));
+      restored.frameResources = new Map(Object.entries(value.frameResources || {}));
+      restored.videos = Array.isArray(value.videos) ? value.videos : [];
+      restored.audioStreams = Array.isArray(value.audioStreams) ? value.audioStreams : [];
+      restored.subs = Array.isArray(value.subs) ? value.subs : [];
+      restored.pageResources = Array.isArray(value.pageResources) ? value.pageResources : [];
+      tabState.set(tabId, restored);
+    }
+  } catch { /* session storage may be unavailable in a constrained browser */ }
 }
 
 function getState(tabId) {
@@ -1909,6 +1930,7 @@ function isValidEndpoint(endpoint) {
 }
 
 let daemonHealthCache = { port: 0, ok: false, at: 0 };
+let cachedDaemonEndpoint = null;
 
 async function checkDaemonHealth(endpoint, timeoutMs) {
   if (!isValidEndpoint(endpoint)) return false;
@@ -1932,13 +1954,15 @@ async function checkDaemonHealth(endpoint, timeoutMs) {
 }
 
 async function getDaemonEndpoint() {
+  if (isValidEndpoint(cachedDaemonEndpoint)) return cachedDaemonEndpoint;
   let endpoint = null;
   try {
     const stored = await chrome.storage.local.get([DAEMON_ENDPOINT_KEY]);
     endpoint = stored[DAEMON_ENDPOINT_KEY] || null;
   } catch { /* storage unavailable */ }
 
-  if (isValidEndpoint(endpoint) && await checkDaemonHealth(endpoint)) {
+  if (isValidEndpoint(endpoint)) {
+    cachedDaemonEndpoint = endpoint;
     return endpoint;
   }
 
@@ -1962,6 +1986,7 @@ async function getDaemonEndpoint() {
 
 async function setDaemonEndpoint(endpoint) {
   if (!isValidEndpoint(endpoint)) return;
+  cachedDaemonEndpoint = endpoint;
   daemonHealthCache = { port: 0, ok: false, at: 0 };
   try {
     await chrome.storage.local.set({ [DAEMON_ENDPOINT_KEY]: endpoint });
@@ -1969,6 +1994,7 @@ async function setDaemonEndpoint(endpoint) {
 }
 
 async function clearDaemonEndpoint() {
+  cachedDaemonEndpoint = null;
   daemonHealthCache = { port: 0, ok: false, at: 0 };
   try {
     await chrome.storage.local.remove(DAEMON_ENDPOINT_KEY);
@@ -2109,11 +2135,14 @@ async function pushCandidatesUpdate(tabId, candidates, qualities) {
 // Persist tab state to storage and push updates via HTTP
 async function persist(tabId) {
   const state = getState(tabId);
+  const durable = {
+    ...state,
+    requestHeaders: Object.fromEntries(state.requestHeaders || []),
+    frameResources: Object.fromEntries(state.frameResources || []),
+  };
   try {
-    await chrome.storage.session.set({ ["tab:" + tabId]: state });
-  } catch {
-    await chrome.storage.local.set({ ["tab:" + tabId]: state });
-  }
+    await chrome.storage.session.set({ ["tab:" + tabId]: durable });
+  } catch { /* keep cookies and request headers out of persistent local storage */ }
   updateBadge(tabId);
 
   // Push candidate updates to daemon via HTTP
@@ -2128,13 +2157,11 @@ async function persist(tabId) {
 
 // No WebSocket initialization on startup - stateless HTTP only
 chrome.runtime.onStartup.addListener(() => {
-  void prewarmNative().catch(() => {});
-  void injectOpenTabs();
+  void sessionRestorePromise.then(() => Promise.all([prewarmNative().catch(() => null), injectOpenTabs()]));
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  void prewarmNative().catch(() => {});
-  void injectOpenTabs();
+  void sessionRestorePromise.then(() => Promise.all([prewarmNative().catch(() => null), injectOpenTabs()]));
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: "play-now",
@@ -2264,13 +2291,26 @@ function redactPayload(payload) {
 }
 
 async function launch(tab, url, action, extra) {
-  const payload = await buildPayload(tab, url, {
-    action,
-    startTime: extra && extra.startTime,
-    duration: extra && extra.duration,
-    startTimeSource: extra && extra.startTimeSource,
-    userAgent: extra && extra.userAgent,
-  });
+  const takeover = action === "play" && tab && Number.isInteger(tab.id)
+    ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
+    : Promise.resolve(null);
+  let payload;
+  try {
+    await sessionRestorePromise;
+    payload = await buildPayload(tab, url, {
+      action,
+      startTime: extra && extra.startTime,
+      duration: extra && extra.duration,
+      startTimeSource: extra && extra.startTimeSource,
+      userAgent: extra && extra.userAgent,
+    });
+  } catch (err) {
+    await takeover;
+    if (tab && Number.isInteger(tab.id)) {
+      void chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_RESUME" }).catch(() => {});
+    }
+    throw err;
+  }
   const state = tab ? getState(tab.id) : null;
   if (state) state.lastLaunch = { time: Date.now(), url: payload.url };
   let result = null;
@@ -2298,6 +2338,12 @@ async function launch(tab, url, action, extra) {
     result = await nativeSend(payload);
     if (result && result.endpoint) await setDaemonEndpoint(result.endpoint);
   }
+  await takeover;
+  if (!result || !result.ok) {
+    if (tab && Number.isInteger(tab.id)) {
+      void chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_RESUME" }).catch(() => {});
+    }
+  }
   await chrome.storage.local.set({ lastLaunch: { payload: redactPayload(payload), result, at: Date.now() } });
   if (!result.ok) {
     const msg = result.error || "Playback failed";
@@ -2322,9 +2368,8 @@ if (chrome.commands && chrome.commands.onCommand) {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
       const tab = tabs[0];
       if (!tab || !tab.id || !tab.url) return;
-      const takeover = chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null);
       const launchTask = launch(tab, tab.url, "play", { startTimeSource: "shortcut" });
-      await Promise.all([takeover, launchTask]);
+      await launchTask;
     } catch (err) {
       bgLog("launch-active failed: " + String((err && err.message) || err));
     }

@@ -7,6 +7,7 @@ globalThis.__empvContentInstalled = true;
 const RESOURCE_RE = /\.(m3u8|mpd|vtt|srt)(?:$|[?#])/i;
 const MANIFEST_RE = /\.(m3u8|mpd)(?:$|[?#])/i;
 let speculativeTimer = null;
+let takeoverRestore = [];
 
 function scheduleSpeculativeScan() {
   if (document.visibilityState !== "visible") return;
@@ -328,10 +329,20 @@ document.addEventListener("visibilitychange", observeVideos);
 
 chrome.runtime.onMessage.addListener(async (msg, _sender, sendResponse) => {
   if (msg.type === "TAKEOVER_PAUSE") {
-    for (const v of deepVideos()) {
-      try { v.pause(); v.muted = true; } catch { /* ignore */ }
-    }
+    takeoverRestore = deepVideos().map((element) => ({ element, paused: element.paused, muted: element.muted }));
+    for (const v of deepVideos()) try { v.pause(); v.muted = true; } catch { /* ignore */ }
     void hookRequest("pause");
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === "TAKEOVER_RESUME") {
+    for (const item of takeoverRestore) {
+      try {
+        item.element.muted = item.muted;
+        if (!item.paused) void item.element.play().catch(() => {});
+      } catch { /* the page may have navigated */ }
+    }
+    takeoverRestore = [];
     sendResponse({ ok: true });
     return false;
   }
