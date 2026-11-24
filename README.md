@@ -89,7 +89,7 @@ mpv never launches on its own when a page starts playing. Every launch is user-t
 - **Hover pill**: an auto-hiding pill (`#0D1117` + `#4ADE80`) appears at the top-right of active `<video>` elements at least 320 × 180, showing `SHADOW READY` or `OPEN IN MPV`. It lives in a closed Shadow DOM, so page styles can't touch it.
 - **Instant bandwidth release (`TAKEOVER_PAUSE`)**: the moment you launch, the tab's `<video>` element is paused and muted. The browser stops downloading duplicate HLS/DASH segments and mpv gets the full connection.
 - **Zero-Wait Shadow Pre-Load**: a hidden standby mpv loads the stream paused while you are still on the page, so the window opens already playing Frame 1 in under 5 ms. See [Architecture](#architecture--pipelinestate).
-- **Fast demuxer and decoder tuning** (`mpv.conf`, `mpv-launcher.js`) for streams that were not preloaded: `--demuxer-lavf-probesize=131072`, `--demuxer-lavf-analyzeduration=0.25`, `--cache-pause-initial=no`, `--cache-pause-wait=0.1`, and `--hwdec=d3d11va` with an `auto-copy` fallback.
+- **Fast stream startup** keeps mpv's default demux probe settings; local progressive and split-HLS fixture measurements found no repeatable first-output gain from the former low probe/analyze overrides. Cache and decoder behavior remain configured separately.
 - **Automatic failover**: if the top-ranked stream fails to produce a frame within 1.5 s, the launcher moves to the next candidate without user input.
 
 ### Browser bridge

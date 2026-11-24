@@ -20,6 +20,7 @@ const {
   joinHeaderFields,
 } = require("./sanitizer");
 const { startRelay, startMasterRelay, fetchWithHeaders } = require("./stream-relay");
+const { FAST_START_OPTIONS } = require("./mpv-options");
 
 let relayInProcess = false;
 
@@ -253,20 +254,6 @@ function authHeaderObject(audioHeaders) {
   if (cookie) out.Cookie = cookie;
   return out;
 }
-
-const FAST_START_OPTIONS = {
-  "demuxer-lavf-analyzeduration": "0.25",
-  "demuxer-lavf-probesize": "131072",
-  "cache": "yes",
-  "cache-secs": "20",
-  "demuxer-max-bytes": "64MiB",
-  "demuxer-readahead-secs": "10",
-  "cache-pause-wait": "0.25",
-  "vd-lavc-threads": "0",
-  "hls-bitrate": "max",
-  "cache-pause-initial": "no",
-  "initial-audio-sync": "no",
-};
 
 function buildArgs(payload, subFiles, _mpvBin) {
   const cfg = readConfig();
@@ -672,7 +659,6 @@ const PER_FILE_OPTIONS = new Set([
   "demuxer-readahead-secs",
   "hls-bitrate",
   "cache-pause-initial",
-  "initial-audio-sync",
 ]);
 
 function loadfilePlan(args) {

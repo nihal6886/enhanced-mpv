@@ -13,4 +13,51 @@ The persistent-socket and per-connection entries are transport round trips with 
 
 There is no defensible v1.2.0 click-to-first-frame baseline in this environment yet. `scripts/mpv-measure.js` measures from harness dispatch to mpv events/properties, but not the physical popup click; correlate with an external click timestamp before making the acceptance claim. For repeatable local A/V tests, generate fixtures with `scripts/generate-fixtures.ps1` and serve them as described in `audit-addendum.md`. The generator was verified with ffmpeg 9.1; generated media stays outside the repository.
 
+## Phase 1 initial-audio-sync probe (first sample)
+
+Command used local generated split HLS, with offset audio and mpv v0.42.0-38-gbcde6b93c: `mpv.exe --no-config --vo=null --ao=null --hwdec=no --initial-audio-sync={no|yes} --audio-file=<offset-audio.m3u8> --term-status-msg='${time-pos},${avsync},${audio-pts},${video-pts}' <split-video.m3u8>`. At approximately `time-pos=00:00:11`, both variants returned `avsync` `+0` or `+0.00001`; audio-pts was `00:00:11` or unavailable at EOF; video-pts returned `(error)`. This single end-of-file observation does not cover the first 2 seconds and does not reproduce the suspected -5.86s offset. It is insufficient to justify removing `initial-audio-sync=no`; no product setting changed based on this probe. Capture 250ms samples over the first 10s with the IPC harness after adding external audio-file option support to the harness.
+
 Quality checks after Phase 0 tooling edits: `npm.cmd run lint:js` exit 0; `npm.cmd run lint:lua` exit 0 (0 warnings/errors); `npm.cmd test` exit 0 (74 pass, 0 fail, 0 skipped). No 144 Hz, Linux, macOS, Firefox, or Tier C one-core measurements were available. Tier C simulation command for Windows maintainer: launch the host and mpv with `start /affinity 1 ...`, `--vd-lavc-threads=1`, `--profile=fast`; Linux equivalent `taskset -c 0 ...`. These are simulation results, not low-end hardware measurements.
+
+### First two seconds, 250 ms samples
+
+The updated sampler was run twice against the generated split-video playlist and 5.86-second offset audio playlist. Exact sampled rows:
+
+```text
+no:  0.264s avsync=+0.000003; 0.518s not included in summary; 1.024s avsync=+0.000006; 2.043s avsync=+0.000005
+yes: 0.268s avsync=-0.015937; 0.517s avsync=-0.007620; 1.034s avsync=-0.001555; 2.075s avsync=-0.000049
+```
+
+Both modes are within 50 ms at the first sample and converge near zero; the `yes` run starts about 16 ms out of sync and converges within 50 ms before 2.1 s. The fixture does not reproduce the reported -5.86 s. The experiment shows no benefit to forcing `no`; per Phase 1, the forced `initial-audio-sync=no` override was removed so mpv's default policy applies. This does not prove behavior for arbitrary live sources.
+
+## Phase 1 probe comparison (progressive fixture)
+
+A small exploratory run (n=1 per setting; not the required n>=25) used `progressive.mp4`, mpv v0.42.0-38-gbcde6b93c, `--vo=null --ao=null --hwdec=no`, and a fresh idle mpv process for each per-file setting. Time from harness dispatch to observed `video-out-params`: mpv defaults 4.16ms; current `131072`/`0.25` 5.24ms; moderate `1048576`/`1` 4.33ms. First 250ms sample `avsync` was unavailable for this silent fixture. This shows no local-file startup benefit for current low values in one run; it is exploratory only and does not justify changing the network configuration. Repeat n>=25 per stream type before a decision.
+
+## Phase 1 repeated local probe test
+
+Fresh mpv process per trial, mpv v0.42.0-38-gbcde6b93c, `--no-config --vo=null --ao=null --hwdec=no --idle=yes`; metric is IPC harness dispatch-to-`video-out-params` notification (not presentation). 25 trials per setting, split configuration of probe/analyze treated as one policy pair:
+
+| Fixture | Settings | n | Median | P95 |
+|---|---|---:|---:|---:|
+| progressive MP4 | mpv defaults | 25 | 3.84 ms | 4.39 ms |
+| progressive MP4 | probesize 131072, analyzeduration 0.25 | 25 | 3.78 ms | 4.15 ms |
+| split HLS | mpv defaults | 25 | 3.81 ms | 4.03 ms |
+| split HLS | probesize 131072, analyzeduration 0.25 | 25 | 3.87 ms | 4.43 ms |
+
+These are local-file fixtures loaded into `vo=null`; observed differences are below 0.1ms median and direction differs by fixture. They show no measurable local first-output gain from the low-probe pair. They do not characterize HTTP buffering, extractor latency, real presentation, Tier C or graphics cost. Keep configuration unchanged until localhost HTTP fixture measurements and sync checks compare settings independently.
+
+### Localhost HTTP split-HLS comparison (25 trials each)
+
+Generated fixture served from `127.0.0.1:18765`, mpv v0.42.0-38-gbcde6b93c, `vo=null/ao=null/hwdec=no`, fresh mpv per trial. Metric remains IPC dispatch to `video-out-params`, not presented frame:
+
+| Settings | n | Median | P95 |
+|---|---:|---:|---:|
+| mpv defaults | 25 | 3.86 ms | 4.34 ms |
+| current low probe pair | 25 | 3.88 ms | 4.47 ms |
+
+The low probe pair is slightly slower in this fixture. Together with the progressive and local split-HLS results above, there is no measured first-output gain in these controlled fixtures. This does not establish YouTube extractor/network cold-start performance.
+
+## First-two-second A/V checks after shared stream preparation
+
+Using mpv 0.42.0-38-gbcde6b93c, null outputs, and 250ms IPC sampling, muxed HLS and split HLS with the generated 5.86s-offset audio fixture both reached `|avsync| < 0.05s` at the first sample and converged near zero by 2s. Muxed samples: 0.27s -0.015939s, 0.53s -0.007621s, 1.04s -0.001563s, 1.82s -0.000121s. Split samples: 0.26s -0.017710s, 0.52s -0.007621s, 1.02s -0.001566s, 1.79s -0.000135s. These prove the generated offset HLS fixture is aligned by mpv in this test setup; they do not establish sync for arbitrary live sources or separately timed track metadata.

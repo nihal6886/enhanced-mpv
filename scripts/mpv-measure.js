@@ -19,6 +19,10 @@ const properties = ["time-pos", "audio-pts", "avsync", "mistimed-frame-count", "
 const started = process.hrtime.bigint();
 const nowMs = () => Number(process.hrtime.bigint() - started) / 1e6;
 const socket = net.createConnection(ipc);
+const hardStop = setTimeout(() => {
+  event("timeout", { message: "measurement exceeded duration plus 3 seconds" });
+  socket.destroy();
+}, durationMs + 3000);
 let buffer = "";
 let requestId = 1;
 const pending = new Map();
@@ -30,7 +34,12 @@ socket.on("data", (chunk) => {
     const line = buffer.slice(0, nl); buffer = buffer.slice(nl + 1);
     let msg; try { msg = JSON.parse(line); } catch { continue; }
     if (msg.request_id && pending.has(msg.request_id)) { pending.get(msg.request_id)(msg); pending.delete(msg.request_id); }
-    else if (msg.event) event(msg.event, { name: msg.name, data: msg.data });
+    else if (msg.event) {
+      event(msg.event, { name: msg.name, data: msg.data });
+      if (args["--first-frame-only"] && msg.event === "property-change" && msg.name === "video-out-params" && msg.data) {
+        if (!socket.measurementStop) socket.measurementStop = setTimeout(() => socket.end(), 100);
+      }
+    }
   }
 });
 function command(command) {
@@ -46,17 +55,27 @@ socket.on("connect", async () => {
   try {
     for (let i = 0; i < properties.length; i++) await command(["observe_property", i + 1, properties[i]]);
     await command(["set_property", "pause", false]);
-    await command(["loadfile", url, "replace"]);
+    const loadOptions = {};
+    if (args["--audio-file"]) loadOptions["audio-files-append"] = args["--audio-file"];
+    if (args["--initial-audio-sync"]) loadOptions["initial-audio-sync"] = args["--initial-audio-sync"];
+    if (args["--probesize"]) loadOptions["demuxer-lavf-probesize"] = args["--probesize"];
+    if (args["--analyzeduration"]) loadOptions["demuxer-lavf-analyzeduration"] = args["--analyzeduration"];
+    await command(Object.keys(loadOptions).length
+      ? ["loadfile", url, "replace", -1, loadOptions]
+      : ["loadfile", url, "replace"]);
     event("loadfile-sent");
-    const timer = setInterval(async () => {
+    const sample = async () => {
+      if (nowMs() >= durationMs) { socket.end(); return; }
       const samples = {};
-      for (const p of ["time-pos", "audio-pts", "avsync", "mistimed-frame-count", "vo-delayed-frame-count", "frame-drop-count", "decoder-frame-drop-count", "estimated-display-fps", "hwdec-current", "demuxer-cache-duration", "video-bitrate", "audio-bitrate", "video-codec", "width", "height"]) {
+      for (const p of ["time-pos", "audio-pts", "avsync", "mistimed-frame-count", "vo-delayed-frame-count", "frame-drop-count", "decoder-frame-drop-count", "estimated-display-fps", "hwdec-current", "demuxer-cache-duration", "video-bitrate", "audio-bitrate", "video-codec", "track-list", "width", "height"]) {
         try { const r = await command(["get_property", p]); samples[p] = r.data; } catch (e) { samples[p] = null; }
       }
       event("sample", samples);
-      if (nowMs() >= durationMs) { clearInterval(timer); socket.end(); }
-    }, sampleMs);
+      if (nowMs() < durationMs) setTimeout(sample, sampleMs);
+      else socket.end();
+    };
+    setTimeout(sample, sampleMs);
   } catch (e) { event("error", { message: e.message }); socket.end(); }
 });
 socket.on("error", (e) => { event("socket-error", { message: e.message }); process.exitCode = 1; });
-socket.on("close", () => process.exit(process.exitCode || 0));
+socket.on("close", () => { clearTimeout(hardStop); process.exit(process.exitCode || 0); });

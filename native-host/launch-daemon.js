@@ -24,9 +24,11 @@ const crypto = require("crypto");
 const net = require("net");
 const { spawn } = require("child_process");
 const { configDir, ensureDir } = require("./config");
-const { appendLaunchLog, resolveMpvBin, fastDispatch } = require("./mpv-launcher");
-const { prefetchStreamSegments, getPrefetchCacheStats } = require("./stream-relay");
+const { appendLaunchLog, resolveMpvBin, fastDispatch, relayMaster } = require("./mpv-launcher");
+const { prefetchStreamSegments, getPrefetchCacheStats, startRelay } = require("./stream-relay");
 const { headerFields, joinHeaderFields, sanitizeTitle } = require("./sanitizer");
+const { buildPerFileOptions } = require("./mpv-options");
+const { prepareCandidateStreams } = require("./stream-prep");
 const {
   PipelineStage,
   canTransition,
@@ -149,33 +151,24 @@ async function startPreload(candidate, tabId, startTime) {
   });
 
   // Trigger RAM Segment Ring prefetch
-  void prefetchStreamSegments(candidate.url, candidate.videoHeaders || candidate.headers || {}).catch(() => {});
-
   try {
+    const streams = await prepareStreams(candidate);
+    void prefetchStreamSegments(streams.playUrl, candidate.videoHeaders || candidate.headers || {}).catch(() => {});
     await ensureStandbyMpv();
     await connectPersistentSocket();
-    const opts = {
+    const opts = buildPerFileOptions({
       pause: "yes",
       start: startTime && startTime > 0 ? "+" + Math.floor(startTime) : "none",
-      "http-header-fields": "",
-      ytdl: "yes",
-      "audio-file": "",
-      "demuxer-lavf-analyzeduration": "0.25",
-      "demuxer-lavf-probesize": "131072",
-      cache: "yes",
-      "cache-secs": "20",
-      "demuxer-max-bytes": "64MiB",
-      "demuxer-readahead-secs": "10",
-      "cache-pause-initial": "no",
-      "cache-pause-wait": "0.25",
-      "vd-lavc-threads": "0",
-      "hls-bitrate": "max",
+      "audio-files-append": streams.isMasterRelay ? "" : streams.playAudioUrl,
       "force-media-title": sanitizeTitle(candidate.title || "Enhanced MPV"),
-    };
+    });
     const headerOption = buildHeaderOption(candidate);
     opts["http-header-fields"] = headerOption || "";
     await sendPersistentIpc(["change-list", "audio-files", "clr", ""], 250).catch(() => {});
-    const reply = await sendPersistentIpc(["loadfile", candidate.url, "replace", -1, opts], 1200);
+    if (streams.playAudioUrl && !streams.isMasterRelay) {
+      await sendPersistentIpc(["change-list", "demuxer-lavf-o", "append", "allowed_extensions=ALL"], 250).catch(() => {});
+    }
+    const reply = await sendPersistentIpc(["loadfile", streams.playUrl, "replace", -1, opts], 1200);
     appendLaunchLog(
       "[" + new Date().toISOString() + "] preload loadfile " +
       (reply && reply.error === "success" ? "ok" : "no-ack") + " " + candidate.url
@@ -253,26 +246,18 @@ async function executeColdLaunch(candidate, startTime, title) {
     candidate,
   });
 
-  const opts = {
+  const streams = await prepareStreams(candidate);
+  const opts = buildPerFileOptions({
     start: startTime && startTime > 0 ? String(startTime) : "none",
-    "http-header-fields": "",
-    ytdl: "yes",
-    "audio-file": "",
-    "demuxer-lavf-analyzeduration": "0.25",
-    "demuxer-lavf-probesize": "131072",
-    cache: "yes",
-    "cache-secs": "20",
-    "demuxer-max-bytes": "64MiB",
-    "demuxer-readahead-secs": "10",
-    "cache-pause-wait": "0.25",
-    "hls-bitrate": "max",
-    "cache-pause-initial": "no",
-    "initial-audio-sync": "no",
+    "audio-files-append": streams.isMasterRelay ? "" : streams.playAudioUrl,
     "force-media-title": sanitizeTitle(title || candidate.title || "Enhanced MPV"),
-  };
+  });
   const headerOption = buildHeaderOption(candidate);
   opts["http-header-fields"] = headerOption || "";
   await sendPersistentIpc(["change-list", "audio-files", "clr", ""], 250).catch(() => {});
+  if (streams.playAudioUrl && !streams.isMasterRelay) {
+    await sendPersistentIpc(["change-list", "demuxer-lavf-o", "append", "allowed_extensions=ALL"], 250).catch(() => {});
+  }
 
   // A standby process is useful only when mpv has created its native window.
   // Give the IPC pipe 200 ms to report the HWND before taking the visible
@@ -294,7 +279,7 @@ async function executeColdLaunch(candidate, startTime, title) {
     ["set_property", "ontop", true],
     ["script-message", "enhanced-mpv-loading", title || candidate.title || "Enhanced MPV"],
     ["script-message", "enhanced-mpv-focus"],
-    ["loadfile", candidate.url, "replace", -1, opts],
+    ["loadfile", streams.playUrl, "replace", -1, opts],
   ];
 
   let acked = windowReady;
@@ -353,6 +338,13 @@ const MPV_OBSERVED_PROPS = [
 function buildHeaderOption(candidate) {
   const parts = headerFields({ headers: candidate.videoHeaders || candidate.headers || {} });
   return parts.length ? joinHeaderFields(parts) : "";
+}
+
+async function prepareStreams(candidate) {
+  return prepareCandidateStreams(candidate, {
+    master: relayMaster,
+    single: startRelay,
+  });
 }
 
 // ============================================================================
@@ -637,8 +629,6 @@ async function spawnStandbyMpv() {
     "--window-minimized=yes",
     "--no-terminal",
     "--input-ipc-server=" + IPC_PIPE_PATH,
-    "--demuxer-lavf-analyzeduration=0.25",
-    "--demuxer-lavf-probesize=131072",
     "--cache=yes",
     "--cache-secs=20",
     "--demuxer-max-bytes=64MiB",
@@ -1150,5 +1140,6 @@ module.exports = {
   executeZeroWaitLaunch,
   executeColdLaunch,
   startPreload,
+  prepareCandidateStreams,
   markFrameReady,
 };

@@ -1,0 +1,55 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { FAST_START_OPTIONS, buildPerFileOptions } = require("../mpv-options");
+const { prepareCandidateStreams } = require("../stream-prep");
+
+test("shared per-file options preserve fast-start defaults and allow explicit overrides", () => {
+  const options = buildPerFileOptions({ start: "+12", "http-header-fields": "Referer: https://site.test/" });
+  assert.equal(options.start, "+12");
+  assert.equal(options["demuxer-lavf-probesize"], FAST_START_OPTIONS["demuxer-lavf-probesize"]);
+  assert.equal(Object.hasOwn(options, "initial-audio-sync"), false);
+  assert.equal(options["http-header-fields"], "Referer: https://site.test/");
+});
+
+test("daemon stream preparation rejects unsafe video and audio URLs", async () => {
+  await assert.rejects(prepareCandidateStreams({ url: "file:///secret" }, {}), /unsafe video URL/);
+  await assert.rejects(prepareCandidateStreams({ url: "https://video.test/v.m3u8", audioUrl: "javascript:alert(1)" }, {}), /unsafe audio URL/);
+});
+
+test("unprotected split HLS is passed as separate audio without relay", async () => {
+  const result = await prepareCandidateStreams({
+    url: "https://video.test/v.m3u8",
+    audioUrl: "https://audio.test/a.m3u8",
+  }, {});
+  assert.equal(result.playUrl, "https://video.test/v.m3u8");
+  assert.equal(result.playAudioUrl, "https://audio.test/a.m3u8");
+  assert.equal(result.isMasterRelay, false);
+});
+
+test("authenticated split HLS becomes a master relay with both header sets", async () => {
+  let received;
+  const result = await prepareCandidateStreams({
+    url: "https://video.test/v.m3u8",
+    audioUrl: "https://audio.test/a.m3u8",
+    videoHeaders: { Referer: "https://site.test/" },
+    audioHeaders: { Cookie: "sid=abc" },
+  }, {
+    master: async (...args) => { received = args; return "http://127.0.0.1:8000/master.m3u8"; },
+  });
+  assert.equal(result.playUrl, "http://127.0.0.1:8000/master.m3u8");
+  assert.equal(result.isMasterRelay, true);
+  assert.deepEqual(received[1], { Referer: "https://site.test/" });
+  assert.deepEqual(received[3], { Cookie: "sid=abc" });
+});
+
+test("authenticated audio HLS is relayed separately", async () => {
+  let received;
+  const result = await prepareCandidateStreams({
+    url: "https://video.test/v.mp4", audioUrl: "https://audio.test/a.m3u8",
+    audioHeaders: { Referer: "https://site.test/" },
+  }, { single: async (...args) => { received = args; return "http://127.0.0.1:8001/audio.m3u8"; } });
+  assert.equal(result.playAudioUrl, "http://127.0.0.1:8001/audio.m3u8");
+  assert.deepEqual(received[1], { Referer: "https://site.test/" });
+});
