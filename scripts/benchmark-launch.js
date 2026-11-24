@@ -28,18 +28,20 @@ function summarize(name, values, targetMs) {
   const max = Math.max(...values);
   const avg = values.reduce((sum, value) => sum + value, 0) / values.length;
   const med = median(values);
+  const p95 = values.slice().sort((a, b) => a - b)[Math.min(values.length - 1, Math.ceil(values.length * 0.95) - 1)];
   const pass = med < targetMs;
-  return { name, runs: values.length, min, avg, med, max, targetMs, pass };
+  return { name, runs: values.length, min, avg, med, p95, max, targetMs, pass };
 }
 
 function printTable(rows) {
-  const header = ["Scenario", "Runs", "Min", "Avg", "Median", "Max", "Target", "Result"];
+  const header = ["Scenario", "Runs", "Min", "Avg", "Median", "P95", "Max", "Target", "Result"];
   const body = rows.map((row) => [
     row.name,
     String(row.runs),
     row.min.toFixed(2) + " ms",
     row.avg.toFixed(2) + " ms",
     row.med.toFixed(2) + " ms",
+    row.p95.toFixed(2) + " ms",
     row.max.toFixed(2) + " ms",
     "<" + row.targetMs + " ms",
     row.pass ? "PASS" : "FAIL",
@@ -132,7 +134,7 @@ async function benchmarkIpcDispatch() {
   return summarize("Named-pipe IPC dispatch (per-connection)", values, 100);
 }
 
-async function startPersistentSocketServer() {
+async function startPersistentSocketServer(socketPath = PERSISTENT_SOCKET_PATH) {
   const server = net.createServer((socket) => {
     let buffer = "";
     socket.on("data", (chunk) => {
@@ -155,9 +157,10 @@ async function startPersistentSocketServer() {
   });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(PERSISTENT_SOCKET_PATH, resolve);
+    server.listen(socketPath, resolve);
   });
   return {
+    ipcPath: socketPath,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -189,15 +192,21 @@ async function benchmarkPersistentSocketDispatch() {
       const finish = (err, value) => {
         if (settled) return;
         settled = true;
+        persistentSock.setTimeout(0);
+        persistentSock.removeAllListeners("timeout");
+        persistentSock.removeListener("data", onData);
+        persistentSock.removeListener("error", onError);
         if (err) reject(err);
         else resolve(value);
       };
       persistentSock.setTimeout(1500, () => finish(new Error("ipc timeout")));
-      persistentSock.once("data", (chunk) => {
+      const onData = (chunk) => {
         buffer += chunk.toString("utf8");
         if (buffer.includes("\n")) finish(null, buffer);
-      });
-      persistentSock.once("error", finish);
+      };
+      const onError = (err) => finish(err);
+      persistentSock.once("data", onData);
+      persistentSock.once("error", onError);
       persistentSock.write(JSON.stringify({ command: ["loadfile", payload.url, "replace", -1, { start: "0" }], request_id: 1 }) + "\n");
     });
   }
@@ -248,6 +257,36 @@ async function startMockDaemon() {
   };
 }
 
+async function startForwardingMockDaemon(socketPath) {
+  const token = DAEMON_TOKEN;
+  const server = http.createServer((req, res) => {
+    if (req.headers["x-enhanced-mpv-token"] !== token) {
+      res.writeHead(401); res.end(); return;
+    }
+    if (req.method !== "POST" || req.url !== "/dispatch") {
+      res.writeHead(404); res.end(); return;
+    }
+    let body = "";
+    req.on("data", (chunk) => { body += chunk.toString("utf8"); });
+    req.on("end", async () => {
+      try {
+        const payload = JSON.parse(body);
+        await dispatchIpc(socketPath, payload);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, forwarded: true }));
+      } catch (err) {
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: String(err.message || err) }));
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  return { port: server.address().port, token, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
 async function benchmarkLoopbackDispatch() {
   const daemon = await startMockDaemon();
   const url = "http://127.0.0.1:" + daemon.port + "/dispatch";
@@ -276,7 +315,11 @@ async function benchmarkLoopbackDispatch() {
 
 async function benchmarkLoopbackToPipe() {
   if (!net) return null;
-  const daemon = await startMockDaemon();
+  const socketPath = process.platform === "win32"
+    ? "\\\\.\\pipe\\enhanced-mpv-forward-" + process.pid
+    : path.join(os.tmpdir(), "enhanced-mpv-forward-" + process.pid + ".sock");
+  const ipcServer = await startPersistentSocketServer(socketPath);
+  const daemon = await startForwardingMockDaemon(ipcServer.ipcPath);
   const url = "http://127.0.0.1:" + daemon.port + "/dispatch";
   const payload = JSON.stringify({ action: "play", url: "https://example.com/video.mp4" });
   const values = [];
@@ -316,8 +359,9 @@ async function benchmarkLoopbackToPipe() {
     }
   } finally {
     await daemon.close();
+    await ipcServer.close();
   }
-  return summarize("Loopback-to-pipe (daemon HTTP + persistent pipe)", values, 10);
+  return summarize("Mock loopback-to-pipe (HTTP + IPC forwarding)", values, 10);
 }
 
 function findMpv() {
