@@ -22,6 +22,7 @@ local menu_overlay = mp.create_osd_overlay("ass-events")
 local active_menu = nil
 local menu_items = {}
 local selected_index = 1
+local performance_tier = 0
 
 local sources_state = {
   title = "",
@@ -220,7 +221,7 @@ local function build_menu_ass(title, items, selected)
     local prefix = is_active and "* " or "  "
 
     local display_label = item.label
-    if item.qualities and type(item.qualities) == "table" and #item.qualities > 0 then
+    if performance_tier < 2 and item.qualities and type(item.qualities) == "table" and #item.qualities > 0 then
       local quality_lines = {}
       for _, q in ipairs(item.qualities) do
         local qlabel = q.label or "Auto"
@@ -235,7 +236,7 @@ local function build_menu_ass(title, items, selected)
         table.insert(quality_lines, qlabel)
       end
       display_label = item.label .. "\\N" .. table.concat(quality_lines, "\\N")
-    elseif item.is_source and item.url and sources_state.candidates then
+    elseif performance_tier < 2 and item.is_source and item.url and sources_state.candidates then
       local src = sources_state.candidates and sources_state.candidates[tonumber(item.label:match("^(%d+)"))]
       if src and src.qualities and type(src.qualities) == "table" and #src.qualities > 0 then
         local quality_lines = {}
@@ -450,5 +451,17 @@ mp.register_script_message("player-menu-navigate", function(dir)
 end)
 
 mp.register_script_message("player-menu-activate", activate_menu_item)
+
+local function set_performance_tier(value)
+  performance_tier = tonumber(value) or 0
+  if active_menu then
+    local title = active_menu == "sources" and "Scraped Sources"
+      or (active_menu:sub(1, 1):upper() .. active_menu:sub(2))
+    menu_overlay.data = build_menu_ass(title, menu_items, selected_index)
+    menu_overlay:update()
+  end
+end
+mp.observe_property("user-data/enhanced-mpv/tier", "number", function(_, value) set_performance_tier(value) end)
+mp.register_script_message("enhanced-mpv-performance-tier", set_performance_tier)
 
 msg.info("player-menus.lua loaded")

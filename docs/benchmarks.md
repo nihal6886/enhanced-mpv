@@ -1,5 +1,7 @@
 # v1.2.0 baseline measurements (Phase 0)
 
+Phase 2 frame-pacing/governor results and environment details: [phase2-benchmarks.md](phase2-benchmarks.md).
+
 Captured 2026-11-24 on the current Windows workstation with `node scripts/benchmark-launch.js --runs=25`. These are microbenchmarks of mock transports, not application click-to-first-frame measurements. The harness uses a local mock IPC server and loopback HTTP; no media is decoded and no window/frame is presented. Values are one run and machine/load dependent.
 
 | Scenario | n | Median | P95 | Max | Notes |

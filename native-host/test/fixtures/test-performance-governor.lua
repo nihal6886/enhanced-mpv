@@ -1,0 +1,16 @@
+local core = dofile("mpv-config/scripts/performance-governor-core.lua")
+local state = { tier = 0, bad_windows = 0, clean_seconds = 0 }
+state = core.step(state, true, nil)
+assert(state.tier == 0 and state.bad_windows == 1)
+state = core.step(state, true, nil)
+assert(state.tier == 1 and state.bad_windows == 0)
+for _ = 1, 14 do state = core.step(state, false, nil) end
+assert(state.tier == 1 and state.clean_seconds == 28)
+state = core.step(state, false, nil)
+assert(state.tier == 0 and state.clean_seconds == 0)
+state = core.step(state, true, 3)
+assert(state.tier == 3 and state.bad_windows == 0)
+state = core.step(state, false, 1)
+assert(state.tier == 1)
+print("performance-governor-core: 6 assertions passed")
+mp.commandv("quit")

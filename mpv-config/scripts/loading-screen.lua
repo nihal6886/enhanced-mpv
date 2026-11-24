@@ -9,6 +9,7 @@ local visible, width, height = false, 1920, 1080
 local video_width, video_height, core_idle = 0, 0, true
 local last_mouse, mouse_moved = nil, 0
 local frame = 0
+local performance_tier = 0
 local trajectory = {}
 local badges = {}
 local badge_count = 8
@@ -216,7 +217,7 @@ local function start(prewarmed)
     for i=1,badge_count do badges[i]={x=960,y=540,vx=0,vy=0,angle=0,scale=0} end
     trajectory={{x=960,y=540,frame=0}}
     visible=true; started=mp.get_time()
-    timer=mp.add_periodic_timer(0.016,function()
+    timer=mp.add_periodic_timer(performance_tier>=2 and 0.03 or 0.016,function()
         render(mp.get_time())
     end)
     render(started)
@@ -236,3 +237,22 @@ end)
 mp.register_script_message("enhanced-mpv-loading",function() start(false) end)
 mp.register_script_message("enhanced-mpv-focus",function() if not visible then start(true) end end)
 mp.register_event("shutdown",stop)
+
+local function set_performance_tier(value)
+    local tier=tonumber(value) or 0
+    if tier==performance_tier then return end
+    performance_tier=tier
+    badge_count=tier>=2 and 4 or 8
+    for i=1,badge_count do
+        badges[i]=badges[i] or {x=960,y=540,vx=0,vy=0,angle=0,scale=0}
+    end
+    if tier>=3 and visible then remove_overlay() end
+    if visible and timer then
+        timer:kill()
+        timer=mp.add_periodic_timer(performance_tier>=2 and 0.03 or 0.016,function()
+            render(mp.get_time())
+        end)
+    end
+end
+mp.observe_property("user-data/enhanced-mpv/tier","number",function(_,value) set_performance_tier(value) end)
+mp.register_script_message("enhanced-mpv-performance-tier",set_performance_tier)

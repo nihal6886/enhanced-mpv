@@ -26,6 +26,7 @@ const DEFAULTS = {
   clipboardWatch: false,
   ytdlFormat: "bestvideo*+bestaudio/best",
   keepWarm: true,
+  performanceGovernorTier: "auto",
   profiles: [
     { name: "Anime Upscale", mpvProfile: "anime-upscale" },
     { name: "Battery Saver", mpvProfile: "battery-saver" },
