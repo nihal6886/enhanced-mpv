@@ -52,6 +52,7 @@ let socketConnecting = false;
 const prewarmedStreams = new Map();
 let standbyMpvProcess = null;
 let standbyWatchdog = null;
+let httpDispatchSeq = 0;
 
 let ipcReadBuffer = "";
 let ipcRequestSeq = 500000;
@@ -318,7 +319,6 @@ async function executeColdLaunch(candidate, startTime, title) {
     ["set_property", "force-window", "yes"],
     ["set_property", "window-minimized", "no"],
     ["set_property", "ontop", true],
-    ["script-message", "enhanced-mpv-loading", title || candidate.title || "Enhanced MPV"],
     ["script-message", "enhanced-mpv-focus"],
     ["loadfile", streams.playUrl, "replace", -1, opts],
   ];
@@ -333,6 +333,13 @@ async function executeColdLaunch(candidate, startTime, title) {
   }
 
   if (acked) {
+    // Arm the loader after mpv has replaced any paused shadow item; otherwise
+    // that item's end-file event can immediately remove the new launch overlay.
+    const loaderAck = await sendPersistentIpc(
+      ["script-message", "enhanced-mpv-loading", title || candidate.title || "Enhanced MPV"], 500,
+    ).catch(() => null);
+    appendLaunchLog("[" + new Date().toISOString() + "] launch loader message " +
+      (loaderAck && loaderAck.error === "success" ? "acknowledged" : "no-ack"));
     setTimeout(() => {
       void sendPersistentIpc(["set_property", "ontop", false], 150).catch(() => {});
     }, 500);
@@ -923,6 +930,30 @@ async function startLaunchDaemon(options) {
     // Loopback listeners are reachable by browser pages. Validate authority
     // and extension origin before dispatching any endpoint.
     const isDispatchRequest = req.url === "/dispatch";
+    const dispatchTrace = isDispatchRequest ? {
+      id: ++httpDispatchSeq,
+      startedAt: Date.now(),
+      meta: "payload=pending",
+      aborted: false,
+    } : null;
+    if (dispatchTrace) {
+      req.once("aborted", () => {
+        dispatchTrace.aborted = true;
+        appendLaunchLog("[" + new Date().toISOString() + "] HTTP /dispatch #" + dispatchTrace.id +
+          " request-aborted elapsed=" + (Date.now() - dispatchTrace.startedAt) + "ms " + dispatchTrace.meta);
+      });
+      res.once("finish", () => {
+        appendLaunchLog("[" + new Date().toISOString() + "] HTTP /dispatch #" + dispatchTrace.id +
+          " response=" + res.statusCode + " elapsed=" + (Date.now() - dispatchTrace.startedAt) + "ms " + dispatchTrace.meta);
+      });
+      res.once("close", () => {
+        if (!res.writableEnded && !dispatchTrace.aborted) {
+          dispatchTrace.aborted = true;
+          appendLaunchLog("[" + new Date().toISOString() + "] HTTP /dispatch #" + dispatchTrace.id +
+            " client-closed-before-response elapsed=" + (Date.now() - dispatchTrace.startedAt) + "ms " + dispatchTrace.meta);
+        }
+      });
+    }
     const hostHeader = req.headers.host || "<missing>";
     const originHeader = req.headers.origin || "<missing>";
     if (isDispatchRequest) {
@@ -1083,6 +1114,16 @@ async function startLaunchDaemon(options) {
       req.on("end", async () => {
         try {
           const payload = JSON.parse(body);
+          if (dispatchTrace) {
+            dispatchTrace.meta = "type=" + String(payload.type || "unknown") +
+              " action=" + String(payload.action || "unknown") +
+              " tab=" + String(Number.isInteger(payload.tabId) ? payload.tabId : "unknown") +
+              " candidate=" + String(payload.candidateId || "unknown").slice(0, 96);
+          }
+          if (dispatchTrace && (payload.action === "play" || payload.action === "queue")) {
+            appendLaunchLog("[" + new Date().toISOString() + "] HTTP /dispatch #" + dispatchTrace.id +
+              " launch-begin " + dispatchTrace.meta);
+          }
           const { handle } = require("./index");
 
           if (payload.action === "play" || payload.action === "queue") {
@@ -1145,6 +1186,9 @@ async function startLaunchDaemon(options) {
         } catch (err) {
           const message = String((err && err.message) || err);
           logError("dispatch failed: " + message);
+          if (dispatchTrace) appendLaunchLog("[" + new Date().toISOString() + "] HTTP /dispatch #" +
+            dispatchTrace.id + " handler-error elapsed=" + (Date.now() - dispatchTrace.startedAt) +
+            "ms " + dispatchTrace.meta + " error=" + message.slice(0, 400));
           res.writeHead(500, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, error: message, code: "DAEMON_DISPATCH_FAILED" }));
         }

@@ -9,8 +9,12 @@
 local mp = require("mp")
 local msg = require("mp.msg")
 local utils = require("mp.utils")
-local config_dir = mp.get_property("config-dir") or ""
-package.path = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua;" .. package.path
+local module_pattern = mp.command_native({ "expand-path", "~~/scripts/script-modules/?.lua" })
+if type(module_pattern) ~= "string" or module_pattern == "" then
+  local config_dir = mp.get_property("config-dir") or ""
+  module_pattern = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua"
+end
+package.path = module_pattern:gsub("\\", "/") .. ";" .. package.path
 local TOKENS = require("design-tokens")
 
 local NEON_GREEN = TOKENS.ass.accent

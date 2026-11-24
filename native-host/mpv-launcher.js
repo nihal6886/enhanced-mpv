@@ -709,15 +709,15 @@ async function loadFileIpc(url, mode, startTime, target, extra) {
     // original spawn or let watch-later resume override the browser position.
     options.start = start > 0 ? String(start) : "none";
 
-    // 1. Open window immediately: force-window=yes, focus, loading screen BEFORE loadfile
+    // 1. Open window immediately: force-window=yes and focus before loadfile.
     //    Guaranteed IPC execution order with JSON reply verification
     await sendIpc(["set_property", "force-window", "yes"], target, 300);
     await sendIpc(["set_property", "pause", false], target, 300);
     await sendIpc(["set_property", "window-minimized", false], target, 300);
 
-    // 2. Fire the loading-screen splash AND focus message (60 fps ASS overlay) while ytdl_hook resolves
+    // 2. Bring the window forward before loading. Arm the loader after loadfile
+    //    is accepted so replacing a prewarmed file cannot clean it up first.
     await sendScriptMessage("enhanced-mpv-focus", target, 300);
-    await sendScriptMessage("enhanced-mpv-loading", target, 300, sanitizeTitle(opts.title || ""));
 
     // 3. Load the file with per-file options. Log exact IPC command and response.
     const loadfileCmd = ["loadfile", url, mode, -1, options];
@@ -740,6 +740,7 @@ async function loadFileIpc(url, mode, startTime, target, extra) {
         throw new Error("ipc loadfile rejected: " + errMsg);
       }
     }
+    await sendScriptMessage("enhanced-mpv-loading", target, 1000, sanitizeTitle(opts.title || ""));
     if (mode !== "append" && mode !== "append-play") {
       await sendIpc(["set_property", "pause", false], target, 500).catch(() => {});
     }
@@ -1240,15 +1241,14 @@ async function fastDispatch(payload, mode) {
     options.start = start > 0 ? String(start) : "none";
     const dispatchedAt = Date.now();
 
-    // 1. Open window immediately: force-window=yes, focus, loading screen BEFORE loadfile
+    // 1. Open the window and focus before loading the next item.
     //    Guaranteed IPC execution order with JSON reply verification
     await sendIpc(["set_property", "force-window", "yes"], target, 300);
     await sendIpc(["set_property", "pause", false], target, 300);
     await sendIpc(["set_property", "window-minimized", false], target, 300);
 
-    // 2. Fire the loading-screen splash AND focus message (60 fps ASS overlay) while ytdl_hook resolves
+    // 2. Focus the player while mpv resolves the new item.
     await sendScriptMessage("enhanced-mpv-focus", target, 300);
-    await sendScriptMessage("enhanced-mpv-loading", target, 300);
 
     // 3. Load the file with per-file options. Log exact IPC command and response.
     const loadfileCmd = ["loadfile", launchPayload.url, wantQueue ? "append-play" : "replace", -1, options];
@@ -1270,6 +1270,9 @@ async function fastDispatch(payload, mode) {
       } else {
         throw new Error("ipc loadfile rejected: " + errMsg);
       }
+    }
+    if (!wantQueue) {
+      await sendScriptMessage("enhanced-mpv-loading", target, 1000, sanitizeTitle(payload.title || ""));
     }
     const dispatchMs = Date.now() - dispatchedAt;
     void materializeSubtitles(payload)

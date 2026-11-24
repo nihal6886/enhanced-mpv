@@ -2,7 +2,8 @@
 
 const HOST = "com.enhanced.mpv.host";
 const DAEMON_ENDPOINT_KEY = "empv_daemon_endpoint";
-const DAEMON_TIMEOUT_MS = 1200;
+const DAEMON_TIMEOUT_MS = 20000;
+const CANDIDATE_UPDATE_DEBOUNCE_MS = 120;
 const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm)(?:$|[?#])/i;
 const AUDIO_RE = /\.(aac|m4a)(?:$|[?#])/i;
 const SUB_RE = /\.(vtt|srt|ass|ssa|dfxp|ttml)(?:$|[?#])/i;
@@ -2017,7 +2018,8 @@ async function clearDaemonEndpoint() {
 async function daemonSend(payload, endpoint) {
   if (!endpoint) return null;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = setTimeout(() => controller && controller.abort(), DAEMON_TIMEOUT_MS);
+  const timeoutMs = payload.action === "play" || payload.action === "queue" ? DAEMON_TIMEOUT_MS : 1200;
+  const timer = setTimeout(() => controller && controller.abort(), timeoutMs);
   try {
     const response = await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
       method: "POST",
@@ -2036,11 +2038,22 @@ async function daemonSend(payload, endpoint) {
     if (!response.ok) return { ...body, ok: false, error: body.error || ("daemon status " + response.status) };
     return body;
   } catch (err) {
+    if (err && (err.name === "AbortError" || err.name === "TimeoutError")) {
+      bgLog("daemonSend timed out after " + timeoutMs + "ms action=" + String(payload.action || "unknown") +
+        " candidate=" + String(payload.candidateId || "unknown"));
+      return { ok: false, error: "Launch daemon request timed out", code: "DAEMON_TIMEOUT" };
+    }
     await clearDaemonEndpoint();
     return { ok: false, error: String(err && err.message || err), code: "DAEMON_REQUEST_FAILED" };
   } finally {
     clearTimeout(timer);
   }
+}
+
+function shouldRetryDaemonDispatch(result) {
+  // A timed-out play request may still be executing in the daemon. Replaying it
+  // could replace the stream that the first request is already opening.
+  return !result || (!result.ok && result.code !== "DAEMON_TIMEOUT");
 }
 
 // ============================================================================
@@ -2050,6 +2063,10 @@ async function daemonSend(payload, endpoint) {
 // Debounce prewarm offers per tab so repeated sniffer updates stay cheap.
 const lastPrewarmByTab = new Map();
 const speculativePrewarmTimers = new Map();
+const pendingCandidateUpdates = new Map();
+const candidateUpdateTimers = new Map();
+const lastCandidateUpdateByTab = new Map();
+let lastCandidateUpdateTimeoutLog = 0;
 
 function scheduleActiveTabPrewarm(tabId) {
   if (!Number.isInteger(tabId) || tabId < 0) return;
@@ -2094,8 +2111,20 @@ function bgLog(msg) {
 }
 
 // Push candidate updates to daemon via HTTP /dispatch (stateless)
-async function pushCandidatesUpdate(tabId, candidates, qualities) {
+function pushCandidatesUpdate(tabId, candidates, qualities) {
   if (!candidates || !candidates.length) return;
+  pendingCandidateUpdates.set(tabId, { tabId, candidates, qualities });
+  if (candidateUpdateTimers.has(tabId)) return;
+  candidateUpdateTimers.set(tabId, setTimeout(() => {
+    candidateUpdateTimers.delete(tabId);
+    const update = pendingCandidateUpdates.get(tabId);
+    pendingCandidateUpdates.delete(tabId);
+    if (update) void sendCandidatesUpdate(update);
+  }, CANDIDATE_UPDATE_DEBOUNCE_MS));
+}
+
+async function sendCandidatesUpdate(update) {
+  const { tabId, candidates, qualities } = update;
   const endpoint = await getDaemonEndpoint();
   if (!endpoint) return;
 
@@ -2108,10 +2137,12 @@ async function pushCandidatesUpdate(tabId, candidates, qualities) {
     candidates,
     qualities,
   };
+  const fingerprint = JSON.stringify(payload);
+  if (lastCandidateUpdateByTab.get(tabId) === fingerprint) return;
 
   // Use /dispatch for candidate updates (daemon will update PipelineState)
   try {
-    await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
+    const response = await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -2120,8 +2151,14 @@ async function pushCandidatesUpdate(tabId, candidates, qualities) {
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(1000),
     });
-  } catch {
-    // Ignore - daemon will be polled for state
+    if (response.ok) lastCandidateUpdateByTab.set(tabId, fingerprint);
+    else throw new Error("daemon status " + response.status);
+  } catch (err) {
+    const now = Date.now();
+    if (now - lastCandidateUpdateTimeoutLog > 15000) {
+      lastCandidateUpdateTimeoutLog = now;
+      bgLog("candidate update request aborted or failed: " + String(err && err.message || err));
+    }
   }
 
   // Trigger prewarm for the first verified candidate, debounced per tab so
@@ -2246,7 +2283,8 @@ async function prewarmStream(videoUrl, videoHeaders, audioUrl, audioHeaders, tit
   const endpoint = await getDaemonEndpoint();
   if (!endpoint) return { ok: false, error: "no daemon endpoint" };
   const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = setTimeout(() => controller && controller.abort(), 1000);
+  const timer = setTimeout(() => controller && controller.abort(), 5000);
+  const requestStartedAt = Date.now();
   try {
     const response = await fetch("http://127.0.0.1:" + endpoint.port + "/prewarm-stream", {
       method: "POST",
@@ -2275,6 +2313,8 @@ async function prewarmStream(videoUrl, videoHeaders, audioUrl, audioHeaders, tit
     if (!response.ok) throw new Error("prewarm-stream status " + response.status);
     return await response.json();
   } catch (err) {
+    bgLog("prewarm-stream request failed after " + (Date.now() - requestStartedAt) + "ms candidate=" +
+      String(extra.candidateId || "unknown") + " error=" + String(err && err.message || err));
     return { ok: false, error: String(err) };
   } finally {
     clearTimeout(timer);
@@ -2325,6 +2365,8 @@ async function launch(tab, url, action, extra) {
   }
   const state = tab ? getState(tab.id) : null;
   if (state) state.lastLaunch = { time: Date.now(), url: payload.url };
+  const dispatchStartedAt = Date.now();
+  bgLog("launch dispatch begin action=" + payload.action + " candidate=" + String(payload.candidateId || "unknown"));
   let result = null;
 
   // Playback always uses the daemon HTTP bridge. Native Messaging is used to
@@ -2339,7 +2381,7 @@ async function launch(tab, url, action, extra) {
     // The daemon can restart between the health check and dispatch. Refresh
     // its port/token through Native Messaging and retry once before reporting
     // failure; never turn a stale cached port into a cold playback launch.
-    if (!result || !result.ok) {
+    if (shouldRetryDaemonDispatch(result)) {
       await clearDaemonEndpoint();
       await prewarmNative();
       const refreshed = await getDaemonEndpoint();
@@ -2350,6 +2392,8 @@ async function launch(tab, url, action, extra) {
     result = await nativeSend(payload);
     if (result && result.endpoint) await setDaemonEndpoint(result.endpoint);
   }
+  bgLog("launch dispatch result ok=" + Boolean(result && result.ok) + " code=" +
+    String(result && result.code || "unknown") + " elapsed=" + (Date.now() - dispatchStartedAt) + "ms");
   await takeover;
   if (!result || !result.ok) {
     if (tab && Number.isInteger(tab.id)) {

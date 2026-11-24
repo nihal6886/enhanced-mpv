@@ -1,7 +1,15 @@
 -- Cold-launch loader. Geometry is built once; ticks update transforms and text only.
 local mp = require("mp")
-local config_dir = mp.get_property("config-dir") or ""
-package.path = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua;" .. package.path
+local msg = require("mp.msg")
+local module_pattern
+local ok, expanded = pcall(mp.command_native, { "expand-path", "~~/scripts/script-modules/?.lua" })
+if ok and type(expanded) == "string" and expanded ~= "" then
+    module_pattern = expanded:gsub("\\", "/")
+else
+    local config_dir = mp.get_property("config-dir") or ""
+    module_pattern = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua"
+end
+package.path = module_pattern .. ";" .. package.path
 local TOKENS = require("design-tokens")
 local CORE = require("loading-screen-core")
 
@@ -16,9 +24,9 @@ local trail_index, trail_count = 0, 0
 local draw_buffer = {}
 local mouse_x, mouse_y, mouse_active, last_mouse_time = 0, 0, false, 0
 local previous_mouse_x, previous_mouse_y = 0, 0
-local badge_count, cadence = 8, 1 / 60
+local badge_count, cadence = 12, 1 / 60
 local TAU = math.pi * 2
-for i = 1, 8 do stickers[i] = {x=0,y=0,vx=0,vy=0,angle=0} end
+for i = 1, 12 do stickers[i] = {x=0,y=0,vx=0,vy=0,angle=0} end
 for i = 1, 24 do trail[i] = {x=0,y=0} end
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
@@ -54,40 +62,101 @@ end
 
 local function sticker_shape(i)
     if i == 1 then
-        return {{"#A3E635",circle(0,0,38)}, {"#FFFFFF",circle(-13,-3,11)}, {"#FFFFFF",circle(13,-3,11)},
-            {"#111318",circle(-13,-3,4)}, {"#111318",circle(13,-3,4)},
-            {"#111318",path({{-17,15},{-12,19},{-5,22},{0,23},{5,22},{12,19},{17,15},
-                {16,20},{10,24},{0,26},{-10,24},{-16,20}},true)}}
+        -- Lime eye sticker.
+        return {{"#A3E635",circle(0,0,37)}, {"#111318",circle(0,0,27)},
+            {"#A3E635",circle(0,0,23)}, {"#111318",circle(8,0,12)}, {"#A3E635",circle(11,-4,5)},
+            {"#111318",path({{14,-24},{20,-15},{23,-5},{24,7},{21,18},{15,26}},false)}}
     elseif i == 2 then
+        -- Cyan pixel-art card.
+        return {{"#67E8F9",path({{-31,-38},{31,-38},{31,38},{-31,38}},true)},
+            {"#111318",path({{-19,-23},{19,-23},{19,-16},{-19,-16}},true)},
+            {"#111318",path({{-20,-7},{-12,-7},{-12,1},{-20,1}},true)},
+            {"#111318",path({{-9,1},{-1,1},{-1,9},{-9,9}},true)},
+            {"#2563EB",path({{2,-7},{10,-7},{10,1},{2,1}},true)},
+            {"#2563EB",path({{11,4},{19,4},{19,12},{11,12}},true)},
+            {"#111318",circle(-13,22,3)}, {"#111318",circle(-4,22,3)}, {"#111318",circle(5,22,3)}}
+    elseif i == 3 then
+        -- Lime headphones with a starburst accent.
+        return {{"#BEF264",burst(39,31,12)}, {"#A3E635",circle(0,0,25)},
+            {"#111318",path({{-23,1},{-20,-15},{-10,-27},{4,-30},{18,-22},{26,-7},{25,7}},false)},
+            {"#111318",path({{-25,-2},{-34,-6},{-37,2},{-34,14},{-25,17}},true)},
+            {"#111318",path({{24,-2},{33,-6},{37,2},{34,14},{25,17}},true)},
+            {"#111318",circle(-7,0,3)}, {"#111318",circle(9,0,3)},
+            {"#111318",path({{-8,13},{0,17},{8,12}},false)}}
+    elseif i == 4 then
+        -- Blue toy brick.
+        return {{"#2563EB",path({{-31,-14},{0,-34},{31,-14},{31,20},{0,38},{-31,20}},true)},
+            {"#60A5FA",path({{-31,-14},{0,-34},{0,0},{-31,20}},true)},
+            {"#1D4ED8",path({{0,-34},{31,-14},{0,0}},true)},
+            {"#111318",path({{-19,0},{0,10},{19,0},{19,13},{0,24},{-19,13}},true)},
+            {"#60A5FA",circle(-18,-19,7)}, {"#60A5FA",circle(-6,-27,7)},
+            {"#60A5FA",circle(8,-27,7)}, {"#60A5FA",circle(20,-19,7)}}
+    elseif i == 5 then
+        -- Orange bird over sun rays.
+        return {{"#F97316",burst(40,31,18)}, {"#111318",circle(0,1,19)},
+            {"#F97316",circle(-3,-4,12)}, {"#111318",path({{7,-10},{27,-20},{18,-2},{28,7},{10,5}},true)},
+            {"#111318",path({{-4,-17},{1,-29},{7,-15}},true)},
+            {"#FDE047",path({{13,0},{25,3},{13,7}},true)},
+            {"#111318",circle(-8,-7,2)}, {"#F97316",circle(-7,8,3)}}
+    elseif i == 6 then
+        -- Yellow taco with a scalloped shell and filling.
+        return {{"#FDE047",path({{-34,20},{-29,2},{-18,-15},{0,-26},{18,-15},{29,2},{34,20}},true)},
+            {"#111318",path({{-31,15},{-25,0},{-15,-12},{0,-20},{15,-12},{25,0},{31,15}},false)},
+            {"#65A30D",circle(-16,-1,5)}, {"#65A30D",circle(-3,-9,5)},
+            {"#65A30D",circle(11,-7,5)}, {"#EF4444",circle(1,3,4)},
+            {"#111318",path({{-24,19},{-12,24},{0,26},{12,24},{24,19}},false)}}
+    elseif i == 7 then
+        -- Gold money oval.
+        return {{"#FDE047",path({{-38,0},{-32,-23},{-14,-33},{14,-33},{32,-23},{38,0},
+            {32,23},{14,33},{-14,33},{-32,23}},true)},
+            {"#111318",path({{-29,0},{-25,-17},{-10,-25},{10,-25},{25,-17},{29,0},
+            {25,17},{10,25},{-10,25},{-25,17}},false)},
+            {"#111318",path({{-20,-13},{-17,13},{-11,-13},{-8,13},{-2,-13},{1,13},
+            {7,-13},{10,13},{16,-13},{19,13}},false)}}
+    elseif i == 8 then
+        -- Red football badge.
+        return {{"#EF4444",circle(0,0,38)}, {"#111318",circle(0,0,25)},
+            {"#EF4444",circle(0,0,21)}, {"#111318",path({{-9,-5},{0,-13},{9,-5},{6,7},{0,13},{-6,7}},true)},
+            {"#111318",path({{-9,-5},{-20,-10},{-18,5},{-6,7}},true)},
+            {"#111318",path({{9,-5},{20,-10},{18,5},{6,7}},true)},
+            {"#111318",path({{-8,-6},{-6,-20},{6,-20},{8,-6}},true)},
+            {"#111318",path({{-6,8},{-8,20},{8,20},{6,8}},true)}}
+    elseif i == 9 then
+        -- Green monkey face.
+        return {{"#22C55E",circle(-25,-13,17)}, {"#22C55E",circle(25,-13,17)},
+            {"#111318",circle(0,0,34)}, {"#22C55E",circle(0,0,27)},
+            {"#111318",path({{-22,-7},{-12,-14},{-3,-7},{-5,1},{-13,3}},true)},
+            {"#111318",path({{22,-7},{12,-14},{3,-7},{5,1},{13,3}},true)},
+            {"#111318",path({{-17,9},{-9,5},{0,10},{9,5},{17,9},{14,21},{0,26},{-14,21}},true)},
+            {"#22C55E",path({{-6,12},{0,15},{6,12},{4,20},{0,22},{-4,20}},true)}}
+    elseif i == 10 then
+        -- Pink smiley with small star glints.
+        return {{"#F472B6",circle(0,0,36)}, {"#111318",circle(-12,-8,5)},
+            {"#111318",circle(12,-8,5)},
+            {"#111318",path({{-19,6},{-14,16},{-6,21},{2,22},{11,18},{18,8},
+            {16,16},{9,23},{0,26},{-10,23},{-17,16}},true)},
+            {"#FFFFFF",burst(10,4,4)}, {"#FFFFFF",circle(-27,-21,3)}}
+    elseif i == 11 then
+        -- Purple six-petal flower.
         local p = {}
         for n = 0, 5 do
             local a = n * TAU / 6
-            p[#p + 1] = {"#A855F7", circle(math.floor(math.cos(a) * 21),
-                math.floor(math.sin(a) * 21), 13)}
+            p[#p + 1] = {"#7C3AED", circle(math.floor(math.cos(a) * 21),
+                math.floor(math.sin(a) * 21), 15)}
         end
-        p[#p+1]={"#FEF08A",circle(0,0,9)}; return p
-    elseif i == 3 then
-        return {{"#F472B6",circle(0,0,37)}, {"#FFFFFF",circle(-12,-8,5)}, {"#FFFFFF",circle(12,-8,5)},
-            {"#111318",path({{-18,7},{-12,15},{-6,19},{0,20},{6,19},{12,15},{18,7},
-                {16,15},{10,21},{0,24},{-10,21},{-16,15}},true)}}
-    elseif i == 4 then
-        return {{"#EF4444",circle(0,0,38)}, {"#FDE047",circle(0,0,28)},
-            {"#EF4444",circle(0,0,18)}, {"#FDE047",circle(0,0,8)}}
-    elseif i == 5 then
-        return {{"#FB923C",burst(39,28,16)}, {"#FEF08A",burst(28,19,16)}, {"#FB923C",circle(0,0,12)}}
-    elseif i == 6 then
-        return {{"#3B82F6",path({{0,-35},{31,-18},{31,18},{0,36},{-31,18},{-31,-18}},true)},
-            {"#60A5FA",path({{0,-35},{0,0},{-31,-18}},true)}, {"#3B82F6",path({{0,-35},{31,-18},{0,0}},true)},
-            {"#2563EB",path({{-31,-18},{0,0},{0,36},{-31,18}},true)}}
-    elseif i == 7 then
-        return {{"#67E8F9",path({{-34,-20},{24,-28},{34,18},{-24,27}},true)}, {"#BEF264",circle(-22,-8,4)}}
+        p[#p+1]={"#4C1D95",circle(0,0,10)}; return p
     end
-    return {{"#A3E635",burst(37,25,12)}, {"#FFFFFF",circle(0,0,12)}, {"#F472B6",circle(0,0,5)}}
+    -- Cyan PIXEL card with a lime headset sticker.
+    return {{"#67E8F9",path({{-34,-36},{34,-36},{34,36},{-34,36}},true)},
+        {"#A3E635",circle(0,0,25)}, {"#111318",path({{-23,2},{-20,-14},{-10,-26},{5,-28},{19,-18},{25,-3}},false)},
+        {"#111318",path({{-23,0},{-33,-5},{-36,5},{-32,17},{-23,18}},true)},
+        {"#111318",path({{22,0},{32,-5},{36,5},{32,17},{23,18}},true)},
+        {"#111318",path({{-13,23},{-5,17},{5,19},{13,23}},false)}}
 end
 
 -- Cache all vector drawing strings and ASS color tags at module load.
 local GEOMETRY = {}
-for i = 1, 8 do
+for i = 1, 12 do
     local parts = {{"#" .. TOKENS.rgb.text, circle(0,0,40), true}}
     for _, shape in ipairs(sticker_shape(i)) do parts[#parts + 1] = {shape[1], shape[2], false} end
     parts[#parts + 1] = {"#" .. TOKENS.rgb.outline, circle(0,0,40), true}
@@ -104,12 +173,16 @@ local DIGITS_TEXT = table.concat(DIGITS, "\\N")
 local function set_progress(value)
     target_progress = math.max(target_progress, clamp(value, 0, 100))
 end
+local function trace(message)
+    msg.info("enhanced-mpv-loading: " .. message)
+end
 local function frame_arrived()
     if not cold_armed or current_frame_ready then return end
     local w = mp.get_property_number("width", 0) or 0
     local h = mp.get_property_number("height", 0) or 0
     if w <= 0 or h <= 0 or mp.get_property_native("core-idle") ~= false then return end
     current_frame_ready = true
+    trace("real frame ready " .. w .. "x" .. h)
     if visible and mp.get_time() >= (minimum_visible_until or 0) then
         set_progress(100)
         fade_started = mp.get_time()
@@ -123,12 +196,19 @@ local function remove_overlay()
     cold_armed, fade_started = false, nil
 end
 local function cleanup()
+    if visible then trace("overlay removed") end
     remove_overlay()
     started, last_time, minimum_visible_until = nil, 0, nil
     target_progress, shown_progress = 0, 0
     tracks_ready, file_loaded, current_frame_ready = false, false, false
     trail_index, trail_count = 0, 0
     for i = 1, #trail do trail[i].x, trail[i].y = 0, 0 end
+end
+local function on_end_file()
+    -- Replacing a paused prewarm item emits end-file during a launch. Keep the
+    -- launch overlay armed across that replacement; it clears on the first real frame.
+    if cold_armed and visible then return end
+    cleanup()
 end
 local function dimensions()
     local w, h = mp.get_osd_size()
@@ -166,7 +246,7 @@ end
 local function draw_sticker(out, badge, index, scale, alpha, time)
     local pop_t = clamp((time - started - (index - 1) * 0.035) / 0.18, 0, 1)
     local pop = pop_t < 0.65 and pop_t / 0.65 * 1.15 or 1.15 - (pop_t - 0.65) / 0.35 * 0.15
-    local exit_delay = (8 - index) * 0.012
+    local exit_delay = (12 - index) * 0.012
     local exit = fade_started and clamp(1 - (time - fade_started - exit_delay) / 0.12, 0, 1) or 1
     local size = math.floor(100 * scale * pop * exit)
     local angle = badge.angle + math.sin(time * 4 - index) * 1.5
@@ -177,12 +257,18 @@ local function draw_sticker(out, badge, index, scale, alpha, time)
             "\\shad0\\1c&H" .. shape.color .. "&\\alpha&H" .. alpha .. "&" .. transform .. "\\p1"
         out[#out + 1] = "{" .. tags .. "}" .. shape.drawing .. "{\\p0}"
     end
+    local label = index == 2 and "PIXEL" or (index == 7 and "MONEY" or (index == 12 and "PIXEL" or nil))
+    if label then
+        local label_y = y + (index == 7 and 0 or -24 * scale)
+        out[#out + 1] = "{\\fn" .. TOKENS.font.ass .. "\\an5\\pos(" .. x .. "," .. math.floor(label_y) ..
+            ")\\frz" .. string.format("%.1f", angle) .. "\\fscx" .. size .. "\\fscy" .. size ..
+            "\\fs18\\bord0\\shad0\\1c&H" .. rgb_to_ass("#111318") .. "&\\alpha&H" .. alpha .. "&\\b1}" .. label
+    end
 end
 
 local function tick(now)
     if not visible then return end
     if not started then return end
-    if now - started >= 30 then cleanup(); return end
     frame_arrived()
     local dt = clamp(now - last_time, 0, 0.05)
     last_time = now
@@ -195,24 +281,24 @@ local function tick(now)
         tier, badge_count, cadence = 2, 4, 0.03
         if timer then timer:kill(); timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end) end
     end
-    if avg_tick > 0.028 then
+    if tier < 3 and avg_tick > 0.028 then
         slow_since = slow_since or now
         if now - slow_since >= 0.5 and cadence ~= 0.03 then
             badge_count, cadence = math.min(badge_count, 4), 0.03
             if timer then timer:kill(); timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end) end
         end
-    elseif slow_since and now - slow_since > 5 then
-        badge_count, cadence, slow_since = tier >= 2 and 4 or 8, tier >= 2 and 0.03 or 1 / 60, nil
+    elseif tier < 3 and slow_since and now - slow_since > 5 then
+        badge_count, cadence, slow_since = tier >= 2 and 4 or 12, tier >= 2 and 0.03 or 1 / 60, nil
         if timer then timer:kill(); timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end) end
     end
-    if tier >= 3 then cleanup(); return end
     if fade_started and now - fade_started >= 0.15 then cleanup(); return end
 
     local w, h = dimensions()
     local cx, cy, scale = center_and_scale()
     local cheap = tier >= 2 or now - started >= 8
-    local count = cheap and math.min(4, badge_count) or badge_count
-    local mouse = not cheap and mp.get_property_native("mouse-pos") or nil
+    local count = tier >= 3 and 1 or (cheap and math.min(4, badge_count) or badge_count)
+    -- At the lowest animation budget, keep one cursor-following sticker alive.
+    local mouse = (not cheap or tier >= 3) and mp.get_property_native("mouse-pos") or nil
     local hover = mouse and mouse.hover == true
     if mouse and mouse.x and mouse.y then
         mouse_x, mouse_y = mouse.x, mouse.y
@@ -271,30 +357,33 @@ local function tick(now)
     local label = now - started >= 8 and "Taking longer than usual" or "Preparing video"
     out[#out + 1] = text_event(math.floor(cx), math.floor(cy + h * 0.27), 2,
         math.floor((cheap and 17 or 14) * scale), "#" .. TOKENS.rgb.textSecondary, alpha, label, "")
-    overlay.res_x, overlay.res_y, overlay.data = w, h, table.concat(out, "\\N")
+    overlay.res_x, overlay.res_y, overlay.data = w, h, table.concat(out, "\n")
     overlay:update()
 end
 
 local function arm_cold(restart)
-    minimum_visible_until = mp.get_time() + 0.240
     cold_armed = true
     if visible and timer and not restart then return end
     cleanup()
     cold_armed, visible = true, true
+    minimum_visible_until = mp.get_time() + 0.240
+    trace("armed; minimum 240ms")
     tier = clamp(math.floor(mp.get_property_number("user-data/enhanced-mpv/tier", 0) or 0), 0, 3)
-    badge_count, cadence = tier >= 2 and 4 or 8, tier >= 2 and 0.03 or 1 / 60
+    badge_count, cadence = tier >= 3 and 1 or (tier >= 2 and 4 or 12),
+        tier >= 3 and 0.1 or (tier >= 2 and 0.03 or 1 / 60)
     avg_tick, slow_since = 0, nil
     target_progress, shown_progress = restart and 4 or 0, 0
     dimensions()
     local cx, cy = center_and_scale()
     previous_mouse_x, previous_mouse_y = 0, 0
-    for i = 1, 8 do
+    for i = 1, 12 do
         local b = stickers[i]
         b.x, b.y, b.vx, b.vy, b.angle = cx, cy, 0, 0, 0
     end
     local function first_tick()
         if not visible then return end
         started, last_time = mp.get_time(), mp.get_time()
+        trace("overlay visible")
         timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end)
         tick(started)
     end
@@ -317,7 +406,7 @@ mp.observe_property("track-list", "native", function(_, value)
     if type(value) == "table" and #value > 0 then tracks_ready = true; set_progress(55) end
 end)
 mp.register_event("playback-restart", frame_arrived)
-mp.register_event("end-file", cleanup)
+mp.register_event("end-file", on_end_file)
 mp.register_event("shutdown", cleanup)
 
 -- Only cold launch explicitly arms the loader; the hot focus message is a no-op.
@@ -327,12 +416,12 @@ local function set_tier(value)
     local next_tier = clamp(math.floor(tonumber(value) or 0), 0, 3)
     if tier == next_tier then return end
     tier = next_tier
-    badge_count, cadence = tier >= 2 and 4 or 8, tier >= 2 and 0.03 or 1 / 60
+    badge_count, cadence = tier >= 3 and 1 or (tier >= 2 and 4 or 12),
+        tier >= 3 and 0.1 or (tier >= 2 and 0.03 or 1 / 60)
     if visible and timer then
         timer:kill()
         timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end)
     end
-    if visible and tier >= 3 then cleanup() end
 end
 mp.observe_property("user-data/enhanced-mpv/tier", "number", function(_, value) set_tier(value) end)
 mp.register_script_message("enhanced-mpv-performance-tier", set_tier)
