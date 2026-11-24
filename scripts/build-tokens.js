@@ -93,6 +93,7 @@ function expectedOutputs() {
     "  font = {",
     "    ui = " + JSON.stringify(tokens.fonts.ui) + ",",
     "    mono = " + JSON.stringify(tokens.fonts.mono) + ",",
+    "    ass = " + JSON.stringify(tokens.fonts.ass) + ",",
     "  },",
     "}",
     "",
@@ -113,7 +114,7 @@ function expectedOutputs() {
     ["browser-extension/theme.css", replaceRoot(path.join(ROOT, "browser-extension", "theme.css"), root)],
     ["browser-extension/popup.html", replaceRoot(path.join(ROOT, "browser-extension", "popup.html"), root)],
     ["installer/onboarding/index.html", replaceRoot(path.join(ROOT, "installer", "onboarding", "index.html"), root)],
-    ["mpv-config/scripts/design-tokens.lua", lua],
+    ["mpv-config/scripts/script-modules/design-tokens.lua", lua],
     ["installer/setup.iss", setup],
   ];
 }
@@ -126,6 +127,7 @@ function buildTokens(check = false) {
     if (check) {
       if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== content) stale.push(relative);
     } else {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, content, "utf8");
     }
   }

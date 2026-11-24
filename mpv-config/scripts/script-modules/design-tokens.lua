@@ -44,5 +44,6 @@ return {
   font = {
     ui = "-apple-system, BlinkMacSystemFont, Segoe UI, Inter, system-ui, sans-serif",
     mono = "SF Mono, JetBrains Mono, ui-monospace, Menlo, Consolas, monospace",
+    ass = "Arial",
   },
 }

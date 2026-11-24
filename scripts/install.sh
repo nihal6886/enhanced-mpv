@@ -146,6 +146,8 @@ copy_our_config() {
   for f in window-icon.lua enhanced-mpv.lua smart-sub-manager.lua loading-screen.lua player-menus.lua; do
     cp -f "$ROOT/mpv-config/scripts/$f" "$MPV_DIR/scripts/$f"
   done
+  mkdir -p "$MPV_DIR/scripts/script-modules"
+  cp -f "$ROOT/mpv-config/scripts/script-modules/"*.lua "$MPV_DIR/scripts/script-modules/"
   for f in "$ROOT"/mpv-config/script-opts/*; do
     [[ "$(basename "$f")" == "uosc.conf" ]] || cp -f "$f" "$MPV_DIR/script-opts/"
   done

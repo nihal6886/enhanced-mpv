@@ -9,6 +9,8 @@
 local mp = require("mp")
 local msg = require("mp.msg")
 local utils = require("mp.utils")
+local config_dir = mp.get_property("config-dir") or ""
+package.path = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua;" .. package.path
 local TOKENS = require("design-tokens")
 
 local NEON_GREEN = TOKENS.ass.accent

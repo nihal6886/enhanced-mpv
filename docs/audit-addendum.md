@@ -46,3 +46,7 @@ The extension declares MV3 for Chromium and Gecko metadata but there is no separ
 ## Phase 5 update (supersedes the token/UI snapshot above)
 
 Phase 0 found no shared token source; Phase 5 adds [shared/tokens.json](../shared/tokens.json), a generator in [build-tokens.js](../scripts/build-tokens.js), and generated CSS, Lua and Inno constants. See [phase5-ui-tokens.md](phase5-ui-tokens.md) for telemetry coverage, accessibility checks, exact benchmark results and remaining browser/device UNKNOWNs. The Phase 0 statement describes the baseline before Phase 5.
+
+## Phase 6 update
+
+The loader lifecycle, hot-path suppression, milestone progress, scaling, pure math checks, and measured CPU/heap results are documented in [phase6-loader.md](phase6-loader.md). `install.sh` now copies the generated `scripts/script-modules` directory; the Windows release stage validates both new Lua modules ([install.sh:140-151](../scripts/install.sh#L140), [build-release.ps1:127-129](../scripts/build-release.ps1#L127)).

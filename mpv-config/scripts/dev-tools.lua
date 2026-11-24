@@ -20,6 +20,8 @@
 local mp = require("mp")
 local utils = require("mp.utils")
 local msg = require("mp.msg")
+local config_dir = mp.get_property("config-dir") or ""
+package.path = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua;" .. package.path
 local TOKENS = require("design-tokens")
 
 local render
