@@ -3,6 +3,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { isWindows } = require("./platform");
 
 function configDir() {
   if (process.env.ENHANCED_MPV_CONFIG_DIR) {
@@ -75,7 +76,7 @@ function ipcPath() {
   if (process.env.ENHANCED_MPV_IPC_PATH) {
     return process.env.ENHANCED_MPV_IPC_PATH;
   }
-  if (process.platform === "win32") {
+  if (isWindows()) {
     return "\\\\.\\pipe\\enhanced-mpv-socket";
   }
   return path.join(configDir(), "mpv-socket");

@@ -72,10 +72,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          Copy-Item "scripts/install.ps1" "dist/install.ps1"
           $artifacts = @(
             "dist/EnhancedMPV-Setup.exe",
             "dist/enhanced-mpv-extension.zip",
-            "dist/enhanced-mpv-firefox.xpi"
+            "dist/enhanced-mpv-firefox.xpi",
+            "dist/install.ps1"
           )
           $lines = foreach ($a in $artifacts) {
             if (-not (Test-Path $a)) { throw "Missing release artifact: $a" }
@@ -95,4 +97,5 @@ jobs:
             dist/EnhancedMPV-Setup.exe
             dist/enhanced-mpv-extension.zip
             dist/enhanced-mpv-firefox.xpi
+            dist/install.ps1
             dist/SHA256SUMS.txt

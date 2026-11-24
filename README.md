@@ -35,7 +35,7 @@ mpv is never forked or recompiled. The entire project is Lua, `mpv.conf`, and a 
 | Playback that just works | Site-agnostic stream selection across YouTube, HLS, DASH, embeds, and direct files |
 | A familiar interface | VLC-style controls with a modern neon-green UI and searchable menus |
 | Subtitles without effort | Automatic local and cloud lookup, repair, and one-key sync |
-| **Speed** | **Zero-Wait Shadow Pre-Load: click-to-playback in under 5 ms** |
+| **Speed** | Warm and cold launch performance is measured per device; see [benchmarks](docs/benchmarks.md). |
 | Control | One config file shared by the browser extension, the host, and Lua |
 
 ## Quick Start
@@ -50,6 +50,8 @@ Setup takes two steps: run the installer, then load the extension.
 # One-liner (zero SmartScreen, runs in memory)
 irm https://raw.githubusercontent.com/nihal6886/enhanced-mpv/main/scripts/install.ps1 | iex
 ```
+
+To verify the installer script first, download `install.ps1` and `SHA256SUMS.txt` from the same GitHub release, then run `scripts/verify-sha256.ps1 -Path .\install.ps1 -Sums .\SHA256SUMS.txt`. The release workflow includes the script and checksum list. The one-line command above remains available when you choose in-memory execution.
 
 **Linux and macOS**
 
@@ -88,14 +90,14 @@ mpv never launches on its own when a page starts playing. Every launch is user-t
 
 - **Hover pill**: an auto-hiding pill (`#0D1117` + `#4ADE80`) appears at the top-right of active `<video>` elements at least 320 × 180, showing `SHADOW READY` or `OPEN IN MPV`. It lives in a closed Shadow DOM, so page styles can't touch it.
 - **Instant bandwidth release (`TAKEOVER_PAUSE`)**: the moment you launch, the tab's `<video>` element is paused and muted. The browser stops downloading duplicate HLS/DASH segments and mpv gets the full connection.
-- **Zero-Wait Shadow Pre-Load**: a hidden standby mpv loads the stream paused while you are still on the page, so the window opens already playing Frame 1 in under 5 ms. See [Architecture](#architecture--pipelinestate).
+- **Zero-Wait Shadow Pre-Load**: a hidden standby mpv loads the stream paused while you are still on the page. First-frame timing depends on the source and device; see [benchmarks](docs/benchmarks.md). See [Architecture](#architecture--pipelinestate).
 - **Fast stream startup** keeps mpv's default demux probe settings; local progressive and split-HLS fixture measurements found no repeatable first-output gain from the former low probe/analyze overrides. Cache and decoder behavior remain configured separately.
 - **Automatic failover**: if the top-ranked stream fails to produce a frame within 1.5 s, the launcher moves to the next candidate without user input.
 
 ### Browser bridge
 
 - **Site-agnostic stream intelligence** with no hardcoded site hacks. Candidates are ranked by live segment traffic, muxed-master preference, and `yt-dlp` extractor priority (see [Stream selection](#deep-dives)).
-- **In-page extractor** (`content-extractor.js`) that reads YouTube's `adaptiveFormats` straight from page memory in under 1 ms, with no `yt-dlp` cold spawn. The same tiers feed the popup quality dropdown and mpv's `q` / `Shift+Q` menus.
+- **In-page extractor** (`content-extractor.js`) that reads YouTube's `adaptiveFormats` straight from page memory without spawning `yt-dlp` for that extraction. Its runtime and end-to-end first-frame impact have not been benchmarked.
 - **Header preservation** for hotlink-protected and authenticated streams: per-iframe `Referer`, `Origin`, `Cookie`, and `User-Agent` are forwarded on every proxied manifest and segment by `stream-relay.js`.
 - **Live pipeline status** in the popup (stage pill, `SHADOW READY` badge) and in the player loading screen.
 - **CSP-clean popup**: `popup.html` loads `popup.js` externally, so DevTools reports zero CSP errors.
@@ -174,16 +176,16 @@ If the sniffer finds a verified working link while mpv is buffering or failing o
 
 **Pass B: RAM Segment Ring and standby pre-buffering** (`stream-relay.js`, `launch-daemon.js`, `mpv-launcher.js`):
 
-- **RAM Segment Ring**: an in-memory LRU prefetch cache (32 MiB total, 60 s TTL). When `/prewarm-stream` or `sniffer:candidates-updated` arrives, it fetches the top candidate's master playlist, best variant playlist, `EXT-X-MAP` init segment, and Segments #0 and #1, then serves them to mpv over `127.0.0.1` in under 0.5 ms. `/prewarm-stream` also registers split-HLS relay routes and headers before launch.
-- **Standby mpv**: a hidden `enhanced-mpv.exe --idle=yes --force-window=no` stays running with its IPC socket pre-connected. When a verified candidate arrives for the active tab, the daemon silently issues `loadfile` with `pause=yes,start=+<tabTime>`, so mpv opens the demuxer, initializes hardware decoding, and buffers Frame 1 while you are still on the page. The daemon tracks `{ preloadedCandidateId, preloadedTabId, frameReady }`.
+- **RAM Segment Ring**: an in-memory LRU prefetch cache (32 MiB total, 60 s TTL). When `/prewarm-stream` or `sniffer:candidates-updated` arrives, it fetches the top candidate's master playlist, best variant playlist, `EXT-X-MAP` init segment, and Segments #0 and #1, then serves them to mpv over `127.0.0.1`. No ring-hit first-byte latency has been measured; see [benchmarks](docs/benchmarks.md). `/prewarm-stream` also registers split-HLS relay routes and headers before launch.
+- **Standby mpv**: a hidden `enhanced-mpv.exe --idle=yes --force-window=no` stays running with its IPC socket pre-connected. When a verified candidate arrives for the active tab, the daemon silently issues `loadfile` with `pause=yes,start=+<tabTime>`. It tracks demux/video-output readiness as `{ preloadedCandidateId, preloadedTabId, frameReady }`; the daemon does not claim a frame has been presented to the display.
 - **Instant relaunch**: when the persistent socket closes or `enhanced-mpv.exe` exits, the daemon immediately spawns a fresh hidden standby and reconnects, so the next launch is fast too.
 
 **Launch paths**
 
 | Path | Condition | IPC sequence | Result |
 |---|---|---|---|
-| **Hot** | `frameReady === true` and the candidate matches | `seek` (`absolute+exact`) → `pause=no` → `force-window=yes` → `enhanced-mpv-focus` | Window opens already playing Frame 1 in under 5 ms. The loading screen is skipped |
-| **Cold** | `frameReady === false`, or the quality or source changed | `force-window=yes` → `enhanced-mpv-focus` → `enhanced-mpv-loading` → `loadfile` | Loading animation renders on the first frame, without waiting on `start-file` or `ytdl_hook`, then fades out when `video-out-params` confirms a real frame |
+| **Hot** | `frameReady === true` and the candidate matches | `seek` (`absolute+exact`) → `pause=no` → `force-window=yes` → `enhanced-mpv-focus` | The loading screen is skipped. First-presented-frame latency requires device-specific end-to-end measurement |
+| **Cold** | `frameReady === false`, or the quality or source changed | `force-window=yes` → `enhanced-mpv-focus` → `enhanced-mpv-loading` → `loadfile` | The loading animation appears during load and fades after the first real frame |
 
 On the cold path the three setup messages are flushed before `loadfile`, and each reply is checked for `{"error":"success"}`.
 
@@ -457,16 +459,15 @@ After install, the onboarding page (`installer/onboarding/index.html`) opens wit
 
 ## Benchmarks
 
-Run `node scripts/benchmark-launch.js --runs=25` (or `npm run benchmark` if defined).
+Run `node scripts/benchmark-launch.js --runs=25`. This command measures mock IPC and daemon dispatch components; it does not create an mpv window or measure the first presented frame. Results are machine-specific and recorded in [benchmarks](docs/benchmarks.md).
 
 | Scenario | Target | Typical (median) |
 |---|---|---|
-| Persistent-socket IPC dispatch (pre-connected) | **< 3 ms** | ~0.05–0.08 ms |
-| Loopback-to-pipe (daemon HTTP + persistent pipe) | **< 10 ms** | ~0.8 ms |
-| Named-pipe IPC dispatch (per-connection) | < 100 ms | ~0.3 ms |
-| Loopback daemon dispatch (HTTP) | < 100 ms | ~1.6 ms |
-| **Zero-Wait Hot Path** (preloaded + `frameReady`, including manual launch with `TAKEOVER_PAUSE`) | **< 5 ms** | ~2–3 ms |
-| **Cold Path** (loading screen + `loadfile`, including manual launch with `TAKEOVER_PAUSE`) | **< 100 ms** | ~30–50 ms |
+| Persistent-socket IPC dispatch (pre-connected) | Mock component timing only | See [benchmarks](docs/benchmarks.md) |
+| Loopback-to-pipe (daemon HTTP + persistent pipe) | Mock forwarding component timing only | See [benchmarks](docs/benchmarks.md) |
+| Named-pipe IPC dispatch (per-connection) | Mock component timing only | See [benchmarks](docs/benchmarks.md) |
+| Loopback daemon dispatch (HTTP) | Mock component timing only | See [benchmarks](docs/benchmarks.md) |
+| Hot and cold launch to first presented frame | Not measured by this script | Requires the mpv event harness and a device-specific run |
 
 ## Development
 

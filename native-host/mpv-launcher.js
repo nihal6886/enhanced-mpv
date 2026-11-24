@@ -21,6 +21,7 @@ const {
 } = require("./sanitizer");
 const { startRelay, startMasterRelay, fetchWithHeaders } = require("./stream-relay");
 const { FAST_START_OPTIONS } = require("./mpv-options");
+const { isWindows, isLinux } = require("./platform");
 
 let relayInProcess = false;
 
@@ -32,7 +33,7 @@ const TEMP_SUB_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 let cachedMpvBin = null;
 
 function which(cmd) {
-  const probe = process.platform === "win32" ? "where" : "which";
+  const probe = isWindows() ? "where" : "which";
   const r = spawnSync(probe, [cmd], { encoding: "utf8", windowsHide: true });
   if (r.status !== 0) return null;
   const line = (r.stdout || "").split(/\r?\n/).find(Boolean);
@@ -62,7 +63,7 @@ function cleanStaleTempSubs() {
 function resolveMpvBin() {
   if (cachedMpvBin && fs.existsSync(cachedMpvBin)) return cachedMpvBin;
   
-  const preferred = process.platform === "win32"
+  const preferred = isWindows()
     ? path.join(process.env.LOCALAPPDATA || "", "Programs", "EnhancedMPV", "enhanced-mpv.exe")
     : "";
   if (preferred && fs.existsSync(preferred) && isNativeMpv(preferred)) {
@@ -85,7 +86,7 @@ function resolveMpvBin() {
     return cachedMpvBin;
   }
   
-  if (process.platform === "win32") {
+  if (isWindows()) {
     const local = process.env.LOCALAPPDATA || "";
     const pf = process.env.ProgramFiles || "C:\\Program Files";
     const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
@@ -329,14 +330,14 @@ function ipcCandidates() {
   const homeSock = path.join(os.homedir(), ".enhanced-mpv", "mpv-socket");
   // On Windows, the named pipe \\.\pipe\enhanced-mpv-socket is the primary IPC
   // endpoint used by mpv-launcher. Check it FIRST before Unix socket paths.
-  const extra = process.platform === "win32"
+  const extra = isWindows()
     ? ["\\\\.\\pipe\\enhanced-mpv-socket", "\\\\.\\pipe\\enhanced-mpv", homeSock]
     : [homeSock, "/tmp/enhanced-mpv.sock"];
   return [...new Set([primary, ...extra])];
 }
 
 function connectIpc(target) {
-  return process.platform === "win32" ? net.connect(target) : net.connect({ path: target });
+  return isWindows() ? net.connect(target) : net.connect({ path: target });
 }
 
 let ipcRequestSeq = 0;
@@ -400,11 +401,11 @@ function isProcessAlive(pid) {
 // image is still an mpv binary.
 function processLooksLikeMpv(pid) {
   try {
-    if (process.platform === "linux") {
+    if (isLinux()) {
       const cmd = fs.readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0")[0] || "";
       return isNativeMpv(cmd);
     }
-    if (process.platform === "win32") {
+    if (isWindows()) {
       const r = spawnSync("tasklist", ["/FI", "PID eq " + pid, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 2000 });
       const name = ((r.stdout || "").match(/^"([^"]+)"/m) || [])[1] || "";
       return isNativeMpv(name);
@@ -427,7 +428,7 @@ function readPidFile() {
 
 function forceKill(pid) {
   try {
-    if (process.platform === "win32") {
+    if (isWindows()) {
       spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], { windowsHide: true, timeout: 3000 });
     } else {
       process.kill(pid, "SIGKILL");
@@ -473,7 +474,7 @@ async function terminateMpv(target) {
     await waitForExit(pid, 1500);
   }
   try { fs.unlinkSync(pidFilePath()); } catch { /* none */ }
-  if (process.platform !== "win32") {
+  if (!isWindows()) {
     try { fs.unlinkSync(ipcPath()); } catch { /* none */ }
   }
 }
@@ -560,7 +561,7 @@ function spawnMpv(mpvBin, args, spawnStartMs, options = {}) {
   const logFile = path.join(configDir(), "mpv-runtime.log");
   const mpvArgs = [...args, "--log-file=" + logFile];
   const started = spawnStartMs || Date.now();
-  if (process.platform === "win32" && options.visible === true) {
+  if (isWindows() && options.visible === true) {
     // Native Messaging processes can be placed in the browser's Job Object.
     // Start-Process creates the player as a separate user process so it stays
     // alive after the short-lived host exits, with a visible normal window.

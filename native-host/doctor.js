@@ -3,22 +3,24 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const net = require("net");
 const { spawnSync } = require("child_process");
 const { findMpv, isNativeMpv, ipcAlive, ipcPath } = require("./mpv-launcher");
 const { configDir, configPath, readConfig } = require("./config");
+const { platform, isWindows, isMacOS } = require("./platform");
 
 function which(cmd) {
-  const probe = process.platform === "win32" ? "where" : "which";
+  const probe = isWindows() ? "where" : "which";
   const r = spawnSync(probe, [cmd], { encoding: "utf8", windowsHide: true });
   if (r.status !== 0) return null;
   return (r.stdout || "").split(/\r?\n/).find(Boolean) || null;
 }
 
 function mpvConfigDir() {
-  if (process.platform === "win32") {
+  if (isWindows()) {
     return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "mpv");
   }
-  if (process.platform === "darwin") {
+  if (isMacOS()) {
     const xdg = path.join(os.homedir(), ".config", "mpv");
     const mac = path.join(os.homedir(), ".mpv");
     if (fs.existsSync(path.join(xdg, "mpv.conf"))) return xdg;
@@ -35,7 +37,7 @@ function hostName() {
 function nativeManifestCandidates() {
   const name = hostName() + ".json";
   const home = os.homedir();
-  if (process.platform === "win32") {
+  if (isWindows()) {
     return [
       "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + hostName(),
       "HKCU\\Software\\Chromium\\NativeMessagingHosts\\" + hostName(),
@@ -44,7 +46,7 @@ function nativeManifestCandidates() {
       "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\" + hostName(),
     ];
   }
-  if (process.platform === "darwin") {
+  if (isMacOS()) {
     return [
       path.join(home, "Library/Application Support/Google/Chrome/NativeMessagingHosts", name),
       path.join(home, "Library/Application Support/Chromium/NativeMessagingHosts", name),
@@ -79,6 +81,61 @@ function redactConfig(cfg) {
 function checkRegistry(key) {
   const r = spawnSync("reg", ["query", key], { encoding: "utf8", windowsHide: true });
   return r.status === 0;
+}
+
+function detectYtDlpJsRuntimes() {
+  return ["deno", "node", "qjs", "quickjs", "bun"]
+    .map((name) => ({ name, path: which(name) }))
+    .filter((item) => item.path);
+}
+
+function queryMpvDiagnostics(socketPath, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    const values = { hwdecCurrent: null, governorTier: null };
+    let buffer = "";
+    let nextId = 1;
+    const pending = new Map();
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { socket.destroy(); } catch { /* already closed */ }
+      resolve(values);
+    };
+    const socket = isWindows()
+      ? net.connect(socketPath)
+      : net.connect({ path: socketPath });
+    timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    socket.on("connect", () => {
+      for (const [property, key] of [["hwdec-current", "hwdecCurrent"], ["user-data/enhanced-mpv/tier", "governorTier"]]) {
+        const request_id = nextId++;
+        pending.set(request_id, key);
+        socket.write(JSON.stringify({ command: ["get_property", property], request_id }) + "\n");
+      }
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      for (;;) {
+        const newline = buffer.indexOf("\n");
+        if (newline < 0) break;
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        try {
+          const message = JSON.parse(line);
+          const key = pending.get(message.request_id);
+          if (!key) continue;
+          pending.delete(message.request_id);
+          if (message.error === "success") values[key] = message.data;
+          if (pending.size === 0) finish();
+        } catch { /* ignore unrelated/non-JSON IPC lines */ }
+      }
+    });
+    socket.on("error", finish);
+    socket.on("close", finish);
+  });
 }
 
 // Pull mpv_path / network out of script-opts/thumbfast.conf so a broken
@@ -127,10 +184,10 @@ function collectReport() {
   try {
     fs.mkdirSync(path.dirname(ipc.replace("\\\\.\\pipe\\", "C:\\")), { recursive: true });
   } catch {
-    ipcWritable = process.platform === "win32";
+    ipcWritable = isWindows();
   }
   const manifests = nativeManifestCandidates().map((entry) => {
-    if (process.platform === "win32" && entry.startsWith("HK")) {
+    if (isWindows() && entry.startsWith("HK")) {
       return { path: entry, ok: checkRegistry(entry) };
     }
     return { path: entry, ok: fs.existsSync(entry) };
@@ -145,6 +202,7 @@ function collectReport() {
     mpv,
     node,
     nodeVersion: process.version,
+    ytDlpJsRuntimes: detectYtDlpJsRuntimes(),
     "yt-dlp": ytdl,
     ffmpeg,
     ffsubsync,
@@ -166,9 +224,14 @@ function collectReport() {
     ipcWritable,
     configPath: configPath(),
     config: redactConfig(readConfig()),
+    configPrecedence: [
+      "mpv command-line and per-file options override mpv.conf",
+      "mpv uses the selected user config directory (reported as mpvConfigDir)",
+      "Enhanced MPV config.json supplies host settings; runtime governor tier is read from live mpv IPC when available",
+    ],
     configDir: configDir(),
     manifests,
-    platform: process.platform,
+    platform,
     arch: process.arch,
     homedir: os.homedir(),
   };
@@ -184,6 +247,7 @@ async function main() {
     ipc = false;
   }
   report.ipcAlive = ipc;
+  report.mpvRuntime = ipc ? await queryMpvDiagnostics(report.ipcPath) : { hwdecCurrent: null, governorTier: null };
   const lines = [
     "Enhanced MPV doctor",
     "===================",
@@ -191,6 +255,9 @@ async function main() {
     "mpv:          " + (report.mpv || "MISSING"),
     "node:         " + report.node + " " + report.nodeVersion,
     "yt-dlp:       " + (report["yt-dlp"] || "missing (needed for YouTube/Vimeo)"),
+    "yt-dlp JS:    " + (report.ytDlpJsRuntimes.map((runtime) => runtime.name + "=" + runtime.path).join(", ") || "none detected on PATH"),
+    "hwdec:        " + (report.mpvRuntime.hwdecCurrent || "unavailable (mpv idle or IPC property unsupported)"),
+    "governor tier: " + (report.mpvRuntime.governorTier ?? "unavailable (mpv idle or property unset)"),
     "ffmpeg:       " + (report.ffmpeg || "missing"),
     "curl:         " + (report.curl || "missing"),
     "iconv:        " + (report.iconv || "missing (encoding repair disabled)"),
@@ -198,7 +265,7 @@ async function main() {
     "alass:        " + (report.alass || "missing"),
     "mpv config:   " + report.mpvConfigDir,
     "ModernZ:      " + (report.modernz ? "ok" : "NOT INSTALLED (run " +
-      (report.platform === "win32" ? "scripts/install.ps1" : "scripts/install.sh") + ")"),
+      (isWindows() ? "scripts/install.ps1" : "scripts/install.sh") + ")"),
     "ModernZ Lua:  " + report.modernzScript,
     "ModernZ cfg:  " + report.modernzConfig,
     "ModernZ font: " + report.modernzIcons,
@@ -229,4 +296,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { collectReport, mpvConfigDir, nativeManifestCandidates, hostName };
+module.exports = { collectReport, mpvConfigDir, nativeManifestCandidates, hostName, detectYtDlpJsRuntimes, queryMpvDiagnostics };

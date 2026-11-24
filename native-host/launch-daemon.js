@@ -30,6 +30,8 @@ const { headerFields, joinHeaderFields, sanitizeTitle, ytdlSupported } = require
 const { buildPerFileOptions } = require("./mpv-options");
 const { prepareCandidateStreams } = require("./stream-prep");
 const { resolveSession, videoIdFromUrl, probePair } = require("./youtube-resolver");
+const { isAllowedLoopbackRequest } = require("./loopback-security");
+const { isWindows } = require("./platform");
 const {
   PipelineStage,
   canTransition,
@@ -928,14 +930,17 @@ async function startLaunchDaemon(options) {
   const preferredPort = opts.fixedPort === false ? 0 : FIXED_DAEMON_PORT;
 
   const server = http.createServer((req, res) => {
+    // Loopback listeners are reachable by browser pages. Validate authority
+    // and extension origin before dispatching any endpoint.
+    if (!isAllowedLoopbackRequest(req)) {
+      res.writeHead(403, { "cache-control": "no-store" });
+      res.end();
+      return;
+    }
     // Allow /health without token for health checks
     if (req.method === "GET" && req.url === "/health") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({
-        ok: true,
-        pid: process.pid,
-        pipelineStage: pipelineState.stage,
-      }));
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
 
@@ -1200,7 +1205,7 @@ async function ensureLaunchDaemon(timeoutMs) {
         : ["--launch-daemon"];
 
       let child;
-      if (process.platform === "win32") {
+      if (isWindows()) {
         // On Windows, spawn detached from Job Object using reliable Node spawn
         // This prevents Brave's Native Messaging Job Object from killing the daemon
         const nodeExe = process.execPath;

@@ -14,6 +14,7 @@ const { readConfig, writeConfig, configDir, ensureDir, ipcPath } = require("./co
 const { isSafeUrl } = require("./sanitizer");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
+const { isWindows, isMacOS } = require("./platform");
 
 const HOST_NAME = "com.enhanced.mpv.host";
 const HOST_USER_AGENT = `EnhancedMPV/${RELEASE_VERSION}`;
@@ -88,7 +89,7 @@ function manifestCandidates() {
 }
 
 function registryManifestPaths() {
-  if (process.platform !== "win32") return [];
+  if (!isWindows()) return [];
   const out = [];
   for (const key of CHROME_REG_KEYS) {
     const r = spawnSync("reg", ["query", key, "/ve"], { encoding: "utf8", windowsHide: true });
@@ -136,7 +137,7 @@ function psQuote(value) {
 // Native Messaging manifest untouched.
 function confirmWithOS(message, title) {
   try {
-    if (process.platform === "win32") {
+    if (isWindows()) {
       const script = [
         "Add-Type -AssemblyName System.Windows.Forms;",
         "$r=[System.Windows.Forms.MessageBox]::Show(" + psQuote(message) + "," + psQuote(title) +
@@ -146,7 +147,7 @@ function confirmWithOS(message, title) {
       const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script], { windowsHide: true, timeout: 120000 });
       return r.status === 0;
     }
-    if (process.platform === "darwin") {
+    if (isMacOS()) {
       const script = "display dialog " + JSON.stringify(message) + " with title " + JSON.stringify(title) +
         ' buttons {"Cancel", "Link"} default button "Link" cancel button "Cancel"';
       const r = spawnSync("osascript", ["-e", script], { timeout: 120000 });
@@ -403,9 +404,9 @@ function startClipboardWatch() {
     const cfg = readConfig();
     if (!cfg.clipboardWatch) return;
     let child;
-    if (process.platform === "win32") {
+    if (isWindows()) {
       child = spawn("powershell", ["-NoProfile", "-Command", "try { Get-Clipboard -Raw } catch { }"], { windowsHide: true });
-    } else if (process.platform === "darwin") {
+    } else if (isMacOS()) {
       child = spawn("pbpaste");
     } else {
       child = spawn("xclip", ["-selection", "clipboard", "-o"]);
