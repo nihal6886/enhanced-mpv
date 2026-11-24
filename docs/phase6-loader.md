@@ -24,7 +24,7 @@ I instrumented copies outside the repository at `%TEMP%\loading-screen-baseline-
 The instrument emitted groups of 30 ticks as `LOADER_METRIC ticks=30 mean_tick_ms=... net_heap_delta_kib=...`. Raw output summaries:
 
 ```text
-Baseline v1.2.0, 15 groups / 450 ticks, ~10 s:
+Baseline before the loader rebuild, 15 groups / 450 ticks, ~10 s:
 mean-of-group-means=0.583 ms; group range=0.493..0.838 ms
 net heap delta=124802.45 KiB total; 277.34 KiB/tick
 

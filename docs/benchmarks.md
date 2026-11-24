@@ -1,4 +1,4 @@
-# v1.2.0 baseline measurements (Phase 0)
+# Original release baseline measurements (Phase 0)
 
 Phase 2 frame-pacing/governor results and environment details: [phase2-benchmarks.md](phase2-benchmarks.md).
 
@@ -13,7 +13,7 @@ Captured 2026-11-24 on the current Windows workstation with `node scripts/benchm
 
 The persistent-socket and per-connection entries are transport round trips with synthetic JSON acknowledgements. `--real` is not included because its load URL is `example.com/benchmark.mp4`, it measures IPC acknowledgement rather than presented frame, and no real media was used. The “loopback-to-pipe” row is now actually forwarded, but remains mock. It is explicitly labeled to avoid implying full daemon/mpv execution.
 
-There is no defensible v1.2.0 click-to-first-frame baseline in this environment yet. `scripts/mpv-measure.js` measures from harness dispatch to mpv events/properties, but not the physical popup click; correlate with an external click timestamp before making the acceptance claim. For repeatable local A/V tests, generate fixtures with `scripts/generate-fixtures.ps1` and serve them as described in `audit-addendum.md`. The generator was verified with ffmpeg 9.1; generated media stays outside the repository.
+There is no defensible original release click-to-first-frame baseline in this environment yet. `scripts/mpv-measure.js` measures from harness dispatch to mpv events/properties, but not the physical popup click; correlate with an external click timestamp before making the acceptance claim. For repeatable local A/V tests, generate fixtures with `scripts/generate-fixtures.ps1` and serve them as described in `audit-addendum.md`. The generator was verified with ffmpeg 9.1; generated media stays outside the repository.
 
 ## Phase 1 initial-audio-sync probe (first sample)
 
@@ -66,7 +66,7 @@ Using mpv 0.42.0-38-gbcde6b93c, null outputs, and 250ms IPC sampling, muxed HLS 
 
 ## Phase 3 YouTube resolver
 
-On the same live watch URL (`aqz-KE-bpKQ`), 25 metadata-only v1.2.0 `yt-dlp` runs measured median 4155.9 ms and P95 4424.2 ms. After adding daemon resolver code, 25 `runYtDlp` calls measured median 3935 ms and P95 4134 ms (min 3791 ms, max 4147 ms; 25/25 succeeded). The before/after difference is small and network-dependent; it does not establish a speedup. The command used was `yt-dlp --dump-single-json --simulate --no-playlist --no-warnings https://www.youtube.com/watch?v=aqz-KE-bpKQ`; the daemon uses the same option set via argv.
+On the same live watch URL (`aqz-KE-bpKQ`), 25 metadata-only original release `yt-dlp` runs measured median 4155.9 ms and P95 4424.2 ms. After adding daemon resolver code, 25 `runYtDlp` calls measured median 3935 ms and P95 4134 ms (min 3791 ms, max 4147 ms; 25/25 succeeded). The before/after difference is small and network-dependent; it does not establish a speedup. The command used was `yt-dlp --dump-single-json --simulate --no-playlist --no-warnings https://www.youtube.com/watch?v=aqz-KE-bpKQ`; the daemon uses the same option set via argv.
 
 One live `resolveSession` call took 4088 ms and selected 2 format entries including a split audio/video pair. A same-process cached lookup took 0 ms at `Date.now()` resolution. These are extractor/cache timings only. No end-to-end click-to-first-presented-frame, live A/V, resume-error, or range-probe timing was measured. See `docs/phase3-youtube.md`; do not treat the warm cache lookup time as first-frame latency.
 

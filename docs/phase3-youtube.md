@@ -10,7 +10,7 @@
 
 ## Measurements
 
-The original v1.2.0 metadata-only `yt-dlp` baseline was 25/25 successful runs, median 4155.9 ms, P95 4424.2 ms, min 3937.5 ms, max 4733.8 ms. The sample used `yt-dlp --dump-single-json --simulate --no-playlist --no-warnings https://www.youtube.com/watch?v=aqz-KE-bpKQ`.
+The original original release metadata-only `yt-dlp` baseline was 25/25 successful runs, median 4155.9 ms, P95 4424.2 ms, min 3937.5 ms, max 4733.8 ms. The sample used `yt-dlp --dump-single-json --simulate --no-playlist --no-warnings https://www.youtube.com/watch?v=aqz-KE-bpKQ`.
 
 After the resolver implementation, 25/25 calls to `runYtDlp` on the same watch URL succeeded: median 3935 ms, P95 4134 ms, min 3791 ms, max 4147 ms. This is a metadata/extractor-process measurement only; it does not include mpv startup, decoding, a visible window, or a first presented frame. The modest difference from baseline is not evidence of a code speedup because network and extractor conditions vary.
 

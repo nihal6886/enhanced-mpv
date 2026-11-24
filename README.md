@@ -4,7 +4,7 @@
 
 **Turn stock mpv into a VLC-class player with one-click playback from your browser.**
 
-[![Version](https://img.shields.io/badge/version-1.1.0-4ADE80?style=flat-square)](https://github.com/nihal6886/enhanced-mpv/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.3.0-4ADE80?style=flat-square)](https://github.com/nihal6886/enhanced-mpv/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/nihal6886/enhanced-mpv/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/nihal6886/enhanced-mpv/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)

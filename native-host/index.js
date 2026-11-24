@@ -1,6 +1,6 @@
 "use strict";
 
-const RELEASE_VERSION = "1.1.0";
+const RELEASE_VERSION = "1.3.0";
 
 const fs = require("fs");
 const path = require("path");
