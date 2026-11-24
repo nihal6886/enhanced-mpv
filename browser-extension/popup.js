@@ -431,6 +431,48 @@ async function selectedStream() {
   return { url: candidate ? candidate.url : tab.url, candidate };
 }
 
+async function selectedYoutubeAudioTrack(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: "MAIN",
+      func: () => {
+        const player = window.movie_player || document.getElementById("movie_player");
+        if (!player) return null;
+        let track = null;
+        for (const method of ["getAudioTrack", "getAudioTrackInfo"]) {
+          if (typeof player[method] === "function") {
+            try {
+              track = player[method]();
+              if (track) break;
+            } catch { /* try the next player API */ }
+          }
+        }
+        if (!track && typeof player.getAudioTrackId === "function") {
+          try { track = player.getAudioTrackId(); } catch { /* player API unavailable */ }
+        }
+        if (typeof track === "string") track = { id: track };
+        if (!track || typeof track !== "object") return null;
+        const displayName = typeof track.displayName === "string" ? track.displayName
+          : track.displayName?.simpleText || track.displayName?.runs?.map((part) => part.text || "").join("") || "";
+        const id = String(track.id || track.trackId || "");
+        const idLanguage = id.match(/(?:^|[._])([a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?=[._]|$)/i)?.[1] || "";
+        const language = String(track.languageCode || track.language || track.lang || idLanguage);
+        return id || language || displayName ? { id, language, displayName } : null;
+      },
+    });
+    return results && results[0] && results[0].result || null;
+  } catch { /* non-YouTube tab, unavailable player API, or activeTab restriction */ }
+  return null;
+}
+
+function isYoutubeTab(tab) {
+  try {
+    const host = new URL(tab && tab.url).hostname;
+    return /(^|\.)youtube\.com$|(^|\.)youtu\.be$/i.test(host);
+  } catch { return false; }
+}
+
 async function pauseBrowserVideos(tabId) {
   try {
     await chrome.tabs.sendMessage(tabId, { type: "pauseVideos" });
@@ -707,6 +749,8 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   setStep(progressEl, 2, "active");
 
   const [selection] = await Promise.all([selectedStreamTask, takeover]);
+  const selectedAudioTrack = tab && tab.id != null && isYoutubeTab(tab)
+    ? await selectedYoutubeAudioTrack(tab.id) : null;
   const launchTask = chrome.runtime.sendMessage({
     type: "launch",
     url: selection.url,
@@ -716,6 +760,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
     duration,
     startTimeSource,
     forcePageUrl,
+    selectedAudioTrack,
   });
   let out;
   try {

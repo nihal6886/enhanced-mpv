@@ -14,6 +14,43 @@ let lastExtractedData = null;
 let lastExtractionTime = 0;
 const EXTRACTION_DEBOUNCE_MS = 50;
 
+function audioTrackInfo(value) {
+  if (typeof value === "string") value = { id: value };
+  if (!value || typeof value !== "object") return null;
+  const displayName = typeof value.displayName === "string" ? value.displayName
+    : value.displayName?.simpleText || value.displayName?.runs?.map((part) => part.text || "").join("") || "";
+  const id = String(value.id || value.trackId || "");
+  const idLanguage = id.match(/(?:^|[._])([a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?=[._]|$)/i)?.[1] || "";
+  const language = String(value.languageCode || value.language || value.lang || idLanguage);
+  if (!id && !language && !displayName) return null;
+  return {
+    id,
+    language,
+    displayName,
+    isDefault: value.audioIsDefault === true || value.isDefault === true,
+    type: String(value.audioTrackType || value.type || ""),
+  };
+}
+
+function selectedAudioTrack() {
+  try {
+    const player = window.movie_player || document.getElementById("movie_player");
+    if (!player) return null;
+    for (const method of ["getAudioTrack", "getAudioTrackInfo"]) {
+      if (typeof player[method] === "function") {
+        try {
+          const track = audioTrackInfo(player[method]());
+          if (track) return track;
+        } catch { /* try the next player API */ }
+      }
+    }
+    if (typeof player.getAudioTrackId === "function") {
+      try { return audioTrackInfo(player.getAudioTrackId()); } catch { /* player API unavailable */ }
+    }
+  } catch { /* YouTube player is not ready or exposes no audio-track API */ }
+  return null;
+}
+
 function extractStreamingData(playerResponse) {
   if (!playerResponse || !playerResponse.streamingData) return null;
   const formats = [
@@ -47,6 +84,7 @@ function extractStreamingData(playerResponse) {
       const codecsMatch = mimeType.match(/codecs="([^"]+)"/i);
       const codecs = codecsMatch ? codecsMatch[1] : "";
       const hasAudio = mimeType.includes("audio") || f.audioQuality;
+      const audioTrack = audioTrackInfo(f.audioTrack);
       const contentLength = f.contentLength ? parseInt(f.contentLength, 10) : 0;
       const approxDuration = f.approxDurationMs ? parseInt(f.approxDurationMs, 10) : 0;
 
@@ -65,6 +103,9 @@ function extractStreamingData(playerResponse) {
         isVideoOnly: !hasAudio && mimeType.includes("video"),
         isAudioOnly: hasAudio && !mimeType.includes("video"),
         itag: f.itag,
+        audioTrack,
+        language: audioTrack?.language || f.language || "",
+        audioIsDefault: audioTrack?.isDefault === true,
         projectionType: f.projectionType || "RECTANGULAR",
         fps: f.fps || 0,
       };
@@ -87,6 +128,7 @@ function extractStreamingData(playerResponse) {
     videoId: playerResponse.videoDetails?.videoId || "",
     videoStreams,
     audioStreams,
+    selectedAudioTrack: selectedAudioTrack(),
     extractedAt: Date.now(),
   };
 }

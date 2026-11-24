@@ -184,7 +184,7 @@ function emptyState() {
     videos: [],
     audioStreams: [],
     subs: [],
-    page: { title: "", url: "" },
+    page: { title: "", url: "", selectedAudioTrack: null },
     cookies: "",
     requestHeaders: new Map(),
     frameResources: new Map(),
@@ -246,6 +246,13 @@ function isDisplayVideo(v) {
   if (v.kind === "hls-audio-only" || v.kind === "junk" || v.kind === "segment" || v.kind === "chunk") return false;
   if (isAudioPlaylistUrl(v.url)) return false;
   return true;
+}
+
+function isYoutubeMediaUrl(value) {
+  try {
+    const url = new URL(value);
+    return /(^|\.)googlevideo\.com$/i.test(url.hostname) && url.pathname === "/videoplayback";
+  } catch { return false; }
 }
 
 function viewState(tabId, pageUrl) {
@@ -398,6 +405,63 @@ function isVideoOnlyVideo(v) {
   return v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url);
 }
 
+function normalizeAudioTrack(track) {
+  if (typeof track === "string") track = { id: track };
+  if (!track || typeof track !== "object") return null;
+  const id = String(track.id || track.trackId || "");
+  const displayName = String(track.displayName || "");
+  const idLanguage = id.match(/(?:^|[._])([a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?=[._]|$)/i)?.[1] || "";
+  const language = String(track.language || track.languageCode || track.lang || idLanguage);
+  return id || language || displayName ? {
+    id,
+    language,
+    displayName,
+    isDefault: track.isDefault === true || track.audioIsDefault === true,
+  } : null;
+}
+
+function audioLanguageKey(value) {
+  const language = String(value || "").trim().toLowerCase().replace(/_/g, "-").split(/[.,]/)[0].split("-")[0];
+  const aliases = { eng: "en", spa: "es", jpn: "ja", deu: "de", ger: "de", fra: "fr", fre: "fr", rus: "ru", hin: "hi" };
+  return aliases[language] || language;
+}
+
+function audioTrackMatchScore(candidate, selectedTrack) {
+  const wanted = normalizeAudioTrack(selectedTrack);
+  const actual = normalizeAudioTrack(candidate && (candidate.audioTrack || candidate));
+  if (!wanted || !actual) return 0;
+  if (wanted.id && actual.id && wanted.id.toLowerCase() === actual.id.toLowerCase()) return 100;
+  const wantedLanguage = audioLanguageKey(wanted.language || wanted.id.split(".")[0]);
+  const actualLanguage = audioLanguageKey(actual.language || actual.id.split(".")[0]);
+  if (wantedLanguage && actualLanguage && wantedLanguage === actualLanguage) return 50;
+  if (wanted.displayName && actual.displayName && wanted.displayName.toLowerCase() === actual.displayName.toLowerCase()) return 25;
+  return 0;
+}
+
+function preferredAudioStream(audioStreams, selectedTrack) {
+  const pool = (audioStreams || []).slice();
+  if (!pool.length) return null;
+  if (selectedTrack) {
+    const matching = pool.map((item) => ({ item, match: audioTrackMatchScore(item, selectedTrack) }))
+      .filter((entry) => entry.match > 0)
+      .sort((a, b) => b.match - a.match || (Number(b.item.bitrate) || 0) - (Number(a.item.bitrate) || 0));
+    if (matching.length) return matching[0].item;
+    const languageTagged = pool.filter((item) => normalizeAudioTrack(item.audioTrack || item)?.language);
+    // If the active language is known but the stream labels do not match it,
+    // do not silently substitute another known track (or an unknown one).
+    if (languageTagged.length || pool.length > 1) return null;
+  } else if (pool.length > 1) {
+    const languages = new Set(pool.map((item) => audioLanguageKey(normalizeAudioTrack(item.audioTrack || item)?.language)).filter(Boolean));
+    // A default flag cannot tell us which alternate track the user selected.
+    if (languages.size > 1) return null;
+  }
+  return pool.sort((a, b) => Number(b.audioIsDefault === true || b.audioTrack?.isDefault === true) -
+    Number(a.audioIsDefault === true || a.audioTrack?.isDefault === true) ||
+    (Number(b.languagePreference) || 0) - (Number(a.languagePreference) || 0) ||
+    (Number(b.pairScore || b.score) || 0) - (Number(a.pairScore || a.score) || 0) ||
+    (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0];
+}
+
 function addAudioStream(tabId, url, extra) {
   if (!url || tabId == null || tabId < 0) return;
   const state = getState(tabId);
@@ -406,12 +470,16 @@ function addAudioStream(tabId, url, extra) {
   const frameId = (extra && extra.frameId) || null;
   upsert(state.audioStreams, {
     url,
+    source: extra && extra.source || "",
     type: "audio",
     kind: "hls-audio-only",
     score: 100,
     time: Date.now(),
     headers,
     bitrate: Number(extra && extra.bitrate) || 0,
+    audioTrack: normalizeAudioTrack(extra && extra.audioTrack),
+    audioIsDefault: Boolean(extra && (extra.audioIsDefault === true || extra.audioTrack?.isDefault === true)),
+    languagePreference: Number(extra && extra.languagePreference) || 0,
     frameId,
   }, (a) => a.url.split("?")[0]);
   state.audioStreams.sort((a, b) => (b.score || 0) - (a.score || 0));
@@ -616,9 +684,8 @@ function maybeHotAttachAudio(tabId) {
   if (!video) return;
   const key = tabId + "|" + video.url.split("?")[0];
   if (hotAttached.has(key)) return;
-  const bestAudio = (state.audioStreams || [])
-    .filter((a) => !PROXY_VIDEO_RE.test(a.url))
-    .sort((a, b) => (b.score || 0) - (a.score || 0))[0];
+  const bestAudio = preferredAudioStream((state.audioStreams || []).filter((a) => !PROXY_VIDEO_RE.test(a.url)),
+    state.page && state.page.selectedAudioTrack);
   if (!bestAudio) return;
   hotAttached.add(key);
   nativeSend({
@@ -1007,7 +1074,9 @@ async function enhanceScoresWithLiveness(candidates, _tabId) {
 function isJunkVideo(url, details) {
   if (!url) return true;
   if (AD_RE.test(url) || PIXEL_RE.test(url)) return true;
-  if (SEGMENT_HOST_RE.test(url) && !/\.m3u8/i.test(url)) return true;
+  const trustedYoutubeMedia = details &&
+    (details.source === "youtube-extracted" || details.type === "youtube-extracted") && isYoutubeMediaUrl(url);
+  if (SEGMENT_HOST_RE.test(url) && !/\.m3u8/i.test(url) && !trustedYoutubeMedia) return true;
   if (CHUNK_RE.test(url) && !VIDEO_RE.test(url)) return true;
   if (/\.ts(?:$|[?#])/i.test(url) && !/\.m3u8/i.test(url)) return true;
   if (details && details.type === "image") return true;
@@ -1032,14 +1101,22 @@ function upsert(list, item, keyFn) {
 }
 
 function addVideo(tabId, url, extra) {
-  if (!VIDEO_RE.test(url) && !/\.m3u8|\.mpd/i.test(url)) return;
+  const extractedYoutubeMedia = extra && extra.type === "youtube-extracted" && isYoutubeMediaUrl(url);
+  if (!VIDEO_RE.test(url) && !/\.m3u8|\.mpd/i.test(url) && !extractedYoutubeMedia) return;
   if (isJunkVideo(url, extra)) return;
   const state = getState(tabId);
   const requestHeaders = state.requestHeaders.get(url) || {};
   const headers = { ...requestHeaders, ...(extra?.headers || {}) };
   const frameId = extra?.frameId || null;
 
-  const { score, kind, audioUrl } = scoreStreamCandidate(url, headers, tabId, state.videos, state.audioStreams, frameId);
+  const streamScore = extractedYoutubeMedia
+    ? {
+      score: SCORE_PROGRESSIVE + Math.min(Number(extra.height) || 0, 2160) + Math.min((Number(extra.bitrate) || 0) / 10000, 500),
+      kind: "youtube-extracted",
+      audioUrl: null,
+    }
+    : scoreStreamCandidate(url, headers, tabId, state.videos, state.audioStreams, frameId);
+  const { score, kind, audioUrl } = streamScore;
 
   if (kind === "hls-audio-only") {
     upsert(state.audioStreams, {
@@ -1067,7 +1144,7 @@ function addVideo(tabId, url, extra) {
     id: generateId(),
     url,
     streamType: getStreamType(url),
-    type: (url.match(VIDEO_RE) || [, "stream"])[1].toLowerCase(),
+    type: extractedYoutubeMedia ? "youtube-extracted" : (url.match(VIDEO_RE) || [, "stream"])[1].toLowerCase(),
     kind,
     score,
     audioUrl,
@@ -1077,6 +1154,13 @@ function addVideo(tabId, url, extra) {
     frameId,
     liveBoosted: hasLiveTraffic(tabId, url),
   };
+  if (extractedYoutubeMedia) {
+    videoItem.height = Number(extra.height) || 0;
+    videoItem.width = Number(extra.width) || 0;
+    videoItem.bitrate = Number(extra.bitrate) || 0;
+    videoItem.isVideoOnly = extra.isVideoOnly === true;
+    videoItem.audioTrack = normalizeAudioTrack(extra.audioTrack);
+  }
   if (extra && Number.isFinite(Number(extra.currentTime))) videoItem.currentTime = Number(extra.currentTime);
   if (extra && Number.isFinite(Number(extra.duration))) videoItem.duration = Number(extra.duration);
   upsert(state.videos, videoItem, (v) => v.url.split("?")[0]);
@@ -1620,6 +1704,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const data = msg.data;
       if (data && data.videoStreams) {
         state.page.title = data.title || state.page.title;
+        if (Object.prototype.hasOwnProperty.call(data, "selectedAudioTrack")) {
+          state.page.selectedAudioTrack = normalizeAudioTrack(data.selectedAudioTrack);
+        }
         for (const stream of data.videoStreams) {
           const headers = {
             referer: state.page.url,
@@ -1633,6 +1720,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             headers,
             currentTime: 0,
             duration: stream.approxDuration / 1000,
+            height: stream.height,
+            width: stream.width,
+            bitrate: stream.bitrate,
+            isVideoOnly: stream.isVideoOnly === true,
+            audioUrl: stream.audioUrl || null,
+            audioTrack: stream.audioTrack || null,
           });
           const videoIdx = state.videos.findIndex(v => v.url.split("?")[0] === stream.url.split("?")[0]);
           if (videoIdx >= 0) {
@@ -1644,6 +1737,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               codecs: stream.codecs,
               qualityLabel: stream.qualityLabel,
               isVideoOnly: stream.isVideoOnly,
+              audioUrl: stream.audioUrl || null,
+              audioTrack: normalizeAudioTrack(stream.audioTrack),
+              type: "youtube-extracted",
               itag: stream.itag,
               fps: stream.fps,
             };
@@ -1657,7 +1753,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               userAgent: navigator.userAgent,
               cookie: state.cookies,
             };
-            addAudioStream(tabId, audio.url, { headers, frameId: null, bitrate: audio.bitrate });
+            addAudioStream(tabId, audio.url, {
+              source: "youtube-extracted",
+              headers,
+              frameId: null,
+              bitrate: audio.bitrate,
+              audioTrack: audio.audioTrack,
+              audioIsDefault: audio.audioIsDefault,
+              languagePreference: audio.languagePreference,
+            });
           }
         }
         state.videos.sort((a, b) => b.score - a.score);
@@ -1731,7 +1835,7 @@ async function getDomainCookies(url) {
   }
 }
 
-function bestAudioForVideo(state, video) {
+function bestAudioForVideo(state, video, selectedTrack) {
   const frameId = video && video.frameId;
   const pool = [
     ...(state.audioStreams || []),
@@ -1741,17 +1845,31 @@ function bestAudioForVideo(state, video) {
     .filter((a) => !(frameId && a.frameId && a.frameId !== frameId))
     .map((a) => ({ ...a, pairScore: (a.score || 0) + (video ? audioGraphScore(video.url, a.url) : 0) }))
     .sort((a, b) => b.pairScore - a.pairScore);
+  const activeTrack = normalizeAudioTrack(selectedTrack) || (state.page && state.page.selectedAudioTrack);
+  if (video && video.type === "youtube-extracted") {
+    const youtubeTracks = ordered.filter((item) => item.source === "youtube-extracted");
+    const selected = preferredAudioStream(youtubeTracks, activeTrack);
+    if (selected) return selected;
+    if (activeTrack || new Set(youtubeTracks.map((item) => audioLanguageKey(item.audioTrack?.language)).filter(Boolean)).size > 1) return null;
+  }
   return ordered[0] || null;
 }
 
-function candidateFromVideo(state, video, titleFallback) {
+function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
   if (!video || !video.url) return null;
   const headers = video.headers || {};
   const info = video.manifestInfo || null;
   const needsSeparateAudio = video.kind !== "hls-master" &&
     (video.kind === "hls-video-only" || video.isVideoOnly === true || isVideoOnlyVideo(video));
-  const bestAudio = needsSeparateAudio && !video.audioUrl ? bestAudioForVideo(state, video) : null;
-  const audio = needsSeparateAudio ? (video.audioUrl || (bestAudio && bestAudio.url) || null) : null;
+  const activeTrack = normalizeAudioTrack(selectedAudioTrack) || (state.page && state.page.selectedAudioTrack);
+  const bestAudio = needsSeparateAudio &&
+    (!video.audioUrl || (video.type === "youtube-extracted" && activeTrack))
+    ? bestAudioForVideo(state, video, activeTrack) : null;
+  const audio = needsSeparateAudio
+    ? (video.type === "youtube-extracted" && activeTrack
+      ? (bestAudio && bestAudio.url) || null
+      : video.audioUrl || (bestAudio && bestAudio.url) || null)
+    : null;
   const audioInfo = audio ? [...(state.audioStreams || []), ...(state.videos || [])]
     .find((item) => item.url === audio) : null;
   const audioHeaders = audio ? httpHeaderObject((bestAudio && bestAudio.headers) || headers) : null;
@@ -1766,6 +1884,7 @@ function candidateFromVideo(state, video, titleFallback) {
     url: video.playUrl || video.url,
     streamType: video.streamType || getStreamType(video.url),
     audioUrl: audio,
+    selectedAudioTrack: activeTrack || null,
     audioHeaders: audioHeaders || {},
     headers: httpHeaderObject(headers),
     referer: headers.referer || "",
@@ -1787,14 +1906,14 @@ function candidateFromVideo(state, video, titleFallback) {
   };
 }
 
-function rankedCandidates(state, selectedVideo, titleFallback) {
+function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrack) {
   if (!selectedVideo) return [];
   const selectedKey = selectedVideo.url.split("?")[0];
   const ordered = [
     selectedVideo,
     ...(state.videos || []).filter((v) => isDisplayVideo(v) && v.url.split("?")[0] !== selectedKey),
   ];
-  return ordered.slice(0, 8).map((v) => candidateFromVideo(state, v, titleFallback)).filter(Boolean);
+  return ordered.slice(0, 8).map((v) => candidateFromVideo(state, v, titleFallback, selectedAudioTrack)).filter(Boolean);
 }
 
 async function buildPayload(tab, url, extra) {
@@ -1817,9 +1936,20 @@ async function buildPayload(tab, url, extra) {
   let selectedVideo = suppliedCandidate
     ? { ...(storedVideo || {}), ...suppliedCandidate }
     : storedVideo;
+  const selectedAudioTrack = normalizeAudioTrack(extra && extra.selectedAudioTrack) ||
+    normalizeAudioTrack(state.page && state.page.selectedAudioTrack);
 
-  if (selectedVideo && isVideoOnlyVideo(selectedVideo) && !selectedVideo.audioUrl) {
-    const bestAudio = bestAudioForVideo(state, selectedVideo);
+  if (selectedVideo && selectedVideo.isVideoOnly === true && selectedVideo.type === "youtube-extracted") {
+    const bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+    selectedVideo = { ...selectedVideo, audioUrl: bestAudio ? bestAudio.url : null };
+    if (!selectedVideo.audioUrl && selectedAudioTrack) {
+      throw new Error("The selected YouTube audio language is not available for this video stream.");
+    }
+    if (!selectedVideo.audioUrl && (state.audioStreams || []).some((item) => item.source === "youtube-extracted" && item.audioTrack?.language)) {
+      throw new Error("YouTube reported multiple audio languages but the active language could not be identified.");
+    }
+  } else if (selectedVideo && isVideoOnlyVideo(selectedVideo) && !selectedVideo.audioUrl) {
+    const bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
     if (bestAudio) {
       selectedVideo = { ...selectedVideo, audioUrl: bestAudio.url, audioHeaders: bestAudio.headers || {} };
     } else {
@@ -1847,27 +1977,35 @@ async function buildPayload(tab, url, extra) {
 
   const needsSeparateAudio = Boolean(selectedVideo) &&
     selectedVideo.kind !== "hls-master" && !(isVerifiedMaster && masterHasAudio) &&
-    (selectedVideo.kind === "hls-video-only" || isVideoOnlyVideo(selectedVideo));
+    (selectedVideo.isVideoOnly === true || selectedVideo.kind === "hls-video-only" || isVideoOnlyVideo(selectedVideo));
   if (!needsSeparateAudio) {
     audioUrl = null;
   } else if (!audioUrl) {
-    const videoFrameId = selectedVideo?.frameId || null;
-    const audioPool = [
-      ...(state.audioStreams || []),
-      ...(state.videos || []).filter(v => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url))
-    ];
-    const sameFrameAudio = audioPool
-      .filter(a => videoFrameId && a.frameId && a.frameId === videoFrameId)
-      .sort((a, b) => (b.score || 0) - (a.score || 0));
-    const otherAudio = audioPool
-      .filter(a => !(videoFrameId && a.frameId && a.frameId === videoFrameId))
-      .sort((a, b) => (b.score || 0) - (a.score || 0));
-    const orderedAudio = [...sameFrameAudio, ...otherAudio];
+    if (selectedVideo?.type === "youtube-extracted") {
+      const bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+      if (bestAudio) {
+        audioUrl = bestAudio.url;
+        audioHeaders = { ...(selectedVideo?.headers || {}), ...(bestAudio.headers || {}) };
+      }
+    } else {
+      const videoFrameId = selectedVideo?.frameId || null;
+      const audioPool = [
+        ...(state.audioStreams || []),
+        ...(state.videos || []).filter(v => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url))
+      ];
+      const sameFrameAudio = audioPool
+        .filter(a => videoFrameId && a.frameId && a.frameId === videoFrameId)
+        .sort((a, b) => (b.score || 0) - (a.score || 0));
+      const otherAudio = audioPool
+        .filter(a => !(videoFrameId && a.frameId && a.frameId === videoFrameId))
+        .sort((a, b) => (b.score || 0) - (a.score || 0));
+      const orderedAudio = [...sameFrameAudio, ...otherAudio];
 
-    if (orderedAudio.length > 0) {
-      const bestAudio = orderedAudio[0];
-      audioUrl = bestAudio.url;
-      audioHeaders = { ...(selectedVideo?.headers || {}), ...(bestAudio.headers || {}) };
+      if (orderedAudio.length > 0) {
+        const bestAudio = orderedAudio[0];
+        audioUrl = bestAudio.url;
+        audioHeaders = { ...(selectedVideo?.headers || {}), ...(bestAudio.headers || {}) };
+      }
     }
   } else if (audioUrl) {
     const audioVideo = state.videos.find(v => v.url.split("?")[0] === audioUrl.split("?")[0])
@@ -1876,7 +2014,7 @@ async function buildPayload(tab, url, extra) {
   }
 
   const title = (tab && tab.title) || state.page.title || "";
-  const candidates = rankedCandidates(state, selectedVideo, title);
+  const candidates = rankedCandidates(state, selectedVideo, title, selectedAudioTrack);
   const qualities = selectedVideo ? buildQualityTiers(selectedVideo, manifestInfo) : [];
 
   // Merge per-domain cookies onto every candidate and its paired audio track
@@ -1893,6 +2031,7 @@ async function buildPayload(tab, url, extra) {
     candidateId: candidates[0] && candidates[0].id || selectedVideo?.id || playUrl,
     tabId: tab && Number.isInteger(tab.id) ? tab.id : 0,
     url: playUrl,
+    pageUrl,
     title,
     referer: requestHeaders.referer || pageUrl,
     userAgent: requestHeaders.userAgent || (extra && extra.userAgent) || navigator.userAgent,
@@ -1900,12 +2039,15 @@ async function buildPayload(tab, url, extra) {
     headers,
     subtitles: state.subs,
     quality: cfg.videoQuality || "best",
+    height: Number(selectedVideo && selectedVideo.height) || 0,
+    width: Number(selectedVideo && selectedVideo.width) || 0,
     profile: cfg.profile || "",
     startTime,
     duration,
     startTimeSource: (extra && extra.startTimeSource) || "",
     audioUrl,
     audioHeaders,
+    selectedAudioTrack,
     manifestInfo,
     isVerifiedMaster,
     candidates: enrichedCandidates,
@@ -2350,6 +2492,7 @@ async function launch(tab, url, action, extra) {
     payload = await buildPayload(tab, url, {
       action,
       candidate: extra && extra.candidate,
+      selectedAudioTrack: extra && extra.selectedAudioTrack,
       forcePageUrl: extra && extra.forcePageUrl === true,
       startTime: extra && extra.startTime,
       duration: extra && extra.duration,

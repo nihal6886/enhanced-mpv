@@ -227,3 +227,55 @@ describe("extension candidate identity", () => {
     assert.equal(bg.getState(tabId).videos[0].currentTime, 5);
   });
 });
+
+describe("YouTube audio and video stream identity", () => {
+  it("keeps extracted googlevideo streams visible and pairs the active language through dispatch", async () => {
+    const tabId = 9374;
+    const pageUrl = "https://www.youtube.com/watch?v=identity-test";
+    const activeTrack = { id: "a.en-US.1", language: "en", displayName: "English" };
+    const state = bg.getState(tabId);
+    state.page.url = pageUrl;
+    state.page.title = "Selected video";
+    state.page.selectedAudioTrack = activeTrack;
+    const spanish = "https://rr.googlevideo.com/videoplayback?itag=140&lang=es";
+    const english = "https://rr.googlevideo.com/videoplayback?itag=140&lang=en";
+    const videoUrl = "https://rr.googlevideo.com/videoplayback?itag=248";
+    bg.addAudioStream(tabId, spanish, { source: "youtube-extracted", audioTrack: { id: "es.1", language: "es" }, bitrate: 256000 });
+    bg.addAudioStream(tabId, english, { source: "youtube-extracted", audioTrack: { id: "a.en-US.1" }, bitrate: 128000 });
+    bg.addVideo(tabId, videoUrl, { type: "youtube-extracted", isVideoOnly: true, height: 1080, bitrate: 3000000 });
+    const video = state.videos.find((item) => item.url === videoUrl);
+    assert.ok(video, "extensionless YouTube video URL should be retained");
+    assert.equal(video.kind, "youtube-extracted");
+    assert.ok(bg.viewState(tabId, pageUrl).videos.some((item) => item.url === videoUrl), "extracted video should be selectable");
+    const candidate = bg.candidateFromVideo(state, video, "title", activeTrack);
+    assert.equal(candidate.audioUrl, english);
+
+    const payload = await bg.buildPayload({ id: tabId, url: pageUrl, title: "Selected video" }, videoUrl, {
+      candidate,
+      selectedAudioTrack: activeTrack,
+    });
+    assert.equal(payload.url, videoUrl, "dispatch must preserve the selected video URL");
+    assert.equal(payload.audioUrl, english, "dispatch must preserve the matching English audio URL");
+    assert.equal(payload.selectedAudioTrack.language, "en");
+  });
+
+  it("refuses to dispatch a different known language when the active track is unavailable", async () => {
+    const tabId = 9375;
+    const pageUrl = "https://www.youtube.com/watch?v=missing-track";
+    const activeTrack = { id: "a.en-US.1", language: "en", displayName: "English" };
+    const state = bg.getState(tabId);
+    state.page.url = pageUrl;
+    state.page.selectedAudioTrack = activeTrack;
+    const spanish = "https://rr.googlevideo.com/videoplayback?itag=140&lang=es";
+    const videoUrl = "https://rr.googlevideo.com/videoplayback?itag=248";
+    bg.addAudioStream(tabId, spanish, { source: "youtube-extracted", audioTrack: { id: "es.1", language: "es" } });
+    bg.addVideo(tabId, videoUrl, { type: "youtube-extracted", isVideoOnly: true, height: 1080 });
+    const video = state.videos.find((item) => item.url === videoUrl);
+    const candidate = bg.candidateFromVideo(state, video, "title", activeTrack);
+    assert.equal(candidate.audioUrl, null);
+    await assert.rejects(bg.buildPayload({ id: tabId, url: pageUrl, title: "Missing track" }, videoUrl, {
+      candidate,
+      selectedAudioTrack: activeTrack,
+    }), /selected YouTube audio language is not available/);
+  });
+});

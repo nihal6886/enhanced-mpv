@@ -185,7 +185,10 @@ async function startPreload(candidate, tabId, startTime) {
     let loadCandidate = candidate;
     if (candidate.pageUrl && videoIdFromUrl(candidate.pageUrl)) {
       const directPairReady = await probePair(candidate);
-      const resolverPromise = resolveSession(candidate.pageUrl, tabId);
+      const resolverPromise = resolveSession(candidate.pageUrl, tabId, {
+        height: candidate.height,
+        selectedAudioTrack: candidate.selectedAudioTrack,
+      });
       if (directPairReady) {
         // Keep resolver work in parallel for automatic failover if in-page URLs expire.
         void resolverPromise.then((result) => publishResolverCandidates(result, candidate, tabId, startTime)).catch((err) => {
@@ -873,14 +876,25 @@ async function dispatchPlay(rawPayload) {
     audioUrl: payload.audioUrl,
     audioHeaders: payload.audioHeaders,
     videoHeaders: payload.videoHeaders,
+    selectedAudioTrack: payload.selectedAudioTrack,
+    height: payload.height,
     pageUrl: payload.pageUrl || (videoIdFromUrl(payload.url) ? payload.url : ""),
   };
   const youtubePageLoad = Boolean(videoIdFromUrl(candidate.url));
 
   if (youtubePageLoad || (candidate.pageUrl && videoIdFromUrl(candidate.pageUrl) && ytdlSupported(candidate.url))) {
     try {
-      const resolved = await resolveSession(candidate.pageUrl || candidate.url, tabId);
+      const resolved = await resolveSession(candidate.pageUrl || candidate.url, tabId, {
+        height: candidate.height,
+        selectedAudioTrack: candidate.selectedAudioTrack,
+      });
       if (resolved && resolved.formats[0]) {
+        const format = resolved.formats[0];
+        const safeLogValue = (value) => String(value || "unknown").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 40) || "unknown";
+        appendLaunchLog("[" + new Date().toISOString() + "] YouTube format selected video=" +
+          safeLogValue(format.videoFormatId) + " requestedAudio=" +
+          safeLogValue(candidate.selectedAudioTrack && (candidate.selectedAudioTrack.language || candidate.selectedAudioTrack.id)) +
+          " selectedAudio=" + safeLogValue(format.audioLanguage) + " audioFormat=" + safeLogValue(format.audioFormatId));
         candidate = { ...candidate, ...resolved.formats[0], id: candidateId, videoHeaders: resolved.formats[0].headers || {} };
       } else if (youtubePageLoad) {
         return { status: 502, body: { ok: false, error: "YouTube resolver already used or no formats available", code: "YOUTUBE_RESOLUTION_UNAVAILABLE" } };
@@ -1118,7 +1132,10 @@ async function startLaunchDaemon(options) {
             dispatchTrace.meta = "type=" + String(payload.type || "unknown") +
               " action=" + String(payload.action || "unknown") +
               " tab=" + String(Number.isInteger(payload.tabId) ? payload.tabId : "unknown") +
-              " candidate=" + String(payload.candidateId || "unknown").slice(0, 96);
+              " candidate=" + String(payload.candidateId || "unknown").slice(0, 96) +
+              " audioLanguage=" + String(payload.selectedAudioTrack &&
+                (payload.selectedAudioTrack.language || payload.selectedAudioTrack.id) || "unknown")
+                .replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 40);
           }
           if (dispatchTrace && (payload.action === "play" || payload.action === "queue")) {
             appendLaunchLog("[" + new Date().toISOString() + "] HTTP /dispatch #" + dispatchTrace.id +

@@ -51,38 +51,72 @@ local function circle(cx, cy, r)
         cx+r,cy, cx+r,cy+k,cx+k,cy+r,cx,cy+r, cx-k,cy+r,cx-r,cy+k,cx-r,cy,
         cx-r,cy-k,cx-k,cy-r,cx,cy-r,cx+k,cy-r,cx+r,cy-k,cx+r,cy)
 end
-local function burst(ro, ri, count)
+local function ellipse(cx, cy, rx, ry)
+    local points = {}
+    for n = 0, 23 do
+        local angle = n * TAU / 24
+        points[#points + 1] = {cx + math.floor(math.cos(angle) * rx), cy + math.floor(math.sin(angle) * ry)}
+    end
+    return path(points, true)
+end
+local function burst(ro, ri, count, phase)
     local pts = {}
     for n = 0, count * 2 - 1 do
-        local a, r = n * math.pi / count, n % 2 == 0 and ro or ri
+        local a, r = n * math.pi / count + (phase or 0), n % 2 == 0 and ro or ri
         pts[#pts + 1] = { math.floor(math.cos(a) * r), math.floor(math.sin(a) * r) }
     end
     return path(pts, true)
+end
+local function dot_layers(points, color)
+    local shapes = {}
+    for _, point in ipairs(points) do
+        shapes[#shapes + 1] = {color, circle(point[1], point[2], point[3] or 1)}
+    end
+    return shapes
+end
+local function dot_grid(x, y, columns, rows, dx, dy, radius, color)
+    local points = {}
+    for row = 0, rows - 1 do
+        for column = 0, columns - 1 do
+            points[#points + 1] = {x + column * dx, y + row * dy, radius}
+        end
+    end
+    return dot_layers(points, color)
 end
 
 local function sticker_shape(i)
     if i == 1 then
         -- Lime eye sticker.
-        return {{"#A3E635",circle(0,0,37)}, {"#111318",circle(0,0,27)},
+        local shapes = {{"#A3E635",circle(0,0,37)}, {"#111318",circle(0,0,27)},
             {"#A3E635",circle(0,0,23)}, {"#111318",circle(8,0,12)}, {"#A3E635",circle(11,-4,5)},
             {"#111318",path({{14,-24},{20,-15},{23,-5},{24,7},{21,18},{15,26}},false)}}
+        local dots = {}
+        for y = -17, 18, 5 do
+            for x = 16, 26, 5 do dots[#dots + 1] = {x, y, 1} end
+        end
+        for _, shape in ipairs(dot_layers(dots, "#111318")) do shapes[#shapes + 1] = shape end
+        return shapes
     elseif i == 2 then
         -- Cyan pixel-art card.
-        return {{"#67E8F9",path({{-31,-38},{31,-38},{31,38},{-31,38}},true)},
-            {"#111318",path({{-19,-23},{19,-23},{19,-16},{-19,-16}},true)},
-            {"#111318",path({{-20,-7},{-12,-7},{-12,1},{-20,1}},true)},
-            {"#111318",path({{-9,1},{-1,1},{-1,9},{-9,9}},true)},
-            {"#2563EB",path({{2,-7},{10,-7},{10,1},{2,1}},true)},
-            {"#2563EB",path({{11,4},{19,4},{19,12},{11,12}},true)},
-            {"#111318",circle(-13,22,3)}, {"#111318",circle(-4,22,3)}, {"#111318",circle(5,22,3)}}
+        local shapes = {{"#67E8F9",path({{-31,-38},{31,-38},{31,38},{-31,38}},true)},
+            {"#111318",path({{-20,-3},{-14,-9},{-8,-3},{-14,3}},true)},
+            {"#111318",path({{-12,7},{-6,1},{0,7},{-6,13}},true)},
+            {"#2563EB",path({{0,-6},{6,-12},{12,-6},{6,0}},true)},
+            {"#2563EB",path({{10,6},{16,0},{22,6},{16,12}},true)},
+            {"#2563EB",path({{12,21},{19,21},{19,28},{12,28}},true)},
+            {"#2563EB",path({{21,14},{28,14},{28,21},{21,21}},true)}}
+        for _, shape in ipairs(dot_grid(10, 12, 4, 3, 3, 3, 1, "#111318")) do shapes[#shapes + 1] = shape end
+        return shapes
     elseif i == 3 then
         -- Lime headphones with a starburst accent.
-        return {{"#BEF264",burst(39,31,12)}, {"#A3E635",circle(0,0,25)},
+        local shapes = {{"#FDE047",burst(39,31,12,math.pi / 12)}, {"#A3E635",circle(0,0,25)},
             {"#111318",path({{-23,1},{-20,-15},{-10,-27},{4,-30},{18,-22},{26,-7},{25,7}},false)},
             {"#111318",path({{-25,-2},{-34,-6},{-37,2},{-34,14},{-25,17}},true)},
             {"#111318",path({{24,-2},{33,-6},{37,2},{34,14},{25,17}},true)},
             {"#111318",circle(-7,0,3)}, {"#111318",circle(9,0,3)},
             {"#111318",path({{-8,13},{0,17},{8,12}},false)}}
+        for _, shape in ipairs(dot_grid(18, 8, 3, 4, 3, 3, 1, "#111318")) do shapes[#shapes + 1] = shape end
+        return shapes
     elseif i == 4 then
         -- Blue toy brick.
         return {{"#2563EB",path({{-31,-14},{0,-34},{31,-14},{31,20},{0,38},{-31,20}},true)},
@@ -93,49 +127,61 @@ local function sticker_shape(i)
             {"#60A5FA",circle(8,-27,7)}, {"#60A5FA",circle(20,-19,7)}}
     elseif i == 5 then
         -- Orange bird over sun rays.
-        return {{"#F97316",burst(40,31,18)}, {"#111318",circle(0,1,19)},
+        local shapes = {{"#F97316",burst(40,31,18)}, {"#111318",circle(0,1,19)},
             {"#F97316",circle(-3,-4,12)}, {"#111318",path({{7,-10},{27,-20},{18,-2},{28,7},{10,5}},true)},
             {"#111318",path({{-4,-17},{1,-29},{7,-15}},true)},
             {"#FDE047",path({{13,0},{25,3},{13,7}},true)},
             {"#111318",circle(-8,-7,2)}, {"#F97316",circle(-7,8,3)}}
+        for _, shape in ipairs(dot_grid(2, 4, 3, 3, 3, 3, 1, "#111318")) do shapes[#shapes + 1] = shape end
+        return shapes
     elseif i == 6 then
         -- Yellow taco with a scalloped shell and filling.
         return {{"#FDE047",path({{-34,20},{-29,2},{-18,-15},{0,-26},{18,-15},{29,2},{34,20}},true)},
             {"#111318",path({{-31,15},{-25,0},{-15,-12},{0,-20},{15,-12},{25,0},{31,15}},false)},
             {"#65A30D",circle(-16,-1,5)}, {"#65A30D",circle(-3,-9,5)},
             {"#65A30D",circle(11,-7,5)}, {"#EF4444",circle(1,3,4)},
-            {"#111318",path({{-24,19},{-12,24},{0,26},{12,24},{24,19}},false)}}
+            {"#111318",path({{-24,19},{-12,24},{0,26},{12,24},{24,19}},false)},
+            {"#111318",circle(23,9,1)}, {"#111318",circle(28,13,1)}, {"#111318",circle(18,14,1)}}
     elseif i == 7 then
         -- Gold money oval.
-        return {{"#FDE047",path({{-38,0},{-32,-23},{-14,-33},{14,-33},{32,-23},{38,0},
+        local shapes = {{"#FDE047",path({{-38,0},{-32,-23},{-14,-33},{14,-33},{32,-23},{38,0},
             {32,23},{14,33},{-14,33},{-32,23}},true)},
             {"#111318",path({{-29,0},{-25,-17},{-10,-25},{10,-25},{25,-17},{29,0},
             {25,17},{10,25},{-10,25},{-25,17}},false)},
             {"#111318",path({{-20,-13},{-17,13},{-11,-13},{-8,13},{-2,-13},{1,13},
             {7,-13},{10,13},{16,-13},{19,13}},false)}}
+        for _, shape in ipairs(dot_grid(20, 12, 4, 3, 3, 3, 1, "#111318")) do shapes[#shapes + 1] = shape end
+        return shapes
     elseif i == 8 then
         -- Red football badge.
-        return {{"#EF4444",circle(0,0,38)}, {"#111318",circle(0,0,25)},
+        local shapes = {{"#EF4444",circle(0,0,38)}, {"#111318",circle(0,0,25)},
             {"#EF4444",circle(0,0,21)}, {"#111318",path({{-9,-5},{0,-13},{9,-5},{6,7},{0,13},{-6,7}},true)},
             {"#111318",path({{-9,-5},{-20,-10},{-18,5},{-6,7}},true)},
             {"#111318",path({{9,-5},{20,-10},{18,5},{6,7}},true)},
             {"#111318",path({{-8,-6},{-6,-20},{6,-20},{8,-6}},true)},
             {"#111318",path({{-6,8},{-8,20},{8,20},{6,8}},true)}}
+        for _, shape in ipairs(dot_grid(10, 8, 3, 3, 3, 3, 1, "#111318")) do shapes[#shapes + 1] = shape end
+        return shapes
     elseif i == 9 then
         -- Green monkey face.
-        return {{"#22C55E",circle(-25,-13,17)}, {"#22C55E",circle(25,-13,17)},
+        local shapes = {{"#22C55E",path({{-17,-26},{-15,-43},{-4,-31},{3,-44},{12,-27}},true)},
+            {"#22C55E",circle(-25,-13,17)}, {"#22C55E",circle(25,-13,17)},
             {"#111318",circle(0,0,34)}, {"#22C55E",circle(0,0,27)},
-            {"#111318",path({{-22,-7},{-12,-14},{-3,-7},{-5,1},{-13,3}},true)},
-            {"#111318",path({{22,-7},{12,-14},{3,-7},{5,1},{13,3}},true)},
+            {"#111318",path({{-19,-10},{-11,-2}},false)}, {"#111318",path({{-11,-10},{-19,-2}},false)},
+            {"#111318",path({{19,-10},{11,-2}},false)}, {"#111318",path({{11,-10},{19,-2}},false)},
             {"#111318",path({{-17,9},{-9,5},{0,10},{9,5},{17,9},{14,21},{0,26},{-14,21}},true)},
             {"#22C55E",path({{-6,12},{0,15},{6,12},{4,20},{0,22},{-4,20}},true)}}
+        for _, shape in ipairs(dot_grid(-8, 19, 5, 2, 4, 3, 1, "#111318")) do shapes[#shapes + 1] = shape end
+        return shapes
     elseif i == 10 then
         -- Pink smiley with small star glints.
-        return {{"#F472B6",circle(0,0,36)}, {"#111318",circle(-12,-8,5)},
-            {"#111318",circle(12,-8,5)},
+        local shapes = {{"#F472B6",circle(0,0,36)}, {"#111318",ellipse(-12,-8,4,10)},
+            {"#111318",ellipse(12,-8,4,10)},
             {"#111318",path({{-19,6},{-14,16},{-6,21},{2,22},{11,18},{18,8},
             {16,16},{9,23},{0,26},{-10,23},{-17,16}},true)},
             {"#FFFFFF",burst(10,4,4)}, {"#FFFFFF",circle(-27,-21,3)}}
+        for _, shape in ipairs(dot_grid(20, -3, 3, 7, 3, 4, 1, "#111318")) do shapes[#shapes + 1] = shape end
+        return shapes
     elseif i == 11 then
         -- Purple six-petal flower.
         local p = {}
@@ -144,7 +190,9 @@ local function sticker_shape(i)
             p[#p + 1] = {"#7C3AED", circle(math.floor(math.cos(a) * 21),
                 math.floor(math.sin(a) * 21), 15)}
         end
-        p[#p+1]={"#4C1D95",circle(0,0,10)}; return p
+        p[#p+1]={"#4C1D95",circle(0,0,10)}
+        for _, shape in ipairs(dot_grid(-4, -3, 3, 3, 4, 3, 1, "#111318")) do p[#p + 1] = shape end
+        return p
     end
     -- Cyan PIXEL card with a lime headset sticker.
     return {{"#67E8F9",path({{-34,-36},{34,-36},{34,36},{-34,36}},true)},
@@ -154,18 +202,61 @@ local function sticker_shape(i)
         {"#111318",path({{-13,23},{-5,17},{5,19},{13,23}},false)}}
 end
 
+local function sticker_silhouette(i)
+    if i == 2 or i == 12 then
+        return {path({{-34,-40},{34,-40},{40,-34},{40,34},{34,40},{-34,40},{-40,34},{-40,-34}},true)}
+    elseif i == 3 then
+        return {burst(43,36,12,math.pi / 12)}
+    elseif i == 4 then
+        return {path({{-33,-17},{0,-39},{33,-17},{39,18},{0,41},{-39,18}},true)}
+    elseif i == 5 then
+        return {burst(43,34,18)}
+    elseif i == 6 then
+        return {path({{-39,24},{-36,6},{-28,-14},{-13,-31},{0,-35},{13,-31},{28,-14},{36,6},
+            {39,24},{23,34},{-23,34}},true)}
+    elseif i == 7 then
+        return {path({{-42,0},{-37,-23},{-22,-36},{0,-40},{22,-36},{37,-23},{42,0},
+            {37,23},{22,36},{0,40},{-22,36},{-37,23}},true)}
+    elseif i == 9 then
+        return {circle(-25,-13,19),circle(25,-13,19),circle(0,1,39)}
+    elseif i == 11 then
+        local petals = {}
+        for n = 0, 5 do
+            local a = n * TAU / 6
+            petals[#petals + 1] = circle(math.floor(math.cos(a) * 23),
+                math.floor(math.sin(a) * 23), 18)
+        end
+        return petals
+    end
+    return {circle(0,0,41)}
+end
+
 -- Cache all vector drawing strings and ASS color tags at module load.
 local GEOMETRY = {}
 for i = 1, 12 do
-    local parts = {{"#" .. TOKENS.rgb.text, circle(0,0,40), true}}
-    for _, shape in ipairs(sticker_shape(i)) do parts[#parts + 1] = {shape[1], shape[2], false} end
-    parts[#parts + 1] = {"#" .. TOKENS.rgb.outline, circle(0,0,40), true}
+    local parts = {}
+    local silhouettes = sticker_silhouette(i)
+    for _, drawing in ipairs(silhouettes) do
+        parts[#parts + 1] = {"#FFFFFF", drawing, "background"}
+    end
+    for _, shape in ipairs(sticker_shape(i)) do parts[#parts + 1] = {shape[1], shape[2], "fill"} end
+    for _, drawing in ipairs(silhouettes) do
+        parts[#parts + 1] = {"#FFFFFF", drawing, "stroke"}
+    end
     local cached = {}
     for n, shape in ipairs(parts) do
-        cached[n] = { color = rgb_to_ass(shape[1]), drawing = shape[2], outline = shape[3] }
+        cached[n] = { color = rgb_to_ass(shape[1]), drawing = shape[2], kind = shape[3] }
     end
     GEOMETRY[i] = cached
 end
+local STICKER_LABELS = {
+    [2] = {{"PIXEL", 0, -24, 18, false}, {"Pe", 6, 25, 24, true}},
+    [4] = {{"C", -20, 7, 15, false, -25}, {"L", 20, 7, 15, false, 25}},
+    [6] = {{"Yummy", 0, 25, 16, true}},
+    [7] = {{"MONEY", 0, 0, 16, false}},
+    [8] = {{"YOU'LL NEVER", 0, -28, 8, false}, {"WALK ALONE", 0, 28, 8, false, 180}},
+    [12] = {{"PIXEL", 8, -26, 16, false}, {"fect", 16, 29, 18, true}},
+}
 local DIGITS = {}
 for n = 0, 19 do DIGITS[n + 1] = tostring(n % 10) end
 local DIGITS_TEXT = table.concat(DIGITS, "\\N")
@@ -253,16 +344,25 @@ local function draw_sticker(out, badge, index, scale, alpha, time)
     local x, y = math.floor(badge.x), math.floor(badge.y)
     local transform = string.format("\\frz%.1f\\fscx%d\\fscy%d", angle, size, size)
     for _, shape in ipairs(GEOMETRY[index]) do
-        local tags = "\\an7\\pos(" .. x .. "," .. y .. ")\\bord" .. (shape.outline and "2" or "1") ..
-            "\\shad0\\1c&H" .. shape.color .. "&\\alpha&H" .. alpha .. "&" .. transform .. "\\p1"
+        local tags = "\\an7\\pos(" .. x .. "," .. y .. ")\\shad0\\alpha&H" .. alpha .. "&" .. transform
+        if shape.kind == "background" then
+            tags = tags .. "\\bord0\\1c&H" .. shape.color .. "&\\p1"
+        elseif shape.kind == "stroke" then
+            -- Transparent fill keeps the die-cut border from painting over art.
+            tags = tags .. "\\bord4\\1a&HFF&\\3a&H00&\\3c&H" .. shape.color .. "&\\p1"
+        else
+            tags = tags .. "\\bord1\\1c&H" .. shape.color .. "&\\3c&H" .. rgb_to_ass("#111318") .. "&\\p1"
+        end
         out[#out + 1] = "{" .. tags .. "}" .. shape.drawing .. "{\\p0}"
     end
-    local label = index == 2 and "PIXEL" or (index == 7 and "MONEY" or (index == 12 and "PIXEL" or nil))
-    if label then
-        local label_y = y + (index == 7 and 0 or -24 * scale)
-        out[#out + 1] = "{\\fn" .. TOKENS.font.ass .. "\\an5\\pos(" .. x .. "," .. math.floor(label_y) ..
-            ")\\frz" .. string.format("%.1f", angle) .. "\\fscx" .. size .. "\\fscy" .. size ..
-            "\\fs18\\bord0\\shad0\\1c&H" .. rgb_to_ass("#111318") .. "&\\alpha&H" .. alpha .. "&\\b1}" .. label
+    for _, label in ipairs(STICKER_LABELS[index] or {}) do
+        local label_y = y + label[3] * scale
+        local label_x = math.floor(x + label[2] * scale)
+        local label_tags = "{\\fn" .. TOKENS.font.ass .. "\\an5\\pos(" .. label_x .. "," .. math.floor(label_y) ..
+            ")\\frz" .. string.format("%.1f", angle + (label[6] or 0)) .. "\\fscx" .. size .. "\\fscy" .. size ..
+            "\\fs" .. label[4] .. "\\bord0\\shad0\\1c&H" .. rgb_to_ass("#111318") .. "&\\alpha&H" .. alpha .. "&\\b1" ..
+            (label[5] and "\\i1" or "") .. "}"
+        out[#out + 1] = label_tags .. label[1]
     end
 end
 
