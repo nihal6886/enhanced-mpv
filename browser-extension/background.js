@@ -389,6 +389,7 @@ function addAudioStream(tabId, url, extra) {
     score: 100,
     time: Date.now(),
     headers,
+    bitrate: Number(extra && extra.bitrate) || 0,
     frameId,
   }, (a) => a.url.split("?")[0]);
   state.audioStreams.sort((a, b) => (b.score || 0) - (a.score || 0));
@@ -702,6 +703,7 @@ function promoteToMaster(tabId, videoUrl, masterUrl, text, headers) {
     candidateId: video.id || videoUrl,
     tabId,
     startTime: video.currentTime || 0,
+    pageUrl: state.page.url || "",
     verified: video.verified === true,
   });
 
@@ -754,6 +756,7 @@ function ensureAudioRecovery(tabId, url, headers, frameId) {
           candidateId: video.id || video.url,
           tabId,
           startTime: video.currentTime || 0,
+          pageUrl: state.page.url || "",
           verified: video.verified === true,
         });
       }
@@ -1077,6 +1080,7 @@ function addVideo(tabId, url, extra) {
       candidateId: videoItem.id || url,
       tabId,
       startTime: extra?.currentTime || 0,
+      pageUrl: state.page.url || "",
       verified: videoItem.verified === true,
     });
   }
@@ -1628,7 +1632,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               userAgent: navigator.userAgent,
               cookie: state.cookies,
             };
-            addAudioStream(tabId, audio.url, { headers, frameId: null });
+            addAudioStream(tabId, audio.url, { headers, frameId: null, bitrate: audio.bitrate });
           }
         }
         state.videos.sort((a, b) => b.score - a.score);
@@ -1720,13 +1724,15 @@ function candidateFromVideo(state, video, titleFallback) {
   const headers = video.headers || {};
   const info = video.manifestInfo || null;
   const needsSeparateAudio = video.kind !== "hls-master" &&
-    (video.kind === "hls-video-only" || isVideoOnlyVideo(video));
+    (video.kind === "hls-video-only" || video.isVideoOnly === true || isVideoOnlyVideo(video));
   const bestAudio = needsSeparateAudio && !video.audioUrl ? bestAudioForVideo(state, video) : null;
   const audio = needsSeparateAudio ? (video.audioUrl || (bestAudio && bestAudio.url) || null) : null;
+  const audioInfo = audio ? [...(state.audioStreams || []), ...(state.videos || [])]
+    .find((item) => item.url === audio) : null;
   const audioHeaders = audio ? httpHeaderObject((bestAudio && bestAudio.headers) || headers) : null;
   const height = Number(info && info.bestHeight) || 0;
   const width = Number(info && info.bestWidth) || 0;
-  const bandwidth = Number(info && info.bestBandwidth) || 0;
+  const bandwidth = Number((info && info.bestBandwidth) || video.bitrate) || 0;
   const label = height
     ? `${height}p`
     : (inferQualityLabel(video.url) || (() => { try { return new URL(video.url).hostname; } catch { return "Source"; } })());
@@ -1747,6 +1753,8 @@ function candidateFromVideo(state, video, titleFallback) {
     width,
     height,
     bandwidth,
+    audioBandwidth: Number((bestAudio && (bestAudio.bandwidth || bestAudio.bitrate)) || (audioInfo && (audioInfo.bandwidth || audioInfo.bitrate))) || 0,
+    startTime: Number(video.currentTime) || 0,
     codecs: (info && info.bestVariantCodecs) || "",
     score: video.score || 0,
     verified: video.verified || false,
@@ -2038,6 +2046,7 @@ function scheduleActiveTabPrewarm(tabId) {
       void prewarmStream(candidate.url, requestHeaders, candidate.audioUrl || null,
         candidate.audioHeaders || {}, state.page.title || "", {
           candidateId: candidate.id, tabId, startTime: video.currentTime || 0,
+          pageUrl: state.page.url || "",
           verified: candidate.verified === true,
         });
     } catch { /* active tab may have navigated or closed */ }
@@ -2059,6 +2068,7 @@ async function pushCandidatesUpdate(tabId, candidates, qualities) {
   const payload = {
     type: "extension:candidates-update",
     tabId,
+    pageUrl: (() => { try { return getState(tabId).page.url || ""; } catch { return ""; } })(),
     candidates,
     qualities,
   };
@@ -2088,7 +2098,8 @@ async function pushCandidatesUpdate(tabId, candidates, qualities) {
       void prewarmStream(prewarmCandidate.url, prewarmCandidate.headers || {}, prewarmCandidate.audioUrl || null, prewarmCandidate.audioHeaders || {}, prewarmCandidate.title || "", {
         candidateId: prewarmCandidate.id,
         tabId,
-        startTime: 0,
+        startTime: Number(prewarmCandidate.startTime) || 0,
+        pageUrl: payload.pageUrl,
         verified: prewarmCandidate.verified === true,
       });
     }
@@ -2215,6 +2226,7 @@ async function prewarmStream(videoUrl, videoHeaders, audioUrl, audioHeaders, tit
         candidateId: extra.candidateId || videoUrl,
         tabId: extra.tabId || 0,
         startTime: extra.startTime || 0,
+        pageUrl: extra.pageUrl || "",
         verified: extra.verified || false,
       }),
       signal: controller ? controller.signal : undefined,

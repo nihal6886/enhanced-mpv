@@ -63,3 +63,9 @@ The low probe pair is slightly slower in this fixture. Together with the progres
 ## First-two-second A/V checks after shared stream preparation
 
 Using mpv 0.42.0-38-gbcde6b93c, null outputs, and 250ms IPC sampling, muxed HLS and split HLS with the generated 5.86s-offset audio fixture both reached `|avsync| < 0.05s` at the first sample and converged near zero by 2s. Muxed samples: 0.27s -0.015939s, 0.53s -0.007621s, 1.04s -0.001563s, 1.82s -0.000121s. Split samples: 0.26s -0.017710s, 0.52s -0.007621s, 1.02s -0.001566s, 1.79s -0.000135s. These prove the generated offset HLS fixture is aligned by mpv in this test setup; they do not establish sync for arbitrary live sources or separately timed track metadata.
+
+## Phase 3 YouTube resolver
+
+On the same live watch URL (`aqz-KE-bpKQ`), 25 metadata-only v1.2.0 `yt-dlp` runs measured median 4155.9 ms and P95 4424.2 ms. After adding daemon resolver code, 25 `runYtDlp` calls measured median 3935 ms and P95 4134 ms (min 3791 ms, max 4147 ms; 25/25 succeeded). The before/after difference is small and network-dependent; it does not establish a speedup. The command used was `yt-dlp --dump-single-json --simulate --no-playlist --no-warnings https://www.youtube.com/watch?v=aqz-KE-bpKQ`; the daemon uses the same option set via argv.
+
+One live `resolveSession` call took 4088 ms and selected 2 format entries including a split audio/video pair. A same-process cached lookup took 0 ms at `Date.now()` resolution. These are extractor/cache timings only. No end-to-end click-to-first-presented-frame, live A/V, resume-error, or range-probe timing was measured. See `docs/phase3-youtube.md`; do not treat the warm cache lookup time as first-frame latency.

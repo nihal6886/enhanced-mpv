@@ -146,6 +146,27 @@ describe("extension addVideo: audio storage and badge count", () => {
     assert.equal(bg.__getBadgeText(), "1", "badge should count only the video, not the audio");
   });
 });
+
+describe("YouTube adaptive format audio pairing", () => {
+  it("carries split audio and its bitrate into a direct candidate", () => {
+    const state = bg.getState(77);
+    const video = {
+      id: "yt-video", url: "https://rr1---sn.googlevideo.com/videoplayback?itag=137",
+      kind: "YTDLP", isVideoOnly: true, bitrate: 2500000, height: 1080,
+      headers: { referer: "https://www.youtube.com/watch?v=fixture" },
+    };
+    state.page.url = "https://www.youtube.com/watch?v=fixture";
+    state.videos = [video];
+    state.audioStreams = [{
+      url: "https://rr1---sn.googlevideo.com/videoplayback?itag=140",
+      kind: "hls-audio-only", score: 100, bitrate: 128000, headers: video.headers,
+    }];
+    const candidate = bg.candidateFromVideo(state, video, "fixture");
+    assert.equal(candidate.audioUrl, state.audioStreams[0].url);
+    assert.equal(candidate.audioBandwidth, 128000);
+    assert.equal(candidate.bandwidth, 2500000);
+  });
+});
 describe("extension stream scoring: root-level manifests are video-only until verified", () => {
   const ROOT = "https://hls.shegu.net/40097260.m3u8";
 

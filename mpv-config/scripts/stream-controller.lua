@@ -35,6 +35,7 @@ local PipelineStage = {
 local state = {
   candidates = {},
   current_idx = 1,
+  failed_urls = {},
   current_url = "",
   current_title = "",
   stream_type = "UNKNOWN",
@@ -135,7 +136,7 @@ end
 
 local function find_verified_candidate()
   for i, c in ipairs(state.candidates) do
-    if c.verified and c.url and c.url ~= "" then
+    if c.verified and c.url and c.url ~= "" and not state.failed_urls[c.url] then
       return i, c
     end
   end
@@ -195,6 +196,9 @@ local function switch_to_candidate(idx, preserve_time)
 end
 
 advance_candidate = function()
+  if state.current_url and state.current_url ~= "" then
+    state.failed_urls[state.current_url] = true
+  end
   if #state.candidates <= 1 then
     msg.warn("stream-controller: no fallback candidates available")
     update_loading_screen("NO FALLBACK STREAMS")
@@ -202,8 +206,21 @@ advance_candidate = function()
     return false
   end
 
-  local next_idx = state.current_idx + 1
-  if next_idx > #state.candidates then next_idx = 1 end
+  local next_idx = nil
+  for offset = 1, #state.candidates do
+    local idx = ((state.current_idx + offset - 1) % #state.candidates) + 1
+    local candidate = state.candidates[idx]
+    if candidate and candidate.url and not state.failed_urls[candidate.url] then
+      next_idx = idx
+      break
+    end
+  end
+  if not next_idx then
+    msg.warn("stream-controller: all candidates failed")
+    update_loading_screen("NO WORKING STREAMS")
+    send_state_update("failover_exhausted", {})
+    return false
+  end
 
   msg.info("stream-controller: failover to candidate " .. next_idx .. "/" .. #state.candidates)
   return switch_to_candidate(next_idx, true)
@@ -297,12 +314,16 @@ end
 
 -- Initialize on file load
 mp.register_event("file-loaded", function()
+  local loadedPath = mp.get_property("path") or ""
+  if loadedPath ~= state.current_url then
+    state.failed_urls = {}
+  end
   state.last_time_pos = 0
   state.last_duration = mp.get_property_number("duration") or 0
   state.video_width = mp.get_property_number("width") or 0
   state.video_height = mp.get_property_number("height") or 0
 
-  local path = mp.get_property("path") or ""
+  local path = loadedPath
   if path ~= state.current_url and #state.candidates > 0 then
     -- New file loaded via external means (e.g., mpv-launcher.js)
     -- Find matching candidate

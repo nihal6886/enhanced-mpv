@@ -26,9 +26,10 @@ const { spawn } = require("child_process");
 const { configDir, ensureDir } = require("./config");
 const { appendLaunchLog, resolveMpvBin, fastDispatch, relayMaster } = require("./mpv-launcher");
 const { prefetchStreamSegments, getPrefetchCacheStats, startRelay } = require("./stream-relay");
-const { headerFields, joinHeaderFields, sanitizeTitle } = require("./sanitizer");
+const { headerFields, joinHeaderFields, sanitizeTitle, ytdlSupported } = require("./sanitizer");
 const { buildPerFileOptions } = require("./mpv-options");
 const { prepareCandidateStreams } = require("./stream-prep");
+const { resolveSession, videoIdFromUrl, probePair } = require("./youtube-resolver");
 const {
   PipelineStage,
   canTransition,
@@ -134,8 +135,33 @@ function emitPipelineState() {
 // ============================================================================
 
 let preloadStartTime = 0;
+let activePreloadKey = "";
+
+function publishResolverCandidates(result, candidate, tabId, startTime) {
+  if (!result || !result.formats.length) return [];
+  const alternatives = result.formats.map((format, index) => ({
+    id: "yt-resolved-" + result.videoId + "-" + index,
+    url: format.url,
+    audioUrl: format.audioUrl,
+    headers: format.headers || {},
+    audioHeaders: format.headers || {},
+    title: format.title || candidate.title || "",
+    startTime: Number(startTime) || 0,
+    verified: true,
+    kind: "youtube-resolved",
+  }));
+  const current = pipelineState.candidates || [];
+  const combined = current.concat(alternatives.filter((alt) => !current.some((item) => item.id === alt.id)));
+  updatePipelineState({ candidates: combined, tabId });
+  cacheCandidatesForTab(tabId, combined, pipelineState.qualities || []);
+  updateMpvSources(tabId, combined, pipelineState.qualities || []);
+  return alternatives;
+}
 
 async function startPreload(candidate, tabId, startTime) {
+  const key = String(tabId) + ":" + String(candidate.id || candidate.url) + ":" + String(candidate.url);
+  if (activePreloadKey === key && Date.now() - preloadStartTime < 5000) return;
+  activePreloadKey = key;
   preloadStartTime = Date.now();
   lastVideoWidth = 0;
   lastVideoHeight = 0;
@@ -152,17 +178,34 @@ async function startPreload(candidate, tabId, startTime) {
 
   // Trigger RAM Segment Ring prefetch
   try {
-    const streams = await prepareStreams(candidate);
-    void prefetchStreamSegments(streams.playUrl, candidate.videoHeaders || candidate.headers || {}).catch(() => {});
+    let loadCandidate = candidate;
+    if (candidate.pageUrl && videoIdFromUrl(candidate.pageUrl)) {
+      const directPairReady = await probePair(candidate);
+      const resolverPromise = resolveSession(candidate.pageUrl, tabId);
+      if (directPairReady) {
+        // Keep resolver work in parallel for automatic failover if in-page URLs expire.
+        void resolverPromise.then((result) => publishResolverCandidates(result, candidate, tabId, startTime)).catch((err) => {
+          appendLaunchLog("[" + new Date().toISOString() + "] YouTube resolver unavailable: " + String((err && err.message) || err));
+        });
+      } else {
+        const result = await resolverPromise;
+        const alternatives = publishResolverCandidates(result, candidate, tabId, startTime);
+        if (!alternatives[0]) throw new Error("no probe-qualified or resolver YouTube stream");
+        loadCandidate = { ...candidate, ...alternatives[0], videoHeaders: alternatives[0].headers };
+      }
+    }
+    const streams = await prepareStreams(loadCandidate);
+    void prefetchStreamSegments(streams.playUrl, loadCandidate.videoHeaders || loadCandidate.headers || {}).catch(() => {});
     await ensureStandbyMpv();
     await connectPersistentSocket();
     const opts = buildPerFileOptions({
       pause: "yes",
       start: startTime && startTime > 0 ? "+" + Math.floor(startTime) : "none",
       "audio-files-append": streams.isMasterRelay ? "" : streams.playAudioUrl,
-      "force-media-title": sanitizeTitle(candidate.title || "Enhanced MPV"),
+      ytdl: ytdlSupported(streams.playUrl) ? "yes" : "no",
+      "force-media-title": sanitizeTitle(loadCandidate.title || "Enhanced MPV"),
     });
-    const headerOption = buildHeaderOption(candidate);
+    const headerOption = buildHeaderOption(loadCandidate);
     opts["http-header-fields"] = headerOption || "";
     await sendPersistentIpc(["change-list", "audio-files", "clr", ""], 250).catch(() => {});
     if (streams.playAudioUrl && !streams.isMasterRelay) {
@@ -171,10 +214,11 @@ async function startPreload(candidate, tabId, startTime) {
     const reply = await sendPersistentIpc(["loadfile", streams.playUrl, "replace", -1, opts], 1200);
     appendLaunchLog(
       "[" + new Date().toISOString() + "] preload loadfile " +
-      (reply && reply.error === "success" ? "ok" : "no-ack") + " " + candidate.url
+      (reply && reply.error === "success" ? "ok" : "no-ack") + " candidate=" + String(loadCandidate.id || "unknown")
     );
   } catch (err) {
     appendLaunchLog("[" + new Date().toISOString() + "] preload failed: " + String((err && err.message) || err));
+    updatePipelineState({ stage: PipelineStage.FAILOVER, error: String((err && err.message) || err) });
   }
 }
 
@@ -193,16 +237,17 @@ function markFrameReady() {
   appendLaunchLog(`[${new Date().toISOString()}] Pipeline: frame ready in ${prewarmMs}ms`);
 }
 
-function canZeroWaitLaunch(candidateId, tabId) {
+function canZeroWaitLaunch(candidateId, tabId, url, audioUrl) {
   return pipelineState.frameReady &&
          pipelineState.candidate &&
          pipelineState.candidate.id === candidateId &&
+         pipelineState.candidate.url === url &&
+         (pipelineState.candidate.audioUrl || null) === (audioUrl || null) &&
          pipelineState.tabId === tabId &&
-         !pipelineState.candidate.audioUrl &&
          pipelineState.stage === PipelineStage.SHADOW_READY;
 }
 
-async function executeZeroWaitLaunch(_startTime, _title) {
+async function executeZeroWaitLaunch(startTime, _title) {
   const launchStart = Date.now();
 
   await connectPersistentSocket();
@@ -210,17 +255,22 @@ async function executeZeroWaitLaunch(_startTime, _title) {
     return false;
   }
 
+  const position = Number(startTime);
+  if (Number.isFinite(position) && position > 0) {
+    const seek = await sendPersistentIpc(["seek", position, "absolute+exact"], 800).catch(() => null);
+    if (!seek || seek.error !== "success") return false;
+  }
   const commands = [
     ["set_property", "window-minimized", "no"],
-    ["set_property", "pause", false],
     ["script-message", "enhanced-mpv-focus"],
   ];
-
-  // The loading-screen script listens to focus so prewarmed launches show it too.
   if (!flushIpcCommands(commands)) {
     appendLaunchLog("[" + new Date().toISOString() + "] hot path IPC write failed");
     return false;
   }
+
+  const unpause = await sendPersistentIpc(["set_property", "pause", false], 800).catch(() => null);
+  if (!unpause || unpause.error !== "success") return false;
 
   const launchMs = Date.now() - launchStart;
   updatePipelineState({
@@ -250,6 +300,7 @@ async function executeColdLaunch(candidate, startTime, title) {
   const opts = buildPerFileOptions({
     start: startTime && startTime > 0 ? String(startTime) : "none",
     "audio-files-append": streams.isMasterRelay ? "" : streams.playAudioUrl,
+    ytdl: ytdlSupported(streams.playUrl) ? "yes" : "no",
     "force-media-title": sanitizeTitle(title || candidate.title || "Enhanced MPV"),
   });
   const headerOption = buildHeaderOption(candidate);
@@ -747,10 +798,10 @@ async function dispatchPlay(rawPayload) {
   const tabId = payload.tabId || 0;
   const startTime = payload.startTime || 0;
 
-  if (canZeroWaitLaunch(candidateId, tabId)) {
+  if (canZeroWaitLaunch(candidateId, tabId, payload.url, payload.audioUrl || null)) {
     const zeroWaitOk = await executeZeroWaitLaunch(startTime, payload.title || pipelineState.candidate.title);
     if (zeroWaitOk) {
-      appendLaunchLog("[" + new Date().toISOString() + "] Zero-Wait HOT PATH launch for " + payload.url);
+      appendLaunchLog("[" + new Date().toISOString() + "] Zero-Wait HOT PATH launch for candidate=" + candidateId);
       return {
         status: 200,
         body: {
@@ -764,14 +815,32 @@ async function dispatchPlay(rawPayload) {
     }
   }
 
-  const candidate = {
+  let candidate = {
     id: candidateId,
     url: payload.url,
     title: payload.title || "Enhanced MPV",
     audioUrl: payload.audioUrl,
     audioHeaders: payload.audioHeaders,
     videoHeaders: payload.videoHeaders,
+    pageUrl: payload.pageUrl || (videoIdFromUrl(payload.url) ? payload.url : ""),
   };
+  const youtubePageLoad = Boolean(videoIdFromUrl(candidate.url));
+
+  if (youtubePageLoad || (candidate.pageUrl && videoIdFromUrl(candidate.pageUrl) && ytdlSupported(candidate.url))) {
+    try {
+      const resolved = await resolveSession(candidate.pageUrl || candidate.url, tabId);
+      if (resolved && resolved.formats[0]) {
+        candidate = { ...candidate, ...resolved.formats[0], id: candidateId, videoHeaders: resolved.formats[0].headers || {} };
+      } else if (youtubePageLoad) {
+        return { status: 502, body: { ok: false, error: "YouTube resolver already used or no formats available", code: "YOUTUBE_RESOLUTION_UNAVAILABLE" } };
+      }
+    } catch (err) {
+      appendLaunchLog("[" + new Date().toISOString() + "] YouTube cold resolver failed: " + String((err && err.message) || err));
+      if (youtubePageLoad) {
+        return { status: 502, body: { ok: false, error: "YouTube resolution failed", code: "YOUTUBE_RESOLUTION_FAILED" } };
+      }
+    }
+  }
 
   const coldOk = await executeColdLaunch(candidate, startTime, payload.title);
   if (coldOk) {
@@ -853,7 +922,7 @@ async function startLaunchDaemon(options) {
       });
       req.on("end", async () => {
         try {
-          const { videoUrl, videoHeaders, audioUrl, audioHeaders, title, candidateId, tabId, startTime, verified } = JSON.parse(body);
+          const { videoUrl, videoHeaders, audioUrl, audioHeaders, title, candidateId, tabId, startTime, verified, pageUrl } = JSON.parse(body);
           if (!videoUrl) {
             res.writeHead(400, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: "videoUrl required", code: "BAD_REQUEST" }));
@@ -866,10 +935,11 @@ async function startLaunchDaemon(options) {
               videoHeaders: videoHeaders || {},
               audioUrl: audioUrl || null,
               audioHeaders: audioHeaders || {},
+              pageUrl: pageUrl || "",
               title: title || "",
               registeredAt: Date.now(),
             });
-            appendLaunchLog("[" + new Date().toISOString() + "] prewarmed stream: " + videoUrl);
+            appendLaunchLog("[" + new Date().toISOString() + "] prewarmed stream candidate=" + String(candidateId || "unknown"));
           }
 
           // Trigger RAM Segment Ring prefetch
@@ -885,6 +955,7 @@ async function startLaunchDaemon(options) {
               audioUrl,
               audioHeaders,
               videoHeaders: videoHeaders || {},
+              pageUrl: pageUrl || "",
             };
             // Transition to SNIFFING -> PROBING -> PREWARMING
             setPipelineStage(PipelineStage.SNIFFING, { tabId, candidate });
@@ -959,7 +1030,7 @@ async function startLaunchDaemon(options) {
                 if (topCandidate && topCandidate.verified) {
                   setPipelineStage(PipelineStage.PROBING, { candidate: topCandidate, tabId: payload.tabId });
                   // Trigger preload for verified candidate
-                  startPreload(topCandidate, payload.tabId, 0);
+                  startPreload({ ...topCandidate, pageUrl: payload.pageUrl || "" }, payload.tabId, Number(topCandidate.startTime) || 0);
                 }
               }
             }
