@@ -13,6 +13,7 @@
   "clipboardWatch": false,
   "ytdlFormat": "bestvideo*+bestaudio/best",
   "keepWarm": true,
+  "gpuWarmup": false,
   "performanceGovernorTier": "auto",
   "profiles": [
     { "name": "Anime Upscale", "mpvProfile": "anime-upscale" },

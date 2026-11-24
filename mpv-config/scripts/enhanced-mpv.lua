@@ -87,11 +87,17 @@ end
 -- Warm standby: when keepWarm=true in config, 'q' should stop playback
 -- and return to idle (force-window=no) instead of quitting mpv.
 local function warm_standby_quit()
+  if mp.get_property("media-title") == "Enhanced MPV standby" or
+     mp.get_property_native("idle-active") == true then
+    mp.commandv("quit")
+    return
+  end
   local cfg = user_config()
   if cfg.keepWarm then
     -- "stop" unloads the file, so save-position-on-quit never fires; save first.
     mp.commandv("write-watch-later-config")
     mp.commandv("stop")
+    mp.commandv("script-message", "enhanced-mpv-return-to-standby")
     mp.set_property("force-window", "no")
     mp.set_property("window-minimized", "yes")
     return

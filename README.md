@@ -405,6 +405,7 @@ Captured WebVTT is repaired on the way in. NOTE, STYLE, and REGION blocks, cue p
 - Preferred subtitle and native audio languages
 - OpenSubtitles credentials
 - yt-dlp format, queue mode, and clipboard watch
+- Optional standby GPU warm-up (`gpuWarmup`, off by default)
 - Custom profiles (Anime Upscale, Battery Saver, Cinema HDR) switchable from the ModernZ menu
 
 The extension **Settings** page reads and writes this file through the native host, so no hand-edited conf is needed for day-to-day use.

@@ -23,7 +23,7 @@ const path = require("path");
 const crypto = require("crypto");
 const net = require("net");
 const { spawn } = require("child_process");
-const { configDir, ensureDir } = require("./config");
+const { configDir, ensureDir, readConfig } = require("./config");
 const { appendLaunchLog, resolveMpvBin, fastDispatch, relayMaster } = require("./mpv-launcher");
 const { prefetchStreamSegments, getPrefetchCacheStats, startRelay } = require("./stream-relay");
 const { headerFields, joinHeaderFields, sanitizeTitle, ytdlSupported } = require("./sanitizer");
@@ -38,6 +38,7 @@ const {
   createInitialPipelineState,
   createPipelineStateEvent,
 } = require("./pipeline-state");
+const { shouldHideStandby } = require("./standby-policy");
 
 let starting = null;
 let activeServer = null;
@@ -51,7 +52,7 @@ let socketConnecting = false;
 const prewarmedStreams = new Map();
 let standbyMpvProcess = null;
 let standbyStarting = null;
-let isRestarting = false;
+let standbyWatchdog = null;
 
 let ipcReadBuffer = "";
 let ipcRequestSeq = 500000;
@@ -264,6 +265,7 @@ async function executeZeroWaitLaunch(startTime, _title) {
     const seek = await sendPersistentIpc(["seek", position, "absolute+exact"], 800).catch(() => null);
     if (!seek || seek.error !== "success") return false;
   }
+  updatePipelineState({ stage: PipelineStage.LAUNCHING });
   const commands = [
     ["set_property", "window-minimized", "no"],
     ["script-message", "enhanced-mpv-focus"],
@@ -278,7 +280,6 @@ async function executeZeroWaitLaunch(startTime, _title) {
 
   const launchMs = Date.now() - launchStart;
   updatePipelineState({
-    stage: PipelineStage.LAUNCHING,
     launchMs,
   });
   setTimeout(() => {
@@ -710,7 +711,7 @@ async function spawnStandbyMpv() {
     appendLaunchLog("[" + new Date().toISOString() + "] cannot spawn standby: mpv not found");
     return null;
   }
-  if (standbyMpvProcess && !standbyMpvProcess.killed) {
+  if (standbyMpvProcess && standbyMpvProcess.exitCode === null && !standbyMpvProcess.killed) {
     return standbyMpvProcess;
   }
   const shaderCacheDir = path.join(configDir(), "gpu-shader-cache");
@@ -753,23 +754,22 @@ async function spawnStandbyMpv() {
     appendLaunchLog("[" + new Date().toISOString() + "] standby mpv exited code=" + code + " signal=" + signal);
     standbyMpvProcess = null;
     // Pipeline returns to IDLE when mpv exits
-    if (pipelineState.stage === PipelineStage.PLAYING || pipelineState.stage === PipelineStage.LAUNCHING) {
+    if (pipelineState.stage !== PipelineStage.IDLE) {
       setPipelineStage(PipelineStage.IDLE, { candidate: null, frameReady: false });
     }
-    if (!isRestarting) {
-      setTimeout(() => spawnStandbyMpv(), 100);
-    }
+    // A closed standby is recreated on the next prewarm/launch request.
   });
   child.on("error", (err) => {
     appendLaunchLog("[" + new Date().toISOString() + "] standby mpv error: " + err.message);
     standbyMpvProcess = null;
-    if (!isRestarting) {
-      setTimeout(() => spawnStandbyMpv(), 100);
-    }
+    // A failed standby is retried on the next prewarm/launch request.
   });
   await new Promise((resolve) => setTimeout(resolve, 200));
   await connectPersistentSocket().catch(() => {});
   if (persistentSocket && !persistentSocket.destroyed) {
+    await sendPersistentIpc(["set_property", "force-media-title", "Enhanced MPV standby"], 500).catch(() => null);
+  }
+  if (persistentSocket && !persistentSocket.destroyed && readConfig().gpuWarmup === true) {
     await sendPersistentIpc(["loadfile", "av://lavfi:color=c=black:s=16x16:r=1", "replace", -1, {
       pause: "yes",
       mute: "yes",
@@ -791,12 +791,21 @@ async function ensureStandbyMpv() {
 }
 
 function killStandbyMpv() {
-  isRestarting = true;
   if (standbyMpvProcess && !standbyMpvProcess.killed) {
     try { standbyMpvProcess.kill("SIGKILL"); } catch { /* ignore */ }
   }
   standbyMpvProcess = null;
-  isRestarting = false;
+}
+
+function startStandbyWatchdog() {
+  if (standbyWatchdog) return;
+  standbyWatchdog = setInterval(() => {
+    if (!standbyMpvProcess || standbyMpvProcess.exitCode !== null || standbyMpvProcess.killed) return;
+    if (!shouldHideStandby(pipelineState.stage)) return;
+    if (!persistentSocket || persistentSocket.destroyed || !persistentSocket.writable) return;
+    void sendPersistentIpc(["script-message", "enhanced-mpv-standby-watchdog"], 500).catch(() => {});
+  }, 1500);
+  if (typeof standbyWatchdog.unref === "function") standbyWatchdog.unref();
 }
 
 // ============================================================================
@@ -1165,9 +1174,14 @@ async function startLaunchDaemon(options) {
   writeDaemonEndpoint(endpoint);
 
   await ensureStandbyMpv();
+  startStandbyWatchdog();
 
   const close = () => new Promise((resolve) => {
     daemonClosing = true;
+    if (standbyWatchdog) {
+      clearInterval(standbyWatchdog);
+      standbyWatchdog = null;
+    }
     clearDaemonEndpoint();
     killStandbyMpv();
     if (persistentSocket) {

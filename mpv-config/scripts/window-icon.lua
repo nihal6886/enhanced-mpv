@@ -289,21 +289,14 @@ end
 -- while the user browses. Only an explicit launch message reveals it.
 local function hide_standby()
   local hwnd = find_window()
-  local path = mp.get_property("path")
-  local idle = mp.get_property_native("idle-active")
-  if hwnd and hwnd ~= 0 and not window_revealed and idle == true and (not path or path == "") then
+  if hwnd and hwnd ~= 0 and not window_revealed then
     pcall(function() user32.ShowWindow(ffi.cast("void*", hwnd), SW_HIDE) end)
   end
 end
 
 local function reapply()
   pcall(do_apply)
-  local path = mp.get_property("path")
-  local idle = mp.get_property_native("idle-active")
-  if not window_revealed and path and path ~= "" and idle ~= true then
-    local hwnd = find_window()
-    if hwnd and hwnd ~= 0 then reveal_window(hwnd) end
-  end
+  hide_standby()
 end
 
 -- Handle script-message bring-to-front from mpv-launcher.js (a reused window
@@ -321,6 +314,15 @@ mp.register_script_message("enhanced-mpv-focus", function()
   pcall(do_apply)
   local hwnd = find_window()
   if hwnd and hwnd ~= 0 then reveal_window(hwnd) end
+end)
+
+-- Called by the daemon watchdog while no launch is active. This also catches
+-- native mpv/VO code showing the HWND again after startup or a video reconfig.
+mp.register_script_message("enhanced-mpv-standby-watchdog", hide_standby)
+
+mp.register_script_message("enhanced-mpv-return-to-standby", function()
+  window_revealed = false
+  hide_standby()
 end)
 
 -- Apply chrome without revealing the standby window. Hide again after VO setup
