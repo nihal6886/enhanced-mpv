@@ -22,29 +22,9 @@ Status: \[x]
 
 \## Card 3a: Thin host with pre-resolve cache (host side)
 
-Goal: the native host can prewarm and launch with no daemon.
+Summary: Added `native-host/resolve-cache.js` (per-video-id OS cache files with `expire`-based expiry, atomic writes, TTL/max-entries pruning, lock-file deduped detached `yt-dlp` prewarm with 30s timeout kill, 20s in-flight wait, 403/expired invalidation, and `mpv-options.js` + `sanitizer.js` launch args with unique `enhanced-mpv-<pid>` pipes) and wired `launch`/`prewarm`/`--resolve-worker` + async stdin drain into `native-host/index.js`; lint, 125 unit tests, and all 5 live host checks passed.
 
-Read: docs/diagnosis/evidence/step4-prototypes.txt, the O4 prototype in %TEMP%\\mpv-audit, native-host/index.js, native-host/mpv-options.js (if present), native-host/mpv-launcher.js (spawn path only)
-
-Edit: native-host/index.js, new native-host/resolve-cache.js, tests
-
-Change:
-
-\- resolve-cache.js: key by video id; store video/audio URLs, headers and expiry (from the URL expire parameter) in a file in the OS cache dir; atomic writes; max entries and TTL; pure functions where possible.
-
-\- Message "prewarm": start one detached yt-dlp per video id. Dedupe in-flight work with a lock file. Kill after 30 s.
-
-\- Message "launch": cache hit and not expired: spawn mpv with ytdl=no, audio attached through mpv-options.js, start = tab time. In-flight: wait up to 20 s, then use the result. Miss, 403 or expired: delete the entry and spawn mpv with ytdl=yes on the page URL. Never two yt-dlp processes for one id.
-
-\- Unique IPC pipe name per launch (enhanced-mpv-<pid>), never the fixed name.
-
-\- Non-YouTube URLs: spawn mpv directly with the sanitized URL, headers and audio.
-
-Acceptance: unit tests for the cache logic. Live through the host (stdin/stdout framing as in the audit): direct HLS; split fixture (audio present, avsync <= 0.05 s); YouTube cache hit; YouTube miss; two launches back to back with no pipe error.
-
-Budget: 40 (if not finished, commit what is green and log the rest in PROGRESS.md)
-
-Status: \[ ]
+Status: \[x]
 
 
 

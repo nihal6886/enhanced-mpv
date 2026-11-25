@@ -1,0 +1,966 @@
+"use strict";
+
+const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawn, spawnSync } = require("child_process");
+const { buildPerFileOptions } = require("./mpv-options");
+const {
+  isSafeUrl,
+  isSafeLocalPath,
+  sanitizeTitle,
+  headerFields,
+  joinHeaderFields,
+  ytdlSupported,
+} = require("./sanitizer");
+const { videoIdFromUrl, chooseFormats } = require("./youtube-resolver");
+
+function resolveYtDlpBinary() {
+  return process.env.YT_DLP_PATH || "yt-dlp";
+}
+
+const EXPIRY_MARGIN_MS = 60 * 1000;
+const FALLBACK_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_TTL_MS = 4 * 60 * 60 * 1000;
+const MAX_ENTRIES = 64;
+const PREWARM_TIMEOUT_MS = 30 * 1000;
+const IN_FLIGHT_WAIT_MS = 20 * 1000;
+const LOCK_STALE_MS = 35 * 1000;
+const POLL_INTERVAL_MS = 50;
+const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const DEFAULT_YTDLP_FORMAT = "bestvideo[height<=2160][vcodec!*=av01]+bestaudio/bestvideo[height<=1080]+bestaudio/best";
+const DIRECT_STREAM_RE = /\.(m3u8|mpd|mp4|mkv|webm)(?:$|[?#])/i;
+
+function defaultCacheDir(
+  env = process.env,
+  platform = process.platform,
+  homedir = os.homedir(),
+  tmpdir = os.tmpdir()
+) {
+  if (env && env.ENHANCED_MPV_CACHE_DIR) {
+    return env.ENHANCED_MPV_CACHE_DIR;
+  }
+  if (platform === "win32") {
+    const base = (env && env.LOCALAPPDATA) || tmpdir;
+    return path.join(base, "enhanced-mpv", "resolve-cache");
+  }
+  if (platform === "darwin") {
+    return path.join(homedir, "Library", "Caches", "enhanced-mpv", "resolve-cache");
+  }
+  const xdg = (env && env.XDG_CACHE_HOME) || path.join(homedir, ".cache");
+  return path.join(xdg, "enhanced-mpv", "resolve-cache");
+}
+
+function sanitizeVideoId(id) {
+  const s = String(id || "").trim();
+  return /^[a-zA-Z0-9_-]{1,64}$/.test(s) ? s : null;
+}
+
+function extractVideoId(input) {
+  const raw = String(input || "").trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) {
+    return sanitizeVideoId(videoIdFromUrl(raw));
+  }
+  return sanitizeVideoId(raw);
+}
+
+function canonicalYouTubeUrl(input, videoId) {
+  if (input && /^https?:\/\//i.test(String(input)) && isSafeUrl(input)) {
+    return String(input).trim();
+  }
+  return "https://www.youtube.com/watch?v=" + videoId;
+}
+
+function entryPath(cacheDir, videoId) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) throw new Error("Invalid video id");
+  return path.join(cacheDir, safeId + ".json");
+}
+
+function lockPath(cacheDir, videoId) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) throw new Error("Invalid video id");
+  return path.join(cacheDir, safeId + ".lock");
+}
+
+function extractUrlExpiryMs(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return 0;
+  try {
+    const parsed = new URL(rawUrl);
+    const q = parsed.searchParams.get("expire");
+    if (q && /^\d+$/.test(q)) {
+      return Number(q) * 1000;
+    }
+    const match = /\/expire\/(\d+)(?:\/|$)/.exec(parsed.pathname);
+    if (match && match[1]) {
+      return Number(match[1]) * 1000;
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+  return 0;
+}
+
+function computeExpiresAt(urls, options = {}) {
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : DEFAULT_TTL_MS;
+  const fallbackTtlMs = Number.isFinite(options.fallbackTtlMs) && options.fallbackTtlMs > 0
+    ? options.fallbackTtlMs
+    : FALLBACK_TTL_MS;
+  const marginMs = Number.isFinite(options.marginMs) && options.marginMs >= 0
+    ? options.marginMs
+    : EXPIRY_MARGIN_MS;
+
+  const list = Array.isArray(urls) ? urls : [urls];
+  const expiries = [];
+  for (const url of list) {
+    const exp = extractUrlExpiryMs(url);
+    if (exp > 0) expiries.push(exp);
+  }
+  if (expiries.length > 0) {
+    return Math.min(Math.min(...expiries) - marginMs, now + ttlMs);
+  }
+  return now + Math.min(fallbackTtlMs, ttlMs);
+}
+
+function isEntryValid(entry, now = Date.now(), ttlMs = DEFAULT_TTL_MS) {
+  if (!entry || typeof entry !== "object") return false;
+  if (!isSafeUrl(entry.videoUrl)) return false;
+  if (entry.audioUrl && !isSafeUrl(entry.audioUrl)) return false;
+  const expiresAt = Number(entry.expiresAt);
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) return false;
+  const stamp = Number(entry.updatedAt || entry.createdAt || 0);
+  if (stamp > 0 && stamp + ttlMs <= now) return false;
+  return true;
+}
+
+function shouldInvalidateStatus(status) {
+  const code = Number(status);
+  return code === 403 || code === 410;
+}
+
+function buildYtDlpArgs(pageUrl, options = {}) {
+  const format = String(options.ytdlFormat || DEFAULT_YTDLP_FORMAT).trim() || DEFAULT_YTDLP_FORMAT;
+  return [
+    "-J",
+    "--simulate",
+    "--no-playlist",
+    "--no-warnings",
+    "-f",
+    format,
+    pageUrl,
+  ];
+}
+
+function sanitizeHeaderMap(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k).replace(/[^\w-]/g, "");
+    if (!key || /^(host|connection|content-length)$/i.test(key)) continue;
+    if (v != null && String(v).trim() !== "") {
+      out[key] = String(v).replace(/[\r\n\0]/g, "").slice(0, 4000);
+    }
+  }
+  return out;
+}
+
+function parseYtDlpOutput(stdout, pageUrl, options = {}) {
+  const text = String(stdout || "").trim();
+  if (!text) return null;
+
+  if (text.startsWith("{")) {
+    let info;
+    try {
+      info = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!info || typeof info !== "object") return null;
+
+    if (options.selectedAudioTrack && Array.isArray(info.formats) && info.formats.length > 0) {
+      const chosen = chooseFormats(info, options.height, { selectedAudioTrack: options.selectedAudioTrack });
+      if (chosen.length > 0 && isSafeUrl(chosen[0].url)) {
+        const audioUrl = chosen[0].audioUrl && isSafeUrl(chosen[0].audioUrl) ? chosen[0].audioUrl : null;
+        return {
+          videoId: sanitizeVideoId(info.id) || extractVideoId(pageUrl),
+          pageUrl,
+          videoUrl: chosen[0].url,
+          audioUrl,
+          headers: sanitizeHeaderMap(chosen[0].headers || info.http_headers),
+          audioHeaders: sanitizeHeaderMap(chosen[0].headers || info.http_headers),
+          title: sanitizeTitle(info.title || "").trim(),
+          duration: Number.isFinite(Number(info.duration)) ? Number(info.duration) : 0,
+        };
+      }
+    }
+
+    const rf = Array.isArray(info.requested_formats) ? info.requested_formats : [];
+    if (rf.length >= 2) {
+      const videoFmt = rf.find((f) => f && f.vcodec && f.vcodec !== "none") || rf[0];
+      const audioFmt = rf.find((f) => f && f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none")) || rf[1];
+      if (!videoFmt || !isSafeUrl(videoFmt.url)) return null;
+      const audioUrl = audioFmt && audioFmt !== videoFmt && isSafeUrl(audioFmt.url) ? audioFmt.url : null;
+      return {
+        videoId: sanitizeVideoId(info.id) || extractVideoId(pageUrl),
+        pageUrl,
+        videoUrl: videoFmt.url,
+        audioUrl,
+        headers: sanitizeHeaderMap(videoFmt.http_headers || info.http_headers),
+        audioHeaders: sanitizeHeaderMap((audioFmt && audioFmt.http_headers) || info.http_headers),
+        title: sanitizeTitle(info.title || "").trim(),
+        duration: Number.isFinite(Number(info.duration)) ? Number(info.duration) : 0,
+      };
+    }
+
+    const single = rf[0] || info;
+    if (!single || !isSafeUrl(single.url)) return null;
+    return {
+      videoId: sanitizeVideoId(info.id) || extractVideoId(pageUrl),
+      pageUrl,
+      videoUrl: single.url,
+      audioUrl: null,
+      headers: sanitizeHeaderMap(single.http_headers || info.http_headers),
+      audioHeaders: {},
+      title: sanitizeTitle(info.title || "").trim(),
+      duration: Number.isFinite(Number(info.duration)) ? Number(info.duration) : 0,
+    };
+  }
+
+  const lines = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (lines.length === 0 || !isSafeUrl(lines[0])) return null;
+  const audioUrl = lines[1] && isSafeUrl(lines[1]) ? lines[1] : null;
+  return {
+    videoId: extractVideoId(pageUrl),
+    pageUrl,
+    videoUrl: lines[0],
+    audioUrl,
+    headers: {},
+    audioHeaders: {},
+    title: "",
+    duration: 0,
+  };
+}
+
+function uniqueIpcPipe(pid = process.pid, seq = 0, platform = process.platform, tmpdir = os.tmpdir()) {
+  const suffix = seq > 0 ? String(pid) + "-" + String(seq) : String(pid);
+  if (platform === "win32") {
+    return "\\\\.\\pipe\\enhanced-mpv-" + suffix;
+  }
+  return path.join(tmpdir, "enhanced-mpv-" + suffix + ".sock");
+}
+
+function computeStartSeconds(start, duration, startTimeSource) {
+  const s = Number(start);
+  if (!Number.isFinite(s) || s <= 0) return 0;
+  const whole = Math.floor(s);
+  if (whole <= 0) return 0;
+  const d = Number(duration);
+  if (Number.isFinite(d) && d > 15 && whole >= d - 10) {
+    return 0;
+  }
+  if (!startTimeSource && Number.isFinite(d) && d > 0 && whole <= 3) {
+    return 0;
+  }
+  return whole;
+}
+
+function buildLaunchArgs({
+  playUrl,
+  audioUrl = null,
+  headersPayload = {},
+  title = "",
+  startTime = 0,
+  duration = 0,
+  startTimeSource = null,
+  useYtdl = false,
+  ytdlFormat = DEFAULT_YTDLP_FORMAT,
+  ipcPipe,
+  profile = "",
+  configDir = "",
+}) {
+  const fields = headerFields(headersPayload);
+  const joinedHeaders = fields.length > 0 ? joinHeaderFields(fields) : "";
+  const safeAudio = audioUrl && isSafeUrl(audioUrl) ? audioUrl : "";
+  const cleanTitle = sanitizeTitle(title);
+  const start = computeStartSeconds(startTime, duration, startTimeSource);
+
+  const perFile = buildPerFileOptions({
+    start: start > 0 ? "+" + String(start) : "none",
+    "http-header-fields": joinedHeaders,
+    ytdl: useYtdl ? "yes" : "no",
+    "audio-file": safeAudio,
+    "force-media-title": cleanTitle,
+  });
+
+  const args = [
+    "--force-window=immediate",
+    "--no-terminal",
+    "--keep-open=yes",
+  ];
+  if (ipcPipe) {
+    args.push("--input-ipc-server=" + ipcPipe);
+  }
+  if (configDir && isSafeLocalPath(configDir)) {
+    args.push("--config-dir=" + configDir);
+  }
+  if (profile && /^[a-zA-Z0-9._-]+$/.test(profile)) {
+    args.push("--profile=" + profile);
+  }
+  for (const [key, val] of Object.entries(perFile)) {
+    if (val === "" || (key === "start" && val === "none")) continue;
+    args.push("--" + key + "=" + val);
+  }
+  if (safeAudio) {
+    args.push("--demuxer-lavf-o-append=allowed_extensions=ALL");
+  }
+  if (useYtdl) {
+    args.push("--ytdl-format=" + String(ytdlFormat || DEFAULT_YTDLP_FORMAT));
+    args.push("--ytdl-raw-options=no-playlist=,no-check-certificates=,write-auto-subs=,sub-langs=en.*");
+    args.push("--sub-auto=fuzzy");
+  }
+  args.push("--resume-playback=no");
+  args.push(playUrl);
+  return args;
+}
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function atomicWriteJson(filePath, data) {
+  const dir = path.dirname(filePath);
+  ensureDir(dir);
+  const tmp = filePath + ".tmp." + process.pid + "." + crypto.randomUUID();
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
+function unlinkQuiet(filePath) {
+  try {
+    fs.unlinkSync(filePath);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      // best effort
+    }
+  }
+}
+
+function pruneCache(cacheDir, options = {}) {
+  const maxEntries = Number.isFinite(options.maxEntries) && options.maxEntries > 0
+    ? options.maxEntries
+    : MAX_ENTRIES;
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0
+    ? options.ttlMs
+    : DEFAULT_TTL_MS;
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+
+  if (!fs.existsSync(cacheDir)) return { removed: 0, remaining: 0 };
+
+  let files;
+  try {
+    files = fs.readdirSync(cacheDir);
+  } catch {
+    return { removed: 0, remaining: 0 };
+  }
+
+  let removed = 0;
+  const valid = [];
+
+  for (const name of files) {
+    if (!name.endsWith(".json") || name.includes(".tmp.")) continue;
+    const full = path.join(cacheDir, name);
+    const entry = readJsonSafe(full);
+    if (!isEntryValid(entry, now, ttlMs)) {
+      unlinkQuiet(full);
+      removed += 1;
+      continue;
+    }
+    valid.push({
+      filePath: full,
+      lastUsedAt: Number(entry.lastUsedAt || entry.updatedAt || entry.createdAt || 0),
+    });
+  }
+
+  if (valid.length > maxEntries) {
+    valid.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const excess = valid.length - maxEntries;
+    for (let i = 0; i < excess; i++) {
+      unlinkQuiet(valid[i].filePath);
+      removed += 1;
+    }
+  }
+
+  return { removed, remaining: Math.max(0, valid.length - Math.max(0, valid.length - maxEntries)) };
+}
+
+function readEntry(videoId, options = {}) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) return null;
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : DEFAULT_TTL_MS;
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const file = entryPath(cacheDir, safeId);
+  const entry = readJsonSafe(file);
+  if (!entry) return null;
+  if (!isEntryValid(entry, now, ttlMs)) {
+    unlinkQuiet(file);
+    return null;
+  }
+  return entry;
+}
+
+function writeEntry(videoId, data, options = {}) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) throw new Error("Invalid video id");
+  if (!data || !isSafeUrl(data.videoUrl)) throw new Error("Invalid cached video URL");
+  if (data.audioUrl && !isSafeUrl(data.audioUrl)) throw new Error("Invalid cached audio URL");
+
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : DEFAULT_TTL_MS;
+  const expiresAt = Number.isFinite(data.expiresAt) && data.expiresAt > 0
+    ? data.expiresAt
+    : computeExpiresAt([data.videoUrl, data.audioUrl], {
+      now,
+      ttlMs,
+      fallbackTtlMs: options.fallbackTtlMs,
+      marginMs: options.marginMs,
+    });
+
+  const record = {
+    videoId: safeId,
+    pageUrl: data.pageUrl || canonicalYouTubeUrl(null, safeId),
+    videoUrl: data.videoUrl,
+    audioUrl: data.audioUrl || null,
+    headers: sanitizeHeaderMap(data.headers),
+    audioHeaders: sanitizeHeaderMap(data.audioHeaders),
+    title: sanitizeTitle(data.title || ""),
+    duration: Number.isFinite(Number(data.duration)) ? Number(data.duration) : 0,
+    createdAt: Number(data.createdAt) || now,
+    updatedAt: now,
+    lastUsedAt: now,
+    expiresAt,
+  };
+
+  atomicWriteJson(entryPath(cacheDir, safeId), record);
+  pruneCache(cacheDir, {
+    maxEntries: options.maxEntries,
+    ttlMs,
+    now,
+  });
+  return record;
+}
+
+function deleteEntry(videoId, options = {}) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) return false;
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const file = entryPath(cacheDir, safeId);
+  const existed = fs.existsSync(file);
+  unlinkQuiet(file);
+  return existed;
+}
+
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+function readLock(videoId, options = {}) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) return null;
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  return readJsonSafe(lockPath(cacheDir, safeId));
+}
+
+function isLockStale(lock, now = Date.now(), staleMs = LOCK_STALE_MS, pidAliveFn = isPidAlive) {
+  if (!lock || typeof lock !== "object") return true;
+  const startedAt = Number(lock.startedAt || 0);
+  if (!Number.isFinite(startedAt) || now - startedAt > staleMs) {
+    return true;
+  }
+  if (lock.state === "running" && lock.pid && !pidAliveFn(lock.pid)) {
+    return true;
+  }
+  return false;
+}
+
+function acquireLock(videoId, meta = {}, options = {}) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) throw new Error("Invalid video id");
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const staleMs = Number.isFinite(options.lockStaleMs) ? options.lockStaleMs : LOCK_STALE_MS;
+  const pidAliveFn = options.pidAliveFn || isPidAlive;
+  const file = lockPath(cacheDir, safeId);
+  ensureDir(cacheDir);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(file, "wx", 0o600);
+      try {
+        const payload = {
+          videoId: safeId,
+          startedAt: now,
+          state: meta.state || "starting",
+          pid: meta.pid || null,
+          pageUrl: meta.pageUrl || "",
+        };
+        fs.writeFileSync(fd, JSON.stringify(payload), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return { acquired: true, lockFile: file };
+    } catch (err) {
+      if (!err || err.code !== "EEXIST") throw err;
+      const existing = readJsonSafe(file);
+      if (!isLockStale(existing, now, staleMs, pidAliveFn)) {
+        return { acquired: false, lockFile: file, existing };
+      }
+      unlinkQuiet(file);
+    }
+  }
+  return { acquired: false, lockFile: file, existing: readJsonSafe(file) };
+}
+
+function updateLock(videoId, meta = {}, options = {}) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) return;
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const file = lockPath(cacheDir, safeId);
+  try {
+    atomicWriteJson(file, meta);
+  } catch {
+    // best effort
+  }
+}
+
+function releaseLock(videoId, options = {}) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) return;
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  unlinkQuiet(lockPath(cacheDir, safeId));
+}
+
+function hasActiveLock(videoId, options = {}) {
+  const safeId = sanitizeVideoId(videoId);
+  if (!safeId) return false;
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const file = lockPath(cacheDir, safeId);
+  if (!fs.existsSync(file)) return false;
+  const lock = readJsonSafe(file);
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const staleMs = Number.isFinite(options.lockStaleMs) ? options.lockStaleMs : LOCK_STALE_MS;
+  if (isLockStale(lock, now, staleMs, options.pidAliveFn || isPidAlive)) {
+    unlinkQuiet(file);
+    return false;
+  }
+  return true;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForInFlight(videoId, waitMs = IN_FLIGHT_WAIT_MS, options = {}) {
+  const deadline = Date.now() + waitMs;
+  const pollMs = Number.isFinite(options.pollMs) && options.pollMs > 0 ? options.pollMs : POLL_INTERVAL_MS;
+  while (Date.now() < deadline) {
+    const entry = readEntry(videoId, options);
+    if (entry) return entry;
+    if (!hasActiveLock(videoId, options)) {
+      return readEntry(videoId, options);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(pollMs, remaining));
+  }
+  return readEntry(videoId, options);
+}
+
+function killProcessTree(child, platform = process.platform) {
+  if (!child) return;
+  if (platform === "win32" && child.pid) {
+    try {
+      spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 3000,
+      });
+    } catch {
+      // fall through to child.kill
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // process already exited
+  }
+}
+
+function resolveWithYtDlp(pageUrl, options = {}) {
+  const spawnFn = options.spawn || spawn;
+  const timeoutMs = Number(process.env.ENHANCED_MPV_PREWARM_TIMEOUT_MS) ||
+    options.timeoutMs ||
+    PREWARM_TIMEOUT_MS;
+  const bin = options.ytDlpPath || resolveYtDlpBinary();
+  const rawArgs = buildYtDlpArgs(pageUrl, options);
+  const isJsRunner = /\.(?:mjs|cjs|js)$/i.test(bin);
+  const spawnBin = isJsRunner ? process.execPath : bin;
+  const args = isJsRunner ? [bin, ...rawArgs] : rawArgs;
+
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawnFn(spawnBin, args, {
+        detached: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    if (typeof options.onChild === "function") {
+      options.onChild(child);
+    }
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (err, parsed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(parsed);
+    };
+
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+      finish(new Error("yt-dlp prewarm timed out after " + timeoutMs + " ms"));
+    }, timeoutMs);
+
+    if (child.stdout) {
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk.toString("utf8");
+        if (Buffer.byteLength(stdout) > MAX_OUTPUT_BYTES) {
+          killProcessTree(child);
+          finish(new Error("yt-dlp output exceeded limit"));
+        }
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk) => {
+        if (stderr.length < 4096) stderr += chunk.toString("utf8");
+      });
+    }
+    child.on("error", (err) => finish(err));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        finish(new Error("yt-dlp exited with code " + code + (stderr ? ": " + stderr.trim() : "")));
+        return;
+      }
+      const parsed = parseYtDlpOutput(stdout, pageUrl, options);
+      if (!parsed) {
+        finish(new Error("yt-dlp returned no playable URL"));
+        return;
+      }
+      finish(null, parsed);
+    });
+  });
+}
+
+function workerCommandArgs(videoId, pageUrl, cacheDir) {
+  const isNodeExec = /[\\/]node(?:\.exe)?$/i.test(process.execPath);
+  const workerArgs = [
+    "--resolve-worker",
+    "--video-id", videoId,
+    "--url", pageUrl,
+    "--cache-dir", cacheDir,
+  ];
+  return isNodeExec ? [__filename, ...workerArgs] : workerArgs;
+}
+
+async function prewarm(urlOrId, options = {}) {
+  const videoId = extractVideoId(urlOrId);
+  if (!videoId) {
+    return { ok: true, error: null, code: "OK", skipped: true, reason: "not_youtube", command: [] };
+  }
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const existing = readEntry(videoId, { ...options, cacheDir });
+  if (existing) {
+    return {
+      ok: true,
+      error: null,
+      code: "OK",
+      cached: true,
+      alreadyWarm: true,
+      videoId,
+      expiresAt: existing.expiresAt,
+      command: [],
+    };
+  }
+
+  const pageUrl = canonicalYouTubeUrl(urlOrId, videoId);
+  const startedAt = Date.now();
+  const lock = acquireLock(videoId, { state: "starting", pageUrl }, { ...options, cacheDir, now: startedAt });
+  if (!lock.acquired) {
+    return {
+      ok: true,
+      error: null,
+      code: "OK",
+      inFlight: true,
+      deduped: true,
+      videoId,
+      command: [],
+    };
+  }
+
+  if (typeof options.resolveFn === "function") {
+    try {
+      const resolved = await options.resolveFn(pageUrl, videoId);
+      if (resolved && isSafeUrl(resolved.videoUrl)) {
+        const saved = writeEntry(videoId, { ...resolved, pageUrl }, { ...options, cacheDir });
+        return {
+          ok: true,
+          error: null,
+          code: "OK",
+          cached: true,
+          videoId,
+          expiresAt: saved.expiresAt,
+          command: [],
+        };
+      }
+      return { ok: false, error: "prewarm resolve returned no URL", code: "RESOLVE_FAILED", videoId, command: [] };
+    } finally {
+      releaseLock(videoId, { cacheDir });
+    }
+  }
+
+  const spawnFn = options.spawn || spawn;
+  try {
+    const child = spawnFn(process.execPath, workerCommandArgs(videoId, pageUrl, cacheDir), {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: process.env,
+    });
+    updateLock(videoId, {
+      videoId,
+      pageUrl,
+      startedAt,
+      state: "running",
+      pid: child.pid || null,
+    }, { cacheDir });
+    if (typeof child.unref === "function") {
+      child.unref();
+    }
+    return {
+      ok: true,
+      error: null,
+      code: "OK",
+      started: true,
+      inFlight: true,
+      videoId,
+      workerPid: child.pid || null,
+      command: [],
+    };
+  } catch (err) {
+    releaseLock(videoId, { cacheDir });
+    return {
+      ok: false,
+      error: String((err && err.message) || err),
+      code: "PREWARM_FAILED",
+      videoId,
+      command: [],
+    };
+  }
+}
+
+async function resolveLaunchSource(msg, options = {}) {
+  const pageUrl = msg && msg.url ? String(msg.url).trim() : "";
+  const videoId = extractVideoId(pageUrl);
+  const cacheDir = options.cacheDir || defaultCacheDir();
+
+  if (!videoId) {
+    const isDirect = DIRECT_STREAM_RE.test(pageUrl) || !ytdlSupported(pageUrl);
+    return {
+      videoId: null,
+      playUrl: pageUrl,
+      audioUrl: msg && isSafeUrl(msg.audioUrl) ? msg.audioUrl : null,
+      headersPayload: msg || {},
+      title: (msg && msg.title) || "",
+      duration: Number(msg && msg.duration) || 0,
+      useYtdl: !isDirect,
+      cacheHit: false,
+      inFlightWaited: false,
+    };
+  }
+
+  const failedStatus = msg && (msg.failedStatus ?? msg.httpStatus);
+  if (shouldInvalidateStatus(failedStatus) || (msg && msg.forceRefresh === true)) {
+    deleteEntry(videoId, { ...options, cacheDir });
+    return {
+      videoId,
+      playUrl: pageUrl,
+      audioUrl: null,
+      headersPayload: {},
+      title: (msg && msg.title) || "",
+      duration: Number(msg && msg.duration) || 0,
+      useYtdl: true,
+      cacheHit: false,
+      inFlightWaited: false,
+      invalidated: true,
+    };
+  }
+
+  let entry = readEntry(videoId, { ...options, cacheDir });
+  let inFlightWaited = false;
+  if (!entry && hasActiveLock(videoId, { ...options, cacheDir })) {
+    inFlightWaited = true;
+    const waitMs = Number.isFinite(options.inFlightWaitMs) ? options.inFlightWaitMs : IN_FLIGHT_WAIT_MS;
+    entry = await waitForInFlight(videoId, waitMs, { ...options, cacheDir });
+  }
+
+  if (entry) {
+    return {
+      videoId,
+      playUrl: entry.videoUrl,
+      audioUrl: entry.audioUrl || null,
+      headersPayload: entry.headers ? { headers: entry.headers } : {},
+      title: (msg && msg.title) || entry.title || "",
+      duration: Number(msg && msg.duration) || Number(entry.duration) || 0,
+      useYtdl: false,
+      cacheHit: true,
+      inFlightWaited,
+    };
+  }
+
+  deleteEntry(videoId, { ...options, cacheDir });
+  return {
+    videoId,
+    playUrl: pageUrl,
+    audioUrl: null,
+    headersPayload: {},
+    title: (msg && msg.title) || "",
+    duration: Number(msg && msg.duration) || 0,
+    useYtdl: true,
+    cacheHit: false,
+    inFlightWaited,
+  };
+}
+
+function readFlagArg(argv, flag) {
+  const idx = argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : "";
+}
+
+async function runWorkerFromArgv(argv = process.argv) {
+  const videoId = sanitizeVideoId(readFlagArg(argv, "--video-id"));
+  const rawUrl = readFlagArg(argv, "--url");
+  const cacheDir = readFlagArg(argv, "--cache-dir") || defaultCacheDir();
+  if (!videoId || !isSafeUrl(rawUrl)) {
+    process.exit(1);
+    return;
+  }
+
+  const startedAt = Date.now();
+  try {
+    const resolved = await resolveWithYtDlp(rawUrl, {
+      onChild: (ytChild) => {
+        updateLock(videoId, {
+          videoId,
+          pageUrl: rawUrl,
+          startedAt,
+          state: "running",
+          pid: process.pid,
+          ytdlpPid: ytChild.pid || null,
+        }, { cacheDir });
+      },
+    });
+    if (resolved && isSafeUrl(resolved.videoUrl)) {
+      writeEntry(videoId, { ...resolved, pageUrl: rawUrl }, { cacheDir });
+    }
+  } catch (err) {
+    if (process.env.ENHANCED_MPV_WORKER_DEBUG === "1") {
+      console.error("resolve-worker error:", err);
+    }
+    // Miss falls back to ytdl=yes on launch
+  } finally {
+    releaseLock(videoId, { cacheDir });
+  }
+}
+
+if (require.main === module && process.argv.includes("--resolve-worker")) {
+  runWorkerFromArgv(process.argv).catch(() => process.exit(1));
+}
+
+module.exports = {
+  EXPIRY_MARGIN_MS,
+  FALLBACK_TTL_MS,
+  DEFAULT_TTL_MS,
+  MAX_ENTRIES,
+  PREWARM_TIMEOUT_MS,
+  IN_FLIGHT_WAIT_MS,
+  LOCK_STALE_MS,
+  DEFAULT_YTDLP_FORMAT,
+  defaultCacheDir,
+  sanitizeVideoId,
+  extractVideoId,
+  canonicalYouTubeUrl,
+  entryPath,
+  lockPath,
+  extractUrlExpiryMs,
+  computeExpiresAt,
+  isEntryValid,
+  shouldInvalidateStatus,
+  buildYtDlpArgs,
+  parseYtDlpOutput,
+  uniqueIpcPipe,
+  computeStartSeconds,
+  buildLaunchArgs,
+  atomicWriteJson,
+  pruneCache,
+  readEntry,
+  writeEntry,
+  deleteEntry,
+  readLock,
+  isLockStale,
+  acquireLock,
+  releaseLock,
+  hasActiveLock,
+  waitForInFlight,
+  resolveWithYtDlp,
+  prewarm,
+  resolveLaunchSource,
+  runWorkerFromArgv,
+};

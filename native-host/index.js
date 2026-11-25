@@ -3,9 +3,9 @@
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
-const { spawnSync } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer } = require("./protocol");
-const { fastDispatch, findMpv, attachAudio, appendLaunchLog, setRelayInProcess } = require("./mpv-launcher");
+const { fastDispatch, findMpv, attachAudio, appendLaunchLog, setRelayInProcess, publicCommand, resolveYtdlFormat } = require("./mpv-launcher");
 const { ensureLaunchDaemon, readDaemonEndpoint } = require("./launch-daemon");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
@@ -13,6 +13,7 @@ const { isSafeUrl } = require("./sanitizer");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
+const resolveCache = require("./resolve-cache");
 
 const HOST_NAME = "com.enhanced.mpv.host";
 
@@ -273,8 +274,13 @@ async function handle(msg) {
     case "attachAudio":
       return attachAudio(msg);
     case "prewarm": {
+      if (msg.url || msg.videoId || readConfig().useDaemon === false) {
+        return resolveCache.prewarm(msg.url || msg.videoId, msg);
+      }
       return prewarmMpv();
     }
+    case "launch":
+      return launchThin(msg);
     case "ping": {
       const endpoint = process.env.ENHANCED_MPV_DAEMON === "1"
         ? readDaemonEndpoint()
@@ -308,6 +314,88 @@ async function handle(msg) {
         return routed || fastDispatch(msg, mode);
       }
       return { ok: false, error: "unknown action", code: "BAD_URL", command: [] };
+  }
+}
+
+let launchSeq = 0;
+
+async function launchThin(msg, deps = {}) {
+  if (!msg || typeof msg !== "object" || !isSafeUrl(msg.url)) {
+    return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
+  }
+  const mpvFinder = deps.findMpv || findMpv;
+  const mpvBin = mpvFinder();
+  if (!mpvBin) {
+    return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
+  }
+  const cfgReader = deps.readConfig || readConfig;
+  const cfg = cfgReader();
+  const spawnFn = deps.spawn || spawn;
+  const cacheResolver = deps.resolveLaunchSource || resolveCache.resolveLaunchSource;
+  const ipcPipe = resolveCache.uniqueIpcPipe(process.pid, launchSeq++);
+
+  let resolved;
+  try {
+    resolved = await cacheResolver(msg, deps.cacheOptions || {});
+  } catch {
+    resolved = {
+      videoId: resolveCache.extractVideoId(msg.url),
+      playUrl: msg.url,
+      audioUrl: null,
+      headersPayload: {},
+      title: msg.title || "",
+      duration: Number(msg.duration) || 0,
+      useYtdl: true,
+      cacheHit: false,
+      inFlightWaited: false,
+    };
+  }
+
+  const args = resolveCache.buildLaunchArgs({
+    playUrl: resolved.playUrl,
+    audioUrl: resolved.audioUrl,
+    headersPayload: resolved.headersPayload,
+    title: resolved.title,
+    startTime: msg.start !== undefined ? msg.start : msg.startTime,
+    duration: resolved.duration,
+    startTimeSource: msg.startTimeSource,
+    useYtdl: resolved.useYtdl,
+    ytdlFormat: resolveYtdlFormat(msg, cfg),
+    ipcPipe,
+    profile: msg.profile || msg.mpvProfile || "",
+    configDir: msg.configDir || "",
+  });
+
+  try {
+    const child = spawnFn(mpvBin, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: false,
+      shell: false,
+      env: process.env,
+    });
+    if (typeof child.unref === "function") {
+      child.unref();
+    }
+    return {
+      ok: true,
+      error: null,
+      code: "OK",
+      pid: child.pid || null,
+      ipcPipe,
+      cacheHit: Boolean(resolved.cacheHit),
+      ytdl: Boolean(resolved.useYtdl),
+      inFlightWaited: Boolean(resolved.inFlightWaited),
+      command: publicCommand(mpvBin, args),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: String((err && err.message) || err),
+      code: "LAUNCH_FAILED",
+      ipcPipe,
+      command: publicCommand(mpvBin, args),
+    };
   }
 }
 
@@ -425,6 +513,10 @@ function startClipboardWatch() {
 }
 
 function main() {
+  if (process.argv.includes("--resolve-worker")) {
+    resolveCache.runWorkerFromArgv(process.argv).catch(() => process.exit(1));
+    return;
+  }
   if (process.argv.includes("--relay-config") || process.argv.includes("--relay-daemon")) {
     runRelayDaemonConfig();
     return;
@@ -444,8 +536,14 @@ function main() {
     startClipboardWatch();
   }
 
+  let inFlight = 0;
+  let stdinEnded = false;
+  const maybeExit = () => {
+    if (stdinEnded && inFlight === 0) process.exit(0);
+  };
   process.stdin.on("error", () => process.exit(1));
   const framer = createFramer(async (msg) => {
+    inFlight += 1;
     try {
       const result = await handle(msg);
       writeOut(result);
@@ -456,13 +554,19 @@ function main() {
         code: "LAUNCH_FAILED",
         command: findMpv() ? [findMpv()] : [],
       });
+    } finally {
+      inFlight -= 1;
+      maybeExit();
     }
   }, (err) => {
     writeOut({ ok: false, error: String(err.message || err), code: "BAD_URL", command: [] });
   });
 
   process.stdin.on("data", (chunk) => framer.push(chunk));
-  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("end", () => {
+    stdinEnded = true;
+    maybeExit();
+  });
 }
 
 if (require.main === module) {
@@ -476,6 +580,7 @@ module.exports = {
   handle,
   writeOut,
   registerId,
+  launchThin,
   prewarmMpv,
   dispatchThroughLiveDaemon,
 };
