@@ -210,7 +210,9 @@ async function startPreload(candidate, tabId, startTime) {
       pause: "yes",
       start: startTime && startTime > 0 ? "+" + Math.floor(startTime) : "none",
       "audio-files-append": streams.isMasterRelay ? "" : streams.playAudioUrl,
-      ytdl: ytdlSupported(streams.playUrl) ? "yes" : "no",
+      // Keep ytdl=yes on the persistent standby process; passing ytdl=no unloads
+      // @ytdl_hook.lua and races with subsequent ytdl=yes loadfile calls.
+      ytdl: "yes",
       "force-media-title": sanitizeTitle(loadCandidate.title || "Enhanced MPV"),
     });
     const headerOption = buildHeaderOption(loadCandidate);
@@ -295,11 +297,16 @@ appendLaunchLog(`[${new Date().toISOString()}] Enhanced MPV v${RELEASE_VERSION} 
   return true;
 }
 
-async function executeColdLaunch(candidate, startTime, title) {
+async function executeColdLaunch(candidate, startTime, title, deps = {}) {
   const launchStart = Date.now();
+  const ensureStandby = deps.ensureStandbyMpv || ensureStandbyMpv;
+  const connectSocket = deps.connectPersistentSocket || connectPersistentSocket;
+  const sendBatch = deps.sendPersistentIpcBatch || sendPersistentIpcBatch;
+  const sendIpc = deps.sendPersistentIpc || sendPersistentIpc;
+  const fallbackDispatch = deps.fastDispatch || fastDispatch;
 
-  await ensureStandbyMpv();
-  await connectPersistentSocket();
+  await ensureStandby();
+  await connectSocket();
   updatePipelineState({
     stage: PipelineStage.LAUNCHING,
     candidate,
@@ -309,7 +316,9 @@ async function executeColdLaunch(candidate, startTime, title) {
   const opts = buildPerFileOptions({
     start: startTime && startTime > 0 ? String(startTime) : "none",
     "audio-files-append": streams.isMasterRelay ? "" : streams.playAudioUrl,
-    ytdl: ytdlSupported(streams.playUrl) ? "yes" : "no",
+    // Keep ytdl=yes on the persistent standby process so @ytdl_hook.lua stays
+    // loaded across direct-URL and page-URL launches.
+    ytdl: "yes",
     "force-media-title": sanitizeTitle(title || candidate.title || "Enhanced MPV"),
   });
   const headerOption = buildHeaderOption(candidate);
@@ -324,9 +333,10 @@ async function executeColdLaunch(candidate, startTime, title) {
     ["set_property", "ontop", true],
     ["script-message", "enhanced-mpv-focus"],
     ["loadfile", streams.playUrl, "replace", -1, opts],
+    ["set_property", "pause", false],
   ];
 
-  const replies = await sendPersistentIpcBatch(ipcCommands);
+  const replies = await sendBatch(ipcCommands);
   let acked = true;
   for (let i = 0; i < ipcCommands.length; i += 1) {
     if (!replies[i] || replies[i].error !== "success") {
@@ -338,13 +348,13 @@ async function executeColdLaunch(candidate, startTime, title) {
   if (acked) {
     // Arm the loader after mpv has replaced any paused shadow item; otherwise
     // that item's end-file event can immediately remove the new launch overlay.
-    const loaderAck = await sendPersistentIpc(
+    const loaderAck = await sendIpc(
       ["script-message", "enhanced-mpv-loading", title || candidate.title || "Enhanced MPV"], 500,
     ).catch(() => null);
     appendLaunchLog("[" + new Date().toISOString() + "] launch loader message " +
       (loaderAck && loaderAck.error === "success" ? "acknowledged" : "no-ack"));
     setTimeout(() => {
-      void sendPersistentIpc(["set_property", "ontop", false], 150).catch(() => {});
+      void sendIpc(["set_property", "ontop", false], 150).catch(() => {});
     }, 500);
     const launchMs = Date.now() - launchStart;
     updatePipelineState({ launchMs });
@@ -356,7 +366,7 @@ async function executeColdLaunch(candidate, startTime, title) {
   // which opens the window with --force-window=immediate even when the
   // daemon's persistent socket is stale.
   appendLaunchLog("[" + new Date().toISOString() + "] cold launch falling back to visible spawn");
-  const fallback = await fastDispatch({
+  const fallback = await fallbackDispatch({
     url: candidate.url,
     title: candidate.title || title || "Enhanced MPV",
     headers: candidate.videoHeaders || candidate.headers || {},
@@ -825,14 +835,17 @@ function normalizePlayPayload(raw) {
   };
 }
 
-async function dispatchPlay(rawPayload) {
+async function dispatchPlay(rawPayload, deps = {}) {
   const payload = normalizePlayPayload(rawPayload);
+  const resolveYtSession = deps.resolveSession || resolveSession;
+  const coldLaunch = deps.executeColdLaunch || executeColdLaunch;
+  const fallbackDispatch = deps.fastDispatch || fastDispatch;
   if (!payload.url) {
     return { status: 400, body: { ok: false, error: "url required", code: "BAD_REQUEST" } };
   }
 
   if (payload.action === "queue") {
-    const queued = await fastDispatch(payload, "queue");
+    const queued = await fallbackDispatch(payload, "queue");
     return { status: 200, body: queued };
   }
 
@@ -884,7 +897,7 @@ async function dispatchPlay(rawPayload) {
 
   if (youtubePageLoad || (candidate.pageUrl && videoIdFromUrl(candidate.pageUrl) && ytdlSupported(candidate.url))) {
     try {
-      const resolved = await resolveSession(candidate.pageUrl || candidate.url, tabId, {
+      const resolved = await resolveYtSession(candidate.pageUrl || candidate.url, tabId, {
         height: candidate.height,
         selectedAudioTrack: candidate.selectedAudioTrack,
       });
@@ -897,17 +910,14 @@ async function dispatchPlay(rawPayload) {
           " selectedAudio=" + safeLogValue(format.audioLanguage) + " audioFormat=" + safeLogValue(format.audioFormatId));
         candidate = { ...candidate, ...resolved.formats[0], id: candidateId, videoHeaders: resolved.formats[0].headers || {} };
       } else if (youtubePageLoad) {
-        return { status: 502, body: { ok: false, error: "YouTube resolver already used or no formats available", code: "YOUTUBE_RESOLUTION_UNAVAILABLE" } };
+        appendLaunchLog("[" + new Date().toISOString() + "] YouTube resolver returned no direct format; falling back to mpv ytdl");
       }
     } catch (err) {
-      appendLaunchLog("[" + new Date().toISOString() + "] YouTube cold resolver failed: " + String((err && err.message) || err));
-      if (youtubePageLoad) {
-        return { status: 502, body: { ok: false, error: "YouTube resolution failed", code: "YOUTUBE_RESOLUTION_FAILED" } };
-      }
+      appendLaunchLog("[" + new Date().toISOString() + "] YouTube cold resolver failed, falling back to mpv ytdl: " + String((err && err.message) || err));
     }
   }
 
-  const coldOk = await executeColdLaunch(candidate, startTime, payload.title);
+  const coldOk = await coldLaunch(candidate, startTime, payload.title);
   if (coldOk) {
     return {
       status: 200,
@@ -920,7 +930,7 @@ async function dispatchPlay(rawPayload) {
     };
   }
 
-  const result = await fastDispatch(payload, "replace");
+  const result = await fallbackDispatch(payload, "replace");
   return { status: 200, body: result };
 }
 

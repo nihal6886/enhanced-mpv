@@ -113,13 +113,19 @@ test("a cached YouTube response is reselected for each requested audio track", a
   resolver.clearForTests();
 });
 
-test("honors the one-resolver-attempt-per-tab/video budget", async () => {
+test("retries resolveSession on subsequent attempts after an error (no permanent lockout)", async () => {
   resolver.clearForTests();
   let calls = 0;
-  const resolve = async () => { calls += 1; throw new Error("expected failure"); };
+  const expiry = Math.floor(Date.now() / 1000) + 600;
+  const resolve = async () => {
+    calls += 1;
+    if (calls === 1) throw new Error("expected failure");
+    return { id: "budget1", formats: [{ url: "https://media/m?expire=" + expiry, vcodec: "avc1", acodec: "aac", height: 720 }] };
+  };
   await assert.rejects(resolver.resolveSession("https://youtube.com/watch?v=budget1", 9, { resolve }));
-  assert.equal(await resolver.resolveSession("https://youtube.com/watch?v=budget1", 9, { resolve }), null);
-  assert.equal(calls, 1);
+  const retry = await resolver.resolveSession("https://youtube.com/watch?v=budget1", 9, { resolve });
+  assert.equal(calls, 2);
+  assert.equal(retry.formats[0].url, "https://media/m?expire=" + expiry);
   resolver.clearForTests();
 });
 

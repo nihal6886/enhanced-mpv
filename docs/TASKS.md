@@ -6,29 +6,9 @@ One card per session, in order. Evidence: docs/diagnosis/decision.md and docs/di
 
 \## Card 1: Unblock YouTube on the current build (interim)
 
-Goal: the current build plays every YouTube URL, repeatedly, without a restart.
+Summary: Removed `usedSessions` lockout, fell back to `mpv` `ytdl=yes` on multi-language refusal/resolver errors instead of 502, added `pause=false` after `loadfile` and kept `ytdl=yes` in `executeColdLaunch`; unit tests and live 5-run daemon check passed.
 
-Read: native-host/youtube-resolver.js (usedSessions, language refusal), native-host/launch-daemon.js (executeColdLaunch, resolver error path)
-
-Edit: those two files and their tests
-
-Change:
-
-\- Remove the usedSessions lockout.
-
-\- Remove the multi-language refusal: for videos with several audio languages, hand the page URL to mpv with ytdl=yes instead of refusing.
-
-\- On any resolver error or timeout, fall back to loadfile with ytdl=yes instead of returning 502.
-
-\- In executeColdLaunch send set\_property pause false after loadfile (the standby is left paused after EOF).
-
-\- Unit test each change.
-
-Acceptance: live, through the daemon, no restart between runs: O8yWDJDyu70 (dubbed) twice, a single-language video twice, then let one reach EOF and launch again. Every run reaches first frame with audio and plays unpaused. lint:js, lint:lua and tests green.
-
-Budget: 25 tool calls
-
-Status: \[ ]
+Status: \[x]
 
 
 

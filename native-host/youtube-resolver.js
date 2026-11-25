@@ -5,7 +5,6 @@ const { URL } = require("url");
 
 const sessions = new Map();
 const resolved = new Map();
-const usedSessions = new Set();
 const RESOLVE_TIMEOUT_MS = 15000;
 const MAX_JSON_BYTES = 16 * 1024 * 1024;
 
@@ -213,8 +212,6 @@ function resolveSession(pageUrl, tabId, options = {}) {
     const formats = chooseFormats(value.info, options.height, options);
     return formats.length ? { ...value, formats } : null;
   });
-  if (usedSessions.has(key)) return Promise.resolve(null);
-  usedSessions.add(key);
   const promise = (options.resolve || runYtDlp)(pageUrl).then((info) => {
     const value = { videoId: id, info, expiresAt: expiresAt(info) };
     if (value.expiresAt > Date.now()) resolved.set(id, value);
@@ -228,6 +225,6 @@ function resolveSession(pageUrl, tabId, options = {}) {
 }
 
 function invalidate(videoId) { resolved.delete(String(videoId)); }
-function clearForTests() { sessions.clear(); resolved.clear(); usedSessions.clear(); }
+function clearForTests() { sessions.clear(); resolved.clear(); }
 
 module.exports = { videoIdFromUrl, runYtDlp, expiresAt, chooseFormats, probePair, resolveSession, invalidate, clearForTests };
