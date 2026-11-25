@@ -325,29 +325,46 @@ function Download-Zip($url, $dest) {
   Remove-Item $tmp -Recurse -Force
 }
 
-function Register-NativeHost($jsonPath) {
-  $keys = @(
-    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\BraveSoftware\Brave\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
-  )
-  foreach ($k in $keys) {
-    New-Item -Path $k -Force | Out-Null
-    Set-ItemProperty -Path $k -Name "(default)" -Value $jsonPath
-    Write-Host "Registry: $k"
+function Get-NativeHostRegistryKeys([string]$hostName = $HostName) {
+  return @{
+    Chromium = @(
+      "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName",
+      "HKCU:\Software\Chromium\NativeMessagingHosts\$hostName",
+      "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName",
+      "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$hostName"
+    )
+    Firefox = "HKCU:\Software\Mozilla\NativeMessagingHosts\$hostName"
+  }
+}
+
+function Get-NativeHostManifestPaths([string]$baseDir, [string]$hostName = $HostName) {
+  return @{
+    Chrome = Join-Path $baseDir "$hostName.chrome.json"
+    Firefox = Join-Path $baseDir "$hostName.firefox.json"
+  }
+}
+
+function Set-RegistryDefaultValue([string]$key, [string]$value) {
+  New-Item -Path $key -Force | Out-Null
+  Set-ItemProperty -Path $key -Name "(default)" -Value $value
+  Write-Host "Registry: $key"
+}
+
+function Register-NativeHost([string]$chromeJsonPath, [string]$firefoxJsonPath) {
+  $regKeys = Get-NativeHostRegistryKeys $HostName
+  if ($chromeJsonPath) {
+    foreach ($k in $regKeys.Chromium) {
+      Set-RegistryDefaultValue $k $chromeJsonPath
+    }
+  }
+  if ($firefoxJsonPath) {
+    Set-RegistryDefaultValue $regKeys.Firefox $firefoxJsonPath
   }
 }
 
 function Unregister-NativeHost {
-  $keys = @(
-    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\BraveSoftware\Brave\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
-  )
+  $regKeys = Get-NativeHostRegistryKeys $HostName
+  $keys = @($regKeys.Chromium) + @($regKeys.Firefox)
   foreach ($k in $keys) {
     if (Test-Path $k) { Remove-Item $k -Recurse -Force }
   }
@@ -623,16 +640,14 @@ if ($ExtensionId) {
 }
 
 if (Test-Path $BundledHostExe -PathType Leaf) {
-  $ChromeManifest = Join-Path $Root "manifests\$HostName.chrome.json"
-  $FfManifest = Join-Path $Root "manifests\$HostName.firefox.json"
+  $manifests = Get-NativeHostManifestPaths (Join-Path $Root "manifests") $HostName
+  $ChromeManifest = $manifests.Chrome
+  $FfManifest = $manifests.Firefox
   if (-not (Test-Path $ChromeManifest) -or -not (Test-Path $FfManifest)) {
     throw "Bundled Native Messaging manifests are missing from $Root\manifests"
   }
   if (-not $ExtensionId) { throw "A Chromium extension ID is required with the bundled host." }
-  Register-NativeHost $ChromeManifest
-  $firefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
-  New-Item -Path $firefoxKey -Force | Out-Null
-  Set-ItemProperty -Path $firefoxKey -Name "(default)" -Value $FfManifest
+  Register-NativeHost -chromeJsonPath $ChromeManifest -firefoxJsonPath $FfManifest
 } else {
   $NmDir = Join-Path $UserCfg "native-messaging"
   New-Item -ItemType Directory -Force -Path $NmDir | Out-Null
@@ -643,13 +658,12 @@ if (Test-Path $BundledHostExe -PathType Leaf) {
   [System.IO.File]::WriteAllText($HostBat, $BatBody, $Utf8NoBom)
   $HostEsc = $HostBat.Replace("\", "\\")
 
+  $manifests = Get-NativeHostManifestPaths $NmDir $HostName
   $FfTemplate = Get-Content (Join-Path $Root "native-host\manifests\firefox.json") -Raw
   $FfJson = $FfTemplate.Replace("HOST_PATH", $HostEsc)
-  $FfManifest = Join-Path $NmDir "$HostName.firefox.json"
+  $FfManifest = $manifests.Firefox
   [System.IO.File]::WriteAllText($FfManifest, $FfJson, $Utf8NoBom)
-  $firefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
-  New-Item -Path $firefoxKey -Force | Out-Null
-  Set-ItemProperty -Path $firefoxKey -Name "(default)" -Value $FfManifest
+  Register-NativeHost -firefoxJsonPath $FfManifest
 
   if ($ExtensionId) {
     $confirmed = $Yes -or (Confirm-Native ("Link browser extension '$ExtensionId' to Enhanced MPV?`n`n" +
@@ -657,9 +671,9 @@ if (Test-Path $BundledHostExe -PathType Leaf) {
     if ($confirmed) {
       $ChromeTemplate = Get-Content (Join-Path $Root "native-host\manifests\chrome.json") -Raw
       $ChromeJson = $ChromeTemplate.Replace("HOST_PATH", $HostEsc).Replace("EXTENSION_ID", $ExtensionId)
-      $ChromeManifest = Join-Path $NmDir "$HostName.chrome.json"
+      $ChromeManifest = $manifests.Chrome
       [System.IO.File]::WriteAllText($ChromeManifest, $ChromeJson, $Utf8NoBom)
-      Register-NativeHost $ChromeManifest
+      Register-NativeHost -chromeJsonPath $ChromeManifest
     }
   } else {
     Write-Host "No Chromium extension ID supplied - skipped Chromium host registration."

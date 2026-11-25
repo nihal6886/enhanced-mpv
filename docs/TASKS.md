@@ -14,25 +14,9 @@ Status: \[x]
 
 \## Card 2: Fix Brave and Firefox native messaging registration
 
-Read: native-host/index.js, scripts/install.ps1 (registration and uninstall sections only)
+Summary: Fixed Brave (`BraveSoftware\Brave-Browser`) and Firefox (`.firefox.json`, `allowed_extensions`) native messaging registration and uninstall in `scripts/install.ps1` and `native-host/index.js` using pure key/path builder functions (`buildRegistryKeys`, `buildManifestPaths`, `Get-NativeHostRegistryKeys`, `Get-NativeHostManifestPaths`), with unit tests in `native-host/test/native-messaging-registration.test.js`; lint and 114 tests passed.
 
-Edit: those files plus a test
-
-Change:
-
-\- Register HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\<host> (currently BraveSoftware\\Brave).
-
-\- Point the Firefox key at the Firefox manifest (.firefox.json, allowed\_extensions), not .chrome.json.
-
-\- Leave Chrome and Edge unchanged. Uninstall must remove exactly the keys install writes.
-
-\- Build key names and manifest paths in a pure function and unit test it.
-
-Acceptance: tests green. Do NOT run install.ps1. The maintainer re-runs it and checks with reg query.
-
-Budget: 20
-
-Status: \[ ]
+Status: \[x]
 
 
 

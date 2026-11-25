@@ -15,12 +15,45 @@ const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
 
 const HOST_NAME = "com.enhanced.mpv.host";
-const CHROME_REG_KEYS = [
-  "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + HOST_NAME,
-  "HKCU\\Software\\Chromium\\NativeMessagingHosts\\" + HOST_NAME,
-  "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\" + HOST_NAME,
-  "HKCU\\Software\\BraveSoftware\\Brave\\NativeMessagingHosts\\" + HOST_NAME,
-];
+
+function buildRegistryKeys(hostName = HOST_NAME) {
+  const chromium = [
+    "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + hostName,
+    "HKCU\\Software\\Chromium\\NativeMessagingHosts\\" + hostName,
+    "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\" + hostName,
+    "HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\" + hostName,
+  ];
+  const firefox = "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\" + hostName;
+  return {
+    chromium,
+    firefox,
+    all: [...chromium, firefox],
+  };
+}
+
+function buildManifestPaths({
+  hostName = HOST_NAME,
+  execDir = path.dirname(process.execPath),
+  userConfigDir = configDir(),
+  moduleDir = __dirname,
+} = {}) {
+  const dirs = [
+    path.join(execDir, "manifests"),
+    path.join(userConfigDir, "native-messaging"),
+    path.join(moduleDir, "manifests"),
+  ];
+  const chromium = [];
+  const firefox = [];
+  for (const dir of dirs) {
+    chromium.push(path.join(dir, hostName + ".chrome.json"));
+    chromium.push(path.join(dir, "chrome.json"));
+    firefox.push(path.join(dir, hostName + ".firefox.json"));
+    firefox.push(path.join(dir, "firefox.json"));
+  }
+  return { chromium, firefox };
+}
+
+const CHROME_REG_KEYS = buildRegistryKeys().chromium;
 
 function writeOut(obj) {
   const buf = encodeMessage(obj);
@@ -72,17 +105,7 @@ async function dispatchThroughLiveDaemon(msg) {
 // Where a Native Messaging manifest for Chromium may live: next to the compiled
 // host, in the legacy install.ps1 folder, or inside the source checkout.
 function manifestCandidates() {
-  const dirs = [
-    path.join(path.dirname(process.execPath), "manifests"),
-    path.join(configDir(), "native-messaging"),
-    path.join(__dirname, "manifests"),
-  ];
-  const files = [];
-  for (const dir of dirs) {
-    files.push(path.join(dir, HOST_NAME + ".chrome.json"));
-    files.push(path.join(dir, "chrome.json"));
-  }
-  return files;
+  return buildManifestPaths().chromium;
 }
 
 function registryManifestPaths() {
@@ -446,4 +469,13 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { handle, writeOut, registerId, prewarmMpv, dispatchThroughLiveDaemon };
+module.exports = {
+  HOST_NAME,
+  buildRegistryKeys,
+  buildManifestPaths,
+  handle,
+  writeOut,
+  registerId,
+  prewarmMpv,
+  dispatchThroughLiveDaemon,
+};
