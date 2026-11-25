@@ -24,3 +24,13 @@ Project: browser extension + Node native host/daemon + mpv config and Lua script
 - Edit only files inside this repo. Do not touch browser profiles, personal folders or the installed mpv config unless the task says so. Never run scripts/install.ps1 unless the task explicitly says so.
 - Every new behavior path ships behind a flag in config.json with automatic fallback to the old behavior. A failure must never leave the user without a window or playback.
 - No drive-by refactors outside the task list.
+
+## Session command
+When the user's message is exactly "next":
+1. Read docs/PROGRESS.md and docs/TASKS.md.
+2. Do ONLY the first card in file order whose Status is "[ ]". Skip cards whose Status says GO? or blocked.
+3. Use only the files the card lists: search, then read line ranges, and do not explore. For S cards, read only the sections of docs/DESIGN-streams.md that the card names.
+4. Make the change, run the card's acceptance check, then lint:js, lint:lua and tests.
+5. If green: commit, set Status to [x], replace the card body in TASKS.md with a one-line summary (this keeps the file small), add one PROGRESS.md line, and stop.
+6. If not green after one small fix attempt: revert, set Status to blocked with the reason, and stop.
+7. Never start a second card. Report in under 15 lines.
