@@ -1,2 +1,1 @@
-
-
+- Card 1: done | ea6b4bb | Removed usedSessions lockout, fell back to ytdl=yes on multi-language refusal/errors, kept ytdl=yes and sent pause=false after loadfile in executeColdLaunch; lint, 110 tests, and 5 live daemon runs passed | Next: Card 2 (Brave & Firefox native messaging registration)
