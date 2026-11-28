@@ -54,15 +54,8 @@ Status: [x]
 Summary: Deleted launch-daemon.js, pipeline-state.js, standby-policy.js, loopback-security.js and their 3 test files, removed --launch-daemon, daemon routing/creds, and useDaemon from index.js/config.js, removed SW_HIDE standby/watchdog code from window-icon.lua, and updated extension-thin-host.test.js; kept stream-relay.js (still imported by index.js and mpv-launcher.js); lint:js, lint:lua, and 125 tests passed; custom LOC 18,360 -> 16,521 (-1,839; +28/-1,859 diff lines); remaining rg hits are in scripts/install.ps1 (Card 6c) and 2 Lua comments.
 
 ## Card 6c: Installers, doctor and docs match the new design
-Status: [ ]
-Budget: 30
-Read: scripts/install.ps1, scripts/install.sh, installer/setup.iss (registration, startup and cleanup sections only), native-host/doctor.js
-Edit: those files and docs references to the daemon
-Change:
-- Remove daemon startup, registration and cleanup. Native messaging registration for Chrome, Edge, Brave and Firefox stays. Uninstall removes exactly what install adds.
-- doctor.js: drop daemon checks. Keep and report: yt-dlp version and age (warn over 30 days), JS solver status, hwdec in use, platform, config precedence.
-- Do NOT run any installer. Parse-check install.ps1 only: powershell -NoProfile -Command "[scriptblock]::Create((Get-Content scripts/install.ps1 -Raw)) | Out-Null"
-Acceptance: lint and tests green; parse check passes; rg for the daemon names returns nothing outside docs/diagnosis. The maintainer re-runs install.ps1 and the reg query check afterwards.
+Status: [x]
+Summary: Removed daemon startup, health check, and process-kill rules from scripts/install.ps1 (plus cleaned up local enhanced-mpv.ico on uninstall), aligned Brave-Browser registry key in installer/setup.iss and native-host/doctor.js, printed config precedence in doctor.js CLI output, and updated daemon references in README.md, docs/, dev-tools.lua, and stream-controller.lua; lint:js, lint:lua, 125 tests, install.ps1 parse check, and rg check passed (install.ps1 not executed; maintainer reruns install.ps1 and reg query).
 
 ## Gate G3: Frame pacing check on the 144 Hz display (maintainer, manual)
 Status: [manual]
