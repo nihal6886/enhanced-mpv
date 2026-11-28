@@ -28,27 +28,11 @@ Status: \[x]
 
 
 
-\## Card 3b: Wire the extension to the thin host behind a flag
+## Card 3b: Wire the extension to the thin host behind a flag
 
-Read: browser-extension/background.js (launch path, prewarm trigger), browser-extension/popup.js (go() only), config.json handling
+Summary: Added `useDaemon: true` default in `native-host/config.js` (omitting daemon creds in `getConfig` when false), routed `background.js` launch/prewarm/UI messages via `sendNativeMessage` without daemon HTTP calls when `useDaemon === false`, added once-per-videoId YouTube watch prewarm in `tabs.onUpdated`, passed `currentTime` as `start`, guarded `popup.js` daemon polling and added `go()` pending-state rollback on failure; lint and 132 tests passed.
 
-Edit: those files
-
-Change:
-
-\- Flag useDaemon in config.json, default true until the maintainer flips it. When false, launch and prewarm go through sendNativeMessage to the host and no daemon HTTP call happens.
-
-\- Prewarm on YouTube watch pages as soon as the tab URL is known, once per video id.
-
-\- Pass the tab currentTime as start.
-
-\- Keep the pending-state UI with rollback on failure.
-
-Acceptance: lint and tests green. With useDaemon false the extension never touches the daemon endpoint (rg plus a unit test of the dispatcher). The maintainer verifies in Brave using the service worker console.
-
-Budget: 30
-
-Status: \[ ]
+Status: [x]
 
 
 

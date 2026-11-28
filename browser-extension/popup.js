@@ -179,6 +179,8 @@ async function activeTab() {
   return tabs[0];
 }
 
+let daemonModeEnabled = true;
+
 // Confirm native host reachability and whether this extension id is registered.
 async function refreshLinkStatus() {
   const dot = $("linkDot");
@@ -186,13 +188,26 @@ async function refreshLinkStatus() {
   const text = $("linkText");
   const res = await chrome.runtime.sendMessage({ type: "native", payload: { action: "getConfig" } });
   const linked = Boolean(res && res.ok && res.config && res.config.extensionId === chrome.runtime.id);
+  daemonModeEnabled = !(res && res.config && res.config.useDaemon === false);
   dot.classList.toggle("connected", linked);
   dot.classList.toggle("offline", !linked);
   btn.hidden = linked;
   text.textContent = linked ? "Connected" : (res && res.ok ? "Not linked" : "Host offline");
 
-  // Also fetch daemon status
-  await fetchDaemonStatus();
+  if (daemonModeEnabled) {
+    chrome.runtime.sendMessage({ type: "native", payload: { action: "prewarm" } }).catch(() => {});
+    startPipelineStatePolling();
+    await fetchDaemonStatus();
+  } else {
+    stopPipelineStatePolling();
+    const daemonDot = document.getElementById("daemonDot");
+    const daemonText = document.getElementById("daemonText");
+    if (daemonDot && daemonText) {
+      daemonDot.classList.remove("connected", "offline");
+      daemonText.textContent = "THIN";
+      daemonText.style.color = "";
+    }
+  }
   return linked;
 }
 
@@ -397,10 +412,7 @@ function stopPipelineStatePolling() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  chrome.runtime.sendMessage({ type: "native", payload: { action: "prewarm" } }).catch(() => {});
   refreshLinkStatus();
-  startPipelineStatePolling();
-  fetchDaemonStatus();
 
   chrome.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
     const tab = tabs && tabs[0];
@@ -416,7 +428,7 @@ window.addEventListener("beforeunload", () => {
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
-    startPipelineStatePolling();
+    if (daemonModeEnabled) startPipelineStatePolling();
   } else {
     stopPipelineStatePolling();
   }
@@ -691,11 +703,32 @@ async function pausePlaybackInFrame(tabId, best) {
   }
 }
 
+let launchPending = false;
+
+function resetLaunchProgress(progressEl, primaryActions) {
+  if (progressEl) {
+    progressEl.hidden = true;
+    progressEl.querySelectorAll(".progress-step").forEach((step) => {
+      step.classList.remove("active", "done");
+    });
+  }
+  if (primaryActions) primaryActions.style.display = "";
+  if ($("play")) $("play").disabled = false;
+  if ($("queue")) $("queue").disabled = false;
+  if ($("fallback")) $("fallback").disabled = false;
+}
+
 async function go(action, explicitUrl, forcePageUrl = false) {
+  if (launchPending) return;
+  launchPending = true;
   const progressEl = $("launchProgress");
   const primaryActions = document.querySelector(".primary-actions");
 
   // Show progress indicator immediately (< 16ms)
+  if ($("errorBox")) $("errorBox").hidden = true;
+  if ($("play")) $("play").disabled = true;
+  if ($("queue")) $("queue").disabled = true;
+  if ($("fallback")) $("fallback").disabled = true;
   if (primaryActions) primaryActions.style.display = "none";
   if (progressEl) {
     progressEl.hidden = false;
@@ -705,85 +738,86 @@ async function go(action, explicitUrl, forcePageUrl = false) {
     });
   }
 
-  // Step 1: Pausing browser player
-  setStep(progressEl, 1, "active");
-  const tab = await activeTab();
-  // Start takeover immediately while stream selection and playback position are resolved.
-  const takeover = tab && tab.id != null
-    ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
-    : Promise.resolve(null);
-  const selectedStreamTask = explicitUrl
-    ? Promise.resolve({ url: explicitUrl, candidate: null })
-    : selectedStream();
-  let startTime;
-  let duration;
-  let startTimeSource = "none";
-  if (tab && tab.id != null) {
-    // Recover playback position from every frame (works for iframe players like
-    // febbox.com / ShowBox / CineSrc where the top frame reports currentTime 0).
-    const results = await collectPlaybackFrames(tab.id);
-    let best = pickBestPlayback(results);
-    let via = "executeScript";
-    if (!best) {
-      const states = await videoStateAcrossFrames(tab.id, results.map((r) => r && r.frameId));
-      best = pickBestPlayback(states);
-      via = "getVideoState";
-    }
-    if (best) {
-      startTime = best.currentTime;
-      duration = best.duration;
-      startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
-    }
-    const toPause = best || pickBestPlayback(results, false);
-    if (toPause && (toPause.src || toPause.hookId != null)) {
-      await pausePlaybackInFrame(tab.id, toPause);
-    } else if (toPause) {
-      try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
-    } else if ($("autoPlay").checked) {
-      await pauseBrowserVideos(tab.id);
-    }
-  }
-
-  // Step 2: Handing off to native host
-  setStep(progressEl, 1, "done");
-  setStep(progressEl, 2, "active");
-
-  const [selection] = await Promise.all([selectedStreamTask, takeover]);
-  const selectedAudioTrack = tab && tab.id != null && isYoutubeTab(tab)
-    ? await selectedYoutubeAudioTrack(tab.id) : null;
-  const launchTask = chrome.runtime.sendMessage({
-    type: "launch",
-    url: selection.url,
-    candidate: forcePageUrl ? null : selection.candidate,
-    action,
-    startTime,
-    duration,
-    startTimeSource,
-    forcePageUrl,
-    selectedAudioTrack,
-  });
   let out;
   try {
-    out = await launchTask;
+    // Step 1: Pausing browser player
+    setStep(progressEl, 1, "active");
+    const tab = await activeTab();
+    // Start takeover immediately while stream selection and playback position are resolved.
+    const takeover = tab && tab.id != null
+      ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
+      : Promise.resolve(null);
+    const selectedStreamTask = explicitUrl
+      ? Promise.resolve({ url: explicitUrl, candidate: null })
+      : selectedStream();
+    let startTime;
+    let duration;
+    let startTimeSource = "none";
+    if (tab && tab.id != null) {
+      // Recover playback position from every frame (works for iframe players like
+      // febbox.com / ShowBox / CineSrc where the top frame reports currentTime 0).
+      const results = await collectPlaybackFrames(tab.id);
+      let best = pickBestPlayback(results);
+      let via = "executeScript";
+      if (!best) {
+        const states = await videoStateAcrossFrames(tab.id, results.map((r) => r && r.frameId));
+        best = pickBestPlayback(states);
+        via = "getVideoState";
+      }
+      if (best) {
+        startTime = best.currentTime;
+        duration = best.duration;
+        startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
+      }
+      const toPause = best || pickBestPlayback(results, false);
+      if (toPause && (toPause.src || toPause.hookId != null)) {
+        await pausePlaybackInFrame(tab.id, toPause);
+      } else if (toPause) {
+        try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
+      } else if ($("autoPlay").checked) {
+        await pauseBrowserVideos(tab.id);
+      }
+    }
+
+    // Step 2: Handing off to native host
+    setStep(progressEl, 1, "done");
+    setStep(progressEl, 2, "active");
+
+    const [selection] = await Promise.all([selectedStreamTask, takeover]);
+    const selectedAudioTrack = tab && tab.id != null && isYoutubeTab(tab)
+      ? await selectedYoutubeAudioTrack(tab.id) : null;
+    out = await chrome.runtime.sendMessage({
+      type: "launch",
+      url: selection.url,
+      candidate: forcePageUrl ? null : selection.candidate,
+      action,
+      start: startTime,
+      startTime,
+      duration,
+      startTimeSource,
+      forcePageUrl,
+      selectedAudioTrack,
+    });
+
+    if (out && out.result && out.result.ok) {
+      // Step 3: Opening Enhanced MPV
+      setStep(progressEl, 2, "done");
+      setStep(progressEl, 3, "active");
+
+      // Brief delay to show completion, then close
+      await new Promise(r => setTimeout(r, 200));
+      setStep(progressEl, 3, "done");
+
+      await new Promise(r => setTimeout(r, 100));
+    }
   } catch (error) {
     out = { result: { ok: false, error: error && error.message ? error.message : String(error) } };
+  } finally {
+    launchPending = false;
+    resetLaunchProgress(progressEl, primaryActions);
   }
 
-  // Step 3: Opening Enhanced MPV
-  setStep(progressEl, 2, "done");
-  setStep(progressEl, 3, "active");
-
-  // Brief delay to show completion, then close
-  await new Promise(r => setTimeout(r, 200));
-  setStep(progressEl, 3, "done");
-
-  // Hide progress and restore buttons
-  await new Promise(r => setTimeout(r, 100));
-  if (progressEl) progressEl.hidden = true;
-  if (primaryActions) primaryActions.style.display = "";
-
-  $("play").disabled = false;
-  showError(out && out.result);
+  showError((out && out.result) || { ok: false, error: "Launch failed." });
 }
 
 function setStep(container, stepNum, state) {

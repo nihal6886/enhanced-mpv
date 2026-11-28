@@ -1606,55 +1606,61 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "player:seek") {
-      const endpoint = await getDaemonEndpoint();
-      if (endpoint) {
-        try {
-          await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "X-Enhanced-Mpv-Token": endpoint.token,
-            },
-            body: JSON.stringify({ type: "extension:seek", timePos: msg.timePos }),
-            signal: AbortSignal.timeout(500),
-          });
-        } catch { /* ignore */ }
+      if (await shouldUseDaemon()) {
+        const endpoint = await getDaemonEndpoint();
+        if (endpoint) {
+          try {
+            await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "X-Enhanced-Mpv-Token": endpoint.token,
+              },
+              body: JSON.stringify({ type: "extension:seek", timePos: msg.timePos }),
+              signal: AbortSignal.timeout(500),
+            });
+          } catch { /* ignore */ }
+        }
       }
       sendResponse({ ok: true });
       return;
     }
     if (msg.type === "player:pause") {
-      const endpoint = await getDaemonEndpoint();
-      if (endpoint) {
-        try {
-          await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "X-Enhanced-Mpv-Token": endpoint.token,
-            },
-            body: JSON.stringify({ type: "extension:pause", paused: msg.paused }),
-            signal: AbortSignal.timeout(500),
-          });
-        } catch { /* ignore */ }
+      if (await shouldUseDaemon()) {
+        const endpoint = await getDaemonEndpoint();
+        if (endpoint) {
+          try {
+            await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "X-Enhanced-Mpv-Token": endpoint.token,
+              },
+              body: JSON.stringify({ type: "extension:pause", paused: msg.paused }),
+              signal: AbortSignal.timeout(500),
+            });
+          } catch { /* ignore */ }
+        }
       }
       sendResponse({ ok: true });
       return;
     }
     if (msg.type === "player:switch-quality") {
-      const endpoint = await getDaemonEndpoint();
-      if (endpoint) {
-        try {
-          await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "X-Enhanced-Mpv-Token": endpoint.token,
-            },
-            body: JSON.stringify({ type: "extension:switch-quality", index: msg.index }),
-            signal: AbortSignal.timeout(500),
-          });
-        } catch { /* ignore */ }
+      if (await shouldUseDaemon()) {
+        const endpoint = await getDaemonEndpoint();
+        if (endpoint) {
+          try {
+            await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "X-Enhanced-Mpv-Token": endpoint.token,
+              },
+              body: JSON.stringify({ type: "extension:switch-quality", index: msg.index }),
+              signal: AbortSignal.timeout(500),
+            });
+          } catch { /* ignore */ }
+        }
       }
       sendResponse({ ok: true });
       return;
@@ -1667,19 +1673,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "native") {
       const payload = msg.payload || { action: "getConfig" };
       if (payload.action === "prewarm") {
-        sendResponse(await prewarmNative());
+        sendResponse(await prewarmNative(payload));
         return;
       }
       if (payload.action === "play" || payload.action === "queue") {
-        const endpoint = await getDaemonEndpoint();
-        const daemonResult = await daemonSend(payload, endpoint);
-        if (daemonResult) {
-          sendResponse(daemonResult);
+        if (await shouldUseDaemon()) {
+          const endpoint = await getDaemonEndpoint();
+          const daemonResult = await daemonSend(payload, endpoint);
+          if (daemonResult) {
+            sendResponse(daemonResult);
+            return;
+          }
+        } else {
+          sendResponse(await nativeSend(buildThinLaunchMessage(payload)));
           return;
         }
       }
       const nativeResult = await nativeSend(payload);
-      if (nativeResult && nativeResult.endpoint) await setDaemonEndpoint(nativeResult.endpoint);
+      if ((await shouldUseDaemon()) && nativeResult && nativeResult.endpoint) {
+        await setDaemonEndpoint(nativeResult.endpoint);
+      }
       sendResponse(nativeResult);
       return;
     }
@@ -1960,8 +1973,9 @@ async function buildPayload(tab, url, extra) {
 
   const requestHeaders = selectedVideo?.headers || {};
   const headers = { ...requestHeaders };
-  const hasExtraStart = extra && extra.startTime != null && Number.isFinite(Number(extra.startTime));
-  const rawStart = hasExtraStart ? Number(extra.startTime) : Number(selectedVideo?.currentTime);
+  const rawExtraStart = extra && (extra.startTime != null ? extra.startTime : extra.start);
+  const hasExtraStart = rawExtraStart != null && Number.isFinite(Number(rawExtraStart));
+  const rawStart = hasExtraStart ? Number(rawExtraStart) : Number(selectedVideo?.currentTime);
   const rawDuration = hasExtraStart ? Number(extra.duration) : Number(selectedVideo?.duration);
   const startTime = hasExtraStart ? Math.floor(rawStart) : resumeStartTime(rawStart, rawDuration);
   const duration = Number.isFinite(rawDuration) ? rawDuration : 0;
@@ -2055,6 +2069,50 @@ async function buildPayload(tab, url, extra) {
   };
 }
 
+const USE_DAEMON_TTL_MS = 5000;
+let cachedUseDaemon = null;
+let cachedUseDaemonAt = 0;
+let useDaemonPromise = null;
+
+function updateUseDaemonCache(config) {
+  if (!config || typeof config !== "object") return;
+  cachedUseDaemon = config.useDaemon !== false;
+  cachedUseDaemonAt = Date.now();
+}
+
+async function shouldUseDaemon() {
+  if (cachedUseDaemon !== null && (Date.now() - cachedUseDaemonAt) < USE_DAEMON_TTL_MS) {
+    return cachedUseDaemon;
+  }
+  if (useDaemonPromise) return useDaemonPromise;
+  useDaemonPromise = (async () => {
+    try {
+      const res = await nativeSend({ action: "getConfig" });
+      if (res && res.ok && res.config) {
+        updateUseDaemonCache(res.config);
+        return cachedUseDaemon;
+      }
+      return cachedUseDaemon !== null ? cachedUseDaemon : true;
+    } catch {
+      return cachedUseDaemon !== null ? cachedUseDaemon : true;
+    } finally {
+      useDaemonPromise = null;
+    }
+  })();
+  return useDaemonPromise;
+}
+
+function buildThinLaunchMessage(payload) {
+  const rawStart = payload && payload.start !== undefined ? payload.start : payload && payload.startTime;
+  const start = Number.isFinite(Number(rawStart)) ? Math.max(0, Math.floor(Number(rawStart))) : 0;
+  return {
+    ...(payload || {}),
+    action: "launch",
+    mode: (payload && payload.action) || "play",
+    start,
+  };
+}
+
 function nativeSend(payload) {
   return new Promise((resolve) => {
     try {
@@ -2067,6 +2125,10 @@ function nativeSend(payload) {
             command: [],
           });
           return;
+        }
+        if (response && response.ok && response.config && payload &&
+            (payload.action === "getConfig" || payload.action === "setConfig")) {
+          updateUseDaemonCache(response.config);
         }
         resolve(response || { ok: false, error: "empty host response", code: "HOST_ERROR", command: [] });
       });
@@ -2266,6 +2328,7 @@ function pushCandidatesUpdate(tabId, candidates, qualities) {
 }
 
 async function sendCandidatesUpdate(update) {
+  if (!(await shouldUseDaemon())) return;
   const { tabId, candidates, qualities } = update;
   const endpoint = await getDaemonEndpoint();
   if (!endpoint) return;
@@ -2370,8 +2433,14 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
-async function prewarmNative() {
-  const result = await nativeSend({ action: "prewarm" });
+async function prewarmNative(options) {
+  if (!(await shouldUseDaemon())) {
+    if (options && (options.url || options.videoId)) {
+      return nativeSend({ action: "prewarm", ...options });
+    }
+    return { ok: true, skipped: true, reason: "thin_host", command: [] };
+  }
+  const result = await nativeSend({ action: "prewarm", ...(options || {}) });
 
   // Log chrome.runtime.lastError if present
   if (chrome.runtime.lastError) {
@@ -2422,6 +2491,7 @@ async function injectOpenTabs() {
 }
 
 async function prewarmStream(videoUrl, videoHeaders, audioUrl, audioHeaders, title, extra = {}) {
+  if (!(await shouldUseDaemon())) return { ok: true, skipped: true };
   const endpoint = await getDaemonEndpoint();
   if (!endpoint) return { ok: false, error: "no daemon endpoint" };
   const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -2483,9 +2553,28 @@ function redactPayload(payload) {
 }
 
 async function launch(tab, url, action, extra) {
+  const useDaemonTask = shouldUseDaemon();
   const takeover = action === "play" && tab && Number.isInteger(tab.id)
     ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
     : Promise.resolve(null);
+  let startTime = extra && extra.startTime;
+  let duration = extra && extra.duration;
+  let startTimeSource = extra && extra.startTimeSource;
+  if (startTime == null && (!extra || extra.start == null) && !startTimeSource &&
+      tab && Number.isInteger(tab.id) && tab.id >= 0) {
+    try {
+      const videoState = await chrome.tabs.sendMessage(tab.id, { type: "getVideoState" }).catch(() => null);
+      const videos = Array.isArray(videoState && videoState.videos) ? videoState.videos : [];
+      const activeVideo = videos
+        .filter((v) => v && !v.ended && Number.isFinite(Number(v.currentTime)) && Number(v.currentTime) > 0)
+        .sort((a, b) => (Number(b.duration) || 0) - (Number(a.duration) || 0))[0];
+      if (activeVideo) {
+        startTime = Number(activeVideo.currentTime);
+        duration = Number(activeVideo.duration) || 0;
+        startTimeSource = "getVideoState";
+      }
+    } catch { /* content script unavailable */ }
+  }
   let payload;
   try {
     await sessionRestorePromise;
@@ -2494,9 +2583,10 @@ async function launch(tab, url, action, extra) {
       candidate: extra && extra.candidate,
       selectedAudioTrack: extra && extra.selectedAudioTrack,
       forcePageUrl: extra && extra.forcePageUrl === true,
-      startTime: extra && extra.startTime,
-      duration: extra && extra.duration,
-      startTimeSource: extra && extra.startTimeSource,
+      startTime,
+      start: extra && extra.start,
+      duration,
+      startTimeSource,
       userAgent: extra && extra.userAgent,
     });
   } catch (err) {
@@ -2511,10 +2601,16 @@ async function launch(tab, url, action, extra) {
   const dispatchStartedAt = Date.now();
   bgLog("launch dispatch begin action=" + payload.action + " candidate=" + String(payload.candidateId || "unknown"));
   let result = null;
+  const useDaemon = await useDaemonTask;
 
-  // Playback always uses the daemon HTTP bridge. Native Messaging is used to
-  // start/discover the daemon, never as a second cold playback path.
-  if (payload.action === "play" || payload.action === "queue") {
+  if (!useDaemon) {
+    if (payload.action === "play" || payload.action === "queue") {
+      result = await nativeSend(buildThinLaunchMessage(payload));
+    } else {
+      result = await nativeSend(payload);
+    }
+  } else if (payload.action === "play" || payload.action === "queue") {
+    // Playback uses the daemon HTTP bridge when useDaemon is enabled.
     let endpoint = await getDaemonEndpoint();
     if (!endpoint) {
       await prewarmNative();
@@ -2602,10 +2698,53 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   });
 });
 
-chrome.tabs.onUpdated.addListener((tabId, change) => {
+const prewarmedYoutubeVideos = new Set();
+const prewarmYoutubeInFlight = new Set();
+
+function youtubeVideoIdFromUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.hostname === "youtu.be") return url.pathname.split("/").filter(Boolean)[0] || null;
+    if (!/(^|\.)youtube\.com$/i.test(url.hostname)) return null;
+    return url.searchParams.get("v") || url.pathname.match(/^\/(?:shorts|live)\/([^/?]+)/)?.[1] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function maybePrewarmYoutubeUrl(url) {
+  const videoId = youtubeVideoIdFromUrl(url);
+  if (!videoId || prewarmedYoutubeVideos.has(videoId) || prewarmYoutubeInFlight.has(videoId)) {
+    return { ok: true, skipped: true };
+  }
+  prewarmYoutubeInFlight.add(videoId);
+  try {
+    if (await shouldUseDaemon()) return { ok: true, skipped: true };
+    if (prewarmedYoutubeVideos.has(videoId)) return { ok: true, skipped: true };
+    prewarmedYoutubeVideos.add(videoId);
+    if (prewarmedYoutubeVideos.size > 200) {
+      const oldest = prewarmedYoutubeVideos.values().next().value;
+      prewarmedYoutubeVideos.delete(oldest);
+    }
+    bgLog("thin prewarm youtube videoId=" + videoId);
+    const res = await nativeSend({ action: "prewarm", url, videoId });
+    if (!res || !res.ok) {
+      bgLog("thin prewarm failed videoId=" + videoId + " error=" + String((res && res.error) || "unknown"));
+    }
+    return res;
+  } finally {
+    prewarmYoutubeInFlight.delete(videoId);
+  }
+}
+
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (change.status === "loading" && change.url) {
     tabState.set(tabId, emptyState());
     persist(tabId);
+  }
+  const tabUrl = (change && change.url) || (tab && tab.url) || "";
+  if (tabUrl) {
+    void maybePrewarmYoutubeUrl(tabUrl);
   }
   if (change.title) {
     const s = getState(tabId);

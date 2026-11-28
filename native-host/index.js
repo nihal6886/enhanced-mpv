@@ -249,10 +249,12 @@ async function handle(msg) {
   switch (action) {
     case "getConfig": {
       const config = readConfig();
-      const endpoint = readDaemonEndpoint();
-      if (endpoint && endpoint.port && endpoint.token) {
-        config.daemonPort = endpoint.port;
-        config.daemonToken = endpoint.token;
+      if (config.useDaemon !== false) {
+        const endpoint = readDaemonEndpoint();
+        if (endpoint && endpoint.port && endpoint.token) {
+          config.daemonPort = endpoint.port;
+          config.daemonToken = endpoint.token;
+        }
       }
       return { ok: true, error: null, code: "OK", config, command: [] };
     }
