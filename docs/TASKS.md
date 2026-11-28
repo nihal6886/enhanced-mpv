@@ -50,12 +50,8 @@ Status: [x]
 Summary: Removed the daemon HTTP bridge, endpoint discovery, status/pipeline polling, useDaemon branches and pipeline popup UI from background.js, popup.js and popup.html (thin host is now the only launch and prewarm path), restored selectedStream and selectedYoutubeAudioTrack, and deleted the daemon-retry test; lint:js, lint:lua and 135 tests passed (68 insertions, 1091 deletions); the popup live check needs the maintainer.
 
 ## Card 6b: Delete the daemon, hidden standby and loopback code from the host
-Status: [ ]
-Budget: 30
-Read: rg the imports of each file before deleting it
-Delete: native-host/launch-daemon.js, pipeline-state.js, standby-policy.js, loopback-security.js and their tests; the --launch-daemon entry and daemon credentials in native-host/index.js and config.js (including the useDaemon flag); standby SW_HIDE and watchdog code in mpv-config/scripts/window-icon.lua
-Keep: sanitizer.js, mpv-options.js, resolve-cache.js, stream-relay.js (only if the thin host still imports it), the loader, tokens, the performance governor, the Lua player telemetry strip
-Acceptance: lint:js, lint:lua and tests green; rg "launch-daemon|pipeline-state|standby-policy|loopback-security|useDaemon" returns nothing outside docs/diagnosis; report custom LOC before and after. If budget runs out, commit what is green and note the rest in PROGRESS.md.
+Status: [x]
+Summary: Deleted launch-daemon.js, pipeline-state.js, standby-policy.js, loopback-security.js and their 3 test files, removed --launch-daemon, daemon routing/creds, and useDaemon from index.js/config.js, removed SW_HIDE standby/watchdog code from window-icon.lua, and updated extension-thin-host.test.js; kept stream-relay.js (still imported by index.js and mpv-launcher.js); lint:js, lint:lua, and 125 tests passed; custom LOC 18,360 -> 16,521 (-1,839; +28/-1,859 diff lines); remaining rg hits are in scripts/install.ps1 (Card 6c) and 2 Lua comments.
 
 ## Card 6c: Installers, doctor and docs match the new design
 Status: [ ]
