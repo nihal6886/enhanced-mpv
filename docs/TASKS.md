@@ -1,188 +1,174 @@
-\# Tasks: SIMPLIFY to architecture O4
+# Tasks: SIMPLIFY to architecture O4
 
-One card per session, in order. Evidence: docs/diagnosis/decision.md and docs/diagnosis/evidence/. For live checks, reuse the commands recorded there.
+Work order is file order. One card per session. The Status line sits directly under each heading.
+Status values: [ ] open, [x] done, [hold] waiting for maintainer release, [manual] maintainer-only step, [blocked] failed, [skip] intentionally skipped.
+The agent takes the first card whose Status is not [x] or [skip]. If that card is [hold], [manual] or [blocked], the agent stops and says why.
+Evidence: docs/diagnosis/decision.md and docs/diagnosis/evidence/. Spec: docs/DESIGN-streams.md (read only the sections a card names).
+User config is ~/.enhanced-mpv/config.json; defaults live in native-host code. Never create a repo-level config.json.
+Unit tests never touch the network, a live daemon, mpv or yt-dlp. Live checks go in scripts/live/.
 
+## Card 1: Unblock YouTube on the current build (interim)
+Status: [x]
+Summary: Removed the usedSessions lockout, fell back to mpv ytdl=yes on multi-language refusal or resolver errors instead of 502, sent pause=false after loadfile; tests and a live 5-run check passed.
 
+## Card 2: Fix Brave and Firefox native messaging registration
+Status: [x]
+Summary: Brave (BraveSoftware\Brave-Browser) and Firefox (.firefox.json, allowed_extensions) registration and uninstall fixed in scripts/install.ps1 and native-host/index.js via pure key and path builders, with tests.
 
-\## Card 1: Unblock YouTube on the current build (interim)
-
-Summary: Removed `usedSessions` lockout, fell back to `mpv` `ytdl=yes` on multi-language refusal/resolver errors instead of 502, added `pause=false` after `loadfile` and kept `ytdl=yes` in `executeColdLaunch`; unit tests and live 5-run daemon check passed.
-
-Status: \[x]
-
-
-
-\## Card 2: Fix Brave and Firefox native messaging registration
-
-Summary: Fixed Brave (`BraveSoftware\Brave-Browser`) and Firefox (`.firefox.json`, `allowed_extensions`) native messaging registration and uninstall in `scripts/install.ps1` and `native-host/index.js` using pure key/path builder functions (`buildRegistryKeys`, `buildManifestPaths`, `Get-NativeHostRegistryKeys`, `Get-NativeHostManifestPaths`), with unit tests in `native-host/test/native-messaging-registration.test.js`; lint and 114 tests passed.
-
-Status: \[x]
-
-
-
-\## Card 3a: Thin host with pre-resolve cache (host side)
-
-Summary: Added `native-host/resolve-cache.js` (per-video-id OS cache files with `expire`-based expiry, atomic writes, TTL/max-entries pruning, lock-file deduped detached `yt-dlp` prewarm with 30s timeout kill, 20s in-flight wait, 403/expired invalidation, and `mpv-options.js` + `sanitizer.js` launch args with unique `enhanced-mpv-<pid>` pipes) and wired `launch`/`prewarm`/`--resolve-worker` + async stdin drain into `native-host/index.js`; lint, 125 unit tests, and all 5 live host checks passed.
-
-Status: \[x]
-
-
+## Card 3a: Thin host with pre-resolve cache (host side)
+Status: [x]
+Summary: Added native-host/resolve-cache.js (per-video cache, expire-based TTL, atomic writes, lock-file deduped prewarm, in-flight wait, 403 invalidation, unique enhanced-mpv-<pid> pipes) and wired launch, prewarm and --resolve-worker into native-host/index.js; live host checks passed.
 
 ## Card 3b: Wire the extension to the thin host behind a flag
-
-Summary: Added `useDaemon: true` default in `native-host/config.js` (omitting daemon creds in `getConfig` when false), routed `background.js` launch/prewarm/UI messages via `sendNativeMessage` without daemon HTTP calls when `useDaemon === false`, added once-per-videoId YouTube watch prewarm in `tabs.onUpdated`, passed `currentTime` as `start`, guarded `popup.js` daemon polling and added `go()` pending-state rollback on failure; lint and 132 tests passed.
-
 Status: [x]
-
-
+Summary: useDaemon flag (default true) in native-host/config.js; background.js launch and prewarm go through sendNativeMessage when false; once-per-videoId YouTube prewarm; tab currentTime passed as start; popup go() pending state with rollback.
 
 ## Card 4: Where do the 6 seconds of yt-dlp go
-
-Summary: Measured yt-dlp extraction medians (n=5) + Deno/RTT in `docs/diagnosis/ytdlp-budget.md` (`docs/diagnosis/evidence/ytdlp-budget.json`); bottleneck is request count + forced Deno solver + 1.38s PyInstaller startup; added `--extractor-args youtube:player_client=visionos;skip=hls,dash,translated_subs` in `native-host/resolve-cache.js` (3895 ms -> 2434 ms median) and verified `jNQXAC9IVRw` + `O8yWDJDyu70`.
-
 Status: [x]
+Summary: Measured yt-dlp budget (n=5) in docs/diagnosis/ytdlp-budget.md; added extractor-args youtube:player_client=visionos;skip=hls,dash,translated_subs in resolve-cache.js (3895 ms to 2434 ms median); both test videos verified.
 
 ## Card 4b: Make the faster yt-dlp setup safe, and cut the startup floor
-
+Status: [x]
 Summary: Made `ytdlExtractorArgs` configurable in `config.js`/`default-config.json`, added fallback-to-default retry + 1-hour failure cache + audio-language-loss fallback in `resolve-cache.js`, applied `%<len>%`-escaped `extractor-args` in `mpv-options.js`/`mpv-launcher.js`, added >30-day `yt-dlp` age warning in `doctor.js`, documented Deno error/throttling/3-video quality parity/`yt-dlp_win.zip` (415 ms vs 1264 ms) in `docs/diagnosis/ytdlp-budget.md`, and added unit + live fallback tests; lint and 136 tests passed.
 
+## Card 5: Trim startup overhead
 Status: [x]
+Summary: Set download_button=no in mpv-config/script-opts/modernz.conf to stop per-file yt-dlp filesize probes on HTTP streams (0 yt-dlp processes during playback), and parallelized popup.js go() awaits (reusing tab in selectedStream(tab) and starting selectedYoutubeAudioTrack concurrently with playback/takeover, 115.55 ms -> 86.76 ms at 20 ms simulated IPC); lint:js, lint:lua, and 137 tests passed.
 
-\## Card 5: Trim startup overhead
+## Gate G1: Live test of the thin host in Brave (maintainer, manual)
+Status: [manual]
+Steps:
+1. In $HOME\.enhanced-mpv\config.json set "useDaemon": false.
+2. Kill any daemon: Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object CommandLine -match 'launch-daemon' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+3. Reload the extension in brave://extensions and open its service worker console.
+4. On a YouTube watch page wait 20 s, then click Launch. Then try a direct mp4 or m3u8 page.
+5. Pass if mpv opens with audio at the tab's current time on both, and no launch-daemon process comes back (rerun step 2 with Select-Object ProcessId).
+6. Set Status to [x] when it passes. If not, send Claude the console error and which URL type failed, and set [blocked].
 
-Read: mpv-config/script-opts/modernz.conf, the yt-dlp filesize probe in mpv-config/scripts/modernz.lua (search only), browser-extension/popup.js (go())
-
-Edit: modernz.conf first; patch modernz.lua only if no option exists, with one small commented change
-
-Change:
-
-\- Stop modernz's per-file yt-dlp filesize probe on HTTP streams.
-
-\- In popup.js go(), run independent awaits in parallel and show the pending state before the first await.
-
-Acceptance: lint:lua and lint:js green. Log click-to-dispatch timestamps before and after in the report.
-
-Budget: 25
-
-Status: \[ ]
-
-\## Card S1: Capture and now-playing signals (extension only)
-
-Read: DESIGN-streams.md sections 2 and 3; in background.js search for webRequest and scoreStreamCandidate; content.js; media-hook.js; manifest.json permissions
-
-Edit: those files (manifest permissions only if missing)
-
-Change: implement section 2 and 3 capture: exact request headers, content-type classification, segment inference, nowPlaying model, storage in chrome.storage.session with caps. No change to launch behavior yet.
-
-Acceptance: unit tests for classification and segment inference (pure functions, fixtures); on a fixture page the service worker console lists candidates with kind and nowPlaying; lint green.
-
+## Card 6a: Remove daemon paths from the extension
+Status: [ ]
 Budget: 35
+Read: rg the daemon references first (getDaemonEndpoint, daemonSend, prewarmStream, sendCandidatesUpdate, resolveDaemonEndpoint, fetchDaemonStatus, pollPipelineState, useDaemon), then read only those line ranges in browser-extension/background.js and popup.js
+Edit: browser-extension/background.js, popup.js, options.js if it references the daemon, and their tests
+Change:
+- The thin host (sendNativeMessage) becomes the only launch and prewarm path. Delete the HTTP bridge code, endpoint discovery and health checks, daemon status polling, and the useDaemon branches.
+- Remove popup telemetry that depended on daemon pipeline state. Leave no dead UI. Event-driven telemetry returns in S4b.
+- Update or delete the tests that exercised daemon paths. Keep every thin-host test.
+Acceptance: lint and tests green; rg for the names above in browser-extension/ returns nothing; report how many lines were removed.
 
-Status: \[ ]
+## Card 6b: Delete the daemon, hidden standby and loopback code from the host
+Status: [ ]
+Budget: 30
+Read: rg the imports of each file before deleting it
+Delete: native-host/launch-daemon.js, pipeline-state.js, standby-policy.js, loopback-security.js and their tests; the --launch-daemon entry and daemon credentials in native-host/index.js and config.js (including the useDaemon flag); standby SW_HIDE and watchdog code in mpv-config/scripts/window-icon.lua
+Keep: sanitizer.js, mpv-options.js, resolve-cache.js, stream-relay.js (only if the thin host still imports it), the loader, tokens, the performance governor, the Lua player telemetry strip
+Acceptance: lint:js, lint:lua and tests green; rg "launch-daemon|pipeline-state|standby-policy|loopback-security|useDaemon" returns nothing outside docs/diagnosis; report custom LOC before and after. If budget runs out, commit what is green and note the rest in PROGRESS.md.
 
+## Card 6c: Installers, doctor and docs match the new design
+Status: [ ]
+Budget: 30
+Read: scripts/install.ps1, scripts/install.sh, installer/setup.iss (registration, startup and cleanup sections only), native-host/doctor.js
+Edit: those files and docs references to the daemon
+Change:
+- Remove daemon startup, registration and cleanup. Native messaging registration for Chrome, Edge, Brave and Firefox stays. Uninstall removes exactly what install adds.
+- doctor.js: drop daemon checks. Keep and report: yt-dlp version and age (warn over 30 days), JS solver status, hwdec in use, platform, config precedence.
+- Do NOT run any installer. Parse-check install.ps1 only: powershell -NoProfile -Command "[scriptblock]::Create((Get-Content scripts/install.ps1 -Raw)) | Out-Null"
+Acceptance: lint and tests green; parse check passes; rg for the daemon names returns nothing outside docs/diagnosis. The maintainer re-runs install.ps1 and the reg query check afterwards.
 
+## Gate G3: Frame pacing check on the 144 Hz display (maintainer, manual)
+Status: [manual]
+Steps:
+1. Play a 60 fps video and a 24 or 30 fps video for 60 s each in the player on the 144 Hz display.
+2. After 60 s press I (capital, or whichever key input.conf binds to stats) and screenshot stats pages 1 and 2. Note hwdec-current if the Ctrl+Shift+D inspector shows it.
+3. Send the screenshots and the video frame rates to Claude. Set Status to [x] once sent.
 
-\## Card S2: Scorer module
+## Card S0: Local fixture server for stream tests
+Status: [ ]
+Budget: 30
+Read: docs/DESIGN-streams.md section 9 only
+Edit: new scripts/fixtures/server.js and scripts/fixtures/make-media.js, plus a smoke test
+Change:
+- make-media.js uses ffmpeg to generate into the OS temp dir: a 10 s mp4, an HLS master with two variants, a 5 s preview HLS, and a split video and audio HLS pair.
+- server.js (127.0.0.1, node http only, several ports acting as different origins) serves: HLS with a Referer check; mp4 with Range; an iframe-embedded player page; a preview manifest beside the main one; a Widevine-style DASH manifest (ContentProtection only); an expired-token 403; a route that returns 403 after N bytes; a page with two videos. Add an hls.js blob: MSE page only if hls.js already exists in node_modules.
+- Export start() and stop(). Nothing runs at import time.
+Acceptance: the smoke test hits every route and checks status, headers and Referer behaviour; mpv plays the HLS master and the mp4 from it (one live command in the report); lint and tests green.
 
-Read: section 4; the current scoreStreamCandidate and native-host/test/extension-scoring.test.js
+## Card S1: Capture and now-playing signals (extension only)
+Status: [ ]
+Budget: 35
+Read: docs/DESIGN-streams.md sections 2 and 3; in background.js rg for webRequest and scoreStreamCandidate and read the existing sniffing code first (evolve it, do not rewrite); content.js; media-hook.js; manifest.json permissions
+Edit: those files (manifest permissions only if missing)
+Change: implement the section 2 and 3 capture: exact request headers, content-type classification, segment inference, the nowPlaying model, storage in chrome.storage.session with caps. No change to launch behavior yet.
+Acceptance: unit tests for classification and segment inference (pure functions with fixtures); on an S0 fixture page the service worker console lists candidates with kind and nowPlaying; lint green.
 
-Edit: new shared/stream-score.js (must load both in the extension and in Node tests), the call site in background.js
+## Card S1b: Copy diagnostics (candidates only)
+Status: [ ]
+Budget: 20
+Read: docs/DESIGN-streams.md section 9 (diagnostics) only; popup.js; the candidate storage added in S1
+Edit: popup.html, popup.js, background.js, a redaction test
+Change: a "Copy diagnostics" button copies redacted JSON for the active tab: candidates (kind, host, path shape, query parameter names and expiry timestamps only, no values), frame info, nowPlaying, statuses and content types, header names only, extension version.
+Acceptance: redaction test (no cookie, authorization or token values and no query values); JSON under 50 KB; lint green.
 
-Change: implement gates and weights from one config object, with reasons\[]. Evolve the old scorer: keep or deliberately update its tests. Add at least 25 golden tests covering the section 9 scenarios.
-
+## Card S2: Scorer module
+Status: [ ]
+Budget: 35
+Read: docs/DESIGN-streams.md section 4; the current scoreStreamCandidate and native-host/test/extension-scoring.test.js
+Edit: new shared/stream-score.js (must load as a classic script in the extension and via require in Node tests, unless the extension already uses ES modules), the call site in background.js
+Change: implement the gates and weights from one config object, with reasons[]. Evolve the old scorer: keep its tests or update them deliberately. Add at least 25 golden tests covering the section 9 scenarios.
 Acceptance: tests green; print the score table for 5 fixtures with reasons.
 
-Budget: 35
-
-Status: \[ ]
-
-
-
-\## Card S3: Host probe and plan
-
-Read: sections 5 and 9; native-host/index.js, sanitizer.js, mpv-options.js, resolve-cache.js
-
-Edit: new native-host/stream-plan.js (probe race, HLS parse, DRM gate, variant pick, ladder) and tests using the fixture server
-
-Acceptance: against fixtures: correct gate decisions (DRM, expired, short preview); the iframe fixture passes only with the captured Referer; race logic; ladder output; every probe times out within 1500 ms. Live: plan to mpv plays HLS master and mp4 fixtures.
-
+## Card S3: Host probe and plan
+Status: [ ]
 Budget: 40
+Read: docs/DESIGN-streams.md sections 5 and 9; native-host/index.js, sanitizer.js, mpv-options.js, resolve-cache.js
+Edit: new native-host/stream-plan.js (probe race, HLS parse, DRM gate, variant pick, ladder) and tests using the S0 fixture server
+Acceptance: against fixtures: correct gate decisions (DRM, expired, short preview); the iframe fixture passes only with the captured Referer; race logic; ladder output; every probe times out within 1500 ms. Live: a plan handed to mpv plays the HLS master and mp4 fixtures.
 
-Status: \[ ]
-
-
-
-\## Card S4: Protocol v2, events and in-mpv failover
-
-Read: section 6 and the last bullet of 5; native-host/index.js launch path, protocol.js, sanitizer.js; stream-controller.lua (search); background.js launch path
-
-Edit: those files and popup.js (event display)
-
-Acceptance: protocol validation tests; live: first candidate returns 403 mid-stream, mpv advances to the second and resumes within 2 s of the same position; extension receives planned, first-frame and failover events; popup shows them.
-
-Budget: 40
-
-Status: \[ ]
-
-
-
-\## Card S5: Prepare for all sites
-
-Read: section 8; resolve-cache.js
-
-Edit: native-host (prepare worker), background.js (debounced hints), config flags
-
-Acceptance: with prepare done, click to spawn decision under 50 ms in the host log; without it under 400 ms; a test greps the cache files and logs and finds no Cookie, Authorization or token values.
-
+## Card S4a: Host events, fallback ladder and in-mpv failover
+Status: [ ]
 Budget: 35
+Read: docs/DESIGN-streams.md section 6 and the last bullet of section 5; native-host/index.js launch path, protocol.js, sanitizer.js; stream-controller.lua (rg first)
+Edit: native-host/index.js, protocol.js, sanitizer.js, stream-controller.lua, tests
+Change: a connectNative port per launch (host alive only while mpv runs) emitting planned, started, first-frame, failover, failed and ended events; the ladder built as an mpv playlist with per-entry options (verify the loadfile append and per-entry option syntax on the installed mpv); a Lua handler that advances on failure and restores start to the last time-pos.
+Acceptance: protocol validation tests; live with the S0 route that returns 403 after N bytes: mpv advances to the second entry and resumes within 2 s of the same position, and the host logs the events.
 
-Status: \[ ]
-
-
-
-\## Card S6: Diagnostics export and site memory
-
-Read: sections 7 and 9
-
-Edit: popup (button), background.js, new shared/site-memory.js and tests
-
-Acceptance: the exported JSON passes a redaction test; memory cap and expiry are tested.
-
+## Card S4b: Extension and popup event display
+Status: [ ]
 Budget: 30
+Read: docs/DESIGN-streams.md section 6; background.js launch path; popup.js
+Edit: background.js, popup.js, popup.html, tests
+Change: open the launch port, forward events to the popup, show planned, first-frame and failover live, and feed the telemetry strip from events (missing values show a dash).
+Acceptance: dispatcher and popup tests with a fake port; lint green; the maintainer verifies in Brave.
 
-Status: \[ ]
+## Card S5: Prepare for all sites
+Status: [ ]
+Budget: 35
+Read: docs/DESIGN-streams.md section 8; resolve-cache.js
+Edit: native-host (prepare worker), background.js (debounced hints), user config defaults in native-host code
+Acceptance: with prepare done, the click-to-spawn decision takes under 50 ms in the host log; without it under 400 ms; a test greps the cache files and logs and finds no Cookie, Authorization or token values.
 
+## Gate G2: Real-site test and diagnostics (maintainer, manual)
+Status: [manual]
+Steps:
+1. On 5 sites you actually use (at least one embedded iframe player, one plain mp4 page, one HLS site), start the video in the tab, then press Launch.
+2. For each, note whether mpv opened with the right stream, audio, the right time position, and how long it took.
+3. For any failure or wrong pick, press Copy diagnostics, skim the JSON, and paste it to Claude.
+4. Set Status to [x] when done. Claude tunes the S2 weights from your results.
 
-
-\## Card 6: Delete the daemon and hidden standby (start ONLY when Status says GO)
-
-Read: rg the imports of each file before deleting it
-
-Delete: native-host/launch-daemon.js, pipeline-state.js, standby-policy.js, loopback-security.js and their tests; standby SW\_HIDE and watchdog code in mpv-config/scripts/window-icon.lua; daemon HTTP polling in browser-extension/background.js and popup.js; daemon registration in scripts/install.ps1, install.sh and installer/setup.iss.
-
-Keep: sanitizer.js, mpv-options.js, stream-relay.js (only if the thin host still imports it), the loader, tokens, the Lua player telemetry strip.
-
-Remove popup telemetry that depended on the daemon. Leave no dead UI.
-
-Acceptance: lint and tests green; rg "launch-daemon|pipeline-state|standby-policy|loopback-security|useDaemon" returns nothing; report custom LOC before and after. Split over two sessions if needed (6a code, 6b installers and docs).
-
-Budget: 40 per session
-
-Status: \[ ] GO?
-
-
-
-\## Card 7: Make the README honest
-
-Edit: README.md only.
-
-Change: replace every performance claim with the measured numbers from docs/diagnosis (floors, warm and cold, direct vs YouTube). Remove the daemon and hot-path description after Card 6. Fix option mismatches.
-
+## Card 7: Make the README honest
+Status: [ ]
+Budget: 15
+Edit: README.md only
+Change: replace every performance claim with measured numbers from docs/diagnosis and the G2 and G3 results (floors, warm and cold, direct vs YouTube). Remove the daemon and hot-path description. Fix option mismatches.
 Acceptance: no number in the README without a source in docs/diagnosis.
 
-Budget: 15
+## Card S6: Site memory (optional)
+Status: [hold]
+Budget: 25
+Read: docs/DESIGN-streams.md section 7
+Edit: new shared/site-memory.js and tests; hook into the scorer
+Acceptance: the memory cap and 30 day expiry are tested; stored signatures contain no URLs, tokens or cookies.
 
-Status: \[ ]
-
-
-
+# Backlog ideas (not cards)
+- Capture the page's real playback URLs with webRequest and hand them to mpv, to skip yt-dlp. Try only after G2.
+- Auto-update yt-dlp with a signature or hash check.

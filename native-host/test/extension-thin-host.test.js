@@ -458,3 +458,46 @@ describe("Card 3b: popup go() start parameter, thin-host guard, and failure roll
     assert.equal(p.steps[2].classList.contains("done"), false);
   });
 });
+
+describe("Card 5: popup go() pending state and parallel awaits", () => {
+  it("shows pending state before first await and avoids redundant tabs.query or sequential audio-track wait", { timeout: 60000 }, async () => {
+    const p = createPopupHarness({ useDaemon: false, startTime: 42.5 });
+    let tabsQueryCount = 0;
+    let pendingVisibleAtFirstAwait = false;
+    const events = [];
+
+    const origQuery = p.popup.chrome.tabs.query;
+    p.popup.chrome.tabs.query = async (...args) => {
+      tabsQueryCount += 1;
+      pendingVisibleAtFirstAwait =
+        p.launchProgress.hidden === false &&
+        p.elements.get("play").disabled === true &&
+        p.steps[0].classList.contains("active");
+      events.push("tabs.query");
+      return origQuery(...args);
+    };
+
+    const origSendMsg = p.popup.chrome.runtime.sendMessage;
+    p.popup.chrome.runtime.sendMessage = async (msg) => {
+      if (msg && msg.type === "getState") events.push("getState");
+      if (msg && msg.type === "launch") events.push("launch");
+      return origSendMsg(msg);
+    };
+
+    const origExec = p.popup.chrome.scripting.executeScript;
+    p.popup.chrome.scripting.executeScript = async (spec) => {
+      if (spec && spec.world === "MAIN") events.push("audioTrack");
+      else if (spec && spec.target && spec.target.allFrames) events.push("collectFrames");
+      else events.push("pauseFrame");
+      return origExec(spec);
+    };
+
+    await p.popup.go("play");
+
+    assert.equal(pendingVisibleAtFirstAwait, true);
+    assert.equal(tabsQueryCount, 1);
+    assert.ok(events.indexOf("audioTrack") < events.indexOf("pauseFrame"), "audioTrack probe should start before pauseFrame finishes");
+    assert.ok(events.indexOf("getState") < events.indexOf("pauseFrame"), "getState should start before pauseFrame finishes");
+    assert.equal(events[events.length - 1], "launch");
+  });
+});

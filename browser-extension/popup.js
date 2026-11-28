@@ -434,8 +434,8 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-async function selectedStream() {
-  const tab = await activeTab();
+async function selectedStream(tabOverride = null) {
+  const tab = tabOverride || await activeTab();
   const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
   const radio = document.querySelector("input[name=stream]:checked");
   const idx = radio ? Number(radio.value) : 0;
@@ -743,58 +743,70 @@ async function go(action, explicitUrl, forcePageUrl = false) {
     // Step 1: Pausing browser player
     setStep(progressEl, 1, "active");
     const tab = await activeTab();
-    // Start takeover immediately while stream selection and playback position are resolved.
+    // Start takeover, stream selection, YouTube audio-track probe, and playback
+    // collection/pause in parallel once the active tab is known.
     const takeover = tab && tab.id != null
       ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
       : Promise.resolve(null);
     const selectedStreamTask = explicitUrl
       ? Promise.resolve({ url: explicitUrl, candidate: null })
-      : selectedStream();
-    let startTime;
-    let duration;
-    let startTimeSource = "none";
-    if (tab && tab.id != null) {
-      // Recover playback position from every frame (works for iframe players like
-      // febbox.com / ShowBox / CineSrc where the top frame reports currentTime 0).
-      const results = await collectPlaybackFrames(tab.id);
-      let best = pickBestPlayback(results);
-      let via = "executeScript";
-      if (!best) {
-        const states = await videoStateAcrossFrames(tab.id, results.map((r) => r && r.frameId));
-        best = pickBestPlayback(states);
-        via = "getVideoState";
+      : selectedStream(tab);
+    const selectedAudioTrackTask = tab && tab.id != null && isYoutubeTab(tab)
+      ? selectedYoutubeAudioTrack(tab.id)
+      : Promise.resolve(null);
+    const autoPlayChecked = Boolean($("autoPlay") && $("autoPlay").checked);
+    const playbackTask = (async () => {
+      let startTime;
+      let duration;
+      let startTimeSource = "none";
+      if (tab && tab.id != null) {
+        // Recover playback position from every frame (works for iframe players like
+        // febbox.com / ShowBox / CineSrc where the top frame reports currentTime 0).
+        const results = await collectPlaybackFrames(tab.id);
+        let best = pickBestPlayback(results);
+        let via = "executeScript";
+        if (!best) {
+          const states = await videoStateAcrossFrames(tab.id, results.map((r) => r && r.frameId));
+          best = pickBestPlayback(states);
+          via = "getVideoState";
+        }
+        if (best) {
+          startTime = best.currentTime;
+          duration = best.duration;
+          startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
+        }
+        const toPause = best || pickBestPlayback(results, false);
+        if (toPause && (toPause.src || toPause.hookId != null)) {
+          await pausePlaybackInFrame(tab.id, toPause);
+        } else if (toPause) {
+          try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
+        } else if (autoPlayChecked) {
+          await pauseBrowserVideos(tab.id);
+        }
       }
-      if (best) {
-        startTime = best.currentTime;
-        duration = best.duration;
-        startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
-      }
-      const toPause = best || pickBestPlayback(results, false);
-      if (toPause && (toPause.src || toPause.hookId != null)) {
-        await pausePlaybackInFrame(tab.id, toPause);
-      } else if (toPause) {
-        try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
-      } else if ($("autoPlay").checked) {
-        await pauseBrowserVideos(tab.id);
-      }
-    }
+      return { startTime, duration, startTimeSource };
+    })();
+
+    const [playback, selection, , selectedAudioTrack] = await Promise.all([
+      playbackTask,
+      selectedStreamTask,
+      takeover,
+      selectedAudioTrackTask,
+    ]);
 
     // Step 2: Handing off to native host
     setStep(progressEl, 1, "done");
     setStep(progressEl, 2, "active");
 
-    const [selection] = await Promise.all([selectedStreamTask, takeover]);
-    const selectedAudioTrack = tab && tab.id != null && isYoutubeTab(tab)
-      ? await selectedYoutubeAudioTrack(tab.id) : null;
     out = await chrome.runtime.sendMessage({
       type: "launch",
       url: selection.url,
       candidate: forcePageUrl ? null : selection.candidate,
       action,
-      start: startTime,
-      startTime,
-      duration,
-      startTimeSource,
+      start: playback.startTime,
+      startTime: playback.startTime,
+      duration: playback.duration,
+      startTimeSource: playback.startTimeSource,
       forcePageUrl,
       selectedAudioTrack,
     });
