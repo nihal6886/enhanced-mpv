@@ -3,7 +3,7 @@
 ## Files changed
 
 - `browser-extension/background.js`, `browser-extension/content.js`: restore tab state, including request headers, from `chrome.storage.session`; avoid cached-endpoint health probes; dispatch and takeover overlap; best-effort resume of media elements if launch fails.
-- `native-host/launch-daemon.js`: one request-ID IPC batch for cold setup plus `loadfile`, no 200 ms window-id poll, coalesce standby startup, initialize a hidden and idle standby, and assign a shader cache directory.
+- Former launch daemon (removed in Card 6b): one request-ID IPC batch for cold setup plus `loadfile`, no 200 ms window-id poll, coalesce standby startup, initialize a hidden and idle standby, and assign a shader cache directory.
 - `native-host/stream-relay.js`: prefetch audio and video playlists concurrently, size the cache from system RAM, serve cached resources by actual resource URL, and report ring hit/miss and first-byte timing fields.
 - `native-host/stream-prep.js`: use a relay only when audio and video require different HTTP headers; identical shared headers are passed directly to mpv.
 - `native-host/test/stream-relay.test.js`, `native-host/test/mpv-options.test.js`: verify concurrent split prefetch, a real ring hit through a local relay, and direct split-HLS use when headers match.

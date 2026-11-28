@@ -544,7 +544,7 @@ mp.register_script_message("stream-controller-get-state", function()
   })
 end)
 
--- WebSocket bridge status updates from launch-daemon.js
+-- Bridge status updates sent via script-message
 mp.register_script_message("bridge-status", function(json)
   local ok, data = pcall(utils.parse_json, json)
   if ok and data then

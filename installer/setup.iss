@@ -108,7 +108,7 @@ Name: "{userprograms}\Enhanced MPV\Uninstall Enhanced MPV"; Filename: "{uninstal
 Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\{#HostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\{#HostName}.chrome.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\{#HostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\{#HostName}.chrome.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\{#HostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\{#HostName}.chrome.json"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\BraveSoftware\Brave\NativeMessagingHosts\{#HostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\{#HostName}.chrome.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{#HostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\{#HostName}.chrome.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\{#HostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\{#HostName}.firefox.json"; Flags: uninsdeletekey
 
 [Run]

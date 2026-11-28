@@ -2,7 +2,7 @@
 
 ## Changes
 
-- Daemon request filtering now runs before every route. It permits only loopback `Host` values and either no `Origin` or an extension origin. `/health` now returns `{ "ok": true }`. `/pipeline-state` remains behind the daemon's existing shared token check.
+- Former daemon request filtering (removed in Card 6b along with the loopback HTTP daemon and pipeline state endpoint) permitted only loopback `Host` values and either no `Origin` or an extension origin.
 - Added unit tests for valid and hostile Host/Origin forms.
 - Added `native-host/platform.js` and routed native-host Windows/macOS/Linux branches in config, launcher, daemon, doctor, and native-host registration through its predicates. LuaJIT Win32 code remains isolated behind the Windows guard in `window-icon.lua`.
 - `doctor.js` reports yt-dlp JavaScript runtimes found on PATH and queries live mpv `hwdec-current` and governor tier when IPC is available. It also explains configuration precedence in its structured report.

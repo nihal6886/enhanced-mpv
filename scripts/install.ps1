@@ -373,16 +373,14 @@ function Unregister-NativeHost {
 function Stop-InstalledAppProcesses {
   try {
     $matches = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-      $_.ExecutablePath -match '(?i)\\enhanced-mpv\.exe$' -or
-      ($_.CommandLine -match '(?i)launch-daemon' -and $_.Name -match '^(node|enhanced-mpv-host)(\.exe)?$')
+      $_.ExecutablePath -match '(?i)\\enhanced-mpv\.exe$'
     }
     $matches | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     do {
       Start-Sleep -Milliseconds 200
       $matches = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.ExecutablePath -match '(?i)\\enhanced-mpv\.exe$' -or
-        ($_.CommandLine -match '(?i)launch-daemon' -and $_.Name -match '^(node|enhanced-mpv-host)(\.exe)?$')
+        $_.ExecutablePath -match '(?i)\\enhanced-mpv\.exe$'
       }
     } while ($matches -and [DateTime]::UtcNow -lt $deadline)
     if ($matches) { throw "Enhanced MPV processes did not exit before installation continued." }
@@ -409,6 +407,8 @@ if ($Uninstall) {
   }
   $enhancedExe = Join-Path $env:LOCALAPPDATA "Programs\EnhancedMPV\enhanced-mpv.exe"
   if (Test-Path $enhancedExe) { Remove-Item $enhancedExe -Force -ErrorAction SilentlyContinue }
+  $localMpvIco = Join-Path $env:LOCALAPPDATA "Programs\mpv\enhanced-mpv.ico"
+  if (Test-Path $localMpvIco) { Remove-Item $localMpvIco -Force -ErrorAction SilentlyContinue }
   $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Enhanced MPV.lnk"
   if (Test-Path $shortcut) { Remove-Item $shortcut -Force -ErrorAction SilentlyContinue }
   $nmDir = Join-Path $UserCfg "native-messaging"
@@ -686,27 +686,6 @@ Write-Host "1. Edge/Chrome: edge://extensions or chrome://extensions -> Load unp
 Write-Host "2. Re-run with -ExtensionId YOUR_ID to register the Chromium host (skipped if no id was given)."
 Write-Host "3. Health check: node `"$Root\native-host\doctor.js`""
 Write-Host "4. Re-run the installer anytime with: powershell -ExecutionPolicy Bypass -File `"$Root\scripts\install.ps1`""
-
-# Warm the local HTTP daemon at install time. Packaged installs use the bundled
-# host executable; source installs use node with the same launch-daemon entry.
-Stop-InstalledAppProcesses
-if (Test-Path $BundledHostExe -PathType Leaf) {
-  $daemonProc = Start-Process -FilePath $BundledHostExe -ArgumentList "--launch-daemon" -WindowStyle Hidden -PassThru
-} else {
-  $NodeExe = (Get-Command node -ErrorAction Stop).Source
-  $DaemonJs = Join-Path $Root "native-host\index.js"
-  $daemonProc = Start-Process -FilePath $NodeExe -ArgumentList "`"$DaemonJs`" --launch-daemon" -WindowStyle Hidden -PassThru
-}
-Write-Host "Launch daemon started (PID: $($daemonProc.Id))"
-$healthOk = $false
-for ($attempt = 1; $attempt -le 30; $attempt++) {
-  try {
-    $endpoint = Get-Content (Join-Path $UserCfg "daemon.json") -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    $health = Invoke-WebRequest -Uri "http://127.0.0.1:$($endpoint.port)/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
-    if ($health.StatusCode -eq 200) { $healthOk = $true; break }
-  } catch { Start-Sleep -Milliseconds 150 }
-}
-if (-not $healthOk) { Write-Warning "Launch daemon did not become healthy during the install check." }
 if ($OpenOnboarding) {
   $onboardingCandidates = @(
     (Join-Path $Root "onboarding\index.html"),

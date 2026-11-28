@@ -3,7 +3,7 @@
 ## Files changed
 
 - `native-host/youtube-resolver.js`: video ID parsing, bounded `yt-dlp` JSON process, in-memory per-video cache with expiry margin, format selection, and paired range probe.
-- `native-host/launch-daemon.js`: prewarm resolver/probe ordering, resolver candidates for stream-controller failover, direct-URL `ytdl=no`, and exact hot-path seek before unpause.
+- Former launch daemon (removed in Card 6b; superseded by `native-host/resolve-cache.js`): prewarm resolver/probe ordering, resolver candidates for stream-controller failover, direct-URL `ytdl=no`, and exact hot-path seek before unpause.
 - `browser-extension/background.js`: carries page URL, current tab time, and video/audio bitrate into daemon prewarm requests.
 - `native-host/test/youtube-resolver.test.js`: tests URL parsing, split format selection, single-flight/cache, per-session process budget, and range probe behavior.
 - `docs/design-youtube.md`: design gate and experiment record.

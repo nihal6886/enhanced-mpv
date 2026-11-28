@@ -184,7 +184,7 @@ mp.register_script_message("sniffer_state_change", function(json)
   end
 end)
 
--- Receive player telemetry from launch-daemon.js via the loopback HTTP bridge
+-- Receive player telemetry updates sent via script-message
 mp.register_script_message("player:telemetry", function(json)
   local ok, data = pcall(utils.parse_json, json)
   if ok and data and data.state then

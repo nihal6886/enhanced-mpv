@@ -42,7 +42,7 @@ function nativeManifestCandidates() {
       "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + hostName(),
       "HKCU\\Software\\Chromium\\NativeMessagingHosts\\" + hostName(),
       "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\" + hostName(),
-      "HKCU\\Software\\BraveSoftware\\Brave\\NativeMessagingHosts\\" + hostName(),
+      "HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\" + hostName(),
       "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\" + hostName(),
     ];
   }
@@ -337,6 +337,7 @@ async function main() {
     "ipc:          " + report.ipcPath + (report.ipcAlive ? " (live)" : " (idle until mpv starts)")
       + (report.ipcWritable ? "" : " [not writable]"),
     "user config:  " + report.configPath,
+    "config order: " + report.configPrecedence.join(" | "),
     "native messaging registration:",
   ];
   for (const m of report.manifests) {

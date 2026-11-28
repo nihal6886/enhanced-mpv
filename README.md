@@ -90,7 +90,7 @@ mpv never launches on its own when a page starts playing. Every launch is user-t
 
 - **Hover pill**: an auto-hiding pill (`#0D1117` + `#4ADE80`) appears at the top-right of active `<video>` elements at least 320 × 180, showing `SHADOW READY` or `OPEN IN MPV`. It lives in a closed Shadow DOM, so page styles can't touch it.
 - **Instant bandwidth release (`TAKEOVER_PAUSE`)**: the moment you launch, the tab's `<video>` element is paused and muted. The browser stops downloading duplicate HLS/DASH segments and mpv gets the full connection.
-- **Zero-Wait Shadow Pre-Load**: a hidden standby mpv loads the stream paused while you are still on the page. First-frame timing depends on the source and device; see [benchmarks](docs/benchmarks.md). See [Architecture](#architecture--pipelinestate).
+- **Pre-resolved YouTube metadata**: for YouTube watch pages, the native host can pre-resolve format metadata on disk via `resolve-cache.js` so launching `mpv` avoids a redundant cold extraction. See [Architecture](#architecture--pipelinestate).
 - **Fast stream startup** keeps mpv's default demux probe settings; local progressive and split-HLS fixture measurements found no repeatable first-output gain from the former low probe/analyze overrides. Cache and decoder behavior remain configured separately.
 - **Automatic failover**: if the top-ranked stream fails to produce a frame within 1.5 s, the launcher moves to the next candidate without user input.
 
@@ -127,7 +127,6 @@ flowchart LR
   CE -.->|postMessage| CS
   POP --> BG
   BG -->|"sendNativeMessage length-prefixed JSON"| NH
-  BG <--->|loopback HTTP bridge| NH
   NH --> CFG
   MPV --> CFG
   NH -->|"spawn / IPC loadfile"| MPV
@@ -137,77 +136,29 @@ flowchart LR
 | Directory | Role |
 |---|---|
 | `/browser-extension` | MV3 service worker (`background.js`): sniffs `.m3u8`, `.mpd`, `.mp4`, `.mkv`, `.webm` and captions, badge, context menus, stream scoring, prewarm triggers. Also `content-extractor.js` (MAIN world) and the popup |
-| `/native-host` | Native Messaging framing and sanitization, subtitle download and conversion, mpv IPC, audio pairing, `launch-daemon.js` (persistent socket, standby mpv), `stream-relay.js` (header forwarding, RAM Segment Ring) |
+| `/native-host` | Thin Native Messaging host (`index.js`), YouTube pre-resolve cache (`resolve-cache.js`), sanitization, subtitle download and conversion, mpv launch (`mpv-launcher.js`), `stream-relay.js` (header forwarding, RAM Segment Ring) |
 | `/mpv-config` | `mpv.conf`, `input.conf`, ModernZ, thumbfast, and mpv-sub-select options, plus Lua scripts: `player-menus.lua`, `stream-controller.lua`, `loading-screen.lua`, `window-icon.lua`, `dev-tools.lua` |
 | `/installer` | Inno Setup wizard (dark theme), onboarding page, `rcedit` icon stamping, `ie4uinit` |
 | `/scripts` | One-command installers (`.ps1` / `.sh`), extension packaging, benchmark suite |
 
 JSON contracts (play payload, host replies, user config) are documented in `.cursorrules`.
 
-### Pipeline stages
+### Launch flow
 
-`launch-daemon.js` is the single source of truth for one event-driven state machine:
+`native-host/index.js` handles one-shot Native Messaging requests over stdio (no background HTTP daemon or hidden standby mpv):
 
-```
-SNIFFING → PROBING → PREWARMING → SHADOW_READY → LAUNCHING → PLAYING
-                                       ↓
-                                   FAILOVER
-```
+- `prewarm` resolves YouTube metadata once per video ID via `native-host/resolve-cache.js` and caches the result on disk with a lock file to deduplicate concurrent workers.
+- `launch` resolves from the cache (or passes the URL directly) and spawns native `mpv` detached with a unique per-launch IPC pipe.
 
-| Stage | Trigger | Action |
-|---|---|---|
-| `SNIFFING` | Tab detects media | `background.js` sniffs passively; `content-extractor.js` hooks player init |
-| `PROBING` | First candidates ranked | Daemon validates the top candidate; `stream-controller.lua` arms failover |
-| `PREWARMING` | Verified candidate arrives | RAM Segment Ring fills; standby mpv loads the stream paused at the tab's time |
-| `SHADOW_READY` | mpv emits `video-out-params` (`width > 0`, `height > 0`) | `frameReady = true`; the next launch takes the hot path |
-| `LAUNCHING` | User clicks Launch or presses `Alt+M` | Hot or cold path (below) |
-| `PLAYING` | Frame 1 confirmed | Failover disarmed |
-| `FAILOVER` | `end-file` error, or no `video-out-params` within 1.5 s | Swap to the next candidate at the current `time-pos` |
+**Pass B: RAM Segment Ring and stream relay** (`stream-relay.js`, `mpv-launcher.js`):
 
-If the sniffer finds a verified working link while mpv is buffering or failing over, `stream-controller.lua` hot-swaps to it at the current `time-pos`.
-
-### Zero-Wait Shadow Pre-Load
-
-**Pass A: in-page extractor** (`browser-extension/content-extractor.js`). A `MAIN`-world content script (`run_at: "document_start"`, `all_frames: true`) hooks player initialization in page memory with zero extra HTTP requests:
-
-- Reads `window.ytInitialPlayerResponse`, `movie_player.getPlayerResponse()`, and `fetch`/`XHR` responses for `/youtubei/v1/player` to extract `streamingData.adaptiveFormats` (all video and audio URLs from `2160p` down to `360p`, plus codecs, bitrates, and title).
-- Hooks `Hls.prototype.loadSource`, `shaka.Player.prototype.load`, `MediaSource.addSourceBuffer`, and the `HTMLMediaElement.src` setter to capture master `.m3u8` / `.mpd` URLs before any segment downloads.
-- Forwards results through `window.postMessage` to the content script, then `background.js`, which merges them into the canonical `StreamCandidate` schema (`{ id, title, url, audioUrl, streamType, headers, audioHeaders, qualities, score, verified }`) and pushes them to the daemon over the loopback HTTP bridge as a candidates-update dispatch.
-
-**Pass B: RAM Segment Ring and standby pre-buffering** (`stream-relay.js`, `launch-daemon.js`, `mpv-launcher.js`):
-
-- **RAM Segment Ring**: an in-memory LRU prefetch cache (32 MiB total, 60 s TTL). When `/prewarm-stream` or `sniffer:candidates-updated` arrives, it fetches the top candidate's master playlist, best variant playlist, `EXT-X-MAP` init segment, and Segments #0 and #1, then serves them to mpv over `127.0.0.1`. No ring-hit first-byte latency has been measured; see [benchmarks](docs/benchmarks.md). `/prewarm-stream` also registers split-HLS relay routes and headers before launch.
-- **Standby mpv**: a hidden `enhanced-mpv.exe --idle=yes --force-window=no` stays running with its IPC socket pre-connected. When a verified candidate arrives for the active tab, the daemon silently issues `loadfile` with `pause=yes,start=+<tabTime>`. It tracks demux/video-output readiness as `{ preloadedCandidateId, preloadedTabId, frameReady }`; the daemon does not claim a frame has been presented to the display.
-- **Instant relaunch**: when the persistent socket closes or `enhanced-mpv.exe` exits, the daemon immediately spawns a fresh hidden standby and reconnects, so the next launch is fast too.
-
-**Launch paths**
-
-| Path | Condition | IPC sequence | Result |
-|---|---|---|---|
-| **Hot** | `frameReady === true` and the candidate matches | `seek` (`absolute+exact`) → `enhanced-mpv-loading` → reveal/focus → `pause=no` | The sticker and odometer loader appears for at least 240 ms and fades after a real video frame. First-presented-frame latency requires device-specific end-to-end measurement |
-| **Cold** | `frameReady === false`, or the quality or source changed | `force-window=yes` → `enhanced-mpv-loading` → reveal/focus → `loadfile` | The loading animation appears during load and fades after the first real frame |
-
-On the cold path the three setup messages are flushed before `loadfile`, and each reply is checked for `{"error":"success"}`.
-
-### Persistent IPC socket
-
-`input-ipc-server` is the Windows named pipe `\\.\pipe\enhanced-mpv-socket` (Unix socket `~/.enhanced-mpv/mpv-socket` on Linux and macOS). The native host keeps a persistent, auto-reconnecting `net.Socket` to it, so clicking **Launch** flushes its commands without a per-click reconnect. Disk writes (`sources.json`, `last-launch.log`) are deferred with `setImmediate` until after the `loadfile` flush.
-
-### State synchronization
-
-- **Loopback HTTP bridge**: `background.js` ↔ `launch-daemon.js` over `127.0.0.1` (`/health`, `/state`, `/dispatch`, `/play`, `/prewarm-stream`), carrying candidate updates and player state.
-- **Persistent IPC pipe**: `launch-daemon.js` ↔ mpv, carrying `observe_property` events and script messages.
-- **One `PipelineState` event**, `{ stage, candidate, qualities, candidates, relayStats, frameReady, prewarmMs, launchMs }`, consumed by:
-  - `popup.js`: live stage pill, `SHADOW READY` badge, instant quality selector
-  - `loading-screen.lua`: 60 fps ASS splash, rendered only when `stage !== "SHADOW_READY"`
-  - `stream-controller.lua`: seamless `q` / `Shift+Q` switching, failover, hot-swap
-  - `dev-tools.lua`: the `Ctrl+Shift+D` inspector HUD
+- **RAM Segment Ring**: an in-memory LRU prefetch cache (32 MiB total, 60 s TTL) that fetches protected HLS playlists and initial segments and serves them to mpv over `127.0.0.1` when header forwarding is required. No ring-hit first-byte latency has been measured; see [benchmarks](docs/benchmarks.md).
 
 ### Key source files
 
 | Area | File |
 |---|---|
-| Launch daemon and persistent socket | [`launch-daemon.js`](https://github.com/nihal6886/enhanced-mpv/blob/main/native-host/launch-daemon.js) |
+| Native messaging host and pre-resolve cache | [`index.js`](https://github.com/nihal6886/enhanced-mpv/blob/main/native-host/index.js), [`resolve-cache.js`](https://github.com/nihal6886/enhanced-mpv/blob/main/native-host/resolve-cache.js) |
 | Stream scoring and header capture | [`background.js`](https://github.com/nihal6886/enhanced-mpv/blob/main/browser-extension/background.js) |
 | Quality and source menus | [`player-menus.lua`](https://github.com/nihal6886/enhanced-mpv/blob/main/mpv-config/scripts/player-menus.lua) |
 | Window focus | [`window-icon.lua`](https://github.com/nihal6886/enhanced-mpv/blob/main/mpv-config/scripts/window-icon.lua) |
