@@ -148,6 +148,8 @@ function buildYtDlpArgs(pageUrl, options = {}) {
     "--simulate",
     "--no-playlist",
     "--no-warnings",
+    "--extractor-args",
+    "youtube:player_client=visionos;skip=hls,dash,translated_subs",
     "-f",
     format,
     pageUrl,

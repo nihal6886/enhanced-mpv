@@ -36,19 +36,11 @@ Status: [x]
 
 
 
-\## Card 4: Where do the 6 seconds of yt-dlp go
+## Card 4: Where do the 6 seconds of yt-dlp go
 
-Goal: cut yt-dlp extraction (5.6 to 7.4 s alone, 15.4 s as a background prewarm).
+Summary: Measured yt-dlp extraction medians (n=5) + Deno/RTT in `docs/diagnosis/ytdlp-budget.md` (`docs/diagnosis/evidence/ytdlp-budget.json`); bottleneck is request count + forced Deno solver + 1.38s PyInstaller startup; added `--extractor-args youtube:player_client=visionos;skip=hls,dash,translated_subs` in `native-host/resolve-cache.js` (3895 ms -> 2434 ms median) and verified `jNQXAC9IVRw` + `O8yWDJDyu70`.
 
-Time-box: 30 minutes. Edit only the resolver arguments in resolve-cache.js.
-
-Measure, n=5 each, same video: default; yt-dlp cache dir on vs off; -J vs -g with a single format selector; extractor-args that skip needless requests (check yt-dlp's docs for youtube options such as hls, dash, translated\_subs); different player clients; Deno JS solver cold vs warm; raw RTT to youtube.com and to a googlevideo host.
-
-Acceptance: a table of medians in docs/diagnosis/ytdlp-budget.md. Adopt the fastest variant only if it still returns playable URLs for O8yWDJDyu70 and a single-language video. State whether the bottleneck is network latency, the JS challenge, or request count.
-
-Budget: 25
-
-Status: \[ ]
+Status: [x]
 
 
 
