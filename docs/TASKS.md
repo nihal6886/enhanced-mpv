@@ -46,15 +46,8 @@ Steps:
 6. Set Status to [x] when it passes. If not, send Claude the console error and which URL type failed, and set [blocked].
 
 ## Card 6a: Remove daemon paths from the extension
-Status: [ ]
-Budget: 35
-Read: rg the daemon references first (getDaemonEndpoint, daemonSend, prewarmStream, sendCandidatesUpdate, resolveDaemonEndpoint, fetchDaemonStatus, pollPipelineState, useDaemon), then read only those line ranges in browser-extension/background.js and popup.js
-Edit: browser-extension/background.js, popup.js, options.js if it references the daemon, and their tests
-Change:
-- The thin host (sendNativeMessage) becomes the only launch and prewarm path. Delete the HTTP bridge code, endpoint discovery and health checks, daemon status polling, and the useDaemon branches.
-- Remove popup telemetry that depended on daemon pipeline state. Leave no dead UI. Event-driven telemetry returns in S4b.
-- Update or delete the tests that exercised daemon paths. Keep every thin-host test.
-Acceptance: lint and tests green; rg for the names above in browser-extension/ returns nothing; report how many lines were removed.
+Status: [x]
+Summary: Removed the daemon HTTP bridge, endpoint discovery, status/pipeline polling, useDaemon branches and pipeline popup UI from background.js, popup.js and popup.html (thin host is now the only launch and prewarm path), restored selectedStream and selectedYoutubeAudioTrack, and deleted the daemon-retry test; lint:js, lint:lua and 135 tests passed (68 insertions, 1091 deletions); the popup live check needs the maintainer.
 
 ## Card 6b: Delete the daemon, hidden standby and loopback code from the host
 Status: [ ]
