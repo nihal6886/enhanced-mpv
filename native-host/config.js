@@ -26,6 +26,7 @@ const DEFAULTS = {
   autoInterceptDomains: [],
   clipboardWatch: false,
   ytdlFormat: "bestvideo*+bestaudio/best",
+  ytdlExtractorArgs: "youtube:player_client=visionos;skip=hls,dash,translated_subs",
   keepWarm: true,
   useDaemon: true,
   performanceGovernorTier: "auto",

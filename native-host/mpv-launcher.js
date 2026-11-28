@@ -20,7 +20,8 @@ const {
   joinHeaderFields,
 } = require("./sanitizer");
 const { startRelay, startMasterRelay, fetchWithHeaders } = require("./stream-relay");
-const { FAST_START_OPTIONS } = require("./mpv-options");
+const { FAST_START_OPTIONS, buildYtdlRawOptions } = require("./mpv-options");
+const { getActiveExtractorArgs } = require("./resolve-cache");
 const { isWindows, isLinux } = require("./platform");
 
 let relayInProcess = false;
@@ -297,7 +298,12 @@ function buildArgs(payload, subFiles, _mpvBin) {
     // Let yt-dlp resolve the page: cap resolution, pull English auto-captions, and
     // match sidecar subtitles loosely so YouTube opens fast with subs ready.
     args.push("--ytdl-format=" + resolveYtdlFormat(payload, cfg));
-    args.push("--ytdl-raw-options=no-playlist=,no-check-certificates=,write-auto-subs=,sub-langs=en.*");
+    args.push("--ytdl-raw-options=" + buildYtdlRawOptions({
+      extractorArgs: getActiveExtractorArgs({
+        cacheDir: payload.cacheDir,
+        ytdlExtractorArgs: payload.ytdlExtractorArgs !== undefined ? payload.ytdlExtractorArgs : cfg.ytdlExtractorArgs,
+      }),
+    }));
     args.push("--sub-auto=fuzzy");
   } else if (isDirectStream || isRelayUrl) {
     // Direct manifest/media URLs or relay URLs: skip yt-dlp entirely

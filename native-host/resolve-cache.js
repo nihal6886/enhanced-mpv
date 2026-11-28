@@ -5,7 +5,13 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
-const { buildPerFileOptions } = require("./mpv-options");
+const { readConfig } = require("./config");
+const {
+  DEFAULT_YTDL_EXTRACTOR_ARGS,
+  buildPerFileOptions,
+  buildYtdlRawOptions,
+  sanitizeExtractorArgs,
+} = require("./mpv-options");
 const {
   isSafeUrl,
   isSafeLocalPath,
@@ -23,6 +29,8 @@ function resolveYtDlpBinary() {
 const EXPIRY_MARGIN_MS = 60 * 1000;
 const FALLBACK_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_TTL_MS = 4 * 60 * 60 * 1000;
+const EXTRACTOR_FAILURE_TTL_MS = 60 * 60 * 1000;
+const EXTRACTOR_FAILURES_FILE = "extractor-failures.json";
 const MAX_ENTRIES = 64;
 const PREWARM_TIMEOUT_MS = 30 * 1000;
 const IN_FLIGHT_WAIT_MS = 20 * 1000;
@@ -141,19 +149,96 @@ function shouldInvalidateStatus(status) {
   return code === 403 || code === 410;
 }
 
+function extractorFailuresPath(cacheDir) {
+  return path.join(cacheDir, EXTRACTOR_FAILURES_FILE);
+}
+
+function readExtractorFailures(options = {}) {
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const ttlMs = Number.isFinite(options.failureTtlMs) && options.failureTtlMs > 0
+    ? options.failureTtlMs
+    : EXTRACTOR_FAILURE_TTL_MS;
+  const raw = readJsonSafe(extractorFailuresPath(cacheDir));
+  if (!raw || typeof raw !== "object") return {};
+  const active = {};
+  for (const [key, failedAt] of Object.entries(raw)) {
+    const stamp = Number(failedAt);
+    if (key && Number.isFinite(stamp) && stamp + ttlMs > now) {
+      active[key] = stamp;
+    }
+  }
+  return active;
+}
+
+function isExtractorFailed(extractorArgs, options = {}) {
+  const clean = sanitizeExtractorArgs(extractorArgs);
+  if (!clean) return false;
+  const failures = readExtractorFailures(options);
+  return Object.hasOwn(failures, clean);
+}
+
+function recordExtractorFailure(extractorArgs, options = {}) {
+  const clean = sanitizeExtractorArgs(extractorArgs);
+  if (!clean) return;
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const failures = readExtractorFailures({ ...options, cacheDir, now });
+  failures[clean] = now;
+  try {
+    atomicWriteJson(extractorFailuresPath(cacheDir), failures);
+  } catch {
+    // Best-effort persistence in read-only environments
+  }
+}
+
+function clearExtractorFailures(options = {}) {
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  unlinkQuiet(extractorFailuresPath(cacheDir));
+}
+
+function buildExtractorFallbackOrder(configuredArgs) {
+  let raw = configuredArgs;
+  if (raw === undefined) {
+    try {
+      raw = readConfig().ytdlExtractorArgs;
+    } catch {
+      raw = DEFAULT_YTDL_EXTRACTOR_ARGS;
+    }
+    if (raw === undefined) {
+      raw = DEFAULT_YTDL_EXTRACTOR_ARGS;
+    }
+  }
+  const clean = sanitizeExtractorArgs(raw);
+  return clean ? [clean, null] : [null];
+}
+
+function getExtractorCandidates(options = {}) {
+  const order = buildExtractorFallbackOrder(options.ytdlExtractorArgs);
+  const active = order.filter((entry) => entry === null || !isExtractorFailed(entry, options));
+  return active.length > 0 ? active : [null];
+}
+
+function getActiveExtractorArgs(options = {}) {
+  return getExtractorCandidates(options)[0] || null;
+}
+
 function buildYtDlpArgs(pageUrl, options = {}) {
   const format = String(options.ytdlFormat || DEFAULT_YTDLP_FORMAT).trim() || DEFAULT_YTDLP_FORMAT;
-  return [
+  const extractorArgs = options.extractorArgs !== undefined
+    ? (sanitizeExtractorArgs(options.extractorArgs) || null)
+    : getActiveExtractorArgs(options);
+  const args = [
     "-J",
     "--simulate",
     "--no-playlist",
     "--no-warnings",
-    "--extractor-args",
-    "youtube:player_client=visionos;skip=hls,dash,translated_subs",
-    "-f",
-    format,
-    pageUrl,
   ];
+  if (extractorArgs) {
+    args.push("--extractor-args", extractorArgs);
+  }
+  args.push("-f", format, pageUrl);
+  return args;
 }
 
 function sanitizeHeaderMap(raw) {
@@ -196,6 +281,9 @@ function parseYtDlpOutput(stdout, pageUrl, options = {}) {
           title: sanitizeTitle(info.title || "").trim(),
           duration: Number.isFinite(Number(info.duration)) ? Number(info.duration) : 0,
         };
+      }
+      if (options.requireAudioLanguageMatch) {
+        return null;
       }
     }
 
@@ -279,6 +367,8 @@ function buildLaunchArgs({
   startTimeSource = null,
   useYtdl = false,
   ytdlFormat = DEFAULT_YTDLP_FORMAT,
+  ytdlExtractorArgs = undefined,
+  cacheDir = undefined,
   ipcPipe,
   profile = "",
   configDir = "",
@@ -319,8 +409,11 @@ function buildLaunchArgs({
     args.push("--demuxer-lavf-o-append=allowed_extensions=ALL");
   }
   if (useYtdl) {
+    const activeExtractorArgs = ytdlExtractorArgs === null
+      ? null
+      : getActiveExtractorArgs({ cacheDir, ytdlExtractorArgs });
     args.push("--ytdl-format=" + String(ytdlFormat || DEFAULT_YTDLP_FORMAT));
-    args.push("--ytdl-raw-options=no-playlist=,no-check-certificates=,write-auto-subs=,sub-langs=en.*");
+    args.push("--ytdl-raw-options=" + buildYtdlRawOptions({ extractorArgs: activeExtractorArgs }));
     args.push("--sub-auto=fuzzy");
   }
   args.push("--resume-playback=no");
@@ -390,7 +483,7 @@ function pruneCache(cacheDir, options = {}) {
   const valid = [];
 
   for (const name of files) {
-    if (!name.endsWith(".json") || name.includes(".tmp.")) continue;
+    if (!name.endsWith(".json") || name.includes(".tmp.") || name === EXTRACTOR_FAILURES_FILE) continue;
     const full = path.join(cacheDir, name);
     const entry = readJsonSafe(full);
     if (!isEntryValid(entry, now, ttlMs)) {
@@ -627,13 +720,12 @@ function killProcessTree(child, platform = process.platform) {
   }
 }
 
-function resolveWithYtDlp(pageUrl, options = {}) {
+function runSingleYtDlp(pageUrl, rawArgs, options = {}) {
   const spawnFn = options.spawn || spawn;
   const timeoutMs = Number(process.env.ENHANCED_MPV_PREWARM_TIMEOUT_MS) ||
     options.timeoutMs ||
     PREWARM_TIMEOUT_MS;
   const bin = options.ytDlpPath || resolveYtDlpBinary();
-  const rawArgs = buildYtDlpArgs(pageUrl, options);
   const isJsRunner = /\.(?:mjs|cjs|js)$/i.test(bin);
   const spawnBin = isJsRunner ? process.execPath : bin;
   const args = isJsRunner ? [bin, ...rawArgs] : rawArgs;
@@ -668,7 +760,9 @@ function resolveWithYtDlp(pageUrl, options = {}) {
 
     const timer = setTimeout(() => {
       killProcessTree(child);
-      finish(new Error("yt-dlp prewarm timed out after " + timeoutMs + " ms"));
+      const err = new Error("yt-dlp prewarm timed out after " + timeoutMs + " ms");
+      err.code = "YTDLP_TIMEOUT";
+      finish(err);
     }, timeoutMs);
 
     if (child.stdout) {
@@ -688,17 +782,55 @@ function resolveWithYtDlp(pageUrl, options = {}) {
     child.on("error", (err) => finish(err));
     child.on("close", (code) => {
       if (code !== 0) {
-        finish(new Error("yt-dlp exited with code " + code + (stderr ? ": " + stderr.trim() : "")));
+        const err = new Error("yt-dlp exited with code " + code + (stderr ? ": " + stderr.trim() : ""));
+        err.code = "YTDLP_EXIT";
+        finish(err);
         return;
       }
       const parsed = parseYtDlpOutput(stdout, pageUrl, options);
       if (!parsed) {
-        finish(new Error("yt-dlp returned no playable URL"));
+        const languageLost = Boolean(
+          options.requireAudioLanguageMatch &&
+          parseYtDlpOutput(stdout, pageUrl, { ...options, requireAudioLanguageMatch: false })
+        );
+        const err = new Error(languageLost
+          ? "yt-dlp output lost requested audio language info"
+          : "yt-dlp returned no playable URL");
+        err.code = languageLost ? "LANGUAGE_INFO_LOST" : "NO_PLAYABLE_URL";
+        finish(err);
         return;
       }
       finish(null, parsed);
     });
   });
+}
+
+async function resolveWithYtDlp(pageUrl, options = {}) {
+  const candidates = options.extractorArgs !== undefined
+    ? [sanitizeExtractorArgs(options.extractorArgs) || null]
+    : getExtractorCandidates(options);
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const extractorArgs = candidates[i];
+    const hasFallback = i + 1 < candidates.length;
+    const rawArgs = buildYtDlpArgs(pageUrl, { ...options, extractorArgs });
+    try {
+      return await runSingleYtDlp(pageUrl, rawArgs, {
+        ...options,
+        requireAudioLanguageMatch: Boolean(extractorArgs && hasFallback && options.selectedAudioTrack),
+      });
+    } catch (err) {
+      lastErr = err;
+      if (extractorArgs && err.code !== "LANGUAGE_INFO_LOST") {
+        recordExtractorFailure(extractorArgs, options);
+      }
+      if (!hasFallback) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr || new Error("yt-dlp failed");
 }
 
 function workerCommandArgs(videoId, pageUrl, cacheDir) {
@@ -898,6 +1030,7 @@ async function runWorkerFromArgv(argv = process.argv) {
   const startedAt = Date.now();
   try {
     const resolved = await resolveWithYtDlp(rawUrl, {
+      cacheDir,
       onChild: (ytChild) => {
         updateLock(videoId, {
           videoId,
@@ -930,11 +1063,14 @@ module.exports = {
   EXPIRY_MARGIN_MS,
   FALLBACK_TTL_MS,
   DEFAULT_TTL_MS,
+  EXTRACTOR_FAILURE_TTL_MS,
+  EXTRACTOR_FAILURES_FILE,
   MAX_ENTRIES,
   PREWARM_TIMEOUT_MS,
   IN_FLIGHT_WAIT_MS,
   LOCK_STALE_MS,
   DEFAULT_YTDLP_FORMAT,
+  DEFAULT_YTDL_EXTRACTOR_ARGS,
   defaultCacheDir,
   sanitizeVideoId,
   extractVideoId,
@@ -945,6 +1081,13 @@ module.exports = {
   computeExpiresAt,
   isEntryValid,
   shouldInvalidateStatus,
+  readExtractorFailures,
+  isExtractorFailed,
+  recordExtractorFailure,
+  clearExtractorFailures,
+  buildExtractorFallbackOrder,
+  getExtractorCandidates,
+  getActiveExtractorArgs,
   buildYtDlpArgs,
   parseYtDlpOutput,
   uniqueIpcPipe,

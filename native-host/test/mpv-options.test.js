@@ -2,7 +2,13 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { FAST_START_OPTIONS, buildPerFileOptions } = require("../mpv-options");
+const {
+  FAST_START_OPTIONS,
+  DEFAULT_YTDL_EXTRACTOR_ARGS,
+  escapeMpvListValue,
+  buildYtdlRawOptions,
+  buildPerFileOptions,
+} = require("../mpv-options");
 const { prepareCandidateStreams } = require("../stream-prep");
 
 test("shared per-file options preserve fast-start defaults and allow explicit overrides", () => {
@@ -11,6 +17,20 @@ test("shared per-file options preserve fast-start defaults and allow explicit ov
   assert.equal(options["demuxer-lavf-probesize"], FAST_START_OPTIONS["demuxer-lavf-probesize"]);
   assert.equal(Object.hasOwn(options, "initial-audio-sync"), false);
   assert.equal(options["http-header-fields"], "Referer: https://site.test/");
+});
+
+test("escapes commas for mpv ytdl-raw-options and omits extractor-args when disabled", () => {
+  const escaped = escapeMpvListValue(DEFAULT_YTDL_EXTRACTOR_ARGS);
+  assert.equal(escaped, `%${Buffer.byteLength(DEFAULT_YTDL_EXTRACTOR_ARGS, "utf8")}%${DEFAULT_YTDL_EXTRACTOR_ARGS}`);
+  assert.equal(escapeMpvListValue("youtube:player_client=ios"), "youtube:player_client=ios");
+
+  const withDefault = buildYtdlRawOptions();
+  assert.ok(withDefault.includes("no-playlist="));
+  assert.ok(withDefault.includes(`extractor-args=${escaped}`));
+
+  const withoutArgs = buildYtdlRawOptions({ extractorArgs: "" });
+  assert.equal(withoutArgs, "no-playlist=,no-check-certificates=,write-auto-subs=,sub-langs=en.*");
+  assert.ok(!withoutArgs.includes("extractor-args"));
 });
 
 test("daemon stream preparation rejects unsafe video and audio URLs", async () => {

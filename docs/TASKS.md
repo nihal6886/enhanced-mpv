@@ -42,7 +42,11 @@ Summary: Measured yt-dlp extraction medians (n=5) + Deno/RTT in `docs/diagnosis/
 
 Status: [x]
 
+## Card 4b: Make the faster yt-dlp setup safe, and cut the startup floor
 
+Summary: Made `ytdlExtractorArgs` configurable in `config.js`/`default-config.json`, added fallback-to-default retry + 1-hour failure cache + audio-language-loss fallback in `resolve-cache.js`, applied `%<len>%`-escaped `extractor-args` in `mpv-options.js`/`mpv-launcher.js`, added >30-day `yt-dlp` age warning in `doctor.js`, documented Deno error/throttling/3-video quality parity/`yt-dlp_win.zip` (415 ms vs 1264 ms) in `docs/diagnosis/ytdlp-budget.md`, and added unit + live fallback tests; lint and 136 tests passed.
+
+Status: [x]
 
 \## Card 5: Trim startup overhead
 

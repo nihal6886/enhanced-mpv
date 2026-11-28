@@ -8,6 +8,9 @@ const path = require("path");
 const {
   EXPIRY_MARGIN_MS,
   DEFAULT_TTL_MS,
+  EXTRACTOR_FAILURE_TTL_MS,
+  EXTRACTOR_FAILURES_FILE,
+  DEFAULT_YTDL_EXTRACTOR_ARGS,
   defaultCacheDir,
   sanitizeVideoId,
   extractVideoId,
@@ -15,10 +18,16 @@ const {
   computeExpiresAt,
   isEntryValid,
   shouldInvalidateStatus,
+  readExtractorFailures,
+  isExtractorFailed,
+  clearExtractorFailures,
+  buildExtractorFallbackOrder,
+  buildYtDlpArgs,
   parseYtDlpOutput,
   uniqueIpcPipe,
   computeStartSeconds,
   buildLaunchArgs,
+  pruneCache,
   readEntry,
   writeEntry,
   deleteEntry,
@@ -26,9 +35,11 @@ const {
   releaseLock,
   hasActiveLock,
   prewarm,
+  resolveWithYtDlp,
   resolveLaunchSource,
 } = require("../resolve-cache");
 const { handle, launchThin } = require("../index");
+const { parseYtDlpVersionDate, checkYtDlpAge, collectReport } = require("../doctor");
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-rcache-"));
@@ -269,14 +280,167 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
   it("kills stalled yt-dlp after prewarm timeout", async () => {
     const slowScript = path.join(cacheDir, "slow-ytdlp.js");
     fs.writeFileSync(slowScript, "setTimeout(() => {}, 10000);", "utf8");
-    const { resolveWithYtDlp } = require("../resolve-cache");
     await assert.rejects(
       () => resolveWithYtDlp("https://www.youtube.com/watch?v=jNQXAC9IVRw", {
+        cacheDir,
         ytDlpPath: slowScript,
         timeoutMs: 120,
       }),
       /timed out/
     );
+  });
+
+  it("builds extractor fallback order, skips failed entries for 1 hour, and retries on failure", async () => {
+    assert.deepEqual(
+      buildExtractorFallbackOrder(DEFAULT_YTDL_EXTRACTOR_ARGS),
+      [DEFAULT_YTDL_EXTRACTOR_ARGS, null]
+    );
+    assert.deepEqual(buildExtractorFallbackOrder(""), [null]);
+
+    const withArgs = buildYtDlpArgs("https://www.youtube.com/watch?v=jNQXAC9IVRw", {
+      cacheDir,
+      ytdlExtractorArgs: "youtube:player_client=visionos",
+    });
+    assert.ok(withArgs.includes("--extractor-args"));
+    assert.ok(withArgs.includes("youtube:player_client=visionos"));
+
+    const withoutArgs = buildYtDlpArgs("https://www.youtube.com/watch?v=jNQXAC9IVRw", {
+      cacheDir,
+      ytdlExtractorArgs: "",
+    });
+    assert.ok(!withoutArgs.includes("--extractor-args"));
+
+    const logFile = path.join(cacheDir, "invocations.log");
+    const fakeScript = path.join(cacheDir, "fallback-ytdlp.js");
+    const expireSec = Math.floor((Date.now() + 3600 * 1000) / 1000);
+    fs.writeFileSync(fakeScript, [
+      "const fs = require('fs');",
+      `const logFile = ${JSON.stringify(logFile)};`,
+      "const args = process.argv.slice(2);",
+      "fs.appendFileSync(logFile, JSON.stringify(args) + '\\n', 'utf8');",
+      "if (args.includes('--extractor-args')) {",
+      "  process.stderr.write('simulated extractor failure\\n');",
+      "  process.exit(1);",
+      "}",
+      "process.stdout.write(JSON.stringify({",
+      "  id: 'jNQXAC9IVRw',",
+      "  title: 'Fallback Video',",
+      "  duration: 19,",
+      "  requested_formats: [",
+      `    { format_id: '242', vcodec: 'vp9', acodec: 'none', url: 'https://v.googlevideo.com/fallback?expire=${expireSec}' },`,
+      `    { format_id: '251', vcodec: 'none', acodec: 'opus', url: 'https://a.googlevideo.com/fallback?expire=${expireSec}' }`,
+      "  ]",
+      "}));",
+    ].join("\n"), "utf8");
+
+    const now = Date.now();
+    const first = await resolveWithYtDlp("https://www.youtube.com/watch?v=jNQXAC9IVRw", {
+      cacheDir,
+      ytDlpPath: fakeScript,
+      ytdlExtractorArgs: DEFAULT_YTDL_EXTRACTOR_ARGS,
+      now,
+    });
+    assert.equal(first.videoUrl, `https://v.googlevideo.com/fallback?expire=${expireSec}`);
+    assert.equal(first.audioUrl, `https://a.googlevideo.com/fallback?expire=${expireSec}`);
+
+    assert.equal(isExtractorFailed(DEFAULT_YTDL_EXTRACTOR_ARGS, { cacheDir, now }), true);
+    const failures = readExtractorFailures({ cacheDir, now });
+    assert.equal(failures[DEFAULT_YTDL_EXTRACTOR_ARGS], now);
+
+    // pruneCache must preserve extractor-failures.json
+    pruneCache(cacheDir, { now });
+    assert.equal(fs.existsSync(path.join(cacheDir, EXTRACTOR_FAILURES_FILE)), true);
+
+    // Next call within 1 hour skips the failed entry without invoking it again
+    const second = await resolveWithYtDlp("https://www.youtube.com/watch?v=jNQXAC9IVRw", {
+      cacheDir,
+      ytDlpPath: fakeScript,
+      ytdlExtractorArgs: DEFAULT_YTDL_EXTRACTOR_ARGS,
+      now: now + 1000,
+    });
+    assert.equal(second.videoUrl, `https://v.googlevideo.com/fallback?expire=${expireSec}`);
+
+    const invocations = fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(invocations.length, 3);
+    assert.ok(invocations[0].includes("--extractor-args"));
+    assert.ok(!invocations[1].includes("--extractor-args"));
+    assert.ok(!invocations[2].includes("--extractor-args"));
+
+    // After 1 hour TTL expires, the failure is forgotten
+    assert.equal(
+      isExtractorFailed(DEFAULT_YTDL_EXTRACTOR_ARGS, { cacheDir, now: now + EXTRACTOR_FAILURE_TTL_MS + 1000 }),
+      false
+    );
+    clearExtractorFailures({ cacheDir });
+    assert.equal(isExtractorFailed(DEFAULT_YTDL_EXTRACTOR_ARGS, { cacheDir, now }), false);
+  });
+
+  it("falls back to default entry without poisoning config when requested audio language is lost", async () => {
+    const fakeScript = path.join(cacheDir, "lang-ytdlp.js");
+    const expireSec = Math.floor((Date.now() + 3600 * 1000) / 1000);
+    fs.writeFileSync(fakeScript, [
+      "const args = process.argv.slice(2);",
+      "if (args.includes('--extractor-args')) {",
+      "  process.stdout.write(JSON.stringify({",
+      "    id: 'O8yWDJDyu70',",
+      "    title: 'Multi Lang',",
+      "    duration: 60,",
+      "    formats: [",
+      `      { format_id: '248', vcodec: 'vp9', acodec: 'none', height: 1080, url: 'https://v.googlevideo.com/v?expire=${expireSec}' },`,
+      `      { format_id: '251-0', vcodec: 'none', acodec: 'opus', language: 'en', url: 'https://a.googlevideo.com/en?expire=${expireSec}' }`,
+      "    ],",
+      "    requested_formats: [",
+      `      { format_id: '248', vcodec: 'vp9', acodec: 'none', url: 'https://v.googlevideo.com/v?expire=${expireSec}' },`,
+      `      { format_id: '251-0', vcodec: 'none', acodec: 'opus', url: 'https://a.googlevideo.com/en?expire=${expireSec}' }`,
+      "    ]",
+      "  }));",
+      "} else {",
+      "  process.stdout.write(JSON.stringify({",
+      "    id: 'O8yWDJDyu70',",
+      "    title: 'Multi Lang',",
+      "    duration: 60,",
+      "    formats: [",
+      `      { format_id: '248', vcodec: 'vp9', acodec: 'none', height: 1080, url: 'https://v.googlevideo.com/v?expire=${expireSec}' },`,
+      `      { format_id: '251-0', vcodec: 'none', acodec: 'opus', language: 'en', url: 'https://a.googlevideo.com/en?expire=${expireSec}' },`,
+      `      { format_id: '251-1', vcodec: 'none', acodec: 'opus', language: 'es', url: 'https://a.googlevideo.com/es?expire=${expireSec}' }`,
+      "    ]",
+      "  }));",
+      "}",
+    ].join("\n"), "utf8");
+
+    const res = await resolveWithYtDlp("https://www.youtube.com/watch?v=O8yWDJDyu70", {
+      cacheDir,
+      ytDlpPath: fakeScript,
+      ytdlExtractorArgs: DEFAULT_YTDL_EXTRACTOR_ARGS,
+      selectedAudioTrack: { language: "es" },
+    });
+    assert.equal(res.audioUrl, `https://a.googlevideo.com/es?expire=${expireSec}`);
+    assert.equal(isExtractorFailed(DEFAULT_YTDL_EXTRACTOR_ARGS, { cacheDir }), false);
+  });
+
+  it("warns in doctor.js when yt-dlp is older than 30 days", () => {
+    assert.equal(parseYtDlpVersionDate("not-a-date"), null);
+    const parsed = parseYtDlpVersionDate("2026.09.01");
+    assert.ok(parsed && parsed.version === "2026.09.01");
+
+    const nowMs = Date.UTC(2026, 10, 15);
+    const fresh = checkYtDlpAge("yt-dlp", nowMs, () => ({ status: 0, stdout: "2026.10.26\n" }));
+    assert.equal(fresh.stale, false);
+    assert.equal(fresh.warning, null);
+
+    const stale = checkYtDlpAge("yt-dlp", nowMs, () => ({ status: 0, stdout: "2026.09.01\n" }));
+    assert.equal(stale.stale, true);
+    assert.match(stale.warning, /yt-dlp 2026\.09\.01 is 75 days old/);
+
+    const report = collectReport({
+      which: (bin) => (bin === "yt-dlp" ? "C:\\bin\\yt-dlp.exe" : null),
+      findMpv: () => null,
+      spawnSync: () => ({ status: 0, stdout: "2026.09.01\n" }),
+      nowMs,
+    });
+    assert.equal(report.ytDlpStale, true);
+    assert.equal(report.ytDlpAgeDays, 75);
+    assert.ok(report.warnings.some((w) => w.includes("2026.09.01")));
   });
 
   it("handles cache hit, miss, 403 invalidation, non-YouTube URLs, and distinct pipes in launchThin", async () => {

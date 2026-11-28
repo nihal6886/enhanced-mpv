@@ -89,10 +89,21 @@ describe("native mpv stream launch arguments", () => {
     // --http-header-fields should still be present for yt-dlp
     const hdrArg = args.find((arg) => arg.startsWith("--http-header-fields="));
     assert.ok(hdrArg, "--http-header-fields should be present for YouTube URLs");
-    // Verify android_vr is NOT in ytdl-raw-options
+    // Verify android_vr is NOT in ytdl-raw-options and extractor-args is comma-escaped
     const ytdlRaw = args.find((arg) => arg.startsWith("--ytdl-raw-options="));
     assert.ok(ytdlRaw, "--ytdl-raw-options should be present");
     assert.ok(!ytdlRaw.includes("android_vr"), "android_vr should not be in ytdl-raw-options");
+    assert.ok(
+      ytdlRaw.includes("extractor-args=%60%youtube:player_client=visionos;skip=hls,dash,translated_subs"),
+      "visionos extractor-args should be %len%-framed in ytdl-raw-options"
+    );
+
+    const disabledArgs = buildArgs({
+      url,
+      ytdlExtractorArgs: "",
+    }, [], "C:\\Program Files\\mpv\\mpv.exe");
+    const disabledRaw = disabledArgs.find((arg) => arg.startsWith("--ytdl-raw-options="));
+    assert.ok(disabledRaw && !disabledRaw.includes("extractor-args"), "empty ytdlExtractorArgs should omit extractor-args");
   });
 
   it("omits --demuxer-lavf-o for other yt-dlp supported page URLs", () => {

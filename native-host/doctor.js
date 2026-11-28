@@ -83,6 +83,50 @@ function checkRegistry(key) {
   return r.status === 0;
 }
 
+const YTDLP_STALE_DAYS = 30;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function parseYtDlpVersionDate(versionOutput) {
+  const trimmed = String(versionOutput || "").trim().split(/\r?\n/)[0] || "";
+  const match = /^(\d{4})\.(\d{2})\.(\d{2})(?:[._-]|$)/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const ms = Date.UTC(year, month - 1, day);
+  const check = new Date(ms);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return null;
+  }
+  return { version: trimmed, dateMs: ms };
+}
+
+function checkYtDlpAge(ytdlpPath, nowMs = Date.now(), spawnFn = spawnSync) {
+  if (!ytdlpPath) return null;
+  let res;
+  try {
+    res = spawnFn(ytdlpPath, ["--version"], { encoding: "utf8", windowsHide: true, timeout: 5000 });
+  } catch {
+    return null;
+  }
+  if (!res || res.status !== 0) return null;
+  const raw = String(res.stdout || "").trim().split(/\r?\n/)[0] || "";
+  const parsed = parseYtDlpVersionDate(raw);
+  if (!parsed) {
+    return { version: raw || null, ageDays: null, stale: false, warning: null };
+  }
+  const ageDays = Math.max(0, Math.floor((nowMs - parsed.dateMs) / MS_PER_DAY));
+  const stale = ageDays > YTDLP_STALE_DAYS;
+  return {
+    version: parsed.version,
+    ageDays,
+    stale,
+    warning: stale
+      ? `yt-dlp ${parsed.version} is ${ageDays} days old (> ${YTDLP_STALE_DAYS} days); run yt-dlp -U to update`
+      : null,
+  };
+}
+
 function detectYtDlpJsRuntimes() {
   return ["deno", "node", "qjs", "quickjs", "bun"]
     .map((name) => ({ name, path: which(name) }))
@@ -157,15 +201,20 @@ function readThumbfast(cfgDir) {
   return out;
 }
 
-function collectReport() {
-  const mpv = findMpv();
+function collectReport(deps = {}) {
+  const whichFn = deps.which || which;
+  const spawnSyncFn = deps.spawnSync || spawnSync;
+  const nowMs = Number.isFinite(deps.nowMs) ? deps.nowMs : Date.now();
+  const mpv = deps.findMpv ? deps.findMpv() : findMpv();
   const node = process.execPath;
-  const ytdl = which("yt-dlp") || which("youtube-dl");
-  const ffmpeg = which("ffmpeg");
-  const ffsubsync = which("ffsubsync");
-  const alass = which("alass");
-  const curl = which("curl");
-  const iconv = which("iconv");
+  const ytdl = whichFn("yt-dlp") || whichFn("youtube-dl");
+  const ytDlpAge = checkYtDlpAge(ytdl, nowMs, spawnSyncFn);
+  const warnings = ytDlpAge && ytDlpAge.warning ? [ytDlpAge.warning] : [];
+  const ffmpeg = whichFn("ffmpeg");
+  const ffsubsync = whichFn("ffsubsync");
+  const alass = whichFn("alass");
+  const curl = whichFn("curl");
+  const iconv = whichFn("iconv");
   const cfgDir = mpvConfigDir();
   const modernzScript = path.join(cfgDir, "scripts", "modernz.lua");
   const modernzConfig = path.join(cfgDir, "script-opts", "modernz.conf");
@@ -204,6 +253,10 @@ function collectReport() {
     nodeVersion: process.version,
     ytDlpJsRuntimes: detectYtDlpJsRuntimes(),
     "yt-dlp": ytdl,
+    ytDlpVersion: ytDlpAge ? ytDlpAge.version : null,
+    ytDlpAgeDays: ytDlpAge ? ytDlpAge.ageDays : null,
+    ytDlpStale: Boolean(ytDlpAge && ytDlpAge.stale),
+    warnings,
     ffmpeg,
     ffsubsync,
     alass,
@@ -254,7 +307,11 @@ async function main() {
     "platform:     " + report.platform + "/" + report.arch,
     "mpv:          " + (report.mpv || "MISSING"),
     "node:         " + report.node + " " + report.nodeVersion,
-    "yt-dlp:       " + (report["yt-dlp"] || "missing (needed for YouTube/Vimeo)"),
+    "yt-dlp:       " + (report["yt-dlp"] || "missing (needed for YouTube/Vimeo)")
+      + (report.ytDlpVersion ? " (" + report.ytDlpVersion + (report.ytDlpAgeDays != null ? ", " + report.ytDlpAgeDays + "d old" : "") + ")" : ""),
+    ...(report.warnings && report.warnings.length
+      ? report.warnings.map((w) => "WARNING:      " + w)
+      : []),
     "yt-dlp JS:    " + (report.ytDlpJsRuntimes.map((runtime) => runtime.name + "=" + runtime.path).join(", ") || "none detected on PATH"),
     "hwdec:        " + (report.mpvRuntime.hwdecCurrent || "unavailable (mpv idle or IPC property unsupported)"),
     "governor tier: " + (report.mpvRuntime.governorTier ?? "unavailable (mpv idle or property unset)"),
@@ -296,4 +353,14 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { collectReport, mpvConfigDir, nativeManifestCandidates, hostName, detectYtDlpJsRuntimes, queryMpvDiagnostics };
+module.exports = {
+  collectReport,
+  mpvConfigDir,
+  nativeManifestCandidates,
+  hostName,
+  detectYtDlpJsRuntimes,
+  queryMpvDiagnostics,
+  parseYtDlpVersionDate,
+  checkYtDlpAge,
+  YTDLP_STALE_DAYS,
+};

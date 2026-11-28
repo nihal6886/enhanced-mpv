@@ -1,0 +1,42 @@
+[debug] Command-line config: ['-v', '--simulate', '--no-playlist', '-J', 'https://www.youtube.com/watch?v=jNQXAC9IVRw']
+[debug] Encodings: locale cp1252, fs utf-8, pref cp1252, out cp1252 (dumb,No ANSI), error cp1252 (dumb,No ANSI), screen cp1252 (dumb,No ANSI)
+[debug] yt-dlp version stable@2026.10.26 from yt-dlp/yt-dlp [c91f8de0b] (win_exe)
+[debug] Python 3.14.10 (CPython AMD64 64bit) - Windows-11-10.0.26200-SP0 (OpenSSL 3.5.9 29 Sep 2026)
+[debug] exe versions: ffmpeg 9.1-full_build-www.gyan.dev (setts), ffprobe 9.1-full_build-www.gyan.dev
+[debug] Optional libraries: Cryptodome-3.24.1, brotli-1.2.1, certifi-2026.10.23, curl_cffi-0.17.0, mutagen-1.48.1, requests-2.34.2, sqlite3-3.50.4, urllib3-2.8.0, websockets-17.3, yt_dlp_ejs-0.8.0
+[debug] JS runtimes: deno-2.9.8
+[debug] Proxy map: {}
+[debug] Request Handlers: urllib, requests, websockets, curl_cffi
+[debug] Plugin directories: none
+[debug] Loaded 1747 extractors
+[debug] [youtube] [pot] PO Token Providers: none
+[debug] [youtube] [pot] PO Token Cache Providers: memory
+[debug] [youtube] [pot] PO Token Cache Spec Providers: webpo
+[debug] [youtube] [jsc] JS Challenge Providers: bun (unavailable), deno, node (unavailable), quickjs (unavailable)
+[youtube] Extracting URL: https://www.youtube.com/watch?v=jNQXAC9IVRw
+[youtube] jNQXAC9IVRw: Downloading webpage
+[debug] [youtube] Forcing "main" player JS variant for player b485e332
+        original url = /s/player/b485e332/player_es6.vflset/en_US/base.js
+[youtube] jNQXAC9IVRw: Downloading tv samsung player API JSON
+[youtube] jNQXAC9IVRw: Downloading visionos player API JSON
+[youtube] jNQXAC9IVRw: Downloading player b485e332-main
+[youtube] [jsc:deno] Solving JS challenges using deno
+[debug] [youtube] [jsc:deno] Using challenge solver lib script v0.8.0 (source: python package, variant: minified)
+[debug] [youtube] [jsc:deno] Using challenge solver core script v0.8.0 (source: python package, variant: minified)
+[debug] [youtube] [jsc:deno] Running deno: 'C:\Users\User\AppData\Local\Microsoft\WinGet\Packages\DenoLand.Deno_Microsoft.Winget.Source_8wekyb3d8bbwe\deno.EXE' run --ext=js --no-code-cache --no-prompt --no-remote --no-lock --node-modules-dir=none --no-config --no-npm --cached-only -
+WARNING: [youtube] [jsc] Error solving n challenge request using "deno" provider: Error running deno process (returncode: 1): [0m[1m[31merror[0m: Uncaught (in promise) TypeError: a.addOnDisposeCallback is not a function
+    at [0m[1m[3mObject.g.X[0m ([0m[36meval at <anonymous> (file:///C:/Users/User/port_001/$deno$stdin.js:58:6268)[0m, [0m[36m<anonymous>[0m:[0m[33m4345[0m:[0m[33m7[0m)
+    at new [0m[1m[3mQD[0m ([0m[36meval at <anonymous> (file:///C:/Users/User/port_001/$deno$stdin.js:58:6268)[0m, [0m[36m<anonymous>[0m:[0m[33m20769[0m:[0m[33m7[0m)
+    at [0m[1m[3meval[0m ([0m[36meval at <anonymous> (file:///C:/Users/User/port_001/$deno$stdin.js:58:6268)[0m, [0m[36m<anonymous>[0m:[0m[33m90934[0m:[0m[33m13[0m)
+    at [0m[1m[3meval[0m ([0m[36meval at <anonymous> (file:///C:/Users/User/port_001/$deno$stdin.js:58:6268)[0m, [0m[36m<anonymous>[0m:[0m[33m128694[0m:[0m[33m3[0m)
+    at [0m[2m[38;5;245mfile:///C:/Users/User/port_001/[0m[0m[36m$deno$stdin.js[0m:[0m[33m58[0m:[0m[33m6289[0m
+    at [0m[2m[38;5;245mfile:///C:/Users/User/port_001/[0m[0m[36m$deno$stdin.js[0m:[0m[33m58[0m:[0m[33m6295[0m
+    at [0m[2m[38;5;245mfile:///C:/Users/User/port_001/[0m[0m[36m$deno$stdin.js[0m:[0m[33m59[0m:[0m[33m36[0m.
+         input = NChallengeInput(player_url='https://www.youtube.com/s/player/b485e332/player_ias.vflset/en_US/base.js', challenges=['kqoj6BvAkN4bhZ7Vp', 's2SS7s4zw8XrbWY0P'])
+         Please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U
+WARNING: [youtube] jNQXAC9IVRw: n challenge solving failed: Some formats may be missing. Ensure you have a supported JavaScript runtime and challenge solver script distribution installed. Review any warnings presented before this message. For more details, refer to  https://github.com/yt-dlp/yt-dlp/wiki/EJS
+[youtube] jNQXAC9IVRw: Downloading m3u8 information
+[debug] Sort order given by extractor: quality, res, fps, hdr:12, source, vcodec, channels, acodec, lang, proto
+[debug] Formats sorted by: hasvid, ie_pref, quality, res, fps, hdr:12(7), source, vcodec, channels, acodec, lang, proto, size, br, asr, vext, aext, hasaud, id
+[debug] Default format spec: bestvideo*+bestaudio/best
+[info] jNQXAC9IVRw: Downloading 1 format(s): 395+251
