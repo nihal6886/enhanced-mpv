@@ -1,6 +1,6 @@
 "use strict";
 
-const { describe, it, after } = require("node:test");
+const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -298,7 +298,7 @@ function createPopupHarness({ useDaemon = false, launchResponse = { result: { ok
 }
 
 describe("Card 3b: config useDaemon default and host getConfig", () => {
-  it("defaults useDaemon to true in config.js and omits daemon creds when false", async () => {
+  it("defaults useDaemon to true in config.js and omits daemon creds when false", { timeout: 60000 }, async () => {
     const { DEFAULTS } = require("../config");
     assert.equal(DEFAULTS.useDaemon, true);
 
@@ -306,10 +306,17 @@ describe("Card 3b: config useDaemon default and host getConfig", () => {
     const prevDir = process.env.ENHANCED_MPV_CONFIG_DIR;
     process.env.ENHANCED_MPV_CONFIG_DIR = tmpDir;
     try {
+      fs.writeFileSync(
+        path.join(tmpDir, "daemon.json"),
+        JSON.stringify({ port: 54321, token: "0123456789abcdef0123456789abcdef" }),
+        "utf8"
+      );
       const { handle } = require("../index");
       const defaultRes = await handle({ action: "getConfig" });
       assert.equal(defaultRes.ok, true);
       assert.equal(defaultRes.config.useDaemon, true);
+      assert.equal(defaultRes.config.daemonPort, 54321);
+      assert.equal(defaultRes.config.daemonToken, "0123456789abcdef0123456789abcdef");
 
       fs.writeFileSync(path.join(tmpDir, "config.json"), JSON.stringify({ useDaemon: false }), "utf8");
       const falseRes = await handle({ action: "getConfig" });
@@ -326,7 +333,7 @@ describe("Card 3b: config useDaemon default and host getConfig", () => {
 });
 
 describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
-  it("never calls daemon HTTP endpoints when useDaemon is false and launches via sendNativeMessage", async () => {
+  it("never calls daemon HTTP endpoints when useDaemon is false and launches via sendNativeMessage", { timeout: 60000 }, async () => {
     const h = createBackgroundHarness({
       useDaemon: false,
       daemonEndpoint: { port: 54321, token: "0123456789abcdef0123456789abcdef" },
@@ -370,7 +377,7 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     assert.equal(nativePlayLaunch.start, 19);
   });
 
-  it("reads tab currentTime via getVideoState when launch is called without startTime", async () => {
+  it("reads tab currentTime via getVideoState when launch is called without startTime", { timeout: 60000 }, async () => {
     const h = createBackgroundHarness({
       useDaemon: false,
       videoState: { videos: [{ currentTime: 95.8, duration: 600, ended: false }] },
@@ -384,7 +391,7 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     assert.equal(h.fetchCalls.length, 0);
   });
 
-  it("prewarms YouTube watch pages once per video id as soon as tab URL is known", async () => {
+  it("prewarms YouTube watch pages once per video id as soon as tab URL is known", { timeout: 60000 }, async () => {
     const h = createBackgroundHarness({ useDaemon: false });
     const listener = h.onUpdatedListeners[0];
     assert.equal(typeof listener, "function");
@@ -402,7 +409,7 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     assert.equal(h.fetchCalls.length, 0);
   });
 
-  it("routes launch through the daemon HTTP bridge when useDaemon is true", async () => {
+  it("routes launch through the daemon HTTP bridge when useDaemon is true", { timeout: 60000 }, async () => {
     const h = createBackgroundHarness({
       useDaemon: true,
       daemonEndpoint: { port: 54321, token: "0123456789abcdef0123456789abcdef" },
@@ -419,7 +426,7 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
 });
 
 describe("Card 3b: popup go() start parameter, thin-host guard, and failure rollback", () => {
-  it("does not touch daemon endpoints on popup load when useDaemon is false", async () => {
+  it("does not touch daemon endpoints on popup load when useDaemon is false", { timeout: 60000 }, async () => {
     const p = createPopupHarness({ useDaemon: false });
     await p.popup.refreshLinkStatus();
     assert.equal(p.fetchCalls.length, 0);
@@ -427,7 +434,7 @@ describe("Card 3b: popup go() start parameter, thin-host guard, and failure roll
     assert.equal(p.runtimeMessages.some((m) => m.payload && m.payload.action === "prewarm"), false);
   });
 
-  it("passes start from tab currentTime and rolls back pending UI on failure", async () => {
+  it("passes start from tab currentTime and rolls back pending UI on failure", { timeout: 60000 }, async () => {
     const p = createPopupHarness({
       useDaemon: false,
       startTime: 77.6,
@@ -449,9 +456,5 @@ describe("Card 3b: popup go() start parameter, thin-host guard, and failure roll
     assert.equal(p.elements.get("errorBox").hidden, false);
     assert.equal(p.elements.get("errorText").textContent, "mpv launch failed");
     assert.equal(p.steps[2].classList.contains("done"), false);
-  });
-
-  after(() => {
-    setTimeout(() => process.exit(0), 50).unref();
   });
 });

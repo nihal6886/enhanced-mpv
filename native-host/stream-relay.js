@@ -90,7 +90,8 @@ function cleanupPrefetchCache() {
 }
 
 // Periodic cache cleanup
-setInterval(cleanupPrefetchCache, 30000);
+const prefetchCleanupTimer = setInterval(cleanupPrefetchCache, 30000);
+if (typeof prefetchCleanupTimer.unref === "function") prefetchCleanupTimer.unref();
 
 // Fetch and cache master playlist, variant playlist, init segment, and first 2 segments
 async function prefetchSingleStreamSegments(masterUrl, headers) {
