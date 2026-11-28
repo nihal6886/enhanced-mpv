@@ -30,7 +30,6 @@ local LR_LOADFROMFILE = 0x00000010
 
 -- Window show/restore/foreground constants
 local SW_RESTORE = 9
-local SW_HIDE = 0
 local HWND_TOPMOST = -1
 local HWND_NOTOPMOST = -2
 local SWP_NOSIZE = 0x0001
@@ -285,18 +284,8 @@ local function do_apply()
   pcall(apply_dwm_theme, hwnd)
 end
 
--- The standby player owns a real HWND, but must remain completely hidden
--- while the user browses. Only an explicit launch message reveals it.
-local function hide_standby()
-  local hwnd = find_window()
-  if hwnd and hwnd ~= 0 and not window_revealed then
-    pcall(function() user32.ShowWindow(ffi.cast("void*", hwnd), SW_HIDE) end)
-  end
-end
-
 local function reapply()
   pcall(do_apply)
-  hide_standby()
 end
 
 -- Handle script-message bring-to-front from mpv-launcher.js (a reused window
@@ -316,28 +305,17 @@ mp.register_script_message("enhanced-mpv-focus", function()
   if hwnd and hwnd ~= 0 then reveal_window(hwnd) end
 end)
 
--- Called by the daemon watchdog while no launch is active. This also catches
--- native mpv/VO code showing the HWND again after startup or a video reconfig.
-mp.register_script_message("enhanced-mpv-standby-watchdog", hide_standby)
+mp.add_timeout(0, reapply)
 
-mp.register_script_message("enhanced-mpv-return-to-standby", function()
-  window_revealed = false
-  hide_standby()
-end)
-
--- Apply chrome without revealing the standby window. Hide again after VO setup
--- because mpv may show its HWND while constructing the video output.
-mp.add_timeout(0, function() reapply(); hide_standby() end)
-
-mp.register_event("file-loaded", function() reapply(); hide_standby() end)
-mp.register_event("video-reconfig", function() reapply(); hide_standby() end)
-mp.register_event("start-file", function() reapply(); hide_standby() end)
-mp.register_event("vo-configured", function() reapply(); hide_standby() end)
+mp.register_event("file-loaded", reapply)
+mp.register_event("video-reconfig", reapply)
+mp.register_event("start-file", reapply)
+mp.register_event("vo-configured", reapply)
 mp.observe_property("media-title", "string", reapply)
-mp.observe_property("window-id", "number", function() reapply(); hide_standby() end)
-mp.observe_property("idle-active", "bool", function() reapply(); hide_standby() end)
+mp.observe_property("window-id", "number", reapply)
+mp.observe_property("idle-active", "bool", reapply)
 
 -- Apply after native mpv has created its window and media title.
 for _, delay in ipairs({ 0.05, 0.15, 0.5, 1.2, 2.5 }) do
-  mp.add_timeout(delay, function() reapply(); hide_standby() end)
+  mp.add_timeout(delay, reapply)
 end

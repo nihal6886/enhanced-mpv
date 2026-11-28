@@ -2,11 +2,9 @@
 
 const fs = require("fs");
 const path = require("path");
-const http = require("http");
 const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer } = require("./protocol");
-const { fastDispatch, findMpv, attachAudio, appendLaunchLog, setRelayInProcess, publicCommand, resolveYtdlFormat } = require("./mpv-launcher");
-const { ensureLaunchDaemon, readDaemonEndpoint } = require("./launch-daemon");
+const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, resolveYtdlFormat } = require("./mpv-launcher");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl } = require("./sanitizer");
@@ -59,48 +57,6 @@ const CHROME_REG_KEYS = buildRegistryKeys().chromium;
 function writeOut(obj) {
   const buf = encodeMessage(obj);
   fs.writeSync(1, buf);
-}
-
-function requestDaemon(endpoint, pathname, payload) {
-  return new Promise((resolve, reject) => {
-    const body = payload == null ? null : Buffer.from(JSON.stringify(payload), "utf8");
-    const req = http.request({
-      host: "127.0.0.1", port: endpoint.port, path: pathname,
-      method: body ? "POST" : "GET", timeout: 1200,
-      headers: {
-        ...(body ? { "content-type": "application/json", "content-length": body.length } : {}),
-        "x-enhanced-mpv-token": endpoint.token,
-      },
-    }, (res) => {
-      let data = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => { data += chunk; });
-      res.on("end", () => {
-        let parsed = {};
-        try { parsed = data ? JSON.parse(data) : {}; } catch { /* malformed response */ }
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(parsed.error || "daemon status " + res.statusCode));
-        } else resolve(parsed);
-      });
-    });
-    req.on("timeout", () => req.destroy(new Error("daemon request timed out")));
-    req.on("error", reject);
-    if (body) req.write(body);
-    req.end();
-  });
-}
-
-async function dispatchThroughLiveDaemon(msg) {
-  const endpoint = readDaemonEndpoint();
-  if (!endpoint || !Number.isInteger(endpoint.port) || !endpoint.token) return null;
-  try {
-    await requestDaemon(endpoint, "/health");
-  } catch { return null; }
-  try {
-    return await requestDaemon(endpoint, "/dispatch", msg);
-  } catch (err) {
-    return { ok: false, error: String(err.message || err), code: "DAEMON_DISPATCH_FAILED", command: [] };
-  }
 }
 
 // Where a Native Messaging manifest for Chromium may live: next to the compiled
@@ -247,17 +203,8 @@ async function handle(msg) {
   }
   const action = msg.action || "play";
   switch (action) {
-    case "getConfig": {
-      const config = readConfig();
-      if (config.useDaemon !== false) {
-        const endpoint = readDaemonEndpoint();
-        if (endpoint && endpoint.port && endpoint.token) {
-          config.daemonPort = endpoint.port;
-          config.daemonToken = endpoint.token;
-        }
-      }
-      return { ok: true, error: null, code: "OK", config, command: [] };
-    }
+    case "getConfig":
+      return { ok: true, error: null, code: "OK", config: readConfig(), command: [] };
     case "setConfig":
       return { ok: true, error: null, code: "OK", config: writeConfig(msg.config || {}), command: [] };
     case "parseFilename":
@@ -269,29 +216,16 @@ async function handle(msg) {
     case "register_id":
       return registerId(msg.extensionId);
     case "queue":
-      return (await dispatchThroughLiveDaemon({ ...msg, action: "queue" })) || fastDispatch(msg, "queue");
+      return fastDispatch(msg, "queue");
     case "play":
     case "playNow":
-      return (await dispatchThroughLiveDaemon({ ...msg, action: "play" })) || fastDispatch(msg, "replace");
+      return fastDispatch(msg, "replace");
     case "attachAudio":
       return attachAudio(msg);
-    case "prewarm": {
-      if (msg.url || msg.videoId || readConfig().useDaemon === false) {
-        return resolveCache.prewarm(msg.url || msg.videoId, msg);
-      }
-      return prewarmMpv();
-    }
+    case "prewarm":
+      return resolveCache.prewarm(msg.url || msg.videoId, msg);
     case "launch":
       return launchThin(msg);
-    case "ping": {
-      const endpoint = process.env.ENHANCED_MPV_DAEMON === "1"
-        ? readDaemonEndpoint()
-        : await ensureLaunchDaemon(2500);
-      if (endpoint && endpoint.port && endpoint.token) {
-        return { ok: true, port: endpoint.port, token: endpoint.token, daemon: endpoint };
-      }
-      return { ok: false, error: "daemon not ready", code: "DAEMON_NOT_READY" };
-    }
     case "startRelay": {
       // Start localhost HLS relay for protected streams
       const { url, headers } = msg;
@@ -305,15 +239,12 @@ async function handle(msg) {
         return { ok: false, error: err.message, code: "RELAY_FAILED", command: [] };
       }
     }
-    case "copyCommand": {
-      const result = (await dispatchThroughLiveDaemon({ ...msg, action: "play" })) || await fastDispatch({ ...msg, action: "play" }, "replace");
-      return result;
-    }
+    case "copyCommand":
+      return fastDispatch({ ...msg, action: "play" }, "replace");
     default:
       if (msg.url) {
         const mode = action === "queue" ? "queue" : "replace";
-        const routed = await dispatchThroughLiveDaemon({ ...msg, action: mode === "queue" ? "queue" : "play" });
-        return routed || fastDispatch(msg, mode);
+        return fastDispatch(msg, mode);
       }
       return { ok: false, error: "unknown action", code: "BAD_URL", command: [] };
   }
@@ -401,25 +332,6 @@ async function launchThin(msg, deps = {}) {
       command: publicCommand(mpvBin, args),
     };
   }
-}
-
-async function prewarmMpv() {
-  let endpoint = await ensureLaunchDaemon(2500);
-  if (!endpoint || !endpoint.port || !endpoint.token) {
-    return { ok: false, error: "Launch daemon unavailable", code: "DAEMON_UNAVAILABLE", command: [] };
-  }
-  try {
-    await requestDaemon(endpoint, "/prewarm", {});
-  } catch {
-    endpoint = await ensureLaunchDaemon(2500);
-    if (!endpoint || !endpoint.port || !endpoint.token) {
-      return { ok: false, error: "Launch daemon unavailable", code: "DAEMON_UNAVAILABLE", command: [] };
-    }
-    try { await requestDaemon(endpoint, "/prewarm", {}); } catch (err) {
-      return { ok: false, error: String(err.message || err), code: "DAEMON_PREWARM_FAILED", command: [] };
-    }
-  }
-  return { ok: true, error: null, code: "OK", warmed: true, port: endpoint.port, token: endpoint.token, daemon: endpoint, command: [] };
 }
 
 function relayLog(message) {
@@ -525,16 +437,6 @@ function main() {
     runRelayDaemonConfig();
     return;
   }
-  if (process.argv.includes("--launch-daemon")) {
-    ensureDir(configDir());
-    setRelayInProcess(true);
-    const { startLaunchDaemon } = require("./launch-daemon");
-    startLaunchDaemon().catch((err) => {
-      appendLaunchLog("[" + new Date().toISOString() + "] launch daemon failed: " + String((err && err.message) || err));
-      process.exit(1);
-    });
-    return;
-  }
   ensureDir(configDir());
   if (process.argv.includes("--clipboard-watch")) {
     startClipboardWatch();
@@ -585,6 +487,4 @@ module.exports = {
   writeOut,
   registerId,
   launchThin,
-  prewarmMpv,
-  dispatchThroughLiveDaemon,
 };

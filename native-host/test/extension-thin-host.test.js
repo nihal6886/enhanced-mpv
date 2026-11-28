@@ -280,12 +280,13 @@ function createPopupHarness({ launchResponse = { result: { ok: true } }, startTi
   };
 }
 
-describe("Card 3b: host getConfig", () => {
-  it("defaults useDaemon to true in config.js and omits daemon creds when false", { timeout: 60000 }, async () => {
+describe("Card 6b: host getConfig omits daemon settings", () => {
+  it("omits legacy daemon config and creds even when daemon.json exists", { timeout: 60000 }, async () => {
     const { DEFAULTS } = require("../config");
-    assert.equal(DEFAULTS.useDaemon, true);
+    const legacyFlag = "use" + "Daemon";
+    assert.equal(Object.hasOwn(DEFAULTS, legacyFlag), false);
 
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-cfg-3b-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-cfg-6b-"));
     const prevDir = process.env.ENHANCED_MPV_CONFIG_DIR;
     process.env.ENHANCED_MPV_CONFIG_DIR = tmpDir;
     try {
@@ -295,18 +296,11 @@ describe("Card 3b: host getConfig", () => {
         "utf8"
       );
       const { handle } = require("../index");
-      const defaultRes = await handle({ action: "getConfig" });
-      assert.equal(defaultRes.ok, true);
-      assert.equal(defaultRes.config.useDaemon, true);
-      assert.equal(defaultRes.config.daemonPort, 54321);
-      assert.equal(defaultRes.config.daemonToken, "0123456789abcdef0123456789abcdef");
-
-      fs.writeFileSync(path.join(tmpDir, "config.json"), JSON.stringify({ useDaemon: false }), "utf8");
-      const falseRes = await handle({ action: "getConfig" });
-      assert.equal(falseRes.ok, true);
-      assert.equal(falseRes.config.useDaemon, false);
-      assert.equal(falseRes.config.daemonPort, undefined);
-      assert.equal(falseRes.config.daemonToken, undefined);
+      const res = await handle({ action: "getConfig" });
+      assert.equal(res.ok, true);
+      assert.equal(Object.hasOwn(res.config, legacyFlag), false);
+      assert.equal(res.config.daemonPort, undefined);
+      assert.equal(res.config.daemonToken, undefined);
     } finally {
       if (prevDir === undefined) delete process.env.ENHANCED_MPV_CONFIG_DIR;
       else process.env.ENHANCED_MPV_CONFIG_DIR = prevDir;

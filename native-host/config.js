@@ -28,7 +28,6 @@ const DEFAULTS = {
   ytdlFormat: "bestvideo*+bestaudio/best",
   ytdlExtractorArgs: "youtube:player_client=visionos;skip=hls,dash,translated_subs",
   keepWarm: true,
-  useDaemon: true,
   performanceGovernorTier: "auto",
   profiles: [
     { name: "Anime Upscale", mpvProfile: "anime-upscale" },
