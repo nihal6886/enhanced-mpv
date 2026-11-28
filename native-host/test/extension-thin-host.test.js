@@ -121,7 +121,12 @@ function createBackgroundHarness({ videoState = null } = {}) {
   };
 }
 
-function createPopupHarness({ launchResponse = { result: { ok: true } }, startTime = 77.6 } = {}) {
+function createPopupHarness({
+  launchResponse = { result: { ok: true } },
+  startTime = 77.6,
+  getStateResponse = { videos: [{ url: "https://www.youtube.com/watch?v=O8yWDJDyu70" }], subs: [] },
+  tabScanResponse = null,
+} = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "popup.js");
   const code = fs.readFileSync(file, "utf8");
 
@@ -183,6 +188,8 @@ function createPopupHarness({ launchResponse = { result: { ok: true } }, startTi
     ["linkExtension", makeElement("linkExtension")],
     ["linkDot", makeElement("linkDot")],
     ["linkText", makeElement("linkText")],
+    ["pageTitle", makeElement("pageTitle")],
+    ["count", makeElement("count")],
     ["videos", makeElement("videos")],
     ["subs", makeElement("subs")],
   ]);
@@ -213,7 +220,10 @@ function createPopupHarness({ launchResponse = { result: { ok: true } }, startTi
           };
         }
         if (msg && msg.type === "getState") {
-          return { videos: [{ url: "https://www.youtube.com/watch?v=O8yWDJDyu70" }], subs: [] };
+          return getStateResponse;
+        }
+        if (msg && msg.type === "REQUEST_TAB_SCAN") {
+          return tabScanResponse;
         }
         if (msg && msg.type === "launch") {
           return typeof launchResponse === "function" ? launchResponse(msg) : launchResponse;
@@ -243,7 +253,15 @@ function createPopupHarness({ launchResponse = { result: { ok: true } }, startTi
         },
       }],
     },
-    storage: { sync: { set: async () => {} } },
+    storage: {
+      sync: {
+        get: async () => ({ autoIntercept: false, autoPlay: true }),
+        set: async () => {},
+      },
+      local: {
+        get: async () => ({}),
+      },
+    },
   };
 
   const sandbox = {
@@ -455,5 +473,41 @@ describe("Card 5: popup go() pending state and parallel awaits", () => {
     assert.ok(events.indexOf("audioTrack") < events.indexOf("pauseFrame"), "audioTrack probe should start before pauseFrame finishes");
     assert.ok(events.indexOf("getState") < events.indexOf("pauseFrame"), "getState should start before pauseFrame finishes");
     assert.equal(events[events.length - 1], "launch");
+  });
+});
+
+describe("Card 6d: popup stream list rendering", () => {
+  it("renders 2 stream rows from a fake background response with 2 streams", { timeout: 60000 }, async () => {
+    const p = createPopupHarness({
+      getStateResponse: {
+        videos: [
+          { url: "https://www.youtube.com/watch?v=O8yWDJDyu70", label: "YouTube page (yt-dlp)", primary: true, type: "ytdlp" },
+          { url: "https://cdn.example.com/master.m3u8", height: 1080, type: "hls" },
+        ],
+        subs: [],
+      },
+    });
+
+    await p.popup.load();
+
+    const videosEl = p.elements.get("videos");
+    assert.equal(videosEl.classList.contains("muted"), false);
+    const rows = videosEl.innerHTML.match(/class="stream-row/g) || [];
+    assert.equal(rows.length, 2);
+    assert.equal(p.elements.get("count").textContent, "2");
+    assert.equal(p.elements.get("pageTitle").textContent, "Test");
+  });
+
+  it("renders empty state when background returns no streams", { timeout: 60000 }, async () => {
+    const p = createPopupHarness({
+      getStateResponse: { videos: [], subs: [] },
+    });
+
+    await p.popup.load();
+
+    const videosEl = p.elements.get("videos");
+    assert.equal(videosEl.classList.contains("muted"), true);
+    assert.equal(videosEl.textContent, "None yet. Play the page video once.");
+    assert.equal(p.elements.get("count").textContent, "0");
   });
 });

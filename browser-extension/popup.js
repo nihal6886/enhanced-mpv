@@ -2,6 +2,104 @@
 
 function $(id) { return document.getElementById(id); }
 
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "\u0026")
+    .replace(/</g, "\u003C")
+    .replace(/>/g, "\u003E")
+    .replace(/"/g, "\u0022");
+}
+
+function shortUrl(u) {
+  try {
+    const x = new URL(u);
+    return x.hostname + x.pathname.slice(0, 48);
+  } catch {
+    return String(u).slice(0, 64);
+  }
+}
+
+// Clear stream quality badges (4K / 1080p / HLS / YT-DLP) derived from the URL.
+// Adds AUDIO+VIDEO badge for verified master manifests with audio, or video-only with paired audio.
+// Adds a VIDEO ONLY warning for video-only sub-playlists without paired audio.
+function qualityBadges(it) {
+  const u = String(it.url || "").toLowerCase();
+  const badges = [];
+  if (it.primary || it.type === "ytdlp") badges.push({ text: "YT-DLP", class: "" });
+  if (it.height && it.height >= 2160) badges.push({ text: "4K", class: "" });
+  else if (it.height && it.height >= 1440) badges.push({ text: "1440p", class: "" });
+  else if (it.height && it.height >= 1080) badges.push({ text: "1080p", class: "" });
+  else if (it.height && it.height >= 720) badges.push({ text: "720p", class: "" });
+  else if (it.height && it.height >= 480) badges.push({ text: "480p", class: "" });
+  else if (it.height && it.height > 0) badges.push({ text: it.height + "p", class: "" });
+  else if (/2160|4k|uhd/.test(u)) badges.push({ text: "4K", class: "" });
+  else if (/1440|2k|qhd/.test(u)) badges.push({ text: "1440p", class: "" });
+  else if (/1080|fhd/.test(u)) badges.push({ text: "1080p", class: "" });
+  else if (/720/.test(u)) badges.push({ text: "720p", class: "" });
+  if (/\.m3u8/.test(u)) badges.push({ text: "HLS", class: "" });
+  else if (/\.mpd/.test(u)) badges.push({ text: "DASH", class: "" });
+  else if (/\.(mp4|mkv|webm)/.test(u)) badges.push({ text: "FILE", class: "" });
+  if (badges.length === 0 && it.type) badges.push({ text: String(it.type).toUpperCase(), class: "" });
+
+  // AUDIO+VIDEO badge for verified master manifests with audio track
+  if (it.isVerifiedMaster === true || (it.verified === true && it.kind === "hls-master")) {
+    const manifestInfo = it.manifestInfo || {};
+    if (manifestInfo.hasAudio === true) {
+      badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
+    }
+  } else if (it.kind === "hls-video-only" && it.audioUrl) {
+    badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
+  } else if (it.kind === "hls-video-only" && !it.audioUrl) {
+    badges.push({ text: "VIDEO ONLY", class: "video-only" });
+  }
+  if (it.type === "youtube-extracted") {
+    if (it.hasAudio === false && it.isVideoOnly) {
+      badges.push({ text: "VIDEO ONLY", class: "video-only" });
+    } else if (it.hasAudio) {
+      badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
+    }
+    if (it.codecs) {
+      const codecBadge = it.codecs.includes("av01") ? "AV1" :
+        it.codecs.includes("hev") || it.codecs.includes("h265") ? "HEVC" :
+        it.codecs.includes("avc") || it.codecs.includes("h264") ? "H264" :
+        it.codecs.includes("vp9") ? "VP9" : "";
+      if (codecBadge) badges.push({ text: codecBadge, class: "" });
+    }
+  }
+
+  return badges.slice(0, 5).map((b) => '<span class="quality-tag ' + escapeHtml(b.class) + '">' + escapeHtml(b.text) + "</span>").join("");
+}
+
+const COPY_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">'
+  + '<rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/>'
+  + '<path d="M3.5 10.5V3.5a1 1 0 0 1 1-1h7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
+
+function renderList(el, items, empty) {
+  if (!el) return;
+  if (!items || items.length === 0) {
+    el.textContent = empty;
+    el.classList.add("muted");
+    return;
+  }
+  el.classList.remove("muted");
+  el.innerHTML = items.map((it, i) => {
+    const tag = it.label || it.language || "";
+    const text = it.primary && it.label ? it.label : shortUrl(it.url);
+    const bitrateInfo = it.bitrate ? ` · ${Math.round(it.bitrate / 1000)}k` : "";
+    const codecInfo = it.codecs ? ` · ${it.codecs}` : "";
+    const fpsInfo = it.fps ? ` · ${it.fps}fps` : "";
+    const extraInfo = bitrateInfo + codecInfo + fpsInfo;
+    return '<div class="stream-row' + (it.primary ? " primary" : "") + '">'
+      + '<input type="radio" name="stream" value="' + i + '"' + (i === 0 ? " checked" : "") + " />"
+      + '<span class="stream-text" title="' + escapeHtml(it.url) + '">' + escapeHtml(text) + "</span>"
+      + (it.primary && tag ? '<span class="muted small">' + escapeHtml(tag) + "</span>" : "")
+      + (extraInfo ? '<span class="muted small" style="margin-left:8px;">' + escapeHtml(extraInfo) + "</span>" : "")
+      + '<span class="quality">' + qualityBadges(it) + "</span>"
+      + '<button type="button" class="copy-url" data-url="' + escapeHtml(it.url) + '"'
+      + ' title="Copy stream URL" aria-label="Copy stream URL">' + COPY_ICON + "</button>"
+      + "</div>";
+  }).join("");
+}
 
 function bindList(el) {
   el.addEventListener("click", async (e) => {
@@ -60,6 +158,60 @@ async function refreshLinkStatus() {
 
   return linked;
 }
+
+function needsAudioScan(state) {
+  if (!state || !Array.isArray(state.videos)) return false;
+  return state.videos.some((v) => /m3u8_proxy\/video\//i.test(v.url || "") && v.kind === "hls-video-only" && !v.audioUrl);
+}
+
+function applyPopupState(state) {
+  const videos = (state && Array.isArray(state.videos)) ? state.videos : [];
+  const subs = (state && Array.isArray(state.subs)) ? state.subs : [];
+  renderList($("videos"), videos, "None yet. Play the page video once.");
+  renderList($("subs"), subs, "None captured.");
+  if ($("count")) $("count").textContent = String(videos.length + subs.length);
+}
+
+async function load() {
+  const tab = await activeTab();
+  if (tab) {
+    if ($("pageTitle")) $("pageTitle").textContent = tab.title || tab.url || "";
+    let state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
+    if (needsAudioScan(state)) {
+      const rescanned = await chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url });
+      if (rescanned) state = rescanned;
+    }
+    applyPopupState(state);
+    if (tab.id != null) {
+      chrome.runtime.sendMessage({ type: "REQUEST_TAB_SCAN", tabId: tab.id })
+        .then((scanned) => {
+          if (!scanned || !Array.isArray(scanned.videos)) return;
+          if (needsAudioScan(scanned)) {
+            return chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url })
+              .then((rescanned) => applyPopupState(rescanned || scanned));
+          }
+          applyPopupState(scanned);
+          return null;
+        })
+        .catch(() => {});
+    }
+  }
+  if (chrome.storage && chrome.storage.sync && typeof chrome.storage.sync.get === "function") {
+    const sync = await chrome.storage.sync.get(["autoIntercept", "autoPlay"]);
+    if ($("autoIntercept")) $("autoIntercept").checked = Boolean(sync && sync.autoIntercept);
+    if ($("autoPlay")) $("autoPlay").checked = !(sync && sync.autoPlay === false);
+  }
+  await refreshLinkStatus();
+  if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+    const stored = await chrome.storage.local.get("lastLaunch");
+    const last = stored && stored.lastLaunch;
+    if (last && last.result) showError(last.result);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  void load();
+});
 
 
 function isYoutubeTab(tab) {
