@@ -35,16 +35,6 @@ Summary: Made `ytdlExtractorArgs` configurable in `config.js`/`default-config.js
 Status: [x]
 Summary: Set download_button=no in mpv-config/script-opts/modernz.conf to stop per-file yt-dlp filesize probes on HTTP streams (0 yt-dlp processes during playback), and parallelized popup.js go() awaits (reusing tab in selectedStream(tab) and starting selectedYoutubeAudioTrack concurrently with playback/takeover, 115.55 ms -> 86.76 ms at 20 ms simulated IPC); lint:js, lint:lua, and 137 tests passed.
 
-## Gate G1: Live test of the thin host in Brave (maintainer, manual)
-Status: [manual]
-Steps:
-1. In $HOME\.enhanced-mpv\config.json set "useDaemon": false.
-2. Kill any daemon: Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object CommandLine -match 'launch-daemon' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-3. Reload the extension in brave://extensions and open its service worker console.
-4. On a YouTube watch page wait 20 s, then click Launch. Then try a direct mp4 or m3u8 page.
-5. Pass if mpv opens with audio at the tab's current time on both, and no launch-daemon process comes back (rerun step 2 with Select-Object ProcessId).
-6. Set Status to [x] when it passes. If not, send Claude the console error and which URL type failed, and set [blocked].
-
 ## Card 6a: Remove daemon paths from the extension
 Status: [x]
 Summary: Removed the daemon HTTP bridge, endpoint discovery, status/pipeline polling, useDaemon branches and pipeline popup UI from background.js, popup.js and popup.html (thin host is now the only launch and prewarm path), restored selectedStream and selectedYoutubeAudioTrack, and deleted the daemon-retry test; lint:js, lint:lua and 135 tests passed (68 insertions, 1091 deletions); the popup live check needs the maintainer.
@@ -56,6 +46,32 @@ Summary: Deleted launch-daemon.js, pipeline-state.js, standby-policy.js, loopbac
 ## Card 6c: Installers, doctor and docs match the new design
 Status: [x]
 Summary: Removed daemon startup, health check, and process-kill rules from scripts/install.ps1 (plus cleaned up local enhanced-mpv.ico on uninstall), aligned Brave-Browser registry key in installer/setup.iss and native-host/doctor.js, printed config precedence in doctor.js CLI output, and updated daemon references in README.md, docs/, dev-tools.lua, and stream-controller.lua; lint:js, lint:lua, 125 tests, install.ps1 parse check, and rg check passed (install.ps1 not executed; maintainer reruns install.ps1 and reg query).
+
+## Card 6d: Repair live regressions: popup stream list and window raise
+Status: [x]
+Summary: Restored `escapeHtml`, `shortUrl`, `qualityBadges`, `COPY_ICON`, `renderList`, `needsAudioScan`, `applyPopupState`, and `load()` on `DOMContentLoaded` in `browser-extension/popup.js`, restored `reveal_window(hwnd)` on first window appearance in `mpv-config/scripts/window-icon.lua` using `IsIconic` -> `SW_RESTORE` and `HWND_TOPMOST` -> `HWND_NOTOPMOST` + `BringWindowToTop`/`SetForegroundWindow` (no permanent `--ontop`), and added Card 6d popup harness tests in `native-host/test/extension-thin-host.test.js`; `lint:js`, `lint:lua`, and 127 tests pass, live launch places `enhanced-mpv` above Notepad in Z-order (`GetForegroundWindow()` is `0` in this non-interactive session; Brave popup + unlocked foreground check need the maintainer).
+
+## Card 6e: One player at a time, and a Queue that works
+Status: [ ]
+Budget: 30
+Read: launchThin and the pipe and spawn code in native-host/index.js and resolve-cache.js (rg first); mpv-options.js; the launch and queue message handling in background.js (rg for queue)
+Edit: native-host/index.js, resolve-cache.js, background.js only if the message needs a new field, tests
+Context: the daemon used to keep one mpv and replace or append to it. The thin host spawns a new mpv with a unique pipe on every launch, so players pile up and Queue in MPV has no pipe to talk to.
+Change:
+- The host records the current player in ~/.enhanced-mpv/player.json: pid, pipe name, startedAt, page URL. No headers, cookies or tokens.
+- On Launch: if the recorded player is alive (pid exists and its pipe answers), reuse it: send loadfile with replace and the per-file options over its pipe, and raise its window. Otherwise spawn a new player and record it. Clean up a stale player.json.
+- On Queue: loadfile append over the recorded pipe. With no live player, behave like Launch.
+- A user config option chooses "replace" or "new window" (default replace); defaults live in native-host code.
+Acceptance: unit tests with a fake pipe and fake pid liveness; live: launch twice and Get-Process mpv shows one process with the second video playing in the same window; Queue appends; after killing mpv, Launch spawns a new player.
+
+## Gate G1: Live test of the thin host in Brave (maintainer, manual)
+Status: [manual]
+Steps:
+1. Close old players: Stop-Process -Name mpv -ErrorAction SilentlyContinue. Reload the extension in brave://extensions, then reload the YouTube tab (content scripts only attach to pages loaded after a reload).
+2. On a YouTube watch page, play for 20 s, open the popup (streams or the yt-dlp fallback line should show), then click Launch.
+3. Pass if the mpv window comes to the front with audio at the tab's current time, Launch again replaces the video in the same window (Get-Process mpv shows one process), and Queue in MPV appends.
+4. Repeat on a direct mp4 or m3u8 page.
+5. Set Status to [x] when everything passes. If not, send Claude the service worker console error, what the popup shows, and the output of Get-Process mpv | Select Id,MainWindowTitle,MainWindowHandle.
 
 ## Gate G3: Frame pacing check on the 144 Hz display (maintainer, manual)
 Status: [manual]
