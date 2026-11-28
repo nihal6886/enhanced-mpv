@@ -64,15 +64,6 @@ const bg = loadBackground();
 const VIDEO_PROXY = "https://hls.shegu.net/m3u8_proxy/video/8700/index.m3u8";
 const AUDIO_PROXY = "https://hls.shegu.net/m3u8_proxy/audio/8700/index.m3u8";
 
-describe("extension daemon dispatch retry policy", () => {
-  it("does not replay a play request when the daemon response timed out", () => {
-    assert.equal(bg.shouldRetryDaemonDispatch({ ok: false, code: "DAEMON_TIMEOUT" }), false);
-    assert.equal(bg.shouldRetryDaemonDispatch({ ok: false, code: "DAEMON_REQUEST_FAILED" }), true);
-    assert.equal(bg.shouldRetryDaemonDispatch(null), true);
-    assert.equal(bg.shouldRetryDaemonDispatch({ ok: true }), false);
-  });
-});
-
 describe("extension stream scoring: m3u8_proxy audio pairing", () => {
   it("classifies proxy audio as hls-audio-only (not a master manifest)", () => {
     const r = bg.scoreStreamCandidate(AUDIO_PROXY, {}, 1, [], [], null);

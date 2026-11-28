@@ -2,140 +2,6 @@
 
 function $(id) { return document.getElementById(id); }
 
-function escapeHtml(s) {
-  return String(s == null ? "" : s)
-    .replace(/&/g, "\u0026")
-    .replace(/</g, "\u003C")
-    .replace(/>/g, "\u003E")
-    .replace(/"/g, "\u0022");
-}
-
-function shortUrl(u) {
-  try {
-    const x = new URL(u);
-    return x.hostname + x.pathname.slice(0, 48);
-  } catch {
-    return String(u).slice(0, 64);
-  }
-}
-
-// Pipeline stages from unified state machine
-const PipelineStage = {
-  IDLE: "IDLE",
-  SNIFFING: "SNIFFING",
-  PROBING: "PROBING",
-  PREWARMING: "PREWARMING",
-  SHADOW_READY: "SHADOW_READY",
-  LAUNCHING: "LAUNCHING",
-  PLAYING: "PLAYING",
-  FAILOVER: "FAILOVER",
-};
-
-let cachedPipelineState = null;
-
-// Clear stream quality badges (4K / 1080p / HLS / YT-DLP) derived from the URL.
- // Adds AUDIO+VIDEO badge for verified master manifests with audio, or video-only with paired audio.
-  // Adds a VIDEO ONLY warning for video-only sub-playlists without paired audio.
-function qualityBadges(it) {
-  const u = String(it.url || "").toLowerCase();
-  const badges = [];
-  if (it.primary || it.type === "ytdlp") badges.push({ text: "YT-DLP", class: "" });
-  if (it.height && it.height >= 2160) badges.push({ text: "4K", class: "" });
-  else if (it.height && it.height >= 1440) badges.push({ text: "1440p", class: "" });
-  else if (it.height && it.height >= 1080) badges.push({ text: "1080p", class: "" });
-  else if (it.height && it.height >= 720) badges.push({ text: "720p", class: "" });
-  else if (it.height && it.height >= 480) badges.push({ text: "480p", class: "" });
-  else if (it.height && it.height > 0) badges.push({ text: it.height + "p", class: "" });
-  else if (/2160|4k|uhd/.test(u)) badges.push({ text: "4K", class: "" });
-  else if (/1440|2k|qhd/.test(u)) badges.push({ text: "1440p", class: "" });
-  else if (/1080|fhd/.test(u)) badges.push({ text: "1080p", class: "" });
-  else if (/720/.test(u)) badges.push({ text: "720p", class: "" });
-  if (/\.m3u8/.test(u)) badges.push({ text: "HLS", class: "" });
-  else if (/\.mpd/.test(u)) badges.push({ text: "DASH", class: "" });
-  else if (/\.(mp4|mkv|webm)/.test(u)) badges.push({ text: "FILE", class: "" });
-  if (badges.length === 0 && it.type) badges.push({ text: String(it.type).toUpperCase(), class: "" });
-
-  // AUDIO+VIDEO badge for verified master manifests with audio track
-  if (it.isVerifiedMaster === true || (it.verified === true && it.kind === "hls-master")) {
-    const manifestInfo = it.manifestInfo || {};
-    if (manifestInfo.hasAudio === true) {
-      badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
-    }
-  }
-  // AUDIO+VIDEO badge for video-only that successfully paired with audio
-  else if (it.kind === "hls-video-only" && it.audioUrl) {
-    badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
-  }
-  // VIDEO ONLY warning for video-only sub-playlists without paired audio
-  else if (it.kind === "hls-video-only" && !it.audioUrl) {
-      badges.push({ text: "VIDEO ONLY", class: "video-only" });
-  }
-  // YouTube extracted stream badges
-  if (it.type === "youtube-extracted" || it.type === "youtube-extracted") {
-    if (it.hasAudio === false && it.isVideoOnly) {
-    badges.push({ text: "VIDEO ONLY", class: "video-only" });
-    } else if (it.hasAudio) {
-      badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
-    }
-    if (it.codecs) {
-      const codecBadge = it.codecs.includes("av01") ? "AV1" :
-                         it.codecs.includes("hev") || it.codecs.includes("h265") ? "HEVC" :
-                         it.codecs.includes("avc") || it.codecs.includes("h264") ? "H264" :
-                         it.codecs.includes("vp9") ? "VP9" : "";
-      if (codecBadge) badges.push({ text: codecBadge, class: "" });
-    }
-  }
-
-  // PipelineState badges
-  if (cachedPipelineState) {
-    const stage = cachedPipelineState.stage;
-    if (stage === PipelineStage.SHADOW_READY) {
-      badges.unshift({ text: "SHADOW READY", class: "shadow-ready" });
-    } else if (stage === PipelineStage.PREWARMING) {
-      badges.unshift({ text: "PREWARMING", class: "prewarming" });
-    } else if (stage === PipelineStage.PROBING) {
-      badges.unshift({ text: "PROBING", class: "probing" });
-    } else if (stage === PipelineStage.SNIFFING) {
-      badges.unshift({ text: "SNIFFING", class: "sniffing" });
-    } else if (stage === PipelineStage.LAUNCHING) {
-      badges.unshift({ text: "LAUNCHING", class: "launching" });
-    } else if (stage === PipelineStage.FAILOVER) {
-      badges.unshift({ text: "FAILOVER", class: "failover" });
-    }
-  }
-
-  return badges.slice(0, 5).map((b) => '<span class="quality-tag ' + escapeHtml(b.class) + '">' + escapeHtml(b.text) + "</span>").join("");
-}
-
-const COPY_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">'
-  + '<rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/>'
-  + '<path d="M3.5 10.5V3.5a1 1 0 0 1 1-1h7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
-
-function renderList(el, items, empty) {
-  if (!items || items.length === 0) {
-    el.textContent = empty;
-    el.classList.add("muted");
-    return;
-  }
-  el.classList.remove("muted");
-  el.innerHTML = items.map((it, i) => {
-    const tag = it.label || it.language || "";
-    const text = it.primary && it.label ? it.label : shortUrl(it.url);
-    const bitrateInfo = it.bitrate ? ` · ${Math.round(it.bitrate / 1000)}k` : "";
-    const codecInfo = it.codecs ? ` · ${it.codecs}` : "";
-    const fpsInfo = it.fps ? ` · ${it.fps}fps` : "";
-    const extraInfo = bitrateInfo + codecInfo + fpsInfo;
-    return '<div class="stream-row' + (it.primary ? " primary" : "") + '">'
-      + '<input type="radio" name="stream" value="' + i + '"' + (i === 0 ? " checked" : "") + " />"
-      + '<span class="stream-text" title="' + escapeHtml(it.url) + '">' + escapeHtml(text) + "</span>"
-      + (it.primary && tag ? '<span class="muted small">' + escapeHtml(tag) + "</span>" : "")
-      + (extraInfo ? '<span class="muted small" style="margin-left:8px;">' + escapeHtml(extraInfo) + "</span>" : "")
-      + '<span class="quality">' + qualityBadges(it) + "</span>"
-      + '<button type="button" class="copy-url" data-url="' + escapeHtml(it.url) + '"'
-      + ' title="Copy stream URL" aria-label="Copy stream URL">' + COPY_ICON + "</button>"
-      + "</div>";
-  }).join("");
-}
 
 function bindList(el) {
   el.addEventListener("click", async (e) => {
@@ -179,7 +45,6 @@ async function activeTab() {
   return tabs[0];
 }
 
-let daemonModeEnabled = true;
 
 // Confirm native host reachability and whether this extension id is registered.
 async function refreshLinkStatus() {
@@ -188,295 +53,14 @@ async function refreshLinkStatus() {
   const text = $("linkText");
   const res = await chrome.runtime.sendMessage({ type: "native", payload: { action: "getConfig" } });
   const linked = Boolean(res && res.ok && res.config && res.config.extensionId === chrome.runtime.id);
-  daemonModeEnabled = !(res && res.config && res.config.useDaemon === false);
   dot.classList.toggle("connected", linked);
   dot.classList.toggle("offline", !linked);
   btn.hidden = linked;
   text.textContent = linked ? "Connected" : (res && res.ok ? "Not linked" : "Host offline");
 
-  if (daemonModeEnabled) {
-    chrome.runtime.sendMessage({ type: "native", payload: { action: "prewarm" } }).catch(() => {});
-    startPipelineStatePolling();
-    await fetchDaemonStatus();
-  } else {
-    stopPipelineStatePolling();
-    const daemonDot = document.getElementById("daemonDot");
-    const daemonText = document.getElementById("daemonText");
-    if (daemonDot && daemonText) {
-      daemonDot.classList.remove("connected", "offline");
-      daemonText.textContent = "THIN";
-      daemonText.style.color = "";
-    }
-  }
   return linked;
 }
 
-// Resolve the live daemon port/token: config on disk first, then a ping that
-// asks the native host to (re)start and report the daemon.
-async function resolveDaemonEndpoint() {
-  try {
-    const res = await chrome.runtime.sendMessage({ type: "native", payload: { action: "getConfig" } });
-    if (res && res.config && res.config.daemonPort && res.config.daemonToken) {
-      return { port: res.config.daemonPort, token: res.config.daemonToken };
-    }
-  } catch {
-    // native host unavailable; try ping below
-  }
-  try {
-    const result = await chrome.runtime.sendMessage({ type: "native", payload: { action: "ping" } });
-    const ep = (result && result.daemon) || (result && result.port ? { port: result.port, token: result.token } : null);
-    if (ep && ep.port && ep.token) return { port: ep.port, token: ep.token };
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-// Fetch daemon status via HTTP /health
-async function fetchDaemonStatus() {
-  const daemonDot = document.getElementById("daemonDot");
-  const daemonText = document.getElementById("daemonText");
-
-  if (!daemonDot || !daemonText) return;
-
-  const endpoint = await resolveDaemonEndpoint();
-  if (endpoint) {
-    try {
-      const healthRes = await fetch(`http://127.0.0.1:${endpoint.port}/health`, {
-        method: "GET",
-        cache: "no-store",
-        signal: AbortSignal.timeout(600),
-      });
-      if (healthRes.ok) {
-        daemonDot.classList.add("connected");
-        daemonDot.classList.remove("offline");
-        daemonText.textContent = "LIVE";
-        daemonText.style.color = "var(--emerald-bright)";
-        return;
-      }
-    } catch {
-      // fall through to offline
-    }
-  }
-
-  daemonDot.classList.add("offline");
-  daemonDot.classList.remove("connected");
-  daemonText.textContent = "OFFLINE";
-  daemonText.style.color = "var(--rose)";
-}
-
-// Update PipelineState UI from daemon
-function updatePipelineStateUI(pipelineState) {
-  if (!pipelineState) return;
-
-  cachedPipelineState = pipelineState;
-
-  const stagePill = document.getElementById("stagePill");
-  const stageLabel = stagePill && stagePill.querySelector(".stage-label");
-  const prewarmEl = document.getElementById("prewarmMs");
-  const relayStatsEl = document.getElementById("relayStats");
-
-  if (stagePill) {
-    stagePill.className = "pipeline-stage-pill";
-    stagePill.style.display = "flex";
-    const stage = pipelineState.stage;
-    if (stage === PipelineStage.SHADOW_READY) {
-      stagePill.classList.add("shadow-ready");
-      if (stageLabel) stageLabel.textContent = "SHADOW READY";
-    } else if (stage === PipelineStage.PREWARMING) {
-      stagePill.classList.add("prewarming");
-      if (stageLabel) stageLabel.textContent = "PREWARMING";
-    } else if (stage === PipelineStage.PROBING) {
-      stagePill.classList.add("probing");
-      if (stageLabel) stageLabel.textContent = "PROBING";
-    } else if (stage === PipelineStage.SNIFFING) {
-      stagePill.classList.add("sniffing");
-      if (stageLabel) stageLabel.textContent = "SNIFFING";
-    } else if (stage === PipelineStage.LAUNCHING) {
-      stagePill.classList.add("launching");
-      if (stageLabel) stageLabel.textContent = "LAUNCHING";
-    } else if (stage === PipelineStage.FAILOVER) {
-      stagePill.classList.add("failover");
-      if (stageLabel) stageLabel.textContent = "FAILOVER";
-    } else {
-      if (stageLabel) stageLabel.textContent = stage;
-    }
-  }
-
-  if (prewarmEl && pipelineState.prewarmMs) {
-    prewarmEl.textContent = `${pipelineState.prewarmMs}ms`;
-    prewarmEl.style.display = "inline";
-  } else if (prewarmEl) {
-    prewarmEl.style.display = "none";
-  }
-
-  if (relayStatsEl && pipelineState.relayStats && pipelineState.relayStats.bytesPrefetched) {
-    const mb = (pipelineState.relayStats.bytesPrefetched / 1024 / 1024).toFixed(1);
-    const segs = pipelineState.relayStats.segmentsCached || 0;
-    relayStatsEl.textContent = `RAM Ring: ${mb} MiB / ${segs} segs`;
-    relayStatsEl.style.display = "inline";
-  } else if (relayStatsEl) {
-    relayStatsEl.style.display = "none";
-  }
-
-  const telemetry = pipelineState.telemetry || {};
-  const formatRate = (value) => Number.isFinite(Number(value)) && Number(value) > 0
-    ? (Number(value) / 1000000).toFixed(1) + " Mb/s" : "—";
-  const setTelemetry = (id, value) => {
-    const element = document.getElementById(id);
-    if (element) element.textContent = value == null || value === "" ? "—" : String(value);
-  };
-  setTelemetry("telemetryVideoRate", formatRate(telemetry["video-bitrate"]));
-  setTelemetry("telemetryAudioRate", formatRate(telemetry["audio-bitrate"]));
-  const cacheSeconds = telemetry["demuxer-cache-duration"];
-  setTelemetry("telemetryCache", cacheSeconds != null && Number.isFinite(Number(cacheSeconds))
-    ? Number(cacheSeconds).toFixed(1) + " s" : "—");
-  const width = Number(telemetry.width) || 0;
-  const height = Number(telemetry.height) || 0;
-  setTelemetry("telemetryResolution", width > 0 && height > 0 ? width + "×" + height : "—");
-  setTelemetry("telemetryCodec", telemetry["video-codec"] || "—");
-  const relayCount = pipelineState.relayStats && pipelineState.relayStats.activeRelays;
-  const relays = Number(relayCount);
-  setTelemetry("telemetryRelay", relayCount != null && Number.isFinite(relays)
-    ? (relays > 0 ? relays + " active" : "off") : "—");
-
-  // Re-render lists to show PipelineState badges (async, non-blocking)
-  if (cachedPipelineState && cachedPipelineState.candidates) {
-    void (async () => {
-      try {
-        const tab = await activeTab();
-        if (tab) {
-          const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
-          if (state && state.videos) {
-            renderList($("videos"), state.videos, "None yet. Play the page video once.");
-          }
-        }
-      } catch { /* ignore */ }
-    })();
-  }
-}
-
-// PipelineState polling via HTTP /state endpoint (only while popup is open)
-let pipelinePollTimer = null;
-let daemonEndpoint = null;
-
-// Fetch daemon endpoint from the native host (validated via /health).
-async function fetchDaemonEndpoint() {
-  return resolveDaemonEndpoint();
-}
-
-// Poll PipelineState from daemon via HTTP /state
-async function pollPipelineState() {
-  if (!daemonEndpoint) {
-    daemonEndpoint = await fetchDaemonEndpoint();
-    if (!daemonEndpoint) return;
-  }
-
-  try {
-    const res = await fetch(`http://127.0.0.1:${daemonEndpoint.port}/state`, {
-      method: "GET",
-      cache: "no-store",
-      headers: { "X-Enhanced-Mpv-Token": daemonEndpoint.token },
-      signal: AbortSignal.timeout(400),
-    });
-    if (!res.ok) {
-      if (res.status === 401 || res.status === 403) {
-        daemonEndpoint = null; // Force re-fetch
-      }
-      return;
-    }
-    const data = await res.json();
-    if (data && data.payload) {
-      cachedPipelineState = data.payload;
-      updatePipelineStateUI(data.payload);
-    }
-  } catch {
-    // Ignore network errors - daemon may be restarting
-  }
-}
-
-function startPipelineStatePolling() {
-  if (pipelinePollTimer) return;
-  // Initial immediate poll
-  pollPipelineState();
-  // PipelineState and telemetry update at 2 Hz.
-  pipelinePollTimer = setInterval(pollPipelineState, 500);
-}
-
-function stopPipelineStatePolling() {
-  if (pipelinePollTimer) {
-    clearInterval(pipelinePollTimer);
-    pipelinePollTimer = null;
-  }
-  daemonEndpoint = null;
-}
-
-document.addEventListener("DOMContentLoaded", () => {
-  refreshLinkStatus();
-
-  chrome.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
-    const tab = tabs && tabs[0];
-    if (tab && tab.id != null) {
-      chrome.runtime.sendMessage({ type: "REQUEST_TAB_SCAN", tabId: tab.id }).catch(() => {});
-    }
-  }).catch(() => {});
-});
-
-window.addEventListener("beforeunload", () => {
-  stopPipelineStatePolling();
-});
-
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") {
-    if (daemonModeEnabled) startPipelineStatePolling();
-  } else {
-    stopPipelineStatePolling();
-  }
-});
-
-async function selectedStream(tabOverride = null) {
-  const tab = tabOverride || await activeTab();
-  const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
-  const radio = document.querySelector("input[name=stream]:checked");
-  const idx = radio ? Number(radio.value) : 0;
-  const candidate = state && state.videos && state.videos[idx] || null;
-  return { url: candidate ? candidate.url : tab.url, candidate };
-}
-
-async function selectedYoutubeAudioTrack(tabId) {
-  try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
-      world: "MAIN",
-      func: () => {
-        const player = window.movie_player || document.getElementById("movie_player");
-        if (!player) return null;
-        let track = null;
-        for (const method of ["getAudioTrack", "getAudioTrackInfo"]) {
-          if (typeof player[method] === "function") {
-            try {
-              track = player[method]();
-              if (track) break;
-            } catch { /* try the next player API */ }
-          }
-        }
-        if (!track && typeof player.getAudioTrackId === "function") {
-          try { track = player.getAudioTrackId(); } catch { /* player API unavailable */ }
-        }
-        if (typeof track === "string") track = { id: track };
-        if (!track || typeof track !== "object") return null;
-        const displayName = typeof track.displayName === "string" ? track.displayName
-          : track.displayName?.simpleText || track.displayName?.runs?.map((part) => part.text || "").join("") || "";
-        const id = String(track.id || track.trackId || "");
-        const idLanguage = id.match(/(?:^|[._])([a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?=[._]|$)/i)?.[1] || "";
-        const language = String(track.languageCode || track.language || track.lang || idLanguage);
-        return id || language || displayName ? { id, language, displayName } : null;
-      },
-    });
-    return results && results[0] && results[0].result || null;
-  } catch { /* non-YouTube tab, unavailable player API, or activeTab restriction */ }
-  return null;
-}
 
 function isYoutubeTab(tab) {
   try {
@@ -718,6 +302,49 @@ function resetLaunchProgress(progressEl, primaryActions) {
   if ($("fallback")) $("fallback").disabled = false;
 }
 
+async function selectedStream(tabOverride = null) {
+  const tab = tabOverride || await activeTab();
+  const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
+  const radio = document.querySelector("input[name=stream]:checked");
+  const idx = radio ? Number(radio.value) : 0;
+  const candidate = state && state.videos && state.videos[idx] || null;
+  return { url: candidate ? candidate.url : tab.url, candidate };
+}
+
+async function selectedYoutubeAudioTrack(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: "MAIN",
+      func: () => {
+        const player = window.movie_player || document.getElementById("movie_player");
+        if (!player) return null;
+        let track = null;
+        for (const method of ["getAudioTrack", "getAudioTrackInfo"]) {
+          if (typeof player[method] === "function") {
+            try {
+              track = player[method]();
+              if (track) break;
+            } catch { /* try the next player API */ }
+          }
+        }
+        if (!track && typeof player.getAudioTrackId === "function") {
+          try { track = player.getAudioTrackId(); } catch { /* player API unavailable */ }
+        }
+        if (typeof track === "string") track = { id: track };
+        if (!track || typeof track !== "object") return null;
+        const displayName = typeof track.displayName === "string" ? track.displayName
+          : track.displayName?.simpleText || track.displayName?.runs?.map((part) => part.text || "").join("") || "";
+        const id = String(track.id || track.trackId || "");
+        const idLanguage = id.match(/(?:^|[._])([a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?=[._]|$)/i)?.[1] || "";
+        const language = String(track.languageCode || track.language || track.lang || idLanguage);
+        return id || language || displayName ? { id, language, displayName } : null;
+      },
+    });
+    return results && results[0] && results[0].result || null;
+  } catch { /* non-YouTube tab, unavailable player API, or activeTab restriction */ }
+  return null;
+}
 async function go(action, explicitUrl, forcePageUrl = false) {
   if (launchPending) return;
   launchPending = true;

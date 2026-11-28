@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function createBackgroundHarness({ useDaemon = false, daemonEndpoint = null, videoState = null } = {}) {
+function createBackgroundHarness({ videoState = null } = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "background.js");
   const code = fs.readFileSync(file, "utf8");
 
@@ -16,8 +16,8 @@ function createBackgroundHarness({ useDaemon = false, daemonEndpoint = null, vid
   const tabMessages = [];
   const onUpdatedListeners = [];
   const onMessageListeners = [];
-  const sessionStore = daemonEndpoint ? { empv_daemon_endpoint: daemonEndpoint } : {};
-  const localStore = daemonEndpoint ? { empv_daemon_endpoint: daemonEndpoint } : {};
+  const sessionStore = {};
+  const localStore = {};
 
   const noop = () => {};
   const emptyListener = { addListener: noop };
@@ -36,12 +36,7 @@ function createBackgroundHarness({ useDaemon = false, daemonEndpoint = null, vid
             ok: true,
             error: null,
             code: "OK",
-            config: {
-              useDaemon,
-              ...(daemonEndpoint && useDaemon !== false
-                ? { daemonPort: daemonEndpoint.port, daemonToken: daemonEndpoint.token }
-                : {}),
-            },
+            config: {},
           });
           return;
         }
@@ -104,14 +99,7 @@ function createBackgroundHarness({ useDaemon = false, daemonEndpoint = null, vid
     URL,
     fetch: async (url, init) => {
       fetchCalls.push({ url, init });
-      if (useDaemon === false) {
-        throw new Error("Unexpected HTTP fetch when useDaemon is false: " + url);
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ ok: true, error: null, code: "OK", via: "daemon" }),
-      };
+      throw new Error("Unexpected HTTP fetch in thin-host mode: " + url);
     },
     AbortController,
     AbortSignal,
@@ -133,7 +121,7 @@ function createBackgroundHarness({ useDaemon = false, daemonEndpoint = null, vid
   };
 }
 
-function createPopupHarness({ useDaemon = false, launchResponse = { result: { ok: true } }, startTime = 77.6 } = {}) {
+function createPopupHarness({ launchResponse = { result: { ok: true } }, startTime = 77.6 } = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "popup.js");
   const code = fs.readFileSync(file, "utf8");
 
@@ -195,8 +183,6 @@ function createPopupHarness({ useDaemon = false, launchResponse = { result: { ok
     ["linkExtension", makeElement("linkExtension")],
     ["linkDot", makeElement("linkDot")],
     ["linkText", makeElement("linkText")],
-    ["daemonDot", makeElement("daemonDot")],
-    ["daemonText", makeElement("daemonText")],
     ["videos", makeElement("videos")],
     ["subs", makeElement("subs")],
   ]);
@@ -223,9 +209,6 @@ function createPopupHarness({ useDaemon = false, launchResponse = { result: { ok
             ok: true,
             config: {
               extensionId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              useDaemon,
-              daemonPort: 54321,
-              daemonToken: "0123456789abcdef0123456789abcdef",
             },
           };
         }
@@ -297,7 +280,7 @@ function createPopupHarness({ useDaemon = false, launchResponse = { result: { ok
   };
 }
 
-describe("Card 3b: config useDaemon default and host getConfig", () => {
+describe("Card 3b: host getConfig", () => {
   it("defaults useDaemon to true in config.js and omits daemon creds when false", { timeout: 60000 }, async () => {
     const { DEFAULTS } = require("../config");
     assert.equal(DEFAULTS.useDaemon, true);
@@ -333,11 +316,8 @@ describe("Card 3b: config useDaemon default and host getConfig", () => {
 });
 
 describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
-  it("never calls daemon HTTP endpoints when useDaemon is false and launches via sendNativeMessage", { timeout: 60000 }, async () => {
-    const h = createBackgroundHarness({
-      useDaemon: false,
-      daemonEndpoint: { port: 54321, token: "0123456789abcdef0123456789abcdef" },
-    });
+  it("launches via sendNativeMessage without HTTP calls", { timeout: 60000 }, async () => {
+    const h = createBackgroundHarness();
     const tab = { id: 12, url: "https://www.youtube.com/watch?v=O8yWDJDyu70", title: "Dubbed Video" };
 
     const out = await h.bg.launch(tab, tab.url, "play", { startTime: 42.9, duration: 300, startTimeSource: "executeScript" });
@@ -356,8 +336,6 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     assert.equal(queueLaunch.mode, "queue");
     assert.equal(queueLaunch.start, 0);
 
-    await h.bg.prewarmStream(tab.url, {}, null, null, "Dubbed", { pageUrl: tab.url });
-    await h.bg.sendCandidatesUpdate({ tabId: 12, candidates: [{ id: "1", url: tab.url }], qualities: [] });
     await h.bg.prewarmNative();
     assert.equal(h.fetchCalls.length, 0);
 
@@ -379,7 +357,6 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
 
   it("reads tab currentTime via getVideoState when launch is called without startTime", { timeout: 60000 }, async () => {
     const h = createBackgroundHarness({
-      useDaemon: false,
       videoState: { videos: [{ currentTime: 95.8, duration: 600, ended: false }] },
     });
     const tab = { id: 15, url: "https://www.youtube.com/watch?v=O8yWDJDyu70", title: "Shortcut" };
@@ -392,7 +369,7 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
   });
 
   it("prewarms YouTube watch pages once per video id as soon as tab URL is known", { timeout: 60000 }, async () => {
-    const h = createBackgroundHarness({ useDaemon: false });
+    const h = createBackgroundHarness();
     const listener = h.onUpdatedListeners[0];
     assert.equal(typeof listener, "function");
 
@@ -409,25 +386,11 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     assert.equal(h.fetchCalls.length, 0);
   });
 
-  it("routes launch through the daemon HTTP bridge when useDaemon is true", { timeout: 60000 }, async () => {
-    const h = createBackgroundHarness({
-      useDaemon: true,
-      daemonEndpoint: { port: 54321, token: "0123456789abcdef0123456789abcdef" },
-    });
-    const tab = { id: 21, url: "https://www.youtube.com/watch?v=O8yWDJDyu70", title: "Daemon" };
-
-    const out = await h.bg.launch(tab, tab.url, "play", { startTime: 30, duration: 300, startTimeSource: "executeScript" });
-    assert.equal(out.result.ok, true);
-    assert.equal(out.result.via, "daemon");
-    assert.equal(h.fetchCalls.length, 1);
-    assert.ok(h.fetchCalls[0].url.includes("127.0.0.1:54321/dispatch"));
-    assert.equal(h.nativeCalls.some((c) => c.action === "launch"), false);
-  });
 });
 
 describe("Card 3b: popup go() start parameter, thin-host guard, and failure rollback", () => {
-  it("does not touch daemon endpoints on popup load when useDaemon is false", { timeout: 60000 }, async () => {
-    const p = createPopupHarness({ useDaemon: false });
+  it("does not make HTTP calls on popup load", { timeout: 60000 }, async () => {
+    const p = createPopupHarness();
     await p.popup.refreshLinkStatus();
     assert.equal(p.fetchCalls.length, 0);
     assert.equal(p.runtimeMessages.some((m) => m.payload && m.payload.action === "ping"), false);
@@ -436,7 +399,6 @@ describe("Card 3b: popup go() start parameter, thin-host guard, and failure roll
 
   it("passes start from tab currentTime and rolls back pending UI on failure", { timeout: 60000 }, async () => {
     const p = createPopupHarness({
-      useDaemon: false,
       startTime: 77.6,
       launchResponse: { result: { ok: false, error: "mpv launch failed", code: "LAUNCH_FAILED" } },
     });
@@ -461,7 +423,7 @@ describe("Card 3b: popup go() start parameter, thin-host guard, and failure roll
 
 describe("Card 5: popup go() pending state and parallel awaits", () => {
   it("shows pending state before first await and avoids redundant tabs.query or sequential audio-track wait", { timeout: 60000 }, async () => {
-    const p = createPopupHarness({ useDaemon: false, startTime: 42.5 });
+    const p = createPopupHarness({ startTime: 42.5 });
     let tabsQueryCount = 0;
     let pendingVisibleAtFirstAwait = false;
     const events = [];

@@ -371,32 +371,6 @@
       margin-right: 3px;
     }
 
-    .daemon-status {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      margin-left: auto;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: rgba(0, 0, 0, 0.36);
-      border: 1px solid var(--border-hairline);
-    }
-
-    #daemonDot {
-      width: 6.5px !important;
-      height: 6.5px !important;
-      border-radius: 50%;
-      background: var(--text-dim);
-      transition: background-color 0.2s ease, box-shadow 0.2s ease;
-    }
-
-    #daemonText {
-      font-family: var(--term-font) !important;
-      font-size: 8px !important;
-      font-weight: 700 !important;
-      letter-spacing: 0.05em;
-      color: var(--text-muted) !important;
-    }
 
     /* Brand Title & Equalizer */
     .title-row {
@@ -449,87 +423,7 @@
       100% { transform: scaleY(1); opacity: 1; }
     }
 
-    /* Pipeline Stage Indicator (Integrated cleanly in flow) */
-    .pipeline-stage-pill {
-      position: static !important;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 4.5px 9px;
-      border-radius: 7px;
-      background: rgba(0, 0, 0, 0.35);
-      border: 1px solid var(--border-hairline);
-      font-family: var(--term-font);
-      font-size: 9px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      transition: all 0.2s ease;
-    }
 
-    .pipeline-stage-pill.shadow-ready {
-      background: var(--emerald-soft);
-      border-color: var(--emerald-border);
-      box-shadow: 0 0 14px rgba(52, 211, 153, 0.22);
-    }
-
-    .pipeline-stage-pill.prewarming {
-      background: var(--amber-soft);
-      border-color: var(--amber-border);
-    }
-
-    .pipeline-stage-pill.probing {
-      background: var(--sky-soft);
-      border-color: var(--sky-border);
-    }
-
-    .pipeline-stage-pill.sniffing {
-      background: var(--surface-hover);
-      border-color: var(--border-bright);
-    }
-
-    .pipeline-stage-pill.launching {
-      background: var(--emerald-soft);
-      border-color: var(--emerald-border);
-    }
-
-    .pipeline-stage-pill.failover {
-      background: var(--rose-soft);
-      border-color: var(--rose-border);
-    }
-
-    .pipeline-stage-pill .stage-label {
-      color: var(--text-primary);
-    }
-
-    .pipeline-stage-pill.shadow-ready .stage-label {
-      color: var(--emerald-bright);
-    }
-
-    .pipeline-stage-pill .prewarm-ms {
-      color: var(--text-muted);
-      font-size: 8.5px;
-      margin-left: auto;
-    }
-
-    .pipeline-stage-pill .relay-stats {
-      color: var(--text-dim);
-      font-size: 8.5px;
-    }
-
-    .telemetry-strip {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 5px 8px;
-      padding: 8px 9px;
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-item);
-      background: var(--surface-row);
-      font: 10px var(--term-font);
-      font-variant-numeric: tabular-nums;
-    }
-    .telemetry-item { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .telemetry-item b { color: var(--text-dim); font-weight: 500; margin-right: 4px; }
 
     /* Active Page Title / URL Bar */
     .muted {
@@ -1444,34 +1338,16 @@
     <!-- Main Console Viewport -->
     <div class="terminal-body">
       <header class="term-header">
-        <div class="login-banner" aria-hidden="true">daemon: ipc socket</div>
+        <div class="login-banner" aria-hidden="true">native host: ipc socket</div>
         <div class="header-meta">
           <div class="eyebrow">active tab probe</div>
           <span id="count" class="badge">0</span>
-          <div class="daemon-status">
-            <span class="dot" id="daemonDot"></span>
-            <span id="daemonText">OFFLINE</span>
-          </div>
         </div>
         <div class="title-row">
           <h1>Enhanced MPV</h1>
           <div class="signal-bars" aria-hidden="true" title="Stream sniffer active">
             <i></i><i></i><i></i><i></i>
           </div>
-        </div>
-        <!-- PipelineState Pill - Live Stage Indicator -->
-        <div class="pipeline-stage-pill" id="stagePill" style="display:none;">
-          <span class="stage-label">IDLE</span>
-          <span class="prewarm-ms" id="prewarmMs"></span>
-          <span class="relay-stats" id="relayStats"></span>
-        </div>
-        <div class="telemetry-strip" id="telemetryStrip" aria-label="Live playback telemetry">
-          <span class="telemetry-item"><b>V</b><span id="telemetryVideoRate">—</span></span>
-          <span class="telemetry-item"><b>A</b><span id="telemetryAudioRate">—</span></span>
-          <span class="telemetry-item"><b>Cache</b><span id="telemetryCache">—</span></span>
-          <span class="telemetry-item"><b>Video</b><span id="telemetryResolution">—</span></span>
-          <span class="telemetry-item"><b>Codec</b><span id="telemetryCodec">—</span></span>
-          <span class="telemetry-item"><b>Relay</b><span id="telemetryRelay">—</span></span>
         </div>
         <p class="muted" id="pageTitle">Detecting media…</p>
       </header>

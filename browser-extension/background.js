@@ -1,9 +1,6 @@
 "use strict";
 
 const HOST = "com.enhanced.mpv.host";
-const DAEMON_ENDPOINT_KEY = "empv_daemon_endpoint";
-const DAEMON_TIMEOUT_MS = 20000;
-const CANDIDATE_UPDATE_DEBOUNCE_MS = 120;
 const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm)(?:$|[?#])/i;
 const AUDIO_RE = /\.(aac|m4a)(?:$|[?#])/i;
 const SUB_RE = /\.(vtt|srt|ass|ssa|dfxp|ttml)(?:$|[?#])/i;
@@ -787,15 +784,6 @@ function promoteToMaster(tabId, videoUrl, masterUrl, text, headers) {
   state.videos.sort((a, b) => b.score - a.score);
   persist(tabId);
 
-  const video = state.videos[idx];
-  void prewarmStream(videoUrl, headers, video.audioUrl || null, video.audioHeaders || null, state.page.title || "", {
-    candidateId: video.id || videoUrl,
-    tabId,
-    startTime: video.currentTime || 0,
-    pageUrl: state.page.url || "",
-    verified: video.verified === true,
-  });
-
   return true;
 }
 
@@ -839,16 +827,6 @@ function ensureAudioRecovery(tabId, url, headers, frameId) {
         }
       }
       rekindleAudioPairing(tabId, url);
-      const video = state.videos.find(v => v.url.split("?")[0] === url.split("?")[0]);
-      if (video && video.audioUrl) {
-        void prewarmStream(video.url, video.headers || {}, video.audioUrl, video.audioHeaders || {}, state.page.title || "", {
-          candidateId: video.id || video.url,
-          tabId,
-          startTime: video.currentTime || 0,
-          pageUrl: state.page.url || "",
-          verified: video.verified === true,
-        });
-      }
     } catch {
       void 0;
     } finally {
@@ -1183,16 +1161,6 @@ function addVideo(tabId, url, extra) {
       // ignore liveness probe errors
     }
   })();
-
-  if (kind === "hls-master" || kind === "hls-video-only" || PROXY_VIDEO_RE.test(url)) {
-    void prewarmStream(url, headers, audioUrl, null, state.page.title || "", {
-      candidateId: videoItem.id || url,
-      tabId,
-      startTime: extra?.currentTime || 0,
-      pageUrl: state.page.url || "",
-      verified: videoItem.verified === true,
-    });
-  }
 
   if (kind === "hls-video-only" && !audioUrl) {
     void ensureAudioRecovery(tabId, url, headers, frameId);
@@ -1541,12 +1509,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
       persist(tabId);
-      scheduleActiveTabPrewarm(tabId);
       sendResponse({ ok: true });
       return;
     }
     if (msg.type === "autoPrewarm") {
-      scheduleActiveTabPrewarm(tabId);
       sendResponse({ ok: true });
       return;
     }
@@ -1606,67 +1572,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "player:seek") {
-      if (await shouldUseDaemon()) {
-        const endpoint = await getDaemonEndpoint();
-        if (endpoint) {
-          try {
-            await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                "X-Enhanced-Mpv-Token": endpoint.token,
-              },
-              body: JSON.stringify({ type: "extension:seek", timePos: msg.timePos }),
-              signal: AbortSignal.timeout(500),
-            });
-          } catch { /* ignore */ }
-        }
-      }
       sendResponse({ ok: true });
       return;
     }
     if (msg.type === "player:pause") {
-      if (await shouldUseDaemon()) {
-        const endpoint = await getDaemonEndpoint();
-        if (endpoint) {
-          try {
-            await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                "X-Enhanced-Mpv-Token": endpoint.token,
-              },
-              body: JSON.stringify({ type: "extension:pause", paused: msg.paused }),
-              signal: AbortSignal.timeout(500),
-            });
-          } catch { /* ignore */ }
-        }
-      }
       sendResponse({ ok: true });
       return;
     }
     if (msg.type === "player:switch-quality") {
-      if (await shouldUseDaemon()) {
-        const endpoint = await getDaemonEndpoint();
-        if (endpoint) {
-          try {
-            await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                "X-Enhanced-Mpv-Token": endpoint.token,
-              },
-              body: JSON.stringify({ type: "extension:switch-quality", index: msg.index }),
-              signal: AbortSignal.timeout(500),
-            });
-          } catch { /* ignore */ }
-        }
-      }
       sendResponse({ ok: true });
       return;
     }
     if (msg.type === "bridge:getStatus") {
-      // WebSocket bridge removed - return disconnected status
       sendResponse({ connected: false, candidateCount: 0 });
       return;
     }
@@ -1677,23 +1594,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (payload.action === "play" || payload.action === "queue") {
-        if (await shouldUseDaemon()) {
-          const endpoint = await getDaemonEndpoint();
-          const daemonResult = await daemonSend(payload, endpoint);
-          if (daemonResult) {
-            sendResponse(daemonResult);
-            return;
-          }
-        } else {
-          sendResponse(await nativeSend(buildThinLaunchMessage(payload)));
-          return;
-        }
+        sendResponse(await nativeSend(buildThinLaunchMessage(payload)));
+        return;
       }
-      const nativeResult = await nativeSend(payload);
-      if ((await shouldUseDaemon()) && nativeResult && nativeResult.endpoint) {
-        await setDaemonEndpoint(nativeResult.endpoint);
-      }
-      sendResponse(nativeResult);
+      sendResponse(await nativeSend(payload));
       return;
     }
     if (msg.type === "linkExtension") {
@@ -2069,39 +1973,6 @@ async function buildPayload(tab, url, extra) {
   };
 }
 
-const USE_DAEMON_TTL_MS = 5000;
-let cachedUseDaemon = null;
-let cachedUseDaemonAt = 0;
-let useDaemonPromise = null;
-
-function updateUseDaemonCache(config) {
-  if (!config || typeof config !== "object") return;
-  cachedUseDaemon = config.useDaemon !== false;
-  cachedUseDaemonAt = Date.now();
-}
-
-async function shouldUseDaemon() {
-  if (cachedUseDaemon !== null && (Date.now() - cachedUseDaemonAt) < USE_DAEMON_TTL_MS) {
-    return cachedUseDaemon;
-  }
-  if (useDaemonPromise) return useDaemonPromise;
-  useDaemonPromise = (async () => {
-    try {
-      const res = await nativeSend({ action: "getConfig" });
-      if (res && res.ok && res.config) {
-        updateUseDaemonCache(res.config);
-        return cachedUseDaemon;
-      }
-      return cachedUseDaemon !== null ? cachedUseDaemon : true;
-    } catch {
-      return cachedUseDaemon !== null ? cachedUseDaemon : true;
-    } finally {
-      useDaemonPromise = null;
-    }
-  })();
-  return useDaemonPromise;
-}
-
 function buildThinLaunchMessage(payload) {
   const rawStart = payload && payload.start !== undefined ? payload.start : payload && payload.startTime;
   const start = Number.isFinite(Number(rawStart)) ? Math.max(0, Math.floor(Number(rawStart))) : 0;
@@ -2126,10 +1997,6 @@ function nativeSend(payload) {
           });
           return;
         }
-        if (response && response.ok && response.config && payload &&
-            (payload.action === "getConfig" || payload.action === "setConfig")) {
-          updateUseDaemonCache(response.config);
-        }
         resolve(response || { ok: false, error: "empty host response", code: "HOST_ERROR", command: [] });
       });
     } catch (err) {
@@ -2138,253 +2005,11 @@ function nativeSend(payload) {
   });
 }
 
-function isValidEndpoint(endpoint) {
-  return Boolean(endpoint) &&
-    Number.isInteger(endpoint.port) && endpoint.port > 0 &&
-    typeof endpoint.token === "string" && endpoint.token.length >= 16;
-}
-
-let daemonHealthCache = { port: 0, ok: false, at: 0 };
-let cachedDaemonEndpoint = null;
-
-async function checkDaemonHealth(endpoint, timeoutMs) {
-  if (!isValidEndpoint(endpoint)) return false;
-  const now = Date.now();
-  if (daemonHealthCache.port === endpoint.port && now - daemonHealthCache.at < 2000) {
-    return daemonHealthCache.ok;
-  }
-  let ok = false;
-  try {
-    const res = await fetch("http://127.0.0.1:" + endpoint.port + "/health", {
-      method: "GET",
-      cache: "no-store",
-      signal: AbortSignal.timeout(timeoutMs || 400),
-    });
-    ok = res.ok;
-  } catch {
-    ok = false;
-  }
-  daemonHealthCache = { port: endpoint.port, ok, at: now };
-  return ok;
-}
-
-async function getDaemonEndpoint() {
-  if (isValidEndpoint(cachedDaemonEndpoint)) return cachedDaemonEndpoint;
-  let endpoint = null;
-  try {
-    const stored = await chrome.storage.local.get([DAEMON_ENDPOINT_KEY]);
-    endpoint = stored[DAEMON_ENDPOINT_KEY] || null;
-  } catch { /* storage unavailable */ }
-
-  if (isValidEndpoint(endpoint)) {
-    cachedDaemonEndpoint = endpoint;
-    return endpoint;
-  }
-
-  // Cached port is stale or missing: re-read the real port/token from
-  // daemon.json through the native host, then verify it before using it.
-  try {
-    const res = await nativeSend({ action: "getConfig" });
-    const cfg = res && res.config;
-    const fresh = cfg && Number.isInteger(cfg.daemonPort)
-      ? { port: cfg.daemonPort, token: cfg.daemonToken }
-      : null;
-    if (isValidEndpoint(fresh) && await checkDaemonHealth(fresh)) {
-      await setDaemonEndpoint(fresh);
-      return fresh;
-    }
-  } catch { /* native host unavailable */ }
-
-  if (endpoint) await clearDaemonEndpoint();
-  return null;
-}
-
-async function setDaemonEndpoint(endpoint) {
-  if (!isValidEndpoint(endpoint)) return;
-  cachedDaemonEndpoint = endpoint;
-  daemonHealthCache = { port: 0, ok: false, at: 0 };
-  try {
-    await chrome.storage.local.set({ [DAEMON_ENDPOINT_KEY]: endpoint });
-  } catch { /* storage unavailable */ }
-}
-
-async function clearDaemonEndpoint() {
-  cachedDaemonEndpoint = null;
-  daemonHealthCache = { port: 0, ok: false, at: 0 };
-  try {
-    await chrome.storage.local.remove(DAEMON_ENDPOINT_KEY);
-  } catch { /* storage unavailable */ }
-  try {
-    await chrome.storage.session.remove(DAEMON_ENDPOINT_KEY);
-  } catch { /* storage unavailable */ }
-}
-
-async function daemonSend(payload, endpoint) {
-  if (!endpoint) return null;
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timeoutMs = payload.action === "play" || payload.action === "queue" ? DAEMON_TIMEOUT_MS : 1200;
-  const timer = setTimeout(() => controller && controller.abort(), timeoutMs);
-  try {
-    const response = await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-enhanced-mpv-token": endpoint.token,
-      },
-      body: JSON.stringify(payload),
-      signal: controller ? controller.signal : undefined,
-    });
-    if (response.status === 401 || response.status === 403) {
-      await clearDaemonEndpoint();
-      return null;
-    }
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) return { ...body, ok: false, error: body.error || ("daemon status " + response.status) };
-    return body;
-  } catch (err) {
-    if (err && (err.name === "AbortError" || err.name === "TimeoutError")) {
-      bgLog("daemonSend timed out after " + timeoutMs + "ms action=" + String(payload.action || "unknown") +
-        " candidate=" + String(payload.candidateId || "unknown"));
-      return { ok: false, error: "Launch daemon request timed out", code: "DAEMON_TIMEOUT" };
-    }
-    await clearDaemonEndpoint();
-    return { ok: false, error: String(err && err.message || err), code: "DAEMON_REQUEST_FAILED" };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function shouldRetryDaemonDispatch(result) {
-  // A timed-out play request may still be executing in the daemon. Replaying it
-  // could replace the stream that the first request is already opening.
-  return !result || (!result.ok && result.code !== "DAEMON_TIMEOUT");
-}
-
-// ============================================================================
-// Stateless HTTP Loopback Communication (replaces WebSocket)
-// ============================================================================
-
-// Debounce prewarm offers per tab so repeated sniffer updates stay cheap.
-const lastPrewarmByTab = new Map();
-const speculativePrewarmTimers = new Map();
-const pendingCandidateUpdates = new Map();
-const candidateUpdateTimers = new Map();
-const lastCandidateUpdateByTab = new Map();
-let lastCandidateUpdateTimeoutLog = 0;
-
-function scheduleActiveTabPrewarm(tabId) {
-  if (!Number.isInteger(tabId) || tabId < 0) return;
-  const previous = speculativePrewarmTimers.get(tabId);
-  if (previous) clearTimeout(previous);
-  speculativePrewarmTimers.set(tabId, setTimeout(async () => {
-    speculativePrewarmTimers.delete(tabId);
-    try {
-      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!active || active.id !== tabId) return;
-      const state = getState(tabId);
-      const video = state.videos.find(v => isDisplayVideo(v) &&
-        (v.verified || v.kind === "hls-master" || v.kind === "hls-video-only" || VIDEO_RE.test(v.url)));
-      if (!video) return;
-      const candidate = candidateFromVideo(state, video, state.page.title);
-      if (!candidate || !candidate.url) return;
-      const domainCookies = await getDomainCookies(state.page.url);
-      const pageOrigin = (() => { try { return new URL(state.page.url).origin; } catch { return ""; } })();
-      const requestHeaders = {
-        ...(candidate.headers || {}),
-        Referer: state.page.url || "",
-        Origin: pageOrigin,
-        "User-Agent": navigator.userAgent,
-        ...(domainCookies ? { Cookie: domainCookies } : {}),
-      };
-      const key = String(candidate.id || "") + ":" + candidate.url;
-      const prev = lastPrewarmByTab.get(tabId);
-      if (prev && prev.key === key && Date.now() - prev.at < 15000) return;
-      lastPrewarmByTab.set(tabId, { key, at: Date.now() });
-      void prewarmStream(candidate.url, requestHeaders, candidate.audioUrl || null,
-        candidate.audioHeaders || {}, state.page.title || "", {
-          candidateId: candidate.id, tabId, startTime: video.currentTime || 0,
-          pageUrl: state.page.url || "",
-          verified: candidate.verified === true,
-        });
-    } catch { /* active tab may have navigated or closed */ }
-  }, 600));
-}
-
 function bgLog(msg) {
   try { console.log('[' + new Date().toISOString() + '] ' + msg); } catch { /* ignore */ }
 }
 
-// Push candidate updates to daemon via HTTP /dispatch (stateless)
-function pushCandidatesUpdate(tabId, candidates, qualities) {
-  if (!candidates || !candidates.length) return;
-  pendingCandidateUpdates.set(tabId, { tabId, candidates, qualities });
-  if (candidateUpdateTimers.has(tabId)) return;
-  candidateUpdateTimers.set(tabId, setTimeout(() => {
-    candidateUpdateTimers.delete(tabId);
-    const update = pendingCandidateUpdates.get(tabId);
-    pendingCandidateUpdates.delete(tabId);
-    if (update) void sendCandidatesUpdate(update);
-  }, CANDIDATE_UPDATE_DEBOUNCE_MS));
-}
-
-async function sendCandidatesUpdate(update) {
-  if (!(await shouldUseDaemon())) return;
-  const { tabId, candidates, qualities } = update;
-  const endpoint = await getDaemonEndpoint();
-  if (!endpoint) return;
-
-  const prewarmCandidate = candidates.find((candidate) => candidate.verified === true);
-
-  const payload = {
-    type: "extension:candidates-update",
-    tabId,
-    pageUrl: (() => { try { return getState(tabId).page.url || ""; } catch { return ""; } })(),
-    candidates,
-    qualities,
-  };
-  const fingerprint = JSON.stringify(payload);
-  if (lastCandidateUpdateByTab.get(tabId) === fingerprint) return;
-
-  // Use /dispatch for candidate updates (daemon will update PipelineState)
-  try {
-    const response = await fetch("http://127.0.0.1:" + endpoint.port + "/dispatch", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "X-Enhanced-Mpv-Token": endpoint.token,
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(1000),
-    });
-    if (response.ok) lastCandidateUpdateByTab.set(tabId, fingerprint);
-    else throw new Error("daemon status " + response.status);
-  } catch (err) {
-    const now = Date.now();
-    if (now - lastCandidateUpdateTimeoutLog > 15000) {
-      lastCandidateUpdateTimeoutLog = now;
-      bgLog("candidate update request aborted or failed: " + String(err && err.message || err));
-    }
-  }
-
-  // Trigger prewarm for the first verified candidate, debounced per tab so
-  // repeated sniffer updates do not spam the daemon.
-  if (prewarmCandidate) {
-    const key = String(prewarmCandidate.id || "") + ":" + prewarmCandidate.url;
-    const previous = lastPrewarmByTab.get(tabId);
-    if (!previous || previous.key !== key || Date.now() - previous.at > 15000) {
-      lastPrewarmByTab.set(tabId, { key, at: Date.now() });
-      void prewarmStream(prewarmCandidate.url, prewarmCandidate.headers || {}, prewarmCandidate.audioUrl || null, prewarmCandidate.audioHeaders || {}, prewarmCandidate.title || "", {
-        candidateId: prewarmCandidate.id,
-        tabId,
-        startTime: Number(prewarmCandidate.startTime) || 0,
-        pageUrl: payload.pageUrl,
-        verified: prewarmCandidate.verified === true,
-      });
-    }
-  }
-}
-
-// Persist tab state to storage and push updates via HTTP
+// Persist tab state to storage
 async function persist(tabId) {
   const state = getState(tabId);
   const durable = {
@@ -2396,18 +2021,9 @@ async function persist(tabId) {
     await chrome.storage.session.set({ ["tab:" + tabId]: durable });
   } catch { /* keep cookies and request headers out of persistent local storage */ }
   updateBadge(tabId);
-
-  // Push candidate updates to daemon via HTTP
-  const candidates = state.videos
-    .filter(v => isDisplayVideo(v))
-    .map(v => candidateFromVideo(state, v, state.page.title))
-    .filter(Boolean);
-  const qualities = state.videos[0] ? buildQualityTiers(state.videos[0], state.videos[0].manifestInfo) : [];
-
-  pushCandidatesUpdate(tabId, candidates, qualities);
 }
 
-// No WebSocket initialization on startup - stateless HTTP only
+// Thin host startup on extension load
 chrome.runtime.onStartup.addListener(() => {
   void sessionRestorePromise.then(() => Promise.all([prewarmNative().catch(() => null), injectOpenTabs()]));
 });
@@ -2434,36 +2050,10 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 async function prewarmNative(options) {
-  if (!(await shouldUseDaemon())) {
-    if (options && (options.url || options.videoId)) {
-      return nativeSend({ action: "prewarm", ...options });
-    }
-    return { ok: true, skipped: true, reason: "thin_host", command: [] };
+  if (options && (options.url || options.videoId)) {
+    return nativeSend({ action: "prewarm", ...options });
   }
-  const result = await nativeSend({ action: "prewarm", ...(options || {}) });
-
-  // Log chrome.runtime.lastError if present
-  if (chrome.runtime.lastError) {
-    bgLog("nativeSend lastError: " + chrome.runtime.lastError.message);
-  }
-
-  // Normalize any valid response shape:
-  // 1. { ok: true, port, token, daemon: endpoint }
-  // 2. { ok: true, endpoint: { port, token, ... } }
-  // 3. { ok: true, port, token } (top-level)
-  const ep = (result && result.daemon) || (result && result.endpoint) || (result && result.port ? { port: result.port, token: result.token } : null);
-
-  if (!ep) {
-    bgLog("prewarmNative: no valid endpoint in response: " + JSON.stringify(result));
-    return result;
-  }
-
-  if (ep.port && ep.token) {
-    await setDaemonEndpoint(ep);
-  } else {
-    bgLog("prewarmNative: endpoint missing port or token: " + JSON.stringify(ep));
-  }
-  return result;
+  return { ok: true, skipped: true, reason: "thin_host", command: [] };
 }
 
 async function injectTabContentScripts(tabId) {
@@ -2490,52 +2080,8 @@ async function injectOpenTabs() {
   } catch { /* browser startup may not have tabs available yet */ }
 }
 
-async function prewarmStream(videoUrl, videoHeaders, audioUrl, audioHeaders, title, extra = {}) {
-  if (!(await shouldUseDaemon())) return { ok: true, skipped: true };
-  const endpoint = await getDaemonEndpoint();
-  if (!endpoint) return { ok: false, error: "no daemon endpoint" };
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = setTimeout(() => controller && controller.abort(), 5000);
-  const requestStartedAt = Date.now();
-  try {
-    const response = await fetch("http://127.0.0.1:" + endpoint.port + "/prewarm-stream", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-enhanced-mpv-token": endpoint.token,
-      },
-      body: JSON.stringify({
-        videoUrl,
-        videoHeaders: videoHeaders || {},
-        audioUrl: audioUrl || null,
-        audioHeaders: audioHeaders || {},
-        title: title || "",
-        candidateId: extra.candidateId || videoUrl,
-        tabId: extra.tabId || 0,
-        startTime: extra.startTime || 0,
-        pageUrl: extra.pageUrl || "",
-        verified: extra.verified || false,
-      }),
-      signal: controller ? controller.signal : undefined,
-    });
-    if (response.status === 401 || response.status === 403) {
-      await clearDaemonEndpoint();
-      return { ok: false, error: "unauthorized" };
-    }
-    if (!response.ok) throw new Error("prewarm-stream status " + response.status);
-    return await response.json();
-  } catch (err) {
-    bgLog("prewarm-stream request failed after " + (Date.now() - requestStartedAt) + "ms candidate=" +
-      String(extra.candidateId || "unknown") + " error=" + String(err && err.message || err));
-    return { ok: false, error: String(err) };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function registerId() {
   const res = await nativeSend({ action: "register_id", extensionId: chrome.runtime.id });
-  if (res && res.endpoint) await setDaemonEndpoint(res.endpoint);
   try {
     await chrome.storage.local.set({ linkStatus: { ...res, id: chrome.runtime.id, at: Date.now() } });
   } catch {
@@ -2553,7 +2099,6 @@ function redactPayload(payload) {
 }
 
 async function launch(tab, url, action, extra) {
-  const useDaemonTask = shouldUseDaemon();
   const takeover = action === "play" && tab && Number.isInteger(tab.id)
     ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
     : Promise.resolve(null);
@@ -2601,35 +2146,11 @@ async function launch(tab, url, action, extra) {
   const dispatchStartedAt = Date.now();
   bgLog("launch dispatch begin action=" + payload.action + " candidate=" + String(payload.candidateId || "unknown"));
   let result = null;
-  const useDaemon = await useDaemonTask;
 
-  if (!useDaemon) {
-    if (payload.action === "play" || payload.action === "queue") {
-      result = await nativeSend(buildThinLaunchMessage(payload));
-    } else {
-      result = await nativeSend(payload);
-    }
-  } else if (payload.action === "play" || payload.action === "queue") {
-    // Playback uses the daemon HTTP bridge when useDaemon is enabled.
-    let endpoint = await getDaemonEndpoint();
-    if (!endpoint) {
-      await prewarmNative();
-      endpoint = await getDaemonEndpoint();
-    }
-    result = await daemonSend(payload, endpoint);
-    // The daemon can restart between the health check and dispatch. Refresh
-    // its port/token through Native Messaging and retry once before reporting
-    // failure; never turn a stale cached port into a cold playback launch.
-    if (shouldRetryDaemonDispatch(result)) {
-      await clearDaemonEndpoint();
-      await prewarmNative();
-      const refreshed = await getDaemonEndpoint();
-      if (refreshed) result = await daemonSend(payload, refreshed);
-    }
-    if (!result) result = { ok: false, error: "Launch daemon unavailable; check the native host and daemon status.", code: "DAEMON_UNAVAILABLE" };
+  if (payload.action === "play" || payload.action === "queue") {
+    result = await nativeSend(buildThinLaunchMessage(payload));
   } else {
     result = await nativeSend(payload);
-    if (result && result.endpoint) await setDaemonEndpoint(result.endpoint);
   }
   bgLog("launch dispatch result ok=" + Boolean(result && result.ok) + " code=" +
     String(result && result.code || "unknown") + " elapsed=" + (Date.now() - dispatchStartedAt) + "ms");
@@ -2719,7 +2240,7 @@ async function maybePrewarmYoutubeUrl(url) {
   }
   prewarmYoutubeInFlight.add(videoId);
   try {
-    if (await shouldUseDaemon()) return { ok: true, skipped: true };
+
     if (prewarmedYoutubeVideos.has(videoId)) return { ok: true, skipped: true };
     prewarmedYoutubeVideos.add(videoId);
     if (prewarmedYoutubeVideos.size > 200) {
