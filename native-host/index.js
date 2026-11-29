@@ -565,7 +565,19 @@ function planEntryOptions(entry) {
   };
 }
 
-function planLaunchArgs(ipcPipe, extraArgs = []) {
+// The ffmpeg HLS/DASH demuxer forwards these two options to nested variant
+// playlists and segments; per-file http-header-fields stops at the master.
+// Reuse launchThin's sanitizer so values cannot carry CRLF or NUL into mpv.
+function planHeaderFlags(primary) {
+  const flags = [];
+  for (const field of headerFields({ headers: (primary && primary.headers) || {} })) {
+    if (field.startsWith("User-Agent: ")) flags.push("--user-agent=" + field.slice(12));
+    else if (field.startsWith("Referer: ")) flags.push("--referrer=" + field.slice(9));
+  }
+  return flags;
+}
+
+function planLaunchArgs(ipcPipe, extraArgs = [], primary = null) {
   return [
     "--force-window=immediate",
     "--no-terminal",
@@ -575,6 +587,7 @@ function planLaunchArgs(ipcPipe, extraArgs = []) {
     "--sub-auto=fuzzy",
     "--script-opts=stream-controller-ladder=1",
     "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
+    ...planHeaderFlags(primary),
     ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];
 }
@@ -775,7 +788,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
-  const args = planLaunchArgs(ipcPipe, extraArgs);
+  const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary);
   let child;
   try {
     child = (deps.spawn || spawn)(mpvBin, args, {

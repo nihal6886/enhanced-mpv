@@ -556,6 +556,8 @@ function publicCommand(mpvBin, args) {
     if (lower.startsWith("--http-header-fields=")) {
       return "--http-header-fields=<redacted>";
     }
+    if (lower.startsWith("--user-agent=")) return "--user-agent=<redacted>";
+    if (lower.startsWith("--referrer=")) return "--referrer=<redacted>";
     if (lower.startsWith("--demuxer-lavf-o=headers=")) {
       return a.replace(/=headers=.*/, "=headers=<redacted>");
     }

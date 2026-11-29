@@ -62,8 +62,8 @@ local visible, cold_armed, tracks_ready, file_loaded = false, false, false, fals
 local current_frame_ready, playback_restarted, has_video_track = false, false, true
 local playback_restart_at
 local width, height = 1, 1
-local tier, target_progress, shown_progress = 0, 0, 0
-local last_time, avg_tick, slow_since, fade_started = 0, 0, nil, nil
+local target_progress, shown_progress = 0, 0
+local last_time, fade_started = 0, nil
 local stickers = {}
 local draw_buffer = {}
 local mouse_x, mouse_y, mouse_active, last_mouse_time = 0, 0, false, 0
@@ -71,7 +71,7 @@ local previous_mouse_x, previous_mouse_y = 0, 0
 local cache_x, cache_y, spawn_x, spawn_y, spawn_cursor = 0, 0, 0, 0, 1
 local TRAIL_LERP = 0.1
 local TRAIL_THRESHOLD = 80
-local badge_count, cadence = 12, 1 / 60
+local TRAIL_CADENCE = 1 / 60
 for i = 1, 12 do stickers[i] = {x=0,y=0,vx=0,vy=0,angle=0,asset=i} end
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
@@ -91,7 +91,6 @@ local REFERENCE_STAGGER = 5 / 12
 local REFERENCE_POP = 0.2
 local DIGIT_LIT = COUNTER_ASS
 local DIGIT_DARK = "8F928E"
-local SLOT_FILL = "969996"
 local function set_progress(value)
     target_progress = math.max(target_progress, clamp(value, 0, 99))
 end
@@ -267,12 +266,6 @@ local function center_and_scale()
     local scale = math.min(width / 1000, height / 760)
     return cx, cy, math.max(0.45, scale)
 end
-local function slot_rect(out, x, y, w, h, color, alpha_hex)
-    out[#out + 1] = string.format(
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H%s&\\alpha&H%s&\\p1}" ..
-        "m 0 0 l %d 0 l %d %d l 0 %d l 0 0{\\p0}",
-        x, y, color, alpha_hex, w, w, h, h)
-end
 local function digit_event(out, x, y, digit, color, band, fs, alpha_hex)
     out[#out + 1] = string.format(
         "{\\an5\\pos(%d,%d)\\bord0\\shad0\\clip(%d,%d,%d,%d)" ..
@@ -287,8 +280,7 @@ local function digit_column(out, value, place, x, y, scale, alpha_hex)
     local left, top = math.floor(x - w * 0.5), math.floor(y - h * 0.5)
     local right, bottom = left + w, top + h
     local mid = math.floor((top + bottom) * 0.5)
-    slot_rect(out, left, top, w, h, SLOT_FILL, alpha_hex)
-    slot_rect(out, left, top, w, 1, DIGIT_DARK, alpha_hex)
+    -- No recessed slot: the two clipped digit bands paint straight onto the canvas.
     local strips = {
         {DIGIT_DARK, {left, top, right, mid}},
         {DIGIT_LIT, {left, mid, right, bottom}},
@@ -325,29 +317,17 @@ local function tick(now)
         set_progress(99)
         fade_started = now
     end
-    avg_tick = avg_tick == 0 and dt or avg_tick * 0.9 + dt * 0.1
-    if now - started >= 8 and tier < 2 then
-        tier, badge_count, cadence = 2, 4, 0.03
-        if timer then timer:kill(); timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end) end
-    end
-    if tier < 3 and avg_tick > 0.028 then
-        slow_since = slow_since or now
-        if now - slow_since >= 0.5 and cadence ~= 0.03 then
-            badge_count, cadence = math.min(badge_count, 4), 0.03
-            if timer then timer:kill(); timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end) end
-        end
-    elseif tier < 3 and slow_since and now - slow_since > 5 then
-        badge_count, cadence, slow_since = tier >= 2 and 4 or 12, tier >= 2 and 0.03 or 1 / 60, nil
-        if timer then timer:kill(); timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end) end
-    end
+    -- The reference trail is a 12-sticker, 60 FPS effect. Reducing the count
+    -- or cadence under load collapses the stickers onto one coordinate, so the
+    -- timer stays at TRAIL_CADENCE and every sticker stays in the chain.
     if fade_started and now - fade_started >= REFERENCE_POP then cleanup(); return end
 
     local w, h = dimensions()
     local cx, cy, scale = center_and_scale()
-    local cheap = tier >= 2 or now - started >= 8
-    local count = tier >= 3 and 1 or (cheap and math.min(4, badge_count) or badge_count)
-    -- At the lowest animation budget, keep one cursor-following sticker alive.
-    local mouse = (not cheap or tier >= 3) and mp.get_property_native("mouse-pos") or nil
+    local count = #stickers
+    -- Poll the real pointer every frame. mpv reports hover=false when the
+    -- cursor is idle or outside the window; that switches to the Lissajous head.
+    local mouse = mp.get_property_native("mouse-pos")
     local hover = mouse and mouse.hover == true
     if mouse and mouse.x and mouse.y then
         mouse_x, mouse_y = mouse.x, mouse.y
@@ -384,7 +364,7 @@ local function tick(now)
     head.x, head.vx = CORE.spring(head.x, head.vx, tx, dt)
     head.y, head.vy = CORE.spring(head.y, head.vy, ty, dt)
     head.angle = CORE.trail_rotation(1)
-    local gap = 27 * scale
+    local gap = 72 * scale
     for i = 2, count do
         local prev = stickers[i - 1]
         local b = stickers[i]
@@ -439,20 +419,16 @@ arm_cold = function(restart)
     cold_armed, visible = true, true
     minimum_visible_until = mp.get_time() + 0.240
     trace("armed; minimum 240ms")
-    tier = clamp(math.floor(mp.get_property_number("user-data/enhanced-mpv/tier", 0) or 0), 0, 3)
-    badge_count, cadence = tier >= 3 and 1 or (tier >= 2 and 4 or 12),
-        tier >= 3 and 0.1 or (tier >= 2 and 0.03 or 1 / 60)
-    avg_tick, slow_since = 0, nil
     target_progress, shown_progress = restart and 4 or 0, 0
     dimensions()
     local cx, cy, scale = center_and_scale()
-    local gap = 27 * scale
+    local gap = 72 * scale
     previous_mouse_x, previous_mouse_y = 0, 0
     cache_x, cache_y, spawn_x, spawn_y, spawn_cursor = cx, cy, cx, cy, 1
     for i = 1, 12 do
         local b = stickers[i]
         b.x = cx + (6 - i) * gap
-        b.y = cy + math.sin(i * 0.45) * 26 * scale
+        b.y = cy + math.sin(i * 0.45) * 48 * scale
         b.vx, b.vy, b.angle = 0, 0, CORE.trail_rotation(i)
     end
     local function first_tick()
@@ -460,7 +436,7 @@ arm_cold = function(restart)
         started, last_time = mp.get_time(), mp.get_time()
         max_visible_deadline = started + MAX_VISIBLE_SECONDS
         trace("overlay visible")
-        timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end)
+        timer = mp.add_periodic_timer(TRAIL_CADENCE, function() tick(mp.get_time()) end)
         tick(started)
     end
     timer = mp.add_timeout(0.001, first_tick)
@@ -519,19 +495,6 @@ mp.register_event("shutdown", cleanup)
 -- Hosts may arm early too; start-file is the reliable cold and reuse fallback.
 mp.register_script_message("enhanced-mpv-loading", function() arm_cold(true) end)
 mp.register_script_message("enhanced-mpv-focus", function() end)
-local function set_tier(value)
-    local next_tier = clamp(math.floor(tonumber(value) or 0), 0, 3)
-    if tier == next_tier then return end
-    tier = next_tier
-    badge_count, cadence = tier >= 3 and 1 or (tier >= 2 and 4 or 12),
-        tier >= 3 and 0.1 or (tier >= 2 and 0.03 or 1 / 60)
-    if visible and timer then
-        timer:kill()
-        timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end)
-    end
-end
-mp.observe_property("user-data/enhanced-mpv/tier", "number", function(_, value) set_tier(value) end)
-mp.register_script_message("enhanced-mpv-performance-tier", set_tier)
 
 -- A thin-host cold launch passes --force-window=immediate, so the window exists
 -- before start-file or any frame. Arm here too so idle and fast-failing launches

@@ -134,11 +134,15 @@ describe("command redaction for logging", () => {
     const cmd = publicCommand("mpv.exe", [
       "--http-header-fields=User-Agent: UA, Referer: https://example.com",
       "--demuxer-lavf-o=headers=User-Agent: UA\\r\\nReferer: https://example.com\\r\\n",
+      "--user-agent=UA",
+      "--referrer=https://example.com",
       "https://example.com/video.m3u8",
     ]);
     assert.equal(cmd[1], "--http-header-fields=<redacted>");
     assert.equal(cmd[2], "--demuxer-lavf-o=headers=<redacted>");
-    assert.equal(cmd[3], "https://example.com/video.m3u8");
+    assert.equal(cmd[3], "--user-agent=<redacted>");
+    assert.equal(cmd[4], "--referrer=<redacted>");
+    assert.equal(cmd[5], "https://example.com/video.m3u8");
   });
 
   it("redacts --demuxer-lavf-o headers in redactStderr", () => {

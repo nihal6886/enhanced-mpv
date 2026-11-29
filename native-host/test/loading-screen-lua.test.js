@@ -47,6 +47,12 @@ test("loading-screen keeps the reference layout: clean minimal canvas and 2-digi
   assert.match(source, /local REFERENCE_POP = 0\.2/);
   assert.match(source, /local TRAIL_LERP = 0\.1/);
   assert.match(source, /local TRAIL_THRESHOLD = 80/);
+  assert.match(source, /local TRAIL_CADENCE = 1 \/ 60/);
+  assert.match(source, /local count = #stickers/, "all 12 stickers stay in the trail");
+  assert.match(source, /local mouse = mp\.get_property_native\("mouse-pos"\)/,
+    "the real cursor is polled every frame, not only at high tier");
+  assert.match(source, /tx = cx \+ math\.min\(w, h\) \* 0\.34 \* math\.sin\(angle\)/,
+    "idle/outside cursor falls back to a Lissajous path");
   // Exactly two digit columns, ones first, tens second, drawn from clipped glyphs.
   assert.match(source, /for place = 1, 0, -1 do/);
   assert.match(source, /\\clip\(/);
@@ -85,8 +91,8 @@ test("sticker assets: 12 pre-rendered BGRA overlays", () => {
     const abs = path.join(ROOT, "mpv-config", file);
     assert.equal(fs.statSync(abs).size, Number(w) * Number(h) * 4);
     const longest = Math.max(Number(w), Number(h));
-    assert.ok(longest >= 115, "sticker must be at least the 115 px target");
-    assert.ok(longest <= 150, "rotation bounds must stay near TARGET + PAD");
+    assert.ok(longest >= 210 && longest <= 212,
+      "finished sticker must be 210..212 px (TARGET + PAD)");
   });
 });
 
@@ -99,11 +105,12 @@ test("stickers render via overlay-add in DOM stacking order", () => {
   assert.match(source, /name = "overlay-remove"/);
 });
 
-test("odometer keeps the two-tone recessed slot shading", () => {
+test("odometer paints two-tone clipped digits directly on the canvas", () => {
   assert.match(source, /local DIGIT_LIT = COUNTER_ASS/);
   assert.match(source, /local DIGIT_DARK = "8F928E"/);
-  assert.match(source, /local SLOT_FILL = "969996"/);
+  assert.doesNotMatch(source, /969996/, "no gray slot backdrop behind the digits");
+  assert.doesNotMatch(source, /slot_rect/, "no recessed slot geometry");
   assert.match(source, /local strips = \{/);
-  assert.match(source, /slot_rect\(out, left, top, w, h, SLOT_FILL/);
+  assert.match(source, /\\clip\(/);
   assert.match(source, /\\fn%s/); // COUNTER_FONT = Goga
 });
