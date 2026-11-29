@@ -562,7 +562,10 @@ function planEntryOptions(entry) {
     ytdl: "no",
     "resume-playback": "no",
     start: entry && entry.start > 0 ? "+" + String(entry.start) : "none",
-    "http-header-fields": fields.length ? joinHeaderFields(fields) : "",
+    // JSON IPC string-list options must be arrays. The comma-joined form is
+    // only valid for CLI --http-header-fields=..., and it also splits header
+    // values that contain commas (User-Agent, Accept, ...) into fragments.
+    "http-header-fields": fields,
   };
   // audio-files is a PATH list in mpv: Windows uses ';' (path.delimiter), not
   // the ',' used by --http-header-fields. A ',' here makes mpv parse the URL
@@ -762,6 +765,43 @@ function thinFallbackMessage(msg, validated, plan) {
   return null;
 }
 
+// A zero-frame plan must retry the exact manifest it chose, not the click's
+// page URL. Carry the primary entry's captured headers so launchThin builds
+// --http-header-fields (including Referer/Origin) and appends
+// allowed_extensions=ALL, the CLI invocation that plays disguised HLS ladders.
+function primaryFallbackMessage(msg, validated, plan) {
+  const primary = plan && plan.primary;
+  const rawUrl = primary && (primary.sourceUrl || primary.url);
+  if (!rawUrl || !isSafeUrl(rawUrl)) return thinFallbackMessage(msg, validated, plan);
+  const pageUrl = (validated && validated.intent && validated.intent.pageUrl) ||
+    (msg && msg.url) || "";
+  const headers = {};
+  const source = (primary && primary.headers) || {};
+  for (const [key, value] of Object.entries(source)) headers[key] = value;
+  const has = (name) => Object.keys(headers).some((key) => key.toLowerCase() === name);
+  if (!has("user-agent")) {
+    const userAgent = (msg && (msg.userAgent || msg.user_agent)) || "";
+    if (userAgent) headers["User-Agent"] = userAgent;
+  }
+  if (!has("referer")) {
+    const referer = (msg && (msg.referer || msg.referrer)) || pageUrl || "";
+    if (referer) headers.Referer = referer;
+  }
+  if (!has("cookie")) {
+    const cookies = (msg && msg.cookies) || "";
+    if (cookies) headers.Cookie = cookies;
+  }
+  const fallback = { ...(msg || {}), action: "launch", url: rawUrl, pageUrl, headers };
+  // headerFields() also reads these top-level fields; dropping them avoids a
+  // duplicate Referer/User-Agent/Cookie beside the primary's own headers.
+  delete fallback.referer;
+  delete fallback.referrer;
+  delete fallback.userAgent;
+  delete fallback.user_agent;
+  delete fallback.cookies;
+  return fallback;
+}
+
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
@@ -927,7 +967,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   } catch (error) {
     try { child.kill(); } catch { /* already gone */ }
     send("failed", { reason: String((error && error.message) || error) + stderrDetail(), code: "PLAN_LOAD_FAILED" });
-    const fallbackMsg = thinFallbackMessage(msg, validated, plan);
+    const fallbackMsg = primaryFallbackMessage(msg, validated, plan);
     const fallback = fallbackMsg
       ? await (deps.launchThin || launchThin)(fallbackMsg, deps)
       : { ok: false, error: "no page URL to fall back to", code: "BAD_URL" };
@@ -972,12 +1012,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   const code = await exited;
   clearInterval(poll);
-  // A clean user close (exit 0, no quit sent) is not a launch failure. A fatal
-  // exit or our own idle quit means every rung failed: retry the raw manifest
-  // through launchThin and report the real mpv error if that also fails.
-  if (firstFrameMs === null && (quitSent || (Number.isFinite(code) && code !== 0))) {
+  // A launch that never rendered a frame is a failure even when mpv exits 0
+  // (clean idle shutdown). Normalize null to the 0 that diagnostics report and
+  // retry the primary manifest through launchThin; report the real mpv error
+  // if that also fails.
+  if (firstFrameMs === null) firstFrameMs = 0;
+  if (firstFrameMs === 0) {
     const reason = "mpv exited before playback" + stderrDetail();
-    const fallbackMsg = thinFallbackMessage(msg, validated, plan);
+    const fallbackMsg = primaryFallbackMessage(msg, validated, plan);
     if (fallbackMsg) {
       let fallback = null;
       try {
@@ -987,8 +1029,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       }
       if (fallback && fallback.ok) {
         send("started", { pid: fallback.pid });
-        appendLaunchLog("[" + new Date().toISOString() + "] planned ladder had no frame; raw-manifest fallback started pid=" + fallback.pid);
-        return { ...fallback, planned: true, events, stderr: stderrDetail() };
+        appendLaunchLog("[" + new Date().toISOString() + "] planned ladder had no frame; primary-manifest fallback started pid=" + fallback.pid);
+        return { ...fallback, planned: true, firstFrameMs, events, stderr: stderrDetail() };
       }
       send("failed", {
         reason: reason + " (raw-manifest fallback: " + String((fallback && fallback.error) || "failed") + ")",

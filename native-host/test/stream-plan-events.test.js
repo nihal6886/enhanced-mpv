@@ -97,17 +97,31 @@ describe("launch port validation", () => {
     assert.equal(result.intent.nowPlaying.subLang, "en");
   });
 
-  it("builds string-valued per-entry options and force-window immediate args", () => {
+  it("builds per-entry options with an array of IPC header fields and force-window immediate args", () => {
     const options = planEntryOptions(entry("https://cdn.example.test/a.mp4", {
       start: 2.5,
-      headers: { Referer: "https://page.example.test/", "User-Agent": "Brave/158" },
+      headers: {
+        Referer: "https://page.example.test/",
+        "User-Agent": "Brave/158",
+        Accept: "text/html,application/xhtml+xml",
+      },
     }));
-    for (const value of Object.values(options)) assert.equal(typeof value, "string");
+    for (const [key, value] of Object.entries(options)) {
+      if (key === "http-header-fields") continue;
+      assert.equal(typeof value, "string", key + " must stay a string");
+    }
     assert.equal(options.start, "+2.5");
-    // mpv loadfile takes ONE comma-delimited string, not an object/array.
-    assert.equal(options["http-header-fields"], "Referer: https://page.example.test/,User-Agent: Brave/158");
+    // JSON IPC string-list options are arrays. A comma-joined string is only
+    // valid on the CLI and would split values that contain commas (Accept,
+    // User-Agent, ...) into malformed fragments.
+    assert.deepEqual(options["http-header-fields"], [
+      "Referer: https://page.example.test/",
+      "User-Agent: Brave/158",
+      "Accept: text/html,application/xhtml+xml",
+    ]);
     assert.equal(options.ytdl, "no");
     assert.equal(planEntryOptions(entry("https://cdn.example.test/a.mp4")).start, "none");
+    assert.deepEqual(planEntryOptions({ url: "https://cdn.example.test/a.mp4", headers: {} })["http-header-fields"], []);
     const args = planLaunchArgs("pipe-1");
     assert.equal(args.includes("--force-window=immediate"), true);
     assert.equal(args.includes("--idle=yes"), true);
@@ -131,7 +145,7 @@ describe("launch port validation", () => {
     });
 
     const options = planEntryOptions(primary);
-    assert.match(options["http-header-fields"], /Origin: https:\/\/page\.example\.test/);
+    assert.equal(options["http-header-fields"].includes("Origin: https://page.example.test"), true);
     assert.equal(options["audio-files"], audioUrls.join(path.delimiter));
     if (process.platform === "win32") {
       assert.equal(path.delimiter, ";");
@@ -498,6 +512,55 @@ describe("launchPlanned ladder", () => {
     assert.match(failed.reason, /Failed to open URL/);
     assert.doesNotMatch(failed.reason, /KEY7=secret/);
     assert.equal(fallbackUrl, master);
+  });
+
+  it("retries the primary manifest through launchThin when zero frames end with code 0", async () => {
+    const primary = entry("http://127.0.0.1:9000/first.mp4", {
+      headers: {
+        Referer: "http://127.0.0.1:9000/page",
+        Origin: "http://127.0.0.1:9000",
+        "User-Agent": "Brave/158",
+        Cookie: "sid=1",
+      },
+    });
+    const child = new FakeChild();
+    const emitted = [];
+    let fallbackMessage = null;
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async (message) => {
+        fallbackMessage = message;
+        return { ok: true, pid: 606 };
+      },
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      referer: "http://127.0.0.1:9000/page",
+      userAgent: "PageUA/1",
+      ladder: [primary],
+    }, (event) => emitted.push(event), deps);
+    await until(() => emitted.some((event) => event.event === "started"));
+    // A clean idle exit (code 0) with no rendered frame must still retry.
+    child.emit("exit", 0);
+    const result = await pending;
+
+    assert.equal(result.ok, true);
+    assert.equal(result.firstFrameMs, 0);
+    assert.ok(fallbackMessage);
+    assert.equal(fallbackMessage.url, primary.url);
+    assert.equal(fallbackMessage.action, "launch");
+    assert.equal(fallbackMessage.headers.Referer, "http://127.0.0.1:9000/page");
+    assert.equal(fallbackMessage.headers.Origin, "http://127.0.0.1:9000");
+    assert.equal(fallbackMessage.headers["User-Agent"], "Brave/158");
+    assert.equal(fallbackMessage.headers.Cookie, "sid=1");
+    assert.equal(fallbackMessage.referer, undefined);
+    assert.equal(fallbackMessage.userAgent, undefined);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "started"]);
+    assert.equal(emitted[2].pid, 606);
   });
 
   it("waits through a failover before quitting an idle mpv", async () => {
