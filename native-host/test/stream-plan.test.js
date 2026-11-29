@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const {
   parseAttributeList, parseHls, mp4Boxes, initOnlyBody, classifyBody,
   probeCandidate, probeRace, pickVariant, previewGate, buildPlan,
-  isInitSegmentUrl, isSegmentUrl, headersForUrl, drmInHls, drmInDash,
+  isInitSegmentUrl, isManifestUrl, isSegmentUrl, headersForUrl, headerMap, drmInHls, drmInDash,
 } = require("../stream-plan");
 
 // ---------- fixtures ----------
@@ -168,6 +168,33 @@ test("extensionless proxy manifest probes playable with captured headers + Range
   assert.equal(calls[0].headers.Range, "bytes=0-1023");
   assert.equal(calls[0].headers.Referer, "https://page.example/");
   assert.ok(result.ttfbMs >= 0);
+});
+
+test(".m3u8/.mpd playlist probes are plain GETs with captured headers, no Range", async () => {
+  assert.equal(isManifestUrl("https://hls.shegu.net/m3u8_proxy/8700/master.m3u8?KEY=1"), true);
+  assert.equal(isManifestUrl("https://cdn.test/manifest.mpd"), true);
+  assert.equal(isManifestUrl("https://cdn.test/movie.mp4"), false);
+
+  for (const url of [
+    "https://hls.shegu.net/m3u8_proxy/8700/master.m3u8?KEY=1",
+    "https://cdn.test/manifest.mpd",
+  ]) {
+    const calls = [];
+    const result = await probeCandidate(
+      { url, headers: { Referer: "https://page.test/", Origin: "https://page.test", "User-Agent": "Brave/158" } },
+      { fetch: async (u, init) => {
+          calls.push(init);
+          return fakeResponse({ body: MASTER, headers: HLS_TYPE, url: u });
+        } }
+    );
+    assert.equal(result.ok, true, url);
+    assert.equal(result.kind, "hls-master");
+    assert.equal(calls.length, 1, "a ranged retry must not be needed for a manifest");
+    assert.equal(calls[0].headers.Range, undefined, url);
+    assert.equal(calls[0].headers.Referer, "https://page.test/");
+    assert.equal(calls[0].headers.Origin, "https://page.test");
+    assert.equal(calls[0].headers["User-Agent"], "Brave/158");
+  }
 });
 
 test("403/405/416 on Range degrades to a plain GET within the same ceiling", async () => {
@@ -382,4 +409,47 @@ test("variant resolving to a preview is gated with reason; DRM variant reports D
   );
   assert.equal(drm.primary, null);
   assert.deepEqual(drm.reasons, ["DRM protected"]);
+});
+
+test("split hls-video-only + hls-audio-only: probed audio URL is paired onto the primary entry", async () => {
+  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+  const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+  const plan = await buildPlan(
+    { candidates: [
+      { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: { Referer: "https://page.test/" } },
+      { url: audioUrl, kind: "hls-audio-only", staticScore: 100, headers: { Referer: "https://page.test/" } },
+    ] },
+    {},
+    { probe: async (candidate) => ({
+        candidate,
+        ok: true,
+        kind: candidate.kind === "hls-audio-only" ? "hls-audio-only" : "hls-media",
+        parsed: null,
+        headers: headerMap(candidate.headers),
+        effectiveUrl: candidate.url,
+        completedAt: Date.now(),
+      }), raceBudgetMs: 100 }
+  );
+  assert.equal(plan.primary.url, videoUrl);
+  assert.equal(plan.primary.audioFiles.length, 1);
+  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
+  assert.equal(plan.audioFiles[0].url, audioUrl);
+  assert.equal(plan.primary.audioFiles[0].headers.Referer, "https://page.test/");
+});
+
+test("no verified probe winner: top captured hls manifest survives with its headers", async () => {
+  const manifest = "https://hls.shegu.net/m3u8_proxy/8700/master.m3u8?KEY=7";
+  const plan = await buildPlan(
+    { pageUrl: "https://page.test/watch", currentTime: 12, candidates: [
+      { url: manifest, kind: "hls-master", staticScore: 3000, headers: { Referer: "https://page.test/", Origin: "https://page.test" } },
+    ] },
+    {},
+    { probe: async () => ({ ok: false, reason: "probe timeout", completedAt: Date.now() }), raceBudgetMs: 30 }
+  );
+  assert.notEqual(plan.primary, null);
+  assert.equal(plan.primary.url, manifest);
+  assert.equal(plan.primary.kind, "hls-master");
+  assert.equal(plan.primary.headers.Referer, "https://page.test/");
+  assert.equal(plan.primary.headers.Origin, "https://page.test");
+  assert.equal(plan.primary.start, 12);
 });

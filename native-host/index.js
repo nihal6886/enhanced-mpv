@@ -711,6 +711,16 @@ function thinFallbackMessage(msg, validated, plan) {
   if (pageUrl && isSafeUrl(pageUrl)) {
     return { ...(msg || {}), action: "launch", url: pageUrl, pageUrl };
   }
+  // Last rung: the top captured stream URL (highest static score) is still a
+  // playable target even when neither the click payload nor the page URL is
+  // usable. launchThin owns its own header/yt-dlp handling for that URL.
+  const candidates = (validated && validated.intent && validated.intent.candidates) || [];
+  const top = candidates
+    .filter((candidate) => candidate && isSafeUrl(candidate.url))
+    .sort((a, b) => (Number(b.staticScore) || 0) - (Number(a.staticScore) || 0))[0];
+  if (top) {
+    return { ...(msg || {}), action: "launch", url: top.url, pageUrl };
+  }
   return null;
 }
 
@@ -758,7 +768,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     " primary=" + (plan && plan.primary ? "yes" : "no") +
     " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0));
 
-  if (!plan || !plan.primary) {
+  // Never spawn mpv with an empty playlist. A null/URL-less primary exits
+  // ~10 ms later with code 0, which the extension reports as a crash. The
+  // thin path keeps the window alive (or fails with a real reason).
+  if (!plan || !plan.primary || !plan.primary.url) {
     send("planned", {
       primary: null,
       fallbackCount: (plan && plan.fallbacks ? plan.fallbacks.length : 0),
