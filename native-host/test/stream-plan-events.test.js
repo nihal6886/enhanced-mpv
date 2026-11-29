@@ -71,6 +71,30 @@ describe("launch port validation", () => {
     assert.equal(denied.ok, false);
   });
 
+  it("preserves safe subtitles from page tracks and HLS renditions and rejects unsafe URLs", () => {
+    const result = validateLaunchPlan({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+      intent: {
+        subs: [
+          { url: "https://cdn.example.test/en.vtt", language: "en", label: "English", kind: "subtitles", headers: { Referer: "https://page.example.test/" } },
+          { url: "https://cdn.example.test/captions.m3u8", srclang: "es", name: "Spanish", kind: "captions", headers: { Cookie: "a=b" } },
+          { url: "file:///etc/passwd", language: "en" },
+          { url: "javascript:alert(1)" },
+        ],
+        nowPlaying: { subLang: "en" },
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.intent.subs.length, 2);
+    assert.equal(result.intent.subs[0].url, "https://cdn.example.test/en.vtt");
+    assert.equal(result.intent.subs[0].label, "English");
+    assert.deepEqual(result.intent.subs[0].headers, { Referer: "https://page.example.test/" });
+    assert.equal(result.intent.subs[1].kind, "captions");
+    assert.deepEqual(result.intent.subs[1].headers, { Cookie: "a=b" });
+    assert.equal(result.intent.nowPlaying.subLang, "en");
+  });
+
   it("builds string-valued per-entry options and force-window immediate args", () => {
     const options = planEntryOptions(entry("https://cdn.example.test/a.mp4", { start: 2.5, headers: { Referer: "https://page.example.test/" } }));
     for (const value of Object.values(options)) assert.equal(typeof value, "string");
@@ -128,6 +152,47 @@ describe("launchPlanned ladder", () => {
     assert.equal(calls.some((command) => command[0] === "set_property" && command[1] === "idle"), false);
     assert.equal(result.ok, true);
     assert.equal(result.events.length, 5);
+  });
+
+  it("attaches plan.subs with sub-add after the ladder is loaded", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const ipc = async (command) => {
+      calls.push(command);
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/first.mp4"),
+        fallbacks: [],
+        reasons: [],
+        subs: [{ url: "https://cdn.example.test/en.vtt", language: "en", label: "English", headers: {} }],
+      }),
+      materializeSubtitles: async (payload) => {
+        assert.equal(payload.subtitles.length, 1);
+        assert.equal(payload.subtitles[0].language, "en");
+        return ["C:/tmp/web-en.srt"];
+      },
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      referer: "https://page.example.test/",
+      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "sub-add"));
+    child.emit("exit", 0);
+    await pending;
+    assert.deepEqual(calls.find((command) => command[0] === "sub-add"),
+      ["sub-add", "C:/tmp/web-en.srt", "auto", "en", "English"]);
+    assert.deepEqual(calls.find((command) => command[0] === "script-message-to"),
+      ["script-message-to", "smart_sub_manager", "set-sub-pref", "en"]);
+    assert.equal(planLaunchArgs("pipe-1").includes("--sid=auto"), true);
   });
 
   it("falls back to the direct launch path when the plan is rejected", async () => {

@@ -5,7 +5,7 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan } = require("./protocol");
 const { buildPlan } = require("./stream-plan");
-const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan } = require("./mpv-launcher");
+const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan, materializeSubtitles } = require("./mpv-launcher");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl, headerFields, joinHeaderFields } = require("./sanitizer");
@@ -552,6 +552,8 @@ function planLaunchArgs(ipcPipe, extraArgs = []) {
     "--no-terminal",
     "--idle=yes",
     "--input-ipc-server=" + ipcPipe,
+    "--sid=auto",
+    "--sub-auto=fuzzy",
     "--script-opts=stream-controller-ladder=1",
     ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];
@@ -585,6 +587,42 @@ async function loadPlanEntry(target, entry, mode, deps = {}) {
     }
   }
   throw lastError || new Error("loadfile failed");
+}
+
+// Planned launches load a ladder over IPC, so --sub-file cannot be used. Fetch
+// each validated subtitle with the page headers, convert it to UTF-8 SRT and
+// attach the local file with sub-add. Header values never enter a log or event.
+async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
+  if (!Array.isArray(subs) || !subs.length) return [];
+  try {
+    const materialize = deps.materializeSubtitles || materializeSubtitles;
+    const ipcSend = deps.sendIpc || sendIpc;
+    const attached = [];
+    const preferred = subs.find((sub) => sub && sub.language) || null;
+    if (preferred) {
+      await ipcSend(["script-message-to", "smart_sub_manager", "set-sub-pref",
+        String(preferred.language).slice(0, 20)], target, 500).catch(() => {});
+    }
+    for (const sub of subs) {
+      if (!sub || !sub.url) continue;
+      const files = await materialize({
+        subtitles: [sub],
+        referer: msg && msg.referer,
+        cookies: msg && msg.cookies,
+        headers: msg && msg.headers,
+        userAgent: msg && msg.userAgent,
+      });
+      for (const file of files) {
+        try {
+          await ipcSend(["sub-add", file, "auto", sub.language || "und", sub.label || "Web subtitle"], target, 900);
+          attached.push(file);
+        } catch { /* a missing sub must not stop playback */ }
+      }
+    }
+    return attached;
+  } catch {
+    return [];
+  }
 }
 
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
@@ -767,6 +805,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     await waitForPlanIpc(ipcPipe, deps);
     await loadPlanEntry(ipcPipe, plan.primary, "replace", deps);
     for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", deps);
+    const attached = await attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps);
+    if (attached.length) {
+      appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
+    }
   } catch (error) {
     try { child.kill(); } catch { /* already gone */ }
     send("failed", { reason: String((error && error.message) || error), code: "PLAN_LOAD_FAILED" });

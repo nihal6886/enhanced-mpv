@@ -487,7 +487,9 @@ async function planEntry(result, intent, prefs, options) {
     if (subGroup && sub.groupId !== subGroup) continue;
     subs.push({ url: sub.url, language: sub.language || "", name: sub.name || "", headers: headersForUrl(result.headers, baseUrl, sub.url) });
   }
-  const tracks = Array.isArray(intent.tracks) ? intent.tracks : (Array.isArray(intent.subtitles) ? intent.subtitles : []);
+  const tracks = Array.isArray(intent.tracks) ? intent.tracks
+    : Array.isArray(intent.subtitles) ? intent.subtitles
+      : Array.isArray(intent.subs) ? intent.subs : [];
   for (const track of tracks) {
     if (!track) continue;
     if (track.kind && !/^(subtitles|captions)$/i.test(String(track.kind))) continue;
