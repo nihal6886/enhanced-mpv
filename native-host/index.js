@@ -9,7 +9,7 @@ const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, reso
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl, headerFields, joinHeaderFields } = require("./sanitizer");
-const { LAVF_IO_OPTIONS } = require("./mpv-options");
+const { LAVF_IO_OPTION_LIST } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
@@ -541,6 +541,10 @@ const PLAN_EVENT_PREFIX = "ENHANCED_EVENT ";
 // stream-controller.lua time to advance before treating idle as "ladder over".
 const PLAN_IDLE_QUIT_GRACE_MS = 1500;
 const PLAN_STDERR_MAX_LINES = 8;
+// A plan player that is alive but never renders a frame must not hold the
+// launch port open; after this deadline the host retries via launchThin.
+const PLAN_NO_FRAME_TIMEOUT_MS = 20000;
+const STALL = Symbol("plan-no-frame");
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -578,15 +582,15 @@ function planEntryOptions(entry) {
   const deferHlsStart = startSeconds > 0 && isHlsEntry(entry);
   const options = {
     // Direct HLS/MP4 rungs must not be re-resolved by ytdl_hook (it rejects
-    // m3u8_proxy-style URLs). Values stay strings for mpv's loadfile options.
+    // m3u8_proxy-style URLs). Every value must be a string: mpv rejects a
+    // JSON array with "invalid parameter" and refuses the whole loadfile, so
+    // the header list uses the same escaped, comma-joined form as the CLI.
     ytdl: "no",
     "resume-playback": "no",
     start: startSeconds > 0 && !deferHlsStart ? "+" + String(startSeconds) : "none",
-    // JSON IPC string-list options must be arrays. The comma-joined form is
-    // only valid for CLI --http-header-fields=..., and it also splits header
-    // values that contain commas (User-Agent, Accept, ...) into fragments.
-    "http-header-fields": fields,
   };
+  const headerList = joinHeaderFields(fields);
+  if (headerList) options["http-header-fields"] = headerList;
   // Split audio is attached with audio-add after file-loaded. Passing
   // audio-files here as well makes mpv open the external HLS audio playlist a
   // second time and can fail the loadfile.
@@ -659,7 +663,10 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null) {
     "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
     // rw_timeout/reconnect bound a stalled CDN read; allowed_extensions=ALL
     // accepts disguised HLS segments on every site, not just known proxies.
-    "--demuxer-lavf-o=" + LAVF_IO_OPTIONS,
+    // Append one pair per flag: a plain --demuxer-lavf-o= replaces mpv.conf's
+    // http_persistent/fflags list, and a comma-packed -append value is kept as
+    // one unparsed item.
+    ...LAVF_IO_OPTION_LIST.map((option) => "--demuxer-lavf-o-append=" + option),
     ...planHeaderFlags(primary),
     ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];
@@ -686,7 +693,13 @@ async function loadPlanEntry(target, entry, mode, deps = {}) {
   let lastError = null;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      return await ipcSend(["loadfile", entry.url, mode, -1, planEntryOptions(entry)], target, 900);
+      const reply = await ipcSend(["loadfile", entry.url, mode, -1, planEntryOptions(entry)], target, 900);
+      // mpv answers a rejected option map with error "invalid parameter" and
+      // then sits idle forever, so a non-success reply is a load failure.
+      if (!reply || (reply.error && reply.error !== "success")) {
+        throw new Error("loadfile rejected: " + String((reply && reply.error) || "no reply"));
+      }
+      return reply;
     } catch (error) {
       lastError = error;
       await sleep(120);
@@ -1064,7 +1077,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     } else {
       send("failed", { reason: fallback.error, code: fallback.code });
     }
-    return { ...fallback, planned: true, events };
+    return { ...fallback, planned: true, firstFrameMs: 0, events };
   }
 
   send("started", { pid: child.pid || null });
@@ -1101,7 +1114,29 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }, pollMs);
   if (poll.unref) poll.unref();
 
-  const code = await exited;
+  // A player that is still alive but has produced no frame (rejected loadfile,
+  // CDN stall) must not hold the session open indefinitely: mpv idles with a
+  // dark window and the launcher never reports a reason. Break the wait, kill
+  // the stuck player and retry the primary manifest through launchThin.
+  const stallMs = Number.isFinite(Number(deps.noFrameTimeoutMs))
+    ? Math.max(0, Number(deps.noFrameTimeoutMs)) : PLAN_NO_FRAME_TIMEOUT_MS;
+  let stallTimer = null;
+  const stalled = new Promise((resolve) => {
+    if (!(stallMs > 0)) return;
+    stallTimer = setTimeout(() => resolve(STALL), stallMs);
+    if (stallTimer.unref) stallTimer.unref();
+  });
+  let code = await Promise.race([exited, stalled]);
+  if (code === STALL && firstFrameMs !== null) {
+    // The frame arrived before the deadline: wait for the real exit instead.
+    code = await exited;
+  }
+  if (stallTimer) clearTimeout(stallTimer);
+  const stalledWithoutFrame = code === STALL;
+  if (stalledWithoutFrame) {
+    try { child.kill(); } catch { /* already gone */ }
+    code = null;
+  }
   clearInterval(poll);
   // A launch that never rendered a frame is a failure even when mpv exits 0
   // (clean idle shutdown). Normalize null to the 0 that diagnostics report and
@@ -1109,7 +1144,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // if that also fails.
   if (firstFrameMs === null) firstFrameMs = 0;
   if (firstFrameMs === 0) {
-    const reason = "mpv exited before playback" + stderrDetail();
+    const reason = (stalledWithoutFrame
+      ? "mpv produced no frame within " + stallMs + " ms"
+      : "mpv exited before playback") + stderrDetail();
     const fallbackMsg = primaryFallbackMessage(msg, validated, plan);
     if (fallbackMsg) {
       let fallback = null;
@@ -1122,14 +1159,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         send("started", { pid: fallback.pid });
         appendLaunchLog("[" + new Date().toISOString() + "] planned ladder had no frame; primary-manifest fallback started pid=" + fallback.pid);
         await finishThinFallback(fallback);
-        return { ...fallback, planned: true, firstFrameMs, events, stderr: stderrDetail() };
+        return { ...fallback, planned: true, firstFrameMs, reason, events, stderr: stderrDetail() };
       }
       send("failed", {
         reason: reason + " (raw-manifest fallback: " + String((fallback && fallback.error) || "failed") + ")",
         code: (fallback && fallback.code) || "PLAN_NO_FRAME",
       });
     } else {
-      send("failed", { reason, code: "MPV_EXIT_" + code });
+      send("failed", { reason, code: stalledWithoutFrame ? "PLAN_NO_FRAME" : "MPV_EXIT_" + code });
     }
   }
   send("ended", { code: Number.isFinite(code) ? code : null });
