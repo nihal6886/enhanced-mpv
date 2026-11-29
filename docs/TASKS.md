@@ -96,11 +96,8 @@ Status: [x]
 Summary: Added a classic-script/CommonJS shared scorer with configured gates, weights, and reasons; background preserves HLS pairing while adding its policy score; 27 golden cases, all checks, and the five-fixture score table pass.
 
 ## Card S3: Host probe and plan
-Status: [ ]
-Budget: 40
-Read: docs/DESIGN-streams.md sections 5 and 9; native-host/index.js, sanitizer.js, mpv-options.js, resolve-cache.js
-Edit: new native-host/stream-plan.js (probe race, HLS parse, DRM gate, variant pick, ladder) and tests using the S0 fixture server
-Acceptance: against fixtures: correct gate decisions (DRM, expired, short preview); the iframe fixture passes only with the captured Referer; race logic; ladder output; every probe times out within 1500 ms. Live: a plan handed to mpv plays the HLS master and mp4 fixtures.
+Status: [x]
+Summary: Added native-host/stream-plan.js (top-3 concurrent probe with a 1500 ms ceiling, magic/HLS parsing, DRM and short-preview gates, 300 ms / 15-point race, variant pick, fallback ladder), fixture tests including the iframe-origin Referer case, and scripts/live/stream-plan-check.js; lint:js, lint:lua, 174 tests, and live HLS+mp4 mpv playback passed.
 
 ## Card S4a: Host events, fallback ladder and in-mpv failover
 Status: [ ]
