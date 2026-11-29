@@ -707,6 +707,56 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
 
 });
 
+describe("site-agnostic header backfill (empty headerNames)", () => {
+  it("restores referer, origin and user-agent on capture and launchPlan candidates", () => {
+    const h = createBackgroundHarness();
+    const tabId = 91;
+    const pageUrl = "https://page.example.test/watch/123";
+    h.bg.getState(tabId).page.url = pageUrl;
+    const streamUrl = "https://media.example.test/movie.mp4";
+
+    // MAIN-world capture with no webRequest entry: headers start completely empty.
+    h.bg.addVideo(tabId, streamUrl, { type: "mp4" });
+    const captured = h.bg.getState(tabId).videos.find((v) => v.url === streamUrl);
+    assert.ok(captured, "empty-header candidate must still be captured");
+    assert.equal(captured.headers.referer, pageUrl);
+    assert.equal(captured.headers.origin, "https://page.example.test");
+    assert.equal(captured.headers["user-agent"], "test-agent");
+    assert.equal(captured.headers.cookie, undefined);
+
+    // Real captured headers always win, including their original casing.
+    h.bg.addVideo(tabId, "https://media.example.test/other.mp4", {
+      headers: { Referer: "https://real.example.test/page", origin: "https://real.example.test", "user-agent": "RealBrowser" },
+    });
+    const preserved = h.bg.getState(tabId).videos.find((v) => v.url.endsWith("/other.mp4"));
+    assert.equal(preserved.headers.Referer, "https://real.example.test/page");
+    assert.equal(preserved.headers.referer, undefined);
+    assert.equal(preserved.headers.origin, "https://real.example.test");
+    assert.equal(preserved.headers["user-agent"], "RealBrowser");
+
+    // launchPlan assembly must backfill again for candidates captured before a
+    // reload or injected without any request metadata.
+    const msg = h.bg.buildLaunchPlanMessage({
+      url: streamUrl,
+      pageUrl,
+      candidates: [{ url: streamUrl, kind: "hls-video-only", headers: {} }],
+    });
+    const sent = msg.intent.candidates[0].headers;
+    assert.equal(sent.referer, pageUrl);
+    assert.equal(sent.origin, "https://page.example.test");
+    assert.equal(sent["user-agent"], "test-agent");
+
+    // Same-origin streams do not need a synthetic Origin.
+    const same = h.bg.buildLaunchPlanMessage({
+      url: "https://page.example.test/clip.mp4",
+      pageUrl,
+      candidates: [{ url: "https://page.example.test/clip.mp4", headers: {} }],
+    });
+    assert.equal(same.intent.candidates[0].headers.origin, undefined);
+    assert.equal(same.intent.candidates[0].headers.referer, pageUrl);
+  });
+});
+
 describe("Card 3b: popup go() start parameter, thin-host guard, and failure rollback", () => {
   it("does not make HTTP calls on popup load", { timeout: 60000 }, async () => {
     const p = createPopupHarness();

@@ -123,6 +123,32 @@ function pageCaptureHeaders(state) {
   };
 }
 
+// MAIN-world media-hook captures and sessions restored after an extension
+// reload often have zero webRequest headers (Copy diagnostics: headerNames:
+// []). Fill ONLY missing values so a real captured Referer/Origin/Cookie and
+// its case are never replaced. A blank Referer means protected CDNs refuse the
+// nested HLS playlists/segments, which looks like an endless "starting" stall.
+function backfillStreamHeaders(headers, streamUrl, frameUrl, pageUrl) {
+  const out = { ...(headers && typeof headers === "object" ? headers : {}) };
+  const lookup = (name) => {
+    for (const [key, value] of Object.entries(out)) {
+      if (String(key).toLowerCase() === name && typeof value === "string" && value) return value;
+    }
+    return "";
+  };
+  const page = parseHttpUrl(lookup("referer") || frameUrl || pageUrl);
+  if (!lookup("referer") && page) out.referer = page.href;
+  const referer = parseHttpUrl(lookup("referer"));
+  const stream = parseHttpUrl(streamUrl);
+  if (!lookup("origin") && referer && stream && referer.origin !== stream.origin) {
+    out.origin = referer.origin;
+  }
+  if (!lookup("user-agent") && typeof navigator !== "undefined" && navigator.userAgent) {
+    out["user-agent"] = String(navigator.userAgent).slice(0, 400);
+  }
+  return out;
+}
+
 // This is deliberately independent of webRequest so fixtures can exercise the
 // same classification used for both browser traffic and MAIN-world hints.
 function classifyStreamCandidate(url, responseHeaders = {}) {
@@ -1488,7 +1514,12 @@ function addVideo(tabId, url, extra) {
   if (isJunkVideo(url, extra)) return;
   const state = getState(tabId);
   const requestHeaders = state.requestHeaders.get(url) || {};
-  const headers = { ...requestHeaders, ...(extra?.headers || {}) };
+  const merged = { ...requestHeaders, ...(extra?.headers || {}) };
+  const headers = backfillStreamHeaders(
+    merged, url,
+    (extra && (extra.frameUrl || extra.documentUrl)) || "",
+    (state.page && state.page.url) || "",
+  );
   const frameId = extra?.frameId || null;
   schedulePrepareHint(tabId);
 
@@ -2462,7 +2493,13 @@ function buildLaunchPlanMessage(payload) {
     }
     // Candidate headers are already proper HTTP names (Referer, Cookie, ...);
     // pass them through after cleaning, do not re-map them as logical keys.
-    const rawHeaders = candidate.headers && typeof candidate.headers === "object" ? candidate.headers : {};
+    // MAIN-world captures may arrive with no headers at all, so backfill the
+    // three always-safe request headers from the candidate frame / page URL.
+    const rawHeaders = backfillStreamHeaders(
+      candidate.headers, href,
+      typeof candidate.frameUrl === "string" ? candidate.frameUrl : "",
+      typeof source.pageUrl === "string" ? source.pageUrl : "",
+    );
     const headers = {};
     for (const [name, value] of Object.entries(rawHeaders)) {
       const key = String(name).slice(0, 80);

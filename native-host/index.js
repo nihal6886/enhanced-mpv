@@ -535,6 +535,10 @@ const PLAN_EVENT_PREFIX = "ENHANCED_EVENT ";
 // stream-controller.lua time to advance before treating idle as "ladder over".
 const PLAN_IDLE_QUIT_GRACE_MS = 1500;
 const PLAN_STDERR_MAX_LINES = 8;
+// ffmpeg/libavformat waits forever on a stalled CDN read by default. An 8 s
+// I/O timeout plus short reconnects turns a black "starting" window into a
+// failed rung, so the ladder and the thin fallback can actually take over.
+const PLAN_LAVF_IO_OPTIONS = "rw_timeout=8000000,reconnect=1,reconnect_streamed=1,reconnect_delay_max=2";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -601,6 +605,7 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null) {
     "--sub-auto=fuzzy",
     "--script-opts=stream-controller-ladder=1",
     "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
+    "--demuxer-lavf-o=" + PLAN_LAVF_IO_OPTIONS,
     ...planHeaderFlags(primary),
     ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];

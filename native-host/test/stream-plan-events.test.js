@@ -153,6 +153,17 @@ describe("launch port validation", () => {
     assert.equal(lower.includes("--http-header-fields=Origin: https://page.test"), true);
   });
 
+  it("bounds ffmpeg network reads with lavf I/O timeout and reconnects", () => {
+    const args = planLaunchArgs("pipe-1");
+    const lavf = args.find((arg) => arg.startsWith("--demuxer-lavf-o="));
+    assert.ok(lavf, "planned launch must configure demuxer-lavf-o");
+    for (const option of [
+      "rw_timeout=8000000", "reconnect=1", "reconnect_streamed=1", "reconnect_delay_max=2",
+    ]) {
+      assert.ok(lavf.includes(option), option);
+    }
+  });
+
   it("keeps the raw HLS master as a fallback rung when a variant is picked", async () => {
     const master = "https://hls.shegu.net/m3u8_proxy/8700/master.m3u8";
     const variant = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
