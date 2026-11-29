@@ -97,6 +97,14 @@ function finite(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+// mpv stderr lines are already redacted by the host; this only bounds and
+// normalizes them so a failure event can carry an explanation safely.
+function cleanStderrTail(value) {
+  return (Array.isArray(value) ? value : []).slice(-8)
+    .map((line) => cleanText(line, 300))
+    .filter(Boolean);
+}
+
 function cleanHeaders(headers, sanitizeHeaderValue) {
   const out = {};
   if (!headers || typeof headers !== "object") return out;
@@ -134,9 +142,11 @@ function sanitizeEvent(event, options = {}) {
     out.to = finite(event.to);
     out.reason = cleanText(event.reason || "error", 120);
     out.position = Math.max(0, finite(event.position) || 0);
+    out.stderrTail = cleanStderrTail(event.stderrTail);
   } else if (name === "failed") {
     out.reason = cleanText(event.reason || "launch failed", 200);
     out.code = cleanText(event.code || "LAUNCH_FAILED", 40);
+    out.stderrTail = cleanStderrTail(event.stderrTail);
   } else if (name === "ended") {
     out.code = finite(event.code);
   } else if (name === "quality") {

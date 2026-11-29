@@ -592,6 +592,14 @@ function diagnosticFrames(state) {
   }));
 }
 
+// Redacted mpv stderr lines captured by the host when a launch never rendered a
+// frame; bounded the same way the host bounds them.
+function diagnosticStderrTail(value) {
+  return (Array.isArray(value) ? value : []).slice(-8)
+    .map((line) => String(line || "").slice(0, 300))
+    .filter(Boolean);
+}
+
 function diagnosticLaunch(status) {
   if (!status || typeof status !== "object") return null;
   const numberOrNull = (value) => (Number.isFinite(Number(value)) ? Number(value) : null);
@@ -610,6 +618,7 @@ function diagnosticLaunch(status) {
     } : null,
     error: status.error ? String(status.error).slice(0, 200) : null,
     code: status.code ? String(status.code).slice(0, 40) : null,
+    stderrTail: diagnosticStderrTail(status.stderrTail),
     events: (Array.isArray(status.events) ? status.events : []).slice(-20),
   };
 }
@@ -2638,12 +2647,14 @@ function launchStatusEvent(event, at) {
     out.to = Number.isFinite(Number(event.to)) ? Number(event.to) : null;
     out.reason = String(event.reason || "error").slice(0, 120);
     out.position = Math.max(0, Number(event.position) || 0);
+    out.stderrTail = diagnosticStderrTail(event.stderrTail);
   } else if (event.event === "quality") {
     out.height = Number.isFinite(Number(event.height)) ? Number(event.height) : null;
     out.bitrate = Number.isFinite(Number(event.bitrate)) ? Number(event.bitrate) : null;
   } else if (event.event === "failed") {
     out.reason = String(event.reason || "launch failed").slice(0, 200);
     out.code = String(event.code || "LAUNCH_FAILED").slice(0, 40);
+    out.stderrTail = diagnosticStderrTail(event.stderrTail);
   } else if (event.event === "ended") {
     // A session that ends without a known exit code (thin fallback / port
     // disconnect) must stay null, not become 0 via Number(null).
@@ -2681,12 +2692,14 @@ function applyLaunchEvent(status, event, at) {
     if (next.state !== "failed") next.state = "failover";
     next.failoverCount = (Number(next.failoverCount) || 0) + 1;
     next.lastFailover = { from: detail.from, to: detail.to, reason: detail.reason };
+    if (detail.stderrTail.length) next.stderrTail = detail.stderrTail;
   } else if (detail.event === "quality") {
     next.quality = { height: detail.height, bitrate: detail.bitrate };
   } else if (detail.event === "failed") {
     next.state = "failed";
     next.error = detail.reason;
     next.code = detail.code;
+    if (detail.stderrTail.length) next.stderrTail = detail.stderrTail;
   } else if (detail.event === "ended") {
     if (next.state !== "failed") next.state = "ended";
     next.exitCode = detail.code;
