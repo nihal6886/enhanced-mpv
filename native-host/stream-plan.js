@@ -23,6 +23,60 @@ function headerMap(headers) {
   return out;
 }
 
+// fMP4/DASH init boxes carry only ftyp/moov. They are never a standalone
+// stream, so drop them before they take one of the three probe slots.
+const INIT_SEGMENT_RE = /(?:^|[/_.-])init\.(?:mp4|m4s|cmfv|cmfa)$/;
+
+function isInitSegmentUrl(value) {
+  let path = String(value || "").split(/[?#]/)[0];
+  try { path = new URL(path).pathname; } catch { /* keep the raw path */ }
+  return INIT_SEGMENT_RE.test(path.toLowerCase());
+}
+
+function totalBytes(headers) {
+  const get = (name) => (headers && typeof headers.get === "function" ? headers.get(name) : null);
+  const range = String(get("content-range") || "").match(/\/(\d+)\s*$/);
+  if (range) return Number(range[1]);
+  const length = Number(get("content-length"));
+  return Number.isFinite(length) && length > 0 ? length : null;
+}
+
+// Minimal ISO-BMFF top-level box walk over the 1 KB probe. A truncated moov is
+// inconclusive (it may continue past the probe), while a complete ftyp/moov and
+// no mdat is an initialization box.
+function mp4Boxes(body) {
+  const bytes = Buffer.from(body || "");
+  const found = { ftyp: false, moov: false, mdat: false, truncated: "" };
+  let offset = 0;
+  while (offset + 8 <= bytes.length) {
+    const size = bytes.readUInt32BE(offset);
+    const type = bytes.subarray(offset + 4, offset + 8).toString("ascii");
+    if (!/^[\x20-\x7e]{4}$/.test(type)) break;
+    if (size === 0) {
+      if (type === "moov" || type === "mdat") found[type] = true;
+      break;
+    }
+    if (size < 8) break;
+    if (type === "ftyp" || type === "moov" || type === "mdat") found[type] = true;
+    if (size > bytes.length - offset) {
+      found.truncated = type;
+      break;
+    }
+    offset += size;
+  }
+  return found;
+}
+
+function initOnlyBody(body, responseHeaders) {
+  const boxes = mp4Boxes(body);
+  if (boxes.mdat) return false;
+  if (!boxes.ftyp && !boxes.moov) return false;
+  if (boxes.truncated === "ftyp" || boxes.truncated === "moov") return false;
+  const total = totalBytes(responseHeaders);
+  if (Number.isFinite(total) && total > 65536) return false;
+  return true;
+}
+
 function parseAttributeList(raw) {
   const out = {};
   const re = /([A-Z0-9-]+)=(?:"([^"]*)"|([^,]*))(?:,|$)/gi;
@@ -128,6 +182,7 @@ async function probeCandidate(candidate, options = {}) {
   const timeoutMs = Math.min(PROBE_TIMEOUT_MS, Math.max(1, Number(options.timeoutMs) || PROBE_TIMEOUT_MS));
   const url = candidate && candidate.url;
   if (!isSafeUrl(url)) return { candidate, ok: false, reason: "unsafe URL", elapsedMs: 0, completedAt: startedAt };
+  if (isInitSegmentUrl(url)) return { candidate, ok: false, reason: "init segment", elapsedMs: 0, completedAt: startedAt };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -140,11 +195,12 @@ async function probeCandidate(candidate, options = {}) {
     const kind = classifyBody(body, response.headers && response.headers.get("content-type"));
     const parsed = kind === "hls" ? parseHls(body, url) : null;
     const drm = kind === "dash" ? drmInDash(body) : Boolean(parsed && parsed.drm);
-    const ok = (response.status === 200 || response.status === 206) && Boolean(kind) && !drm;
+    const initOnly = kind === "mp4" && initOnlyBody(body, response.headers);
+    const ok = (response.status === 200 || response.status === 206) && Boolean(kind) && !drm && !initOnly;
     return {
       candidate,
       ok,
-      reason: drm ? "DRM protected" : (ok ? "playable" : "not playable"),
+      reason: initOnly ? "init segment (no mdat)" : (drm ? "DRM protected" : (ok ? "playable" : "not playable")),
       status: response.status,
       kind: parsed ? parsed.kind : kind,
       parsed,
@@ -166,7 +222,9 @@ async function probeCandidate(candidate, options = {}) {
 }
 
 async function probeRace(candidates, options = {}) {
-  const selected = (Array.isArray(candidates) ? candidates : []).filter((item) => item && item.url).slice(0, MAX_CANDIDATES);
+  const selected = (Array.isArray(candidates) ? candidates : [])
+    .filter((item) => item && item.url && !isInitSegmentUrl(item.url))
+    .slice(0, MAX_CANDIDATES);
   const startedAt = Date.now();
   const probe = options.probe || ((candidate) => probeCandidate(candidate, options));
   const results = [];
@@ -268,6 +326,9 @@ module.exports = {
   RACE_BUDGET_MS,
   SCORE_GRACE_MS,
   headerMap,
+  isInitSegmentUrl,
+  mp4Boxes,
+  initOnlyBody,
   parseAttributeList,
   parseHls,
   drmInHls,

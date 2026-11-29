@@ -5,6 +5,11 @@
 // which preloads the same file on globalThis instead.
 if (typeof globalThis.importScripts === "function") globalThis.importScripts("shared/stream-score.js");
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
+// fMP4 init boxes are never playable on their own; keep one definition in the
+// shared scorer and fall back inline when a test harness preloads only this file.
+const isInitSegment = sharedStreamScore && typeof sharedStreamScore.isInitSegment === "function"
+  ? sharedStreamScore.isInitSegment
+  : (value) => /(?:^|[/_.-])init\.(?:mp4|m4s|cmfv|cmfa)$/.test(String(value || "").split(/[?#]/)[0].toLowerCase());
 
 const HOST = "com.enhanced.mpv.host";
 const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov)(?:$|[?#])/i;
@@ -126,6 +131,7 @@ function classifyStreamCandidate(url, responseHeaders = {}) {
   const contentType = headerValue(responseHeaders, "content-type").toLowerCase();
   const acceptRanges = headerValue(responseHeaders, "accept-ranges").toLowerCase();
   if (!value || /^data:/i.test(value) || AD_RE.test(value) || PIXEL_RE.test(value)) return "junk";
+  if (isInitSegment(value)) return "segment-init";
   if (CHUNK_RE.test(value) || /(?:seg(?:ment)?|chunk|frag)[_-]?\d+/i.test(lower)) return "segment";
   if (/text\/vtt|application\/(?:ttml|x-subrip)|subtitle/i.test(contentType) || SUB_RE.test(value)) return "subtitle";
   if (/^audio\//i.test(contentType) || AUDIO_RE.test(value) || isAudioPlaylistUrl(value)) return "audio";
@@ -454,7 +460,7 @@ function pageStreamItem(url) {
 
 function isDisplayVideo(v) {
   if (!v) return false;
-  if (v.kind === "hls-audio-only" || v.kind === "junk" || v.kind === "segment" || v.kind === "chunk") return false;
+  if (v.kind === "hls-audio-only" || v.kind === "junk" || v.kind === "segment" || v.kind === "chunk" || v.kind === "segment-init") return false;
   if (isAudioPlaylistUrl(v.url)) return false;
   return true;
 }
@@ -1241,7 +1247,8 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     time: metadata.time,
   }, state.nowPlaying || {}, {}, metadata.siteMemory || {});
   if (policy && policy.gated) {
-    return { score: -Infinity, kind: "junk", audioUrl: null, manifestInfo: null, frameId, reasons: policy.reasons, gated: true };
+    const kind = isInitSegment(url) ? "segment-init" : "junk";
+    return { score: -Infinity, kind, audioUrl: null, manifestInfo: null, frameId, reasons: policy.reasons, gated: true };
   }
   const legacy = legacyScoreStreamCandidate(url, headers, tabId, allVideos, audioStreams, frameId);
   if (!policy || !Number.isFinite(legacy.score)) return legacy;
@@ -1265,6 +1272,7 @@ function legacyScoreStreamCandidate(url, headers, tabId, allVideos = [], audioSt
   const manifestInfo = null;
 
   if (AD_RE.test(url) || PIXEL_RE.test(url)) return { score: -Infinity, kind: "junk", audioUrl: null, manifestInfo: null, frameId: null };
+  if (isInitSegment(url)) return { score: -Infinity, kind: "segment-init", audioUrl: null, manifestInfo: null, frameId: null };
   if (SEGMENT_HOST_RE.test(url) && !/\.m3u8/i.test(url)) return { score: -Infinity, kind: "segment", audioUrl: null, manifestInfo: null, frameId: null };
   if (CHUNK_RE.test(url) && !VIDEO_RE.test(url)) return { score: -Infinity, kind: "chunk", audioUrl: null, manifestInfo: null, frameId: null };
   if (/\.ts(?:$|[?#])/i.test(url) && !/\.m3u8/i.test(url)) return { score: -Infinity, kind: "segment", audioUrl: null, manifestInfo: null, frameId: null };
@@ -1415,6 +1423,7 @@ async function enhanceScoresWithLiveness(candidates, _tabId) {
 function isJunkVideo(url, details) {
   if (!url) return true;
   if (AD_RE.test(url) || PIXEL_RE.test(url)) return true;
+  if (isInitSegment(url)) return true;
   const trustedYoutubeMedia = details &&
     (details.source === "youtube-extracted" || details.type === "youtube-extracted") && isYoutubeMediaUrl(url);
   if (SEGMENT_HOST_RE.test(url) && !/\.m3u8/i.test(url) && !trustedYoutubeMedia) return true;
@@ -1474,6 +1483,7 @@ function logCapturedCandidate(candidate) {
 function addVideo(tabId, url, extra) {
   const extractedYoutubeMedia = extra && extra.type === "youtube-extracted" && isYoutubeMediaUrl(url);
   const classification = (extra && extra.classification) || classifyStreamCandidate(url, extra && extra.responseHeaders);
+  if (classification === "segment-init" || isInitSegment(url)) return;
   if (!["hls", "dash", "progressive", "audio"].includes(classification) && !VIDEO_RE.test(url) && !extractedYoutubeMedia) return;
   if (isJunkVideo(url, extra)) return;
   const state = getState(tabId);

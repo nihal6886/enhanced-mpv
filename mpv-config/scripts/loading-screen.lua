@@ -15,6 +15,8 @@ local CORE = require("loading-screen-core")
 
 local overlay = mp.create_osd_overlay("ass-events")
 local timer, started, minimum_visible_until
+local arm_cold
+local start_file_seen = false
 local visible, cold_armed, tracks_ready, file_loaded = false, false, false, false
 local current_frame_ready, width, height = false, 1, 1
 local tier, target_progress, shown_progress = 0, 0, 0
@@ -296,9 +298,13 @@ local function cleanup()
     for i = 1, #trail do trail[i].x, trail[i].y = 0, 0 end
 end
 local function on_end_file()
-    -- Replacing a paused prewarm item emits end-file during a launch. Keep the
-    -- launch overlay armed across that replacement; it clears on the first real frame.
-    if cold_armed and visible then return end
+    -- Replacing a paused prewarm item or a fast 403/404 emits end-file during a
+    -- launch. Keep the launch overlay armed across those failures; it clears on
+    -- the first real frame, so a rapid error never leaves a black window.
+    if cold_armed then
+        if not visible then arm_cold(false) end
+        return
+    end
     cleanup()
 end
 local function dimensions()
@@ -449,19 +455,25 @@ local function tick(now)
     local out = draw_buffer
     for i = #out, 1, -1 do out[i] = nil end
     local back = TOKENS.ass.canvas
+    -- ASS alpha is hex: %02X keeps 00 (opaque) while loading so the warm
+    -- off-white canvas is actually painted, and fades to FF on first frame.
     out[#out + 1] = "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H" .. back ..
-        "&\\alpha&HFF&\\p1}m 0 0 l " .. w .. " 0 l " .. w .. " " .. h ..
+        "&\\alpha&H" .. string.format("%02X", alpha) .. "&\\p1}m 0 0 l " .. w .. " 0 l " .. w .. " " .. h ..
         " l 0 " .. h .. " l 0 0{\\p0}"
     for i = count, 1, -1 do draw_sticker(out, stickers[i] or head, i, scale, alpha, now) end
     draw_digit(out, scale, alpha)
-    local label = now - started >= 8 and "Taking longer than usual" or "Preparing video"
-    out[#out + 1] = text_event(math.floor(cx), math.floor(cy + h * 0.27), 2,
-        math.floor((cheap and 17 or 14) * scale), "#" .. TOKENS.rgb.textSecondary, alpha, label, "")
+    -- The reference layout is canvas + sticker trail + counter only; surface a
+    -- message just when loading is genuinely slow.
+    if now - started >= 8 then
+        local color = "#" .. TOKENS.rgb.textSecondary
+        out[#out + 1] = text_event(math.floor(cx), math.floor(cy + h * 0.27), 2,
+            math.floor((cheap and 17 or 14) * scale), color, alpha, "Taking longer than usual", "")
+    end
     overlay.res_x, overlay.res_y, overlay.data = w, h, table.concat(out, "\n")
     overlay:update()
 end
 
-local function arm_cold(restart)
+arm_cold = function(restart)
     cold_armed = true
     if visible and timer and not restart then return end
     cleanup()
@@ -491,6 +503,7 @@ local function arm_cold(restart)
 end
 
 mp.register_event("start-file", function()
+    start_file_seen = true
     file_loaded, tracks_ready, current_frame_ready = false, false, false
     -- start-file fires before mpv waits for network data or a --start seek.
     -- Arm here so a fresh CLI launch and an IPC replacement both draw while
@@ -505,6 +518,10 @@ mp.observe_property("track-list", "native", function(_, value)
     if type(value) == "table" and #value > 0 then tracks_ready = true; set_progress(55) end
 end)
 mp.register_event("playback-restart", frame_arrived)
+mp.observe_property("vo-configured", "bool", function(_, value)
+    -- A first VO configure after an error can arrive without playback-restart.
+    if value then frame_arrived() end
+end)
 mp.register_event("end-file", on_end_file)
 mp.register_event("shutdown", cleanup)
 
@@ -524,3 +541,18 @@ local function set_tier(value)
 end
 mp.observe_property("user-data/enhanced-mpv/tier", "number", function(_, value) set_tier(value) end)
 mp.register_script_message("enhanced-mpv-performance-tier", set_tier)
+
+-- A thin-host cold launch passes --force-window=immediate, so the window exists
+-- before start-file or any frame. Arm here too so idle and fast-failing launches
+-- paint the warm canvas instead of showing a black window.
+local forced_window = (mp.get_property("force-window", "") or "") == "immediate"
+local init_width = mp.get_property_number("width", 0) or 0
+if forced_window or init_width <= 0 then
+    arm_cold(false)
+    if not forced_window then
+        -- Idle mpv with no file never emits start-file; stop the animation then.
+        mp.add_timeout(5, function()
+            if not start_file_seen then cleanup() end
+        end)
+    end
+end
