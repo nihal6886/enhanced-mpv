@@ -10,7 +10,7 @@
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)
 ![Browsers](https://img.shields.io/badge/browsers-Chrome%20%7C%20Brave%20%7C%20Edge%20%7C%20Firefox-orange?style=flat-square)
 
-[Demo](#demo) · [Quick Start](#quick-start) · [Features](#features) · [Architecture](#architecture--pipelinestate) · [Shortcuts](#keyboard-and-mouse) · [Troubleshooting](#troubleshooting)
+[Demo](#demo) · [Quick Start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [Shortcuts](#keyboard-and-mouse) · [Troubleshooting](#troubleshooting)
 
 ![Enhanced MPV Player](docs/screenshots/player-ui.png)
 
@@ -35,7 +35,7 @@ mpv is never forked or recompiled. The entire project is Lua, `mpv.conf`, and a 
 | Playback that just works | Site-agnostic stream selection across YouTube, HLS, DASH, embeds, and direct files |
 | A familiar interface | VLC-style controls with a modern neon-green UI and searchable menus |
 | Subtitles without effort | Automatic local and cloud lookup, repair, and one-key sync |
-| **Speed** | Warm and cold launch performance is measured per device; see [benchmarks](docs/benchmarks.md). |
+| **Speed** | YouTube metadata extraction measured at 2434 ms median with the shipped extractor args versus 3895 ms with yt-dlp defaults, on top of a 1378 ms median `yt-dlp.exe` startup floor. Click-to-first-frame has not been measured on this device. Source: [yt-dlp budget](docs/diagnosis/ytdlp-budget.md). |
 | Control | One config file shared by the browser extension, the host, and Lua |
 
 ## Quick Start
@@ -86,20 +86,19 @@ Done. Open any video page and click the extension icon.
 
 ### Instant manual launch
 
-mpv never launches on its own when a page starts playing. Every launch is user-triggered, from the toolbar popup's **Launch in Enhanced MPV** button, the `Alt+M` global shortcut, or the optional **hover pill**.
+mpv never launches on its own when a page starts playing. Every launch is user-triggered, from the toolbar popup's **Launch in Enhanced MPV** button, the `Alt+M` global shortcut, or the page context menu.
 
-- **Hover pill**: an auto-hiding pill (`#0D1117` + `#4ADE80`) appears at the top-right of active `<video>` elements at least 320 × 180, showing `SHADOW READY` or `OPEN IN MPV`. It lives in a closed Shadow DOM, so page styles can't touch it.
 - **Instant bandwidth release (`TAKEOVER_PAUSE`)**: the moment you launch, the tab's `<video>` element is paused and muted. The browser stops downloading duplicate HLS/DASH segments and mpv gets the full connection.
-- **Pre-resolved YouTube metadata**: for YouTube watch pages, the native host can pre-resolve format metadata on disk via `resolve-cache.js` so launching `mpv` avoids a redundant cold extraction. See [Architecture](#architecture--pipelinestate).
-- **Fast stream startup** keeps mpv's default demux probe settings; local progressive and split-HLS fixture measurements found no repeatable first-output gain from the former low probe/analyze overrides. Cache and decoder behavior remain configured separately.
-- **Automatic failover**: if the top-ranked stream fails to produce a frame within 1.5 s, the launcher moves to the next candidate without user input.
+- **Pre-resolved YouTube metadata**: for YouTube watch pages, the native host pre-resolves format metadata once per video ID via `resolve-cache.js`, so a launch with a warm cache skips the extractor run. A cold extraction measured 2434 ms median, of which 1378 ms is `yt-dlp.exe` startup ([yt-dlp budget](docs/diagnosis/ytdlp-budget.md)). See [Architecture](#architecture).
+- **Fast stream startup** keeps mpv's default demux probe settings; local progressive and split-HLS fixtures found no repeatable first-output gain from the former low probe/analyze overrides ([benchmarks](docs/benchmarks.md)). Click-to-first-frame has not been measured.
+- **Automatic failover**: the ranked streams are loaded as an mpv ladder, so a stream that fails is followed by the next candidate without user input; when no sniffed candidate is playable, the launch falls back to the page URL through yt-dlp.
 
 ### Browser bridge
 
 - **Site-agnostic stream intelligence** with no hardcoded site hacks. Candidates are ranked by live segment traffic, muxed-master preference, and `yt-dlp` extractor priority (see [Stream selection](#deep-dives)).
 - **In-page extractor** (`content-extractor.js`) that reads YouTube's `adaptiveFormats` straight from page memory without spawning `yt-dlp` for that extraction. Its runtime and end-to-end first-frame impact have not been benchmarked.
 - **Header preservation** for hotlink-protected and authenticated streams: per-iframe `Referer`, `Origin`, `Cookie`, and `User-Agent` are forwarded on every proxied manifest and segment by `stream-relay.js`.
-- **Live pipeline status** in the popup (stage pill, `SHADOW READY` badge) and in the player loading screen.
+- **Live launch status** in the popup (plan source, first frame, failover count) and in the player loading screen.
 - **CSP-clean popup**: `popup.html` loads `popup.js` externally, so DevTools reports zero CSP errors.
 
 ### Subtitles
@@ -108,7 +107,7 @@ mpv never launches on its own when a page starts playing. Every launch is user-t
 - Encoding repair, dual subtitles, and auto-sync with `ffsubsync` or `alass`
 - Prefetch of the next playlist item's subtitles
 
-## Architecture & PipelineState
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -126,7 +125,7 @@ flowchart LR
   CS --> BG
   CE -.->|postMessage| CS
   POP --> BG
-  BG -->|"sendNativeMessage length-prefixed JSON"| NH
+  BG -->|"sendNativeMessage / connectNative port (length-prefixed JSON)"| NH
   NH --> CFG
   MPV --> CFG
   NH -->|"spawn / IPC loadfile"| MPV
@@ -141,18 +140,20 @@ flowchart LR
 | `/installer` | Inno Setup wizard (dark theme), onboarding page, `rcedit` icon stamping, `ie4uinit` |
 | `/scripts` | One-command installers (`.ps1` / `.sh`), extension packaging, benchmark suite |
 
-JSON contracts (play payload, host replies, user config) are documented in `.cursorrules`.
+JSON contracts (play payload and validation, host replies, user config defaults) live in `native-host/protocol.js` and `native-host/config.js`.
 
 ### Launch flow
 
-`native-host/index.js` handles one-shot Native Messaging requests over stdio (no background HTTP daemon or hidden standby mpv):
+`native-host/index.js` handles one-shot Native Messaging requests over stdio, with no background service and no hidden standby mpv:
 
 - `prewarm` resolves YouTube metadata once per video ID via `native-host/resolve-cache.js` and caches the result on disk with a lock file to deduplicate concurrent workers.
-- `launch` resolves from the cache (or passes the URL directly) and spawns native `mpv` detached with a unique per-launch IPC pipe.
+- `prepare` probes the top candidates from an extension hint in a short-lived detached worker; only hashed, non-secret plan facts are cached, for 60 s.
+- `launchPlan` reuses a fresh prepared plan or probes the top 3 candidates for 400 ms, then starts mpv with the stream ladder.
+- `launch` is the thin path (queue, or no sniffed candidate): it resolves from the cache or passes the URL directly and spawns native `mpv` detached with a unique per-launch IPC pipe.
 
 **Pass B: RAM Segment Ring and stream relay** (`stream-relay.js`, `mpv-launcher.js`):
 
-- **RAM Segment Ring**: an in-memory LRU prefetch cache (32 MiB total, 60 s TTL) that fetches protected HLS playlists and initial segments and serves them to mpv over `127.0.0.1` when header forwarding is required. No ring-hit first-byte latency has been measured; see [benchmarks](docs/benchmarks.md).
+- **RAM Segment Ring**: an in-memory LRU prefetch cache (32 MiB, or 8 MiB on machines with under 8 GiB RAM; 60 s TTL) that fetches protected HLS playlists and initial segments and serves them to mpv over `127.0.0.1` when header forwarding is required. No ring-hit first-byte latency has been measured; see [benchmarks](docs/benchmarks.md).
 
 ### Key source files
 
@@ -190,7 +191,7 @@ VLC-style parity, with extras for power users.
 | `/` | Search dialogue and jump |
 | `E` | Next episode now |
 | `t` | Always on top |
-| `Alt+M` | **Manual instant launch**: opens the active video in Enhanced MPV (hover pill or current tab) |
+| `Alt+M` | **Manual instant launch**: opens the active video in Enhanced MPV |
 | `Ctrl+Q` / window close | Quit mpv (position saved). `q` does **not** quit, it opens the Quality menu |
 
 </details>
@@ -235,7 +236,7 @@ Menus use dark studio (`#0D1117`) backgrounds, neon-green (`#4ADE80`) accents, r
 
 | Key | Action |
 |---|---|
-| `Ctrl+Shift+D` | Toggle the **Stream & Sniffer Inspector HUD**: loopback bridge status, candidate count, active candidate (idx/total), stream type (HLS/DASH/DIRECT/YTDLP), resolved vs local relay URL, forwarded headers (Referer, Origin, Cookie, User-Agent, Authorization status), codecs and resolution, demuxer cache seconds, recent IPC/demuxer errors, and live telemetry (time-pos, pause, buffering), plus the current `PipelineState` and RAM Ring stats |
+| `Ctrl+Shift+D` | Toggle the **Stream Inspector HUD**: candidate count, active candidate (idx/total), stream type (HLS/DASH/DIRECT/YTDLP), relay URL, forwarded header names (Referer, Origin, Cookie, User-Agent, Authorization status), codecs and resolution, demuxer cache seconds, recent IPC/demuxer errors, and live telemetry (time-pos, pause, buffering) |
 | `i` | Toggle ModernZ stats overlay |
 | `` ` `` | Toggle ModernZ console |
 
@@ -250,13 +251,13 @@ The player relies on native Windows chrome (`border=yes`) for the minimize, maxi
 
 <br>
 
-A deterministic pipeline replaces ad-hoc URL sorting with a fast, bounded scoring function, `scoreStreamCandidate()`, running inside the extension background page.
+A deterministic scorer replaces ad-hoc URL sorting: `scoreStreamCandidate()` runs inside the extension background page under fixed caps.
 
 **Resource bounds**
 
-- Maximum of 15 tracked streams per tab (LRU eviction)
+- Maximum of 50 tracked streams per tab (LRU eviction)
 - Maximum of 1 in-flight manifest probe per URL (deduplicated through the `manifestResolution` Map)
-- 2.5 s `AbortController` timeout on every fetch
+- 2.5 s `AbortController` timeout on manifest probes, 1.5 s on liveness probes
 - Zero polling loops, fully event-driven
 
 **Scoring signals**
@@ -319,7 +320,7 @@ The playback thread is never blocked: all HTTP uses `mp.command_native_async`.
 - The popup lists streams and subtitles, shows a badge count, and offers an auto-intercept toggle.
 - The payload includes URL, title, Referer, User-Agent, cookies (when permitted), extra headers (Jellyfin, Plex, and Emby `Authorization`), subtitle URLs, a **paired `audioUrl` for split HLS**, and **`audioHeaders` for the relay**.
 - Failures return `{ ok, error, code, command }`, so the popup can explain DRM or expired tokens and offer **Copy mpv CLI command**.
-- Prewarmed streams also get fast cache flags: `--cache=yes`, `--demuxer-readahead-secs=8`, `--hls-bitrate=max`.
+- CLI launches use mpv cache flags: `--cache=yes`, `--cache-secs=20`, `--demuxer-readahead-secs=10`, `--hls-bitrate=max` (`native-host/mpv-options.js`).
 
 </details>
 
@@ -334,9 +335,9 @@ The extension picks the right strategy per site.
 
 - Raw segmented chunk URLs (`googlevideo.com`, `.m4s`, `.ts`) are filtered out.
 - The clean canonical **Page URL** becomes the pre-selected primary item, labelled `Page Stream via yt-dlp (Best Video + Audio + Captions)`.
-- Clicking Play hands the page URL to mpv and yt-dlp with `--ytdl-format=bestvideo[height<=2160][vcodec!*=av01]+bestaudio/bestvideo[height<=1080]+bestaudio/best` (or your configured max resolution), `--ytdl-raw-options=no-playlist=,no-check-certificates=,write-auto-subs=,sub-langs=en.*,format-sort=height,ext`, and `--sub-auto=fuzzy`. YouTube opens fast in 1080p or 4K with audio and English captions already attached.
+- Clicking Play hands the page URL to mpv and yt-dlp with `--ytdl-format=bestvideo[height<=2160][vcodec!*=av01]+bestaudio/bestvideo[height<=1080]+bestaudio/best` (or your configured max resolution), `--ytdl-raw-options=no-playlist=,no-check-certificates=,write-auto-subs=,sub-langs=en.*,extractor-args=youtube:player_client=visionos;skip=hls,dash,translated_subs`, and `--sub-auto=fuzzy`. That format chain prefers non-AV1 codecs for hardware decoding.
 - The broken `extractor-args=youtube:player_client=android_vr`, which caused 403 EOFs on adaptive streams, has been removed.
-- The in-page extractor (see [Architecture](#architecture--pipelinestate)) fills the quality dropdown without any `yt-dlp` call for the initial stream list.
+- The in-page extractor (see [Architecture](#architecture)) fills the quality dropdown without any `yt-dlp` call for the initial stream list.
 
 **Every other site** (custom embeds, anime players, self-hosted Jellyfin, Plex, Emby)
 
@@ -403,22 +404,23 @@ After install, the onboarding page (`installer/onboarding/index.html`) opens wit
 
 ### Diagnostic logs
 
-- **`last-launch.log`**: native host `dispatch` entry, payload, result, and timing (written to `configDir()`).
+- **`last-launch.log`**: native host entries (written to `configDir()`): plan decision source and time, spawn time, redacted stream URLs, mpv stderr, and exit code.
 - **`mpv-runtime.log`**: mpv stderr/stdout captured by the host subprocess.
 - **`doctor.js`**: run `node native-host/doctor.js` for a full health report covering the mpv path, ModernZ install, yt-dlp/ffmpeg/ffsubsync/curl/iconv presence, config paths, IPC pipe status, native messaging registration, and platform info.
-- **Inspector HUD**: press `Ctrl+Shift+D` in the player for live pipeline, relay, and header state.
+- **Inspector HUD**: press `Ctrl+Shift+D` in the player for live stream, relay, and header state.
 
 ## Benchmarks
 
-Run `node scripts/benchmark-launch.js --runs=25`. This command measures mock IPC and daemon dispatch components; it does not create an mpv window or measure the first presented frame. Results are machine-specific and recorded in [benchmarks](docs/benchmarks.md).
+What is measured, and where:
 
-| Scenario | Target | Typical (median) |
+| Measurement | Status | Source |
 |---|---|---|
-| Persistent-socket IPC dispatch (pre-connected) | Mock component timing only | See [benchmarks](docs/benchmarks.md) |
-| Loopback-to-pipe (daemon HTTP + persistent pipe) | Mock forwarding component timing only | See [benchmarks](docs/benchmarks.md) |
-| Named-pipe IPC dispatch (per-connection) | Mock component timing only | See [benchmarks](docs/benchmarks.md) |
-| Loopback daemon dispatch (HTTP) | Mock component timing only | See [benchmarks](docs/benchmarks.md) |
-| Hot and cold launch to first presented frame | Not measured by this script | Requires the mpv event harness and a device-specific run |
+| YouTube metadata extraction, shipped extractor args vs defaults | Measured, 2434 ms vs 3895 ms median | [yt-dlp budget](docs/diagnosis/ytdlp-budget.md) |
+| `yt-dlp.exe` startup floor | Measured, 1378 ms median | [yt-dlp budget](docs/diagnosis/ytdlp-budget.md) |
+| Click-to-first-presented-frame, cold and warm | Not measured | Needs the mpv event harness and a device-specific run |
+| 144 Hz frame pacing | Not measured | Needs the maintainer's display |
+
+`node scripts/benchmark-launch.js --runs=25` measures mock transport dispatch only; it creates no mpv window and no presented frame, so it is not a launch-latency benchmark. The diagnostic evidence behind the measured numbers above lives in [docs/diagnosis](docs/diagnosis). Other numbers in this README are configuration values or implementation limits (caps, timeouts, ladder length), not measurements.
 
 ## Development
 
