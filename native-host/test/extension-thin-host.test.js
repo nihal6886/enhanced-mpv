@@ -185,6 +185,7 @@ function createPopupHarness({
     ["autoIntercept", makeElement("autoIntercept")],
     ["autoPlay", makeElement("autoPlay")],
     ["copyCmd", makeElement("copyCmd")],
+    ["copyDiagnostics", makeElement("copyDiagnostics")],
     ["linkExtension", makeElement("linkExtension")],
     ["linkDot", makeElement("linkDot")],
     ["linkText", makeElement("linkText")],
@@ -297,6 +298,52 @@ function createPopupHarness({
     docListeners,
   };
 }
+
+describe("Card S1b: copied diagnostics redaction", () => {
+  it("keeps candidate URLs, query values, and header values out of copied JSON", () => {
+    const h = createBackgroundHarness();
+    const state = h.bg.getState(71);
+    state.videos = [{
+      url: "https://media.example.test/private/episode-42.m3u8?token=secret-token&expire=1800000000&sig=secret-signature",
+      kind: "hls-video-only",
+      type: "m3u8",
+      score: 5000,
+      frameId: 4,
+      headers: { Cookie: "session-secret", Authorization: "Bearer secret", Referer: "https://ref.example.test/private" },
+      request: { headers: { "X-Trace": "trace-secret" } },
+      response: {
+        status: 206,
+        contentType: "application/vnd.apple.mpegurl",
+        headers: { "Content-Type": "application/vnd.apple.mpegurl", "Set-Cookie": "response-secret" },
+      },
+    }];
+    state.nowPlaying = {
+      duration: 10,
+      width: 320,
+      height: 180,
+      currentTime: 3,
+      frameUrl: "https://frame.example.test/watch?token=frame-secret",
+      paused: false,
+    };
+    state.frameResources.set(4, [{ type: "manifest", url: "https://media.example.test/private?token=resource-secret" }]);
+
+    const diagnostics = h.bg.buildDiagnostics(71);
+    const text = JSON.stringify(diagnostics);
+    const candidate = diagnostics.candidates[0];
+
+    assert.equal(candidate.host, "media.example.test");
+    assert.equal(candidate.pathShape, "/*/*.m3u8");
+    assert.equal(JSON.stringify(candidate.queryParameterNames), JSON.stringify(["expire", "sig", "token"]));
+    assert.equal(JSON.stringify(candidate.expiryTimestamps), JSON.stringify([1800000000000]));
+    assert.equal(JSON.stringify(candidate.headerNames), JSON.stringify(["authorization", "content-type", "cookie", "referer", "set-cookie", "x-trace"]));
+    assert.equal(candidate.status, 206);
+    assert.equal(candidate.contentType, "application/vnd.apple.mpegurl");
+    assert.ok(text.length < 50 * 1024);
+    for (const secret of ["secret-token", "secret-signature", "session-secret", "Bearer secret", "trace-secret", "response-secret", "frame-secret"]) {
+      assert.equal(text.includes(secret), false, `diagnostics leaked ${secret}`);
+    }
+  });
+});
 
 describe("Card 6b: host getConfig omits daemon settings", () => {
   it("omits legacy daemon config and creds even when daemon.json exists", { timeout: 60000 }, async () => {

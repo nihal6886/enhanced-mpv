@@ -644,6 +644,16 @@ $("copyCmd").addEventListener("click", async () => {
   setTimeout(() => { $("copyCmd").textContent = "Copy mpv CLI command"; }, 1500);
 });
 
+$("copyDiagnostics").addEventListener("click", async () => {
+  const tab = await activeTab();
+  if (!tab || tab.id == null) return;
+  const diagnostics = await chrome.runtime.sendMessage({ type: "copyDiagnostics", tabId: tab.id });
+  const text = JSON.stringify(diagnostics || {}, null, 2);
+  await navigator.clipboard.writeText(text);
+  $("copyDiagnostics").textContent = "Copied";
+  setTimeout(() => { $("copyDiagnostics").textContent = "Copy diagnostics"; }, 1500);
+});
+
 $("linkExtension").addEventListener("click", async () => {
   const btn = $("linkExtension");
   const text = $("linkText");

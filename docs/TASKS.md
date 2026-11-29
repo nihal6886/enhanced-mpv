@@ -88,12 +88,8 @@ Status: [x]
 Summary: Captures sent headers and response metadata, classifies content types and URL shapes, retains bounded candidates/segment evidence/session state, reports page nowPlaying, and passively observes MAIN-world requests/MSE without changing launch behavior. Maintainer verified in Brave on the S0 fixture: a progressive candidate, nowPlaying, duration 10, 320x180, and status 206 were recorded in the service worker and chrome.storage.session.
 
 ## Card S1b: Copy diagnostics (candidates only)
-Status: [ ]
-Budget: 20
-Read: docs/DESIGN-streams.md section 9 (diagnostics) only; popup.js; the candidate storage added in S1
-Edit: popup.html, popup.js, background.js, a redaction test
-Change: a "Copy diagnostics" button copies redacted JSON for the active tab: candidates (kind, host, path shape, query parameter names and expiry timestamps only, no values), frame info, nowPlaying, statuses and content types, header names only, extension version.
-Acceptance: redaction test (no cookie, authorization or token values and no query values); JSON under 50 KB; lint green.
+Status: [x]
+Summary: Added Copy diagnostics for the active tab. It copies bounded (<50 KB) redacted JSON with candidate kind/type/score, host and path shape, query names and expiry timestamps, frame summaries, nowPlaying, status/content type, header names, and extension version; the regression test proves URL query values plus Cookie, Authorization, and token values are absent.
 
 ## Card S2: Scorer module
 Status: [ ]

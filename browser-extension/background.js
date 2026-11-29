@@ -430,6 +430,95 @@ function viewState(tabId, pageUrl) {
   };
 }
 
+const MAX_DIAGNOSTICS_CHARS = 48 * 1024;
+const EXPIRY_QUERY_PARAM_RE = /^(?:exp|expire|expires|expiry|expiration)$/i;
+
+function diagnosticPathShape(pathname) {
+  const parts = String(pathname || "").split("/").filter(Boolean);
+  if (!parts.length) return "/";
+  return "/" + parts.map((part, index) => {
+    if (index !== parts.length - 1) return "*";
+    const extension = /\.([a-z0-9]{1,10})$/i.exec(part);
+    return extension ? "*." + extension[1].toLowerCase() : "*";
+  }).join("/");
+}
+
+function diagnosticUrlParts(value) {
+  const parsed = parseHttpUrl(value);
+  if (!parsed) return { host: "", pathShape: "non-http", queryParameterNames: [], expiryTimestamps: [] };
+  const queryParameterNames = [...new Set([...parsed.searchParams.keys()].map((name) => String(name).slice(0, 60)))].sort().slice(0, 30);
+  const expiryTimestamps = [];
+  for (const name of queryParameterNames) {
+    if (!EXPIRY_QUERY_PARAM_RE.test(name)) continue;
+    const seconds = Number(parsed.searchParams.get(name));
+    if (!Number.isFinite(seconds) || seconds <= 0) continue;
+    expiryTimestamps.push(seconds < 1e11 ? Math.round(seconds * 1000) : Math.round(seconds));
+  }
+  return {
+    host: parsed.host.slice(0, 255),
+    pathShape: diagnosticPathShape(parsed.pathname),
+    queryParameterNames,
+    expiryTimestamps: [...new Set(expiryTimestamps)].slice(0, 5),
+  };
+}
+
+function diagnosticHeaderNames(...headers) {
+  return [...new Set(headers.flatMap((value) => Object.keys(value || {}).map((name) => String(name).toLowerCase().slice(0, 80))))]
+    .sort()
+    .slice(0, 20);
+}
+
+function diagnosticNowPlaying(nowPlaying) {
+  if (!nowPlaying || typeof nowPlaying !== "object") return null;
+  const out = {};
+  for (const key of ["currentTime", "duration", "width", "height", "area", "readyState", "decodedByteGrowth"]) {
+    const value = Number(nowPlaying[key]);
+    if (Number.isFinite(value)) out[key] = value;
+  }
+  for (const key of ["paused", "ended", "mse"]) {
+    if (typeof nowPlaying[key] === "boolean") out[key] = nowPlaying[key];
+  }
+  return out;
+}
+
+function diagnosticCandidate(candidate) {
+  const url = diagnosticUrlParts(candidate && candidate.url);
+  const response = (candidate && candidate.response) || {};
+  return {
+    kind: String((candidate && candidate.kind) || "unknown").slice(0, 80),
+    type: String((candidate && candidate.type) || "unknown").slice(0, 80),
+    score: Number.isFinite(Number(candidate && candidate.score)) ? Number(candidate.score) : null,
+    frameId: Number.isInteger(candidate && candidate.frameId) ? candidate.frameId : null,
+    status: Number.isFinite(Number(response.status)) ? Number(response.status) : null,
+    contentType: String(response.contentType || headerValue(response.headers, "content-type") || "").slice(0, 160),
+    headerNames: diagnosticHeaderNames(candidate && candidate.headers, candidate && candidate.request && candidate.request.headers, response.headers),
+    ...url,
+  };
+}
+
+function diagnosticFrames(state) {
+  return [...(state.frameResources || new Map()).entries()].slice(0, 50).map(([frameId, resources]) => ({
+    frameId: Number.isInteger(Number(frameId)) ? Number(frameId) : null,
+    resourceCount: Array.isArray(resources) ? resources.length : 0,
+    resourceTypes: [...new Set((resources || []).map((resource) => String(resource && resource.type || "unknown").slice(0, 40)))].sort().slice(0, 5),
+  }));
+}
+
+function buildDiagnostics(tabId) {
+  const state = getState(tabId);
+  const diagnostics = {
+    extensionVersion: (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "",
+    candidates: [...state.videos, ...state.audioStreams].slice(0, MAX_CANDIDATES_PER_TAB).map(diagnosticCandidate),
+    frames: diagnosticFrames(state),
+    nowPlaying: diagnosticNowPlaying(state.nowPlaying),
+    mse: Boolean(state.mse),
+  };
+  while (diagnostics.candidates.length && JSON.stringify(diagnostics).length > MAX_DIAGNOSTICS_CHARS) {
+    diagnostics.candidates.pop();
+  }
+  return diagnostics;
+}
+
 function parseM3U8Attributes(value) {
   const attrs = {};
   const re = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;
@@ -1752,6 +1841,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         void 0;
       }
       sendResponse(viewState(id, pageUrl));
+      return;
+    }
+    if (msg.type === "copyDiagnostics") {
+      const id = msg.tabId != null ? msg.tabId : tabId;
+      sendResponse(buildDiagnostics(id));
       return;
     }
     if (msg.type === "scanAudio") {
