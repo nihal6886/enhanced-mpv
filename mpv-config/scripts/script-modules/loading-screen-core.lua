@@ -6,12 +6,53 @@ local function clamp01(value)
     return math.max(0, math.min(1, value))
 end
 
+local function clamp(value, lo, hi)
+    return math.max(lo, math.min(hi, value))
+end
+
+-- Closed-form damped spring (underdamped, critical and overdamped branches).
+-- Exact for any dt, so a stalled timer tick can never inject energy the way an
+-- explicit Euler step does, and the result does not depend on the frame rate.
+-- omega is the natural frequency in rad/s; zeta < 1 overshoots, 1 does not.
+function M.spring_step(position, velocity, target, dt, omega, zeta)
+    dt = clamp(dt or 0, 0, 0.1)
+    if dt == 0 then return position, velocity end
+    omega = math.max(omega or 1, 1e-3)
+    zeta = math.max(zeta or 1, 0)
+    local x0 = position - target
+    local v0 = velocity
+    local x, v
+    if zeta < 1 - 1e-4 then
+        local a = zeta * omega
+        local wd = omega * math.sqrt(1 - zeta * zeta)
+        local e = math.exp(-a * dt)
+        local c, s = math.cos(wd * dt), math.sin(wd * dt)
+        local b = (v0 + a * x0) / wd
+        x = e * (x0 * c + b * s)
+        v = e * ((b * wd - a * x0) * c - (x0 * wd + a * b) * s)
+    elseif zeta <= 1 + 1e-4 then
+        local e = math.exp(-omega * dt)
+        local k = v0 + omega * x0
+        x = e * (x0 + k * dt)
+        v = e * (v0 - omega * k * dt)
+    else
+        local root = omega * math.sqrt(zeta * zeta - 1)
+        local r1, r2 = -omega * zeta + root, -omega * zeta - root
+        local c1 = (v0 - r2 * x0) / (r1 - r2)
+        local c2 = x0 - c1
+        local e1, e2 = math.exp(r1 * dt), math.exp(r2 * dt)
+        x = c1 * e1 + c2 * e2
+        v = c1 * r1 * e1 + c2 * r2 * e2
+    end
+    return target + x, v
+end
+
 -- Trail follow approximates the reference cacheMousePos lerp of 0.1 per 60 Hz
--- frame with a nearly critically damped spring (tau ~= 0.16 s).
+-- frame with a critically damped spring (tau ~= 0.16 s). Kept for callers that
+-- only need the follower; the loader itself uses spring_step directly.
 function M.spring(position, velocity, target, dt)
     dt = math.max(0, math.min(dt, 0.05))
-    velocity = velocity + (160 * (target - position) - 25 * velocity) * dt
-    return position + velocity * dt, velocity
+    return M.spring_step(position, velocity, target, dt, math.sqrt(160), 1)
 end
 
 -- Reference tracker: cacheMousePos moves 0.1 of the remaining distance per
@@ -63,6 +104,67 @@ function M.odometer_roll(value, place)
     local ones = clamped % 10
     local frac = ones >= 9 and (ones - 9) or 0
     return tens, (tens + 1) % 10, frac
+end
+
+-- Plain ease-out (CSS ease-out-ish): fast start, soft landing. Used for the
+-- canvas fade-in and the reveal so the video appears quickly.
+function M.ease_out(t)
+    local x = clamp01(t or 0)
+    return 1 - (1 - x) * (1 - x)
+end
+
+-- Real load milestones the loader reports. The counter may creep between them
+-- so it never looks frozen, but it can never reach the next one on its own.
+local MILESTONES = { 0, 32, 55, 78, 99 }
+
+function M.next_milestone(value)
+    for _, m in ipairs(MILESTONES) do
+        if m > value then return m end
+    end
+    return 99
+end
+
+-- Asymptotic creep: after `waited` seconds at `target` the displayed goal
+-- drifts toward, but stays 3+ points short of, the next real milestone.
+-- At most 18 points of headroom, so a long stall reads as "slow", not "done".
+function M.creep(target, waited)
+    target = clamp(target or 0, 0, 99)
+    local room = clamp(M.next_milestone(target) - target - 3, 0, 18)
+    local t = math.max(0, waited or 0)
+    return target + room * 0.9 * (1 - math.exp(-t / 5))
+end
+
+-- Counter chase: speed grows with the gap (big jumps catch up fast) but never
+-- drops below `floor` points/s, so the last stretch still visibly ticks.
+-- Never moves backwards and never overshoots the goal.
+function M.progress_ease(shown, goal, dt, gain, max_speed)
+    goal = math.max(shown, goal)
+    local gap = goal - shown
+    if gap <= 0 then return shown end
+    local speed = clamp(gap * (gain or 2.4), 3, max_speed or 70)
+    return math.min(goal, shown + speed * math.max(0, dt or 0))
+end
+
+-- Discrete odometer target: the ones column chases an integer, so a change is
+-- one crisp roll that settles on the glyph instead of a continuous smear.
+function M.odometer_target(value)
+    return math.floor(clamp(value or 0, 0, 99) + 1e-6)
+end
+
+-- Tens column derived from the ones column's own spring position. The tens
+-- carry during the final 9 -> 0 step of the ones roll, like a mechanical
+-- odometer, so the display can never read "40" on the way from 49 to 50.
+function M.tens_position(ones_pos)
+    local base = math.floor(ones_pos / 10)
+    return base + clamp01(ones_pos - base * 10 - 9)
+end
+
+-- Split a column's continuous position into the digit in view, the digit
+-- rolling in behind it, and how far through the roll it is (may exceed
+-- [0, 1) only by spring overshoot, which wraps into the next digit).
+function M.column_split(pos)
+    local base = math.floor(pos)
+    return base % 10, (base + 1) % 10, pos - base
 end
 
 return M
