@@ -365,11 +365,11 @@ The extension **Settings** page reads and writes this file through the native ho
 
 Both options register the native host, deploy the mpv config, and link the browser extension automatically.
 
-1. **Smart Web Installer.** Download `EnhancedMPV-Setup.exe` from the [latest release](https://github.com/nihal6886/enhanced-mpv/releases/latest) and run it. The Inno Setup wizard uses the dark studio theme (`#0D1117` + `#4ADE80`) with custom bitmaps, creates a Start Menu **Uninstall Enhanced MPV** shortcut, and stamps the emerald icon onto both `enhanced-mpv.exe` and `mpv.exe` via `rcedit`. It runs `ie4uinit.exe -show` to refresh shell icons immediately.
+1. **Smart Web Installer.** Download `EnhancedMPV-Setup.exe` from the [latest release](https://github.com/nihal6886/enhanced-mpv/releases/latest) and run it. The self-contained wizard bundles the player, native host, mpv config, extension, `yt-dlp.exe` and a portable `node.exe`. It stamps the emerald icon onto a temporary player copy via `rcedit` (the upstream `mpv.exe` is never modified), derives the unpacked extension ID automatically, registers all five browsers, and runs `ie4uinit.exe -show` to refresh shell icons immediately.
 
 2. **Zero-SmartScreen one-liner** (see [Quick Start](#quick-start)). A plain PowerShell script is fetched and executed in memory. Nothing is written to disk as a `.exe`, so SmartScreen has nothing to block.
 
-To link an unpacked build's own extension ID:
+The unpacked extension ID is computed from the installed `browser-extension` folder automatically and added to the published store IDs already in the manifest. To allow one extra published build explicitly:
 
 ```powershell
 $env:ENHANCED_MPV_EXTENSION_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -393,7 +393,7 @@ After install, the onboarding page (`installer/onboarding/index.html`) opens wit
 
 | Symptom | What to do |
 |---|---|
-| Native host "not found" | Re-run the installer with the real unpacked extension ID, then check `node native-host/doctor.js` |
+| Native host "not found" | Re-run the installer (the unpacked ID is derived automatically), then check `node native-host/doctor.js` |
 | YouTube opens black or shows -0:00 EOF | Confirm `yt-dlp` is on PATH. The host passes `--ytdl-format=bestvideo[height<=2160][vcodec!*=av01]+bestaudio/bestvideo[height<=1080]+bestaudio/best` for page URLs, and `android_vr` is removed |
 | DRM or Widevine sites | Cannot be decrypted. Use a normal download or stream URL, or copy the CLI command from the popup to inspect |
 | Garbled subtitles | `iconv` is missing, or open the subtitle file after converting it to UTF-8 |

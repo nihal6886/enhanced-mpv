@@ -63,10 +63,16 @@ describe("native messaging registration", () => {
     assert.match(installPs1, /BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\\$hostName/);
     assert.doesNotMatch(installPs1, /BraveSoftware\\Brave\\NativeMessagingHosts/);
     assert.match(installPs1, /function Register-NativeHost\(\[string\]\$chromeJsonPath,\s*\[string\]\$firefoxJsonPath\)/);
-    assert.match(installPs1, /Register-NativeHost -firefoxJsonPath \$FfManifest/);
-    assert.match(installPs1, /Register-NativeHost -chromeJsonPath \$ChromeManifest/);
     assert.match(installPs1, /Register-NativeHost -chromeJsonPath \$ChromeManifest -firefoxJsonPath \$FfManifest/);
     assert.match(installPs1, /function Unregister-NativeHost[\s\S]*Get-NativeHostRegistryKeys \$HostName/);
+    // Zero-config origins: deterministic local ID plus published store IDs,
+    // launched through host.cmd with a bundled-node / system-node fallback.
+    assert.match(installPs1, /function Get-UnpackedExtensionId/);
+    assert.match(installPs1, /function New-ChromeManifestJson/);
+    assert.match(installPs1, /Get-PublishedExtensionIds \(Join-Path \$Root "native-host\\manifests\\chrome\.json"\)/);
+    assert.match(installPs1, /New-HostCmd \$NmDir \$IndexJs \$BundledNode \$BundledHostExe/);
+    assert.match(installPs1, /where node 2\^>nul/);
+    assert.doesNotMatch(installPs1, /enhanced-mpv-host\.bat/);
   });
 
   after(() => {
