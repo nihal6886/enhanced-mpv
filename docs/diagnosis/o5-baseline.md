@@ -42,3 +42,32 @@ YT_BENCH=1 node scripts/live/first-frame-bench.js
 It measures the thin path (cold resolve cache per invocation, real yt-dlp and
 network), so it is expected to be order-of-magnitude slower than the fixture
 rows. Run it only when the network and yt-dlp state are representative.
+
+## Shader cache (Card O5-1)
+
+`mpv --list-options` on the installed mpv v0.42.0-38 reports both
+`--gpu-shader-cache` (flag, default yes) and `--gpu-shader-cache-dir`
+(string), so `mpv.conf` now sets an explicit writable location:
+
+```
+gpu-shader-cache=yes
+gpu-shader-cache-dir=~~/cache/shaders
+```
+
+`cache-pause-initial=no`, `force-window=immediate` and `load-scripts=no` are
+unchanged. install.ps1 copies config files and uninstall removes only the
+recorded installed file list, so `~~/cache` survives a config re-sync.
+
+Bench with a real output (`BENCH_VO=gpu-next`), the shader directory wiped
+before the cold invocation, 5 runs per scenario:
+
+| Scenario | Cold median | Cold min | Cold max | Cold run 1 | Warm median | Warm min | Warm max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fixture hls-master | 413 | 380 | 588 | 588 | 353 | 337 | 372 |
+| fixture mp4 | 346 | 328 | 1738 | 1738 | 322 | 317 | 330 |
+
+All values are milliseconds. The cache is real: the cold invocation wrote
+about 152 KB of shader files into `mpv-config/cache/shaders`. The gain is
+concentrated in the first run against an empty cache: mp4 1738 to 323 ms and
+HLS 588 to 372 ms. The 5-run medians gain only 24 ms (mp4) and 60 ms (HLS)
+because runs 2 to 5 in the cold invocation are already warm.

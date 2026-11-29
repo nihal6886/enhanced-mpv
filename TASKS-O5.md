@@ -27,12 +27,8 @@ Status: [x]
 Summary: Added scripts/live/first-frame-bench.js (5 planned runs per scenario on the S0 fixture with the repo mpv config, reporting the host first-frame event and wall clock) and docs/diagnosis/o5-baseline.md; HLS master median 447 ms (430-476), mp4 median 370 ms (368-409); the real YouTube scenario is gated behind YT_BENCH=1 and stays UNKNOWN.
 
 ## Card O5-1: Persistent shader cache
-Status: [ ]
-Budget: 20
-Read: ARCHITECTURE-O5 section 3.1; rg -n "cache|gpu|vo=" mpv-config/mpv.conf; rg -n "cache" scripts/install.ps1 (ranges only, to see whether the config dir or cache is wiped)
-Edit: mpv-config/mpv.conf; new native-host/test/mpv-conf-o5.test.js (reads mpv.conf as text, asserts keys); append a shader section to docs/diagnosis/o5-baseline.md
-Acceptance: `mpv --list-options` confirms `gpu-shader-cache` and `gpu-shader-cache-dir` exist on the installed mpv; if not, set [blocked] and stop. mpv.conf gets `gpu-shader-cache=yes` and `gpu-shader-cache-dir=~~/cache/shaders`; cache-pause-initial=no, force-window=immediate and load-scripts=no are unchanged. Cold vs warm first-frame recorded with the bench script, including "no measurable gain" if that is the result.
-Verification: lint:js; lint:lua; npm test; run the bench twice with the shader dir wiped before run 1 and record both medians.
+Status: [x]
+Summary: Confirmed gpu-shader-cache and gpu-shader-cache-dir on the installed mpv, added them to mpv.conf with the existing cache-pause-initial/force-window/load-scripts keys untouched, added native-host/test/mpv-conf-o5.test.js, and recorded the cold/warm bench in docs/diagnosis/o5-baseline.md; first-run gain mp4 1738 to 323 ms and HLS 588 to 372 ms, 5-run medians 346 to 322 and 413 to 353.
 
 ## Card O5-2: Keyframe-first buffer ramp
 Status: [ ]
