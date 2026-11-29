@@ -1,220 +1,385 @@
 "use strict";
-
-const { after, before, describe, it } = require("node:test");
+// Assumes ./sanitizer allows public https:// URLs and passes normal header values.
+const test = require("node:test");
 const assert = require("node:assert/strict");
-const { start, stop } = require("../../scripts/fixtures/server");
 const {
-  PROBE_TIMEOUT_MS,
-  parseHls,
-  isInitSegmentUrl,
-  mp4Boxes,
-  initOnlyBody,
-  probeCandidate,
-  probeRace,
-  buildPlan,
+  parseAttributeList, parseHls, mp4Boxes, initOnlyBody, classifyBody,
+  probeCandidate, probeRace, pickVariant, previewGate, buildPlan,
+  isInitSegmentUrl, isSegmentUrl, headersForUrl, drmInHls, drmInDash,
 } = require("../stream-plan");
 
-let fixture;
+// ---------- fixtures ----------
+function box(type, payload) {
+  const out = Buffer.alloc(8 + payload.length);
+  out.writeUInt32BE(8 + payload.length, 0);
+  out.write(type, 4, "ascii");
+  payload.copy(out, 8);
+  return out;
+}
+const FTYP = box("ftyp", Buffer.from("isom\x00\x00\x02\x00isomiso2", "ascii"));
+const MOOV = box("moov", Buffer.alloc(40));
+const MDAT = box("mdat", Buffer.alloc(64));
+const MOOF = box("moof", Buffer.alloc(24));
+const STYP = box("styp", Buffer.from("msdh\x00\x00\x00\x00msdh", "ascii"));
+const MDAT64 = (() => { const b = Buffer.alloc(16); b.writeUInt32BE(1, 0); b.write("mdat", 4, "ascii"); b.writeBigUInt64BE(10n ** 9n, 8); return b; })();
 
-before(async () => { fixture = await start(); });
-after(async () => { await stop(fixture); });
+const MASTER = [
+  "#EXTM3U",
+  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio/en.m3u8"',
+  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Spanish",LANGUAGE="es",DEFAULT=NO,URI="audio/es.m3u8"',
+  '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subs/en.m3u8"',
+  '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.42c01e,mp4a.40.2",AUDIO="aac",SUBTITLES="subs"',
+  "v360.m3u8",
+  '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="aac"',
+  "v1080.m3u8",
+  '#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,CODECS="dvhe.05.06,ec-3",AUDIO="aac"',
+  "v4k-dv.m3u8",
+  "",
+].join("\n");
+const MEDIA_VOD = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-0.ts\n#EXT-X-ENDLIST\n";
+const MEDIA_LIVE = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-9.ts\n";
+const MEDIA_DRM = '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:x",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"\n#EXTINF:6.0,\nseg-0.ts\n#EXT-X-ENDLIST\n';
+const HLS_TYPE = { "content-type": "application/vnd.apple.mpegurl" };
 
-function hlsCandidate(url, score = 10) {
-  return { url, kind: "hls", staticScore: score, headers: { Referer: fixture.appOrigin + "/" } };
+function fakeResponse({ body = "", status = 200, headers = {}, url = "" } = {}) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  return {
+    status, url, headers: new Headers(headers), body: null,
+    arrayBuffer: async () => Uint8Array.from(buf).buffer,
+  };
 }
 
-describe("stream planning probes", () => {
-  it("requires the captured Referer and makes a playable HLS plan with a ladder", async () => {
-    const plan = await buildPlan({
-      currentTime: 3,
-      nowPlaying: { height: 180 },
-      candidates: [hlsCandidate(fixture.urls.master, 10), { url: fixture.urls.mp4, kind: "mp4", staticScore: 30 }],
-    }, { maxHeight: 180 });
-
-    assert.equal(plan.primary.kind, "mp4");
-    assert.equal(plan.primary.url, fixture.urls.mp4);
-    assert.equal(plan.fallbacks.length, 1);
-    assert.match(plan.fallbacks[0].url, /\/hls\/v\d+\/index\.m3u8$/);
-    assert.equal(plan.fallbacks[0].headers.Referer, fixture.appOrigin + "/");
-    assert.equal(plan.fallbacks[0].start, 3);
-
-    const denied = await buildPlan({ candidates: [{ url: fixture.urls.master, kind: "hls" }] });
-    assert.equal(denied.primary, null);
-
-    const iframe = await buildPlan({
-      candidates: [{ url: fixture.urls.master, kind: "hls", headers: { Referer: fixture.iframeOrigin + "/" } }],
-    });
-    assert.ok(iframe.primary);
-    assert.equal(iframe.primary.headers.Referer, fixture.iframeOrigin + "/");
-  });
-
-  it("gates DRM, expired URLs, and a short preview", async () => {
-    const drm = await buildPlan({ candidates: [{ url: fixture.urls.dash, kind: "dash" }] });
-    assert.equal(drm.primary, null);
-    assert.deepEqual(drm.reasons, ["DRM protected"]);
-
-    const expired = await buildPlan({ candidates: [{ url: fixture.urls.expired, kind: "hls" }] });
-    assert.equal(expired.primary, null);
-    assert.deepEqual(expired.reasons, ["No playable stream"]);
-
-    const preview = await buildPlan({
-      duration: 100,
-      candidates: [{ url: fixture.urls.preview, kind: "hls", staticScore: 20 }],
-    });
-    assert.equal(preview.primary, null);
-    assert.deepEqual(preview.reasons, ["short preview"]);
-  });
-
-  it("parses HLS variants and preserves AES-128 while identifying live media", () => {
-    const master = parseHls([
-      "#EXTM3U",
-      "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",LANGUAGE=\"en\",URI=\"audio.m3u8\"",
-      "#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180,AUDIO=\"audio\"",
-      "video.m3u8",
-    ].join("\n"), "https://media.example.test/master.m3u8");
-    assert.equal(master.kind, "hls-master");
-    assert.equal(master.variants[0].height, 180);
-    assert.equal(master.groups.audio[0].url, "https://media.example.test/audio.m3u8");
-
-    const media = parseHls("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:4,\nsegment.ts\n#EXT-X-ENDLIST", "https://media.example.test/a.m3u8");
-    assert.equal(media.drm, false);
-    assert.equal(media.live, false);
-    assert.equal(media.duration, 4);
-  });
-
-  it("keeps the first valid result unless a much higher score arrives in the grace window", async () => {
-    const candidate = (url, staticScore, delay) => ({ url, staticScore, delay });
-    const probe = async (item) => {
-      await new Promise((resolve) => setTimeout(resolve, item.delay));
-      return { candidate: item, ok: true, completedAt: Date.now() };
-    };
-    const winner = await probeRace([
-      candidate("https://one.example.test/a.mp4", 10, 10),
-      candidate("https://two.example.test/a.mp4", 30, 40),
-    ], { probe, raceBudgetMs: 100 });
-    assert.equal(winner.winner.candidate.url, "https://two.example.test/a.mp4");
-
-    const first = await probeRace([
-      candidate("https://one.example.test/a.mp4", 10, 10),
-      candidate("https://two.example.test/a.mp4", 30, 320),
-    ], { probe, raceBudgetMs: 350 });
-    assert.equal(first.winner.candidate.url, "https://one.example.test/a.mp4");
-  });
-
-  it("aborts each probe at the 1500 ms ceiling", async () => {
-    const startedAt = Date.now();
-    const stalledFetch = (_url, options) => new Promise((_resolve, reject) => {
-      options.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
-    });
-    const result = await probeCandidate({ url: fixture.urls.mp4 }, { fetch: stalledFetch });
-    assert.equal(result.reason, "probe timeout");
-    assert.ok(Date.now() - startedAt <= PROBE_TIMEOUT_MS + 250);
-  });
+// ---------- URL classification ----------
+test("init and segment URL filters", () => {
+  for (const u of ["https://c/x/video_init.mp4", "https://c/x/init.m4s", "https://c/x/INIT.MP4?t=1", "https://c/x/init-123.m4s"]) {
+    assert.equal(isInitSegmentUrl(u), true, u);
+  }
+  assert.equal(isInitSegmentUrl("https://c/x/initial.mp4"), false);
+  for (const u of ["https://c/seg-12.ts", "https://c/chunk_00012.m4s", "https://c/frag-3.mp4", "https://c/x.cmfv"]) {
+    assert.equal(isSegmentUrl(u), true, u);
+  }
+  for (const u of ["https://c/Movie-2023.mp4", "https://c/index.m3u8", "https://c/manifest.mpd"]) {
+    assert.equal(isSegmentUrl(u), false, u);
+  }
 });
 
-describe("stream planning: fMP4 initialization segments", () => {
-  function box(type, size) {
-    const buffer = Buffer.alloc(size);
-    buffer.writeUInt32BE(size, 0);
-    buffer.write(type, 4, "ascii");
-    return buffer;
-  }
-  function fakeHeaders(map) {
-    return { get: (name) => map[String(name).toLowerCase()] ?? null };
-  }
-  function response(body, headers) {
-    return async () => ({ status: 206, headers: fakeHeaders(headers), arrayBuffer: async () => body });
-  }
+test("parseAttributeList keeps commas inside quoted values", () => {
+  const attrs = parseAttributeList('BANDWIDTH=1280000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,AUDIO="aac"');
+  assert.equal(attrs.CODECS, "avc1.640028,mp4a.40.2");
+  assert.equal(attrs.RESOLUTION, "1920x1080");
+  assert.equal(attrs.AUDIO, "aac");
+});
 
-  it("recognises init boxes before query params", () => {
-    const initUrls = [
-      "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123",
-      "https://cdn.test/video-4k-init.mp4",
-      "https://cdn.test/init.mp4",
-      "https://cdn.test/init.m4s?token=1",
-      "https://cdn.test/init.cmfv",
-      "https://cdn.test/init.cmfa",
-    ];
-    for (const url of initUrls) assert.equal(isInitSegmentUrl(url), true, url);
-    assert.equal(isInitSegmentUrl("https://cdn.test/video.mp4"), false);
-    assert.equal(isInitSegmentUrl("https://cdn.test/video-initless.mp4"), false);
-    assert.equal(isInitSegmentUrl("https://cdn.test/master.m3u8"), false);
-  });
+// ---------- HLS parsing ----------
+test("master: variants, groups, live is UNKNOWN (null), not live", () => {
+  const parsed = parseHls(MASTER, "https://cdn.example/hls/master.m3u8");
+  assert.equal(parsed.kind, "hls-master");
+  assert.equal(parsed.live, null);
+  assert.equal(parsed.variants.length, 3);
+  assert.equal(parsed.variants[1].url, "https://cdn.example/hls/v1080.m3u8");
+  assert.equal(parsed.groups.audio.length, 2);
+  assert.equal(parsed.groups.audio[0].url, "https://cdn.example/hls/audio/en.m3u8");
+  assert.equal(parsed.groups.subtitles[0].url, "https://cdn.example/hls/subs/en.m3u8");
+});
 
-  it("rejects an init URL before spending a network probe", async () => {
-    let calls = 0;
+test("STREAM-INF without a URI never steals a later variant's URI", () => {
+  const text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n#EXT-X-STREAM-INF:BANDWIDTH=2\nv.m3u8\n";
+  const parsed = parseHls(text, "https://c/x/");
+  assert.equal(parsed.variants.length, 1);
+  assert.equal(parsed.variants[0].url, "https://c/x/v.m3u8");
+});
+
+test("media: VOD/live/truncated detection and discontinuity counting", () => {
+  const vod = parseHls("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXTINF:6.0,\ns0.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:6.0,\ns1.ts\n#EXT-X-ENDLIST\n", "https://c/");
+  assert.equal(vod.live, false);
+  assert.equal(vod.duration, 12);
+  assert.equal(vod.discontinuities, 1); // -SEQUENCE must not count
+  assert.equal(parseHls("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:6.0,\ns0.ts\n", "https://c/").live, false);
+  assert.equal(parseHls(MEDIA_LIVE, "https://c/").live, true);
+  const cut = parseHls(MEDIA_LIVE, "https://c/", { truncated: true });
+  assert.equal(cut.live, null);
+  assert.equal(cut.truncated, true);
+  assert.equal(cut.complete, false);
+});
+
+test("previewGate never fires on a probe-truncated playlist", () => {
+  assert.equal(previewGate({ parsed: { duration: 100, truncated: true, complete: false } }, { duration: 3600 }), "");
+  assert.equal(previewGate({ parsed: { duration: 10, complete: true } }, { duration: 600 }), "short preview");
+  assert.equal(previewGate({ parsed: { duration: 590, complete: true } }, { duration: 600 }), "");
+});
+
+// ---------- MP4 box walk ----------
+test("64-bit mdat and size-0 mdat are not init segments; truncated moov is inconclusive", () => {
+  assert.equal(initOnlyBody(Buffer.concat([FTYP, MOOV]), null), true);
+  assert.equal(initOnlyBody(Buffer.concat([FTYP, MOOV, MDAT64]), null), false);
+  const zeroMdat = Buffer.alloc(8); zeroMdat.write("mdat", 4, "ascii");
+  assert.equal(initOnlyBody(Buffer.concat([FTYP, MOOV, zeroMdat]), null), false);
+  const truncMoov = Buffer.alloc(108); truncMoov.writeUInt32BE(5000, 0); truncMoov.write("moov", 4, "ascii");
+  assert.equal(initOnlyBody(Buffer.concat([FTYP, truncMoov]), null), false);
+  const big = new Headers({ "content-range": "bytes 0-1023/52428800" });
+  assert.equal(initOnlyBody(Buffer.concat([FTYP, MOOV]), big), false);
+  assert.equal(mp4Boxes(Buffer.concat([STYP, MOOF, MDAT])).moof, true);
+});
+
+test("fMP4 media segment (styp/moof) is rejected by the probe", async () => {
+  const result = await probeCandidate(
+    { url: "https://c/seg-1.m4s" },
+    { fetch: async () => fakeResponse({ body: Buffer.concat([STYP, MOOF, MDAT]), headers: { "content-type": "video/mp4" } }) }
+  );
+  // URL filter catches it first; force the body path with a neutral name:
+  const body = await probeCandidate(
+    { url: "https://c/stream" },
+    { fetch: async () => fakeResponse({ body: Buffer.concat([STYP, MOOF, MDAT]), headers: { "content-type": "video/mp4" } }) }
+  );
+  assert.equal(result.ok, false);
+  assert.equal(body.ok, false);
+  assert.equal(body.reason, "media segment (moof)");
+});
+
+// ---------- classifyBody ----------
+test("magic beats MIME; HTML is never DASH; webm supported", () => {
+  assert.equal(classifyBody(Buffer.from("#EXTM3U\n"), "application/octet-stream"), "hls");
+  assert.equal(classifyBody(Buffer.from('<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"></MPD>'), "application/octet-stream"), "dash");
+  assert.equal(classifyBody(Buffer.from('<html><script>var s="<MPD>";</script></html>'), "text/html"), null);
+  assert.equal(classifyBody(Buffer.concat([FTYP, MOOV]), "video/mp4"), "mp4");
+  assert.equal(classifyBody(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]), "video/webm"), "webm");
+  assert.equal(classifyBody(Buffer.from("x"), "application/vnd.apple.mpegurl"), "hls");
+});
+
+// ---------- DRM ----------
+test("HLS session keys, SAMPLE-AES-CTR and DASH URNs are DRM; AES-128 is fine", () => {
+  assert.equal(drmInHls('#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://x",KEYFORMAT="com.apple.streamingkeydelivery"'), true);
+  assert.equal(drmInHls(MEDIA_DRM), true);
+  assert.equal(drmInHls('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://k/key",KEYFORMAT="identity"'), false);
+  assert.equal(drmInDash('<MPD><ContentProtection schemeIdUri="urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95"/></MPD>'), true);
+  assert.equal(drmInDash('<MPD><AdaptationSet mimeType="video/mp4"/></MPD>'), false);
+});
+
+// ---------- probing ----------
+test("extensionless proxy manifest probes playable with captured headers + Range", async () => {
+  const calls = [];
+  const url = "https://shegu.example/m3u8_proxy/video/abc?KEY7=k&Expires=1999999999&Signature=s";
+  const result = await probeCandidate(
+    { url, headers: { Referer: "https://page.example/" } },
+    { fetch: async (u, init) => { calls.push(init); return fakeResponse({ body: MASTER, headers: HLS_TYPE, url: u }); } }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.kind, "hls-master");
+  assert.equal(calls[0].headers.Range, "bytes=0-1023");
+  assert.equal(calls[0].headers.Referer, "https://page.example/");
+  assert.ok(result.ttfbMs >= 0);
+});
+
+test("403/405/416 on Range degrades to a plain GET within the same ceiling", async () => {
+  for (const status of [403, 405, 416]) {
+    const calls = [];
     const result = await probeCandidate(
-      { url: "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123" },
-      { fetch: async () => { calls += 1; throw new Error("should not fetch"); } });
-    assert.equal(result.ok, false);
-    assert.equal(result.reason, "init segment");
-    assert.equal(calls, 0);
-  });
+      { url: "https://c/proxy/abc" },
+      { fetch: async (u, init) => {
+          calls.push(init);
+          if (calls.length === 1) return fakeResponse({ status, body: "blocked", headers: { "content-type": "text/html" }, url: u });
+          return fakeResponse({ body: MASTER, headers: HLS_TYPE, url: u });
+        } }
+    );
+    assert.equal(result.ok, true, `status ${status}`);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].headers.Range, "bytes=0-1023");
+    assert.equal(calls[1].headers.Range, undefined);
+    assert.ok(result.elapsedMs <= 1500);
+  }
+});
 
-  it("rejects a 1 KB ftyp/moov probe that has no mdat", async () => {
-    const body = Buffer.concat([box("ftyp", 24), box("moov", 1000)]);
-    const result = await probeCandidate(
-      { url: "https://cdn.test/video-init-box.mp4" },
-      { fetch: response(body, { "content-type": "video/mp4", "content-range": "bytes 0-1023/1024" }) });
-    assert.equal(result.ok, false);
-    assert.equal(result.reason, "init segment (no mdat)");
-    assert.equal(result.kind, "mp4");
-  });
+test("both attempts blocked -> not playable, status preserved for the scorer gate", async () => {
+  let calls = 0;
+  const result = await probeCandidate(
+    { url: "https://c/proxy/abc" },
+    { fetch: async () => { calls += 1; return fakeResponse({ status: 403, body: "no", headers: { "content-type": "text/html" } }); } }
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 403);
+  assert.equal(calls, 2);
+});
 
-  it("keeps a progressive mp4 (ftyp + mdat) playable", async () => {
-    const body = Buffer.concat([box("ftyp", 24), box("mdat", 1000)]);
-    assert.equal(initOnlyBody(body, fakeHeaders({ "content-range": "bytes 0-1023/1048576" })), false);
-    const result = await probeCandidate(
-      { url: "https://cdn.test/fixture.mp4" },
-      { fetch: response(body, { "content-type": "video/mp4", "content-range": "bytes 0-1023/1048576" }) });
-    assert.equal(result.ok, true);
-    assert.equal(result.reason, "playable");
+test("server ignoring Range: only the first 4 KB are read, then the stream is cancelled", async () => {
+  const first = Buffer.concat([FTYP, MOOV, MDAT64, Buffer.alloc(8192 - FTYP.length - MOOV.length - 16)]);
+  let pulls = 0;
+  let cancelled = false;
+  const stream = new ReadableStream({
+    pull(controller) { pulls += 1; controller.enqueue(Uint8Array.from(first)); },
+    cancel() { cancelled = true; },
   });
+  const result = await probeCandidate(
+    { url: "https://c/movie" },
+    { fetch: async () => ({ status: 200, url: "https://c/movie", headers: new Headers({ "content-type": "video/mp4" }), body: stream }) }
+  );
+  assert.equal(result.ok, true);
+  // A ReadableStream pre-pulls one chunk after reader.read(), so a capped read
+  // yields two pulls; the important contract is that the body is cancelled.
+  assert.ok(pulls <= 2, "probe must not keep pulling after the 4 KB cap");
+  assert.equal(cancelled, true);
+});
 
-  it("does not reject a truncated moov that may continue past the probe", () => {
-    const truncated = Buffer.concat([box("ftyp", 24), box("moov", 5000)]).subarray(0, 1024);
-    assert.equal(mp4Boxes(truncated).truncated, "moov");
-    assert.equal(initOnlyBody(truncated, fakeHeaders({ "content-length": "1024" })), false);
-  });
+test("relative URIs resolve against the redirect URL; cross-origin secrets are stripped", async () => {
+  const result = await probeCandidate(
+    { url: "https://proxy.example/get?id=1", headers: { Cookie: "sid=1", Authorization: "Bearer x", Referer: "https://page.example/" } },
+    { fetch: async () => fakeResponse({ body: MASTER, headers: HLS_TYPE, url: "https://mirror9.example/proxy/abc/index.m3u8" }) }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.parsed.variants[1].url, "https://mirror9.example/proxy/abc/v1080.m3u8");
+  assert.equal(result.headers.Cookie, undefined);
+  assert.equal(result.headers.Authorization, undefined);
+  assert.equal(result.headers.Referer, "https://page.example/");
+});
 
-  it("drops init candidates before the top-three probe slots are chosen", async () => {
-    const probed = [];
-    const init = (name) => ({ url: `https://cdn.test/${name}_init.mp4?KEY7=abc123`, staticScore: 999 });
-    const hls = hlsCandidate(fixture.urls.master, 10);
-    const race = await probeRace([init("a"), init("b"), init("c"), hls], {
-      probe: async (candidate) => {
-        probed.push(candidate.url);
-        return { candidate, ok: true, completedAt: Date.now() };
-      },
-      raceBudgetMs: 50,
-      scoreGraceMs: 0,
-    });
-    assert.deepEqual(probed, [fixture.urls.master]);
-    assert.equal(race.winner.candidate.url, fixture.urls.master);
-    assert.equal(race.results.length, 1);
-  });
+test("probe timeout returns a reason, not a throw", async () => {
+  const result = await probeCandidate(
+    { url: "https://c/x.m3u8" },
+    { timeoutMs: 60, fetch: (u, init) => new Promise((resolve, reject) => {
+        init.signal.addEventListener("abort", () => { const e = new Error("aborted"); e.name = "AbortError"; reject(e); });
+      }) }
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "probe timeout");
+});
 
-  it("picks the sibling .m3u8 manifest over an init box", async () => {
-    const plan = await buildPlan({
-      currentTime: 3,
-      nowPlaying: { height: 180 },
-      candidates: [
-        { url: "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123", kind: "mp4", staticScore: 100 },
-        hlsCandidate(fixture.urls.master, 10),
-      ],
-    }, { maxHeight: 180 });
-    assert.ok(plan.primary);
-    assert.match(plan.primary.url, /\.m3u8(\?|$)/);
-    assert.equal(plan.probes.length, 1);
-    assert.equal(plan.probes[0].candidate.url, fixture.urls.master);
-  });
+test("headersForUrl strips secrets only across origins", () => {
+  const h = { Referer: "https://p/", Cookie: "a=1", Authorization: "Bearer x" };
+  assert.deepEqual(headersForUrl(h, "https://a/x", "https://a/y"), h);
+  const out = headersForUrl(h, "https://a/x", "https://b/y");
+  assert.equal(out.Cookie, undefined);
+  assert.equal(out.Authorization, undefined);
+  assert.equal(out.Referer, "https://p/");
+});
 
-  it("never plans an init-only candidate as the primary stream", async () => {
-    const body = Buffer.concat([box("ftyp", 24), box("moov", 1000)]);
-    const plan = await buildPlan({
-      candidates: [{ url: "https://cdn.test/init.mp4?KEY7=abc123", kind: "mp4" }],
-    }, {}, { fetch: response(body, { "content-type": "video/mp4", "content-range": "bytes 0-1023/1024" }) });
-    assert.equal(plan.primary, null);
-    assert.deepEqual(plan.reasons, ["No playable stream"]);
-  });
+// ---------- race ----------
+test("a rejecting probe never rejects the race; segments never take probe slots", async () => {
+  const race = await probeRace(
+    [{ url: "https://a.example/x.m3u8", staticScore: 10 }, { url: "https://b.example/y.m3u8", staticScore: 20 }],
+    { raceBudgetMs: 100, probe: async (c) => {
+        if (c.url.includes("a.example")) throw new Error("boom");
+        return { candidate: c, ok: true, kind: "hls-media", completedAt: Date.now() };
+      } }
+  );
+  assert.equal(race.winner.candidate.url, "https://b.example/y.m3u8");
+  assert.equal(race.results.length, 2);
+
+  const slots = await probeRace(
+    [{ url: "https://c/init.mp4" }, { url: "https://c/chunk_00012.m4s" }, { url: "https://c/master.m3u8", staticScore: 5 }],
+    { raceBudgetMs: 100, probe: async (c) => ({ candidate: c, ok: true, kind: "hls-master", completedAt: Date.now() }) }
+  );
+  assert.equal(slots.results.length, 1);
+  assert.equal(slots.winner.candidate.url, "https://c/master.m3u8");
+});
+
+test("grace window: 0 disables it, default lets a >15-higher score win", async () => {
+  const candidates = [
+    { url: "https://c/fast.m3u8", staticScore: 10 },
+    { url: "https://c/slow.m3u8", staticScore: 100 },
+  ];
+  const probe = async (c) => ({ candidate: c, ok: true, kind: "hls-media", completedAt: c.url.includes("slow") ? 1005 : 1000 });
+  const zero = await probeRace(candidates, { probe, raceBudgetMs: 50, scoreGraceMs: 0 });
+  assert.equal(zero.winner.candidate.url, "https://c/fast.m3u8");
+  const grace = await probeRace(candidates, { probe, raceBudgetMs: 50 });
+  assert.equal(grace.winner.candidate.url, "https://c/slow.m3u8");
+});
+
+// ---------- variant selection ----------
+test("pickVariant: DV profile-5 skipped when a compatible rung exists, cap honored, fail-forward", () => {
+  const variants = [
+    { url: "u360", height: 360, bandwidth: 800000, codecs: "avc1" },
+    { url: "u1080", height: 1080, bandwidth: 5000000, codecs: "avc1.640028,mp4a.40.2" },
+    { url: "u4k", height: 2160, bandwidth: 12000000, codecs: "dvhe.05.06,ec-3" },
+    { url: "u4kav1", height: 2160, bandwidth: 11000000, codecs: "av01.0.09M.08" },
+  ];
+  assert.equal(pickVariant(variants, 2160).url, "u4kav1");
+  assert.equal(pickVariant(variants, 2160, 1080).url, "u1080");
+  assert.equal(pickVariant(variants.slice(0, 3), 2160).url, "u1080");
+  assert.equal(pickVariant([variants[2]], 2160).url, "u4k"); // only DV5 available -> keep it
+  assert.equal(pickVariant(variants, 0), null);
+});
+
+// ---------- plan / ladder ----------
+const okProbe = (kind) => async (c) => ({
+  candidate: c, ok: true, kind, parsed: null, headers: {}, effectiveUrl: c.url, completedAt: Date.now(),
+});
+
+test("ladder rungs are distinct: fragment-duplicate URLs deduped, mirrors kept", async () => {
+  const plan = await buildPlan(
+    { candidates: [
+      { url: "https://a.example/master.m3u8", staticScore: 100 },
+      { url: "https://a.example/master.m3u8#frag", staticScore: 95 },
+      { url: "https://b.example/master.m3u8", staticScore: 80 },
+    ] },
+    {},
+    { probe: okProbe("hls-master"), raceBudgetMs: 100 }
+  );
+  assert.equal(plan.primary.url, "https://a.example/master.m3u8");
+  assert.equal(plan.fallbacks.length, 1);
+  assert.equal(plan.fallbacks[0].url, "https://b.example/master.m3u8");
+});
+
+test("ladder: manifest first, alternate CDN second, progressive MP4 third", async () => {
+  const plan = await buildPlan(
+    { candidates: [
+      { url: "https://a.example/master.m3u8", staticScore: 100 },
+      { url: "https://b.example/master.m3u8", staticScore: 80 },
+      { url: "https://a.example/movie.mp4", staticScore: 70 },
+    ] },
+    {},
+    { probe: async (c) => ({ candidate: c, ok: true, kind: c.url.endsWith(".mp4") ? "mp4" : "hls-master", parsed: null, headers: {}, effectiveUrl: c.url, completedAt: Date.now() }), raceBudgetMs: 100 }
+  );
+  assert.equal(plan.primary.kind, "hls-master");
+  assert.deepEqual(plan.fallbacks.map((f) => f.url), ["https://b.example/master.m3u8", "https://a.example/movie.mp4"]);
+});
+
+function routingFetch(mediaBody) {
+  return async (url) => {
+    if (url.endsWith("master.m3u8")) return fakeResponse({ body: MASTER, headers: HLS_TYPE, url });
+    if (url.endsWith("v1080.m3u8") || url.endsWith("v360.m3u8")) return fakeResponse({ body: mediaBody, headers: HLS_TYPE, url });
+    return fakeResponse({ status: 404, body: "no", url });
+  };
+}
+
+test("split-track HLS: best variant + language-preferred external audio + subs + VOD start", async () => {
+  const plan = await buildPlan(
+    { candidates: [{ url: "https://cdn.example/hls/master.m3u8", staticScore: 100 }], currentHeight: 1080, currentTime: 42 },
+    { audioLang: "es" },
+    { fetch: routingFetch(MEDIA_VOD), raceBudgetMs: 200 }
+  );
+  assert.equal(plan.primary.url, "https://cdn.example/hls/v1080.m3u8");
+  assert.equal(plan.primary.kind, "hls-media");
+  assert.equal(plan.primary.start, 42);
+  assert.equal(plan.mpvOptions.start, 42);
+  assert.equal(plan.audioFiles.length, 1);
+  assert.equal(plan.audioFiles[0].url, "https://cdn.example/hls/audio/es.m3u8");
+  assert.equal(plan.audioFiles[0].language, "es");
+  assert.equal(plan.subs.length, 1);
+  assert.equal(plan.subs[0].url, "https://cdn.example/hls/subs/en.m3u8");
+});
+
+test("live media playlist -> no start offset", async () => {
+  const plan = await buildPlan(
+    { candidates: [{ url: "https://cdn.example/hls/master.m3u8", staticScore: 100 }], currentHeight: 1080, currentTime: 42 },
+    {},
+    { fetch: routingFetch(MEDIA_LIVE), raceBudgetMs: 200 }
+  );
+  assert.equal(plan.primary.start, null);
+});
+
+test("variant resolving to a preview is gated with reason; DRM variant reports DRM", async () => {
+  const preview = await buildPlan(
+    { candidates: [{ url: "https://cdn.example/hls/master.m3u8", staticScore: 100 }], currentHeight: 1080, duration: 600 },
+    {},
+    { fetch: routingFetch(MEDIA_VOD), raceBudgetMs: 200 }
+  );
+  assert.equal(preview.primary, null);
+  assert.deepEqual(preview.reasons, ["short preview"]);
+
+  const drm = await buildPlan(
+    { candidates: [{ url: "https://cdn.example/hls/master.m3u8", staticScore: 100 }], currentHeight: 1080 },
+    {},
+    { fetch: routingFetch(MEDIA_DRM), raceBudgetMs: 200 }
+  );
+  assert.equal(drm.primary, null);
+  assert.deepEqual(drm.reasons, ["DRM protected"]);
 });
