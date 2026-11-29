@@ -398,6 +398,10 @@ async function launchThin(msg, deps = {}) {
   const cacheResolver = deps.resolveLaunchSource || resolveCache.resolveLaunchSource;
   const queue = msg.mode === "queue" || msg.action === "queue";
   const newWindow = !queue && NEW_WINDOW_MODES.has(String(cfg.launchMode || "replace").toLowerCase());
+  // A plan fallback must own a fresh player. Attaching to the player.json
+  // instance turns the launch into a loadfile handoff whose process can exit
+  // code 0 while the recorded player keeps running, which reads as "ended".
+  const reusePlayer = msg.noReuse !== true && msg.reuse !== false;
   const stateFile = playerStatePath(deps);
   const recorded = readPlayerState(stateFile);
   const ipcPipe = resolveCache.uniqueIpcPipe(process.pid, launchSeq++);
@@ -438,7 +442,7 @@ async function launchThin(msg, deps = {}) {
     configDir: msg.configDir || "",
   });
 
-  if (recorded && !newWindow && await livePlayerState(recorded, deps)) {
+  if (reusePlayer && recorded && !newWindow && await livePlayerState(recorded, deps)) {
     const isVisible = deps.isPlayerWindowVisible || playerWindowVisible;
     if (!isVisible(recorded.pid)) {
       await (deps.closeHiddenPlayer || closeHiddenPlayer)(recorded, deps);
@@ -555,28 +559,75 @@ function redactMpvStderr(text) {
     .slice(0, 600);
 }
 
+function isHlsEntry(entry) {
+  const kind = String((entry && entry.kind) || "").toLowerCase();
+  return kind === "hls-media" || kind === "hls-master";
+}
+
+function planEntryStartSeconds(entry) {
+  const start = Number(entry && entry.start);
+  return Number.isFinite(start) && start > 0 ? start : 0;
+}
+
 function planEntryOptions(entry) {
   const fields = headerFields({ headers: (entry && entry.headers) || {} });
+  const startSeconds = planEntryStartSeconds(entry);
+  // A ladder rung's loadfile happens before the HLS proxy playlist has a
+  // duration, so an entry-level start is dropped. launchPlanned seeks over IPC
+  // once file-loaded has given mpv the manifest duration.
+  const deferHlsStart = startSeconds > 0 && isHlsEntry(entry);
   const options = {
     // Direct HLS/MP4 rungs must not be re-resolved by ytdl_hook (it rejects
     // m3u8_proxy-style URLs). Values stay strings for mpv's loadfile options.
     ytdl: "no",
     "resume-playback": "no",
-    start: entry && entry.start > 0 ? "+" + String(entry.start) : "none",
+    start: startSeconds > 0 && !deferHlsStart ? "+" + String(startSeconds) : "none",
     // JSON IPC string-list options must be arrays. The comma-joined form is
     // only valid for CLI --http-header-fields=..., and it also splits header
     // values that contain commas (User-Agent, Accept, ...) into fragments.
     "http-header-fields": fields,
   };
-  // audio-files is a PATH list in mpv: Windows uses ';' (path.delimiter), not
-  // the ',' used by --http-header-fields. A ',' here makes mpv parse the URL
-  // list as one broken entry and the paired split-audio stream never starts.
-  const audio = (entry && Array.isArray(entry.audioFiles)) ? entry.audioFiles : [];
-  const audioUrls = audio
-    .map((track) => track && track.url)
-    .filter((url) => typeof url === "string" && url && isSafeUrl(url));
-  if (audioUrls.length) options["audio-files"] = audioUrls.join(path.delimiter);
+  // Split audio is attached with audio-add after file-loaded. Passing
+  // audio-files here as well makes mpv open the external HLS audio playlist a
+  // second time and can fail the loadfile.
   return options;
+}
+
+const PLAN_HLS_DURATION_TIMEOUT_MS = 4000;
+const PLAN_HLS_DURATION_POLL_MS = 100;
+
+// Apply an HLS start timestamp only after the manifest duration is known:
+// mpv parses the nested proxy playlist during file-loaded, and a seek issued
+// from the loadfile options is discarded before that point. Polling duration
+// over IPC is the file-loaded signal; a live stream that never reports one is
+// left at its live edge.
+async function seekPlannedHlsStart(entry, target, deps = {}) {
+  const start = planEntryStartSeconds(entry);
+  if (!start || !isHlsEntry(entry)) return { sought: false, reason: "not-needed" };
+  const ipcSend = deps.sendIpc || sendIpc;
+  const waitMs = Number.isFinite(Number(deps.hlsDurationWaitMs))
+    ? Math.max(0, Number(deps.hlsDurationWaitMs)) : PLAN_HLS_DURATION_TIMEOUT_MS;
+  const pollMs = Math.max(10, Number(deps.hlsDurationPollMs) || PLAN_HLS_DURATION_POLL_MS);
+  const deadline = Date.now() + waitMs;
+  let duration = 0;
+  for (;;) {
+    try {
+      const reply = await ipcSend(["get_property", "duration"], target, 500);
+      duration = Number(reply && reply.data);
+    } catch {
+      duration = 0;
+    }
+    if (Number.isFinite(duration) && duration > 0) break;
+    if (Date.now() >= deadline) return { sought: false, reason: "duration-unknown" };
+    await sleep(pollMs);
+  }
+  if (start >= duration) return { sought: false, reason: "past-end", duration };
+  try {
+    const reply = await ipcSend(["seek", start, "absolute+exact"], target, 900);
+    return { sought: Boolean(reply && reply.error === "success"), duration };
+  } catch {
+    return { sought: false, reason: "seek-failed", duration };
+  }
 }
 
 // The ffmpeg HLS/DASH demuxer forwards these globals to nested variant
@@ -700,6 +751,19 @@ async function attachPlannedAudio(audioFiles, target, deps = {}) {
   return attached;
 }
 
+// A thin fallback is spawned detached and unref'd. Once launchPlanned returns,
+// nothing would keep this native-messaging host (or its port) alive, so the
+// port used to close ~13 ms after "started" and the extension recorded a false
+// "ended (code 0)" while mpv was still playing. Hold the session until the
+// fallback player itself exits, then report the end once.
+async function holdFallbackPlayer(fallback, deps = {}) {
+  const pid = Number(fallback && fallback.pid);
+  if (!fallback || fallback.ok !== true || !Number.isInteger(pid) || pid <= 0) return;
+  const alive = deps.isProcessAlive || isProcessAlive;
+  const pollMs = Math.max(20, Number(deps.fallbackPollMs) || 1000);
+  while (alive(pid)) await sleep(pollMs);
+}
+
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
 // three candidates; the click path then reads only non-secret cache data.
 function prepareStreams(msg, deps = {}) {
@@ -813,14 +877,25 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     try { emit(event); } catch { /* a closed port must not stop playback */ }
   };
   const send = (name, data) => emitEvent(sanitizeEvent({ event: name, ...(data || {}) }, { allowLoopback: validated.allowLoopback }));
+  // Every plan fallback is a fresh player: no player.json attach/handoff, and
+  // the port stays open for as long as that player runs.
+  const startThinFallback = (fallbackMsg) =>
+    (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
+  const finishThinFallback = async (fallback) => {
+    await holdFallbackPlayer(fallback, deps);
+    // No exit code is observable for a detached fallback player, so the event
+    // omits it instead of claiming code 0.
+    send("ended", {});
+  };
 
   if (!validated.ok) {
     // Safety: even a rejected plan must not leave the user without a window.
     const fallbackMsg = thinFallbackMessage(msg, validated);
     if (fallbackMsg) {
-      const fallback = await (deps.launchThin || launchThin)(fallbackMsg, deps);
+      const fallback = await startThinFallback(fallbackMsg);
       if (fallback.ok) {
         send("started", { pid: fallback.pid });
+        await finishThinFallback(fallback);
         return { ...fallback, planned: false, events };
       }
     }
@@ -862,9 +937,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       send("failed", { reason: "no playable stream and no page URL to fall back to", code: "BAD_URL" });
       return { ok: false, error: "no playable stream and no page URL to fall back to", code: "BAD_URL", events, command: [] };
     }
-    const fallback = await (deps.launchThin || launchThin)(fallbackMsg, deps);
-    if (fallback.ok) send("started", { pid: fallback.pid });
-    else send("failed", { reason: fallback.error, code: fallback.code });
+    const fallback = await startThinFallback(fallbackMsg);
+    if (fallback.ok) {
+      send("started", { pid: fallback.pid });
+      await finishThinFallback(fallback);
+    } else {
+      send("failed", { reason: fallback.error, code: fallback.code });
+    }
     return { ...fallback, planned: false, events };
   }
 
@@ -961,6 +1040,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (audioAttached.length) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + audioAttached.length);
     }
+    // HLS start is applied here, after the manifest duration is known, instead
+    // of in the loadfile options (see planEntryOptions).
+    const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);
+    if (hlsSeek.sought) {
+      appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" +
+        String(planEntryStartSeconds(plan.primary)));
+    }
     const attached = await attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps);
     if (attached.length) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
@@ -970,10 +1056,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     send("failed", { reason: String((error && error.message) || error) + stderrDetail(), code: "PLAN_LOAD_FAILED" });
     const fallbackMsg = primaryFallbackMessage(msg, validated, plan);
     const fallback = fallbackMsg
-      ? await (deps.launchThin || launchThin)(fallbackMsg, deps)
+      ? await startThinFallback(fallbackMsg)
       : { ok: false, error: "no page URL to fall back to", code: "BAD_URL" };
-    if (fallback.ok) send("started", { pid: fallback.pid });
-    else send("failed", { reason: fallback.error, code: fallback.code });
+    if (fallback.ok) {
+      send("started", { pid: fallback.pid });
+      await finishThinFallback(fallback);
+    } else {
+      send("failed", { reason: fallback.error, code: fallback.code });
+    }
     return { ...fallback, planned: true, events };
   }
 
@@ -1024,13 +1114,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (fallbackMsg) {
       let fallback = null;
       try {
-        fallback = await (deps.launchThin || launchThin)(fallbackMsg, deps);
+        fallback = await startThinFallback(fallbackMsg);
       } catch (error) {
         fallback = { ok: false, error: String((error && error.message) || error), code: "THIN_FALLBACK_FAILED" };
       }
       if (fallback && fallback.ok) {
         send("started", { pid: fallback.pid });
         appendLaunchLog("[" + new Date().toISOString() + "] planned ladder had no frame; primary-manifest fallback started pid=" + fallback.pid);
+        await finishThinFallback(fallback);
         return { ...fallback, planned: true, firstFrameMs, events, stderr: stderrDetail() };
       }
       send("failed", {
@@ -1219,6 +1310,7 @@ module.exports = {
   prepareStreams,
   planEntryOptions,
   planLaunchArgs,
+  seekPlannedHlsStart,
   playerStatePath,
   readPlayerState,
   writePlayerState,
