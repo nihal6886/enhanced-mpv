@@ -32,6 +32,9 @@ const LEGACY_YTDL_EXTRACTOR_ARGS = Object.freeze([
 const LAVF_ALLOW_ALL_EXTENSIONS = "allowed_extensions=ALL";
 const LAVF_IO_OPTIONS = "rw_timeout=8000000,reconnect=1,reconnect_streamed=1,reconnect_delay_max=2," +
   LAVF_ALLOW_ALL_EXTENSIONS;
+// mpv's KV list options append exactly one pair per -append flag; a packed
+// comma value stays a single unparsed item.
+const LAVF_IO_OPTION_LIST = Object.freeze(LAVF_IO_OPTIONS.split(","));
 
 const BASE_YTDL_RAW_OPTIONS = Object.freeze([
   "no-playlist=",
@@ -100,6 +103,7 @@ module.exports = {
   DEFAULT_YTDL_SLANGS,
   LAVF_ALLOW_ALL_EXTENSIONS,
   LAVF_IO_OPTIONS,
+  LAVF_IO_OPTION_LIST,
   BASE_YTDL_RAW_OPTIONS,
   sanitizeExtractorArgs,
   normalizeYtdlExtractorArgs,

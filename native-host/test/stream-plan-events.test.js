@@ -96,7 +96,7 @@ describe("launch port validation", () => {
     assert.equal(result.intent.nowPlaying.subLang, "en");
   });
 
-  it("builds per-entry options with an array of IPC header fields and force-window immediate args", () => {
+  it("builds per-entry options with a string IPC header list and force-window immediate args", () => {
     const options = planEntryOptions(entry("https://cdn.example.test/a.mp4", {
       start: 2.5,
       headers: {
@@ -105,22 +105,21 @@ describe("launch port validation", () => {
         Accept: "text/html,application/xhtml+xml",
       },
     }));
+    // mpv answers a loadfile option map with a non-string value (including a
+    // JSON array for a string-list option) with "invalid parameter" and then
+    // sits idle, so every value must be a string.
     for (const [key, value] of Object.entries(options)) {
-      if (key === "http-header-fields") continue;
       assert.equal(typeof value, "string", key + " must stay a string");
     }
     assert.equal(options.start, "+2.5");
-    // JSON IPC string-list options are arrays. A comma-joined string is only
-    // valid on the CLI and would split values that contain commas (Accept,
-    // User-Agent, ...) into malformed fragments.
-    assert.deepEqual(options["http-header-fields"], [
-      "Referer: https://page.example.test/",
-      "User-Agent: Brave/158",
-      "Accept: text/html,application/xhtml+xml",
-    ]);
+    // The list uses the CLI form: escaped commas keep header values such as
+    // Accept/User-Agent in one field.
+    assert.equal(options["http-header-fields"],
+      "Referer: https://page.example.test/,User-Agent: Brave/158," +
+      "Accept: text/html\\,application/xhtml+xml");
     assert.equal(options.ytdl, "no");
     assert.equal(planEntryOptions(entry("https://cdn.example.test/a.mp4")).start, "none");
-    assert.deepEqual(planEntryOptions({ url: "https://cdn.example.test/a.mp4", headers: {} })["http-header-fields"], []);
+    assert.equal("http-header-fields" in planEntryOptions({ url: "https://cdn.example.test/a.mp4", headers: {} }), false);
     const args = planLaunchArgs("pipe-1");
     assert.equal(args.includes("--force-window=immediate"), true);
     assert.equal(args.includes("--idle=yes"), true);
@@ -213,16 +212,19 @@ describe("launch port validation", () => {
     assert.equal(past.sought, false);
   });
 
-  it("bounds ffmpeg network reads with lavf I/O timeout and reconnects", () => {
+  it("bounds ffmpeg network reads with per-pair lavf appends", () => {
     const args = planLaunchArgs("pipe-1");
-    const lavf = args.find((arg) => arg.startsWith("--demuxer-lavf-o="));
-    assert.ok(lavf, "planned launch must configure demuxer-lavf-o");
-    for (const option of [
-      "rw_timeout=8000000", "reconnect=1", "reconnect_streamed=1", "reconnect_delay_max=2",
-      "allowed_extensions=ALL",
-    ]) {
-      assert.ok(lavf.includes(option), option);
-    }
+    // A plain --demuxer-lavf-o= replaces mpv.conf's http_persistent/fflags
+    // list, and a comma-packed -append value is stored as one unparsed item.
+    assert.equal(args.some((arg) => arg.startsWith("--demuxer-lavf-o=")), false);
+    const appends = args.filter((arg) => arg.startsWith("--demuxer-lavf-o-append="));
+    assert.deepEqual(appends, [
+      "--demuxer-lavf-o-append=rw_timeout=8000000",
+      "--demuxer-lavf-o-append=reconnect=1",
+      "--demuxer-lavf-o-append=reconnect_streamed=1",
+      "--demuxer-lavf-o-append=reconnect_delay_max=2",
+      "--demuxer-lavf-o-append=allowed_extensions=ALL",
+    ]);
   });
 
   it("keeps the raw HLS master as a fallback rung when a variant is picked", async () => {
@@ -313,6 +315,72 @@ describe("launchPlanned ladder", () => {
     assert.equal(calls.some((command) => command[0] === "set_property" && command[1] === "idle"), false);
     assert.equal(result.ok, true);
     assert.equal(result.events.length, 5);
+  });
+
+  it("treats a rejected loadfile as a load failure instead of idling", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const thinCalls = [];
+    const ipc = async (command) => (command[0] === "loadfile"
+      ? { error: "invalid parameter" }
+      : { error: "success", data: null });
+    const result = await launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+    }, (event) => emitted.push(event), {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      isProcessAlive: () => false,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async (message) => {
+        thinCalls.push(message);
+        return { ok: true, pid: 9999, code: "OK" };
+      },
+    });
+    const names = emitted.map((event) => event.event);
+    assert.equal(names.includes("failed"), true, "a rejected loadfile must be reported");
+    const failure = emitted.find((event) => event.event === "failed");
+    assert.equal(failure.code, "PLAN_LOAD_FAILED");
+    assert.equal(/loadfile rejected: invalid parameter/.test(failure.reason), true);
+    assert.equal(thinCalls.length, 1);
+    assert.equal(child.killed, true);
+    assert.equal(result.firstFrameMs, 0);
+  });
+
+  it("retries through launchThin when the plan player never renders a frame", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const thinCalls = [];
+    const ipc = async (command) => ({
+      error: "success",
+      data: command[0] === "get_property" ? (command[1] === "idle-active" ? true : null) : null,
+    });
+    const startedAt = Date.now();
+    const result = await launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+    }, (event) => emitted.push(event), {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      isProcessAlive: () => false,
+      allowLoopback: true,
+      pollMs: 1000,
+      noFrameTimeoutMs: 40,
+      launchThin: async (message) => {
+        thinCalls.push(message);
+        return { ok: true, pid: 9999, code: "OK" };
+      },
+    });
+    assert.ok(Date.now() - startedAt < 5000, "the stall guard must not wait for the player to exit");
+    assert.equal(child.killed, true);
+    assert.equal(thinCalls.length, 1);
+    assert.equal(emitted.filter((event) => event.event === "started").length, 2);
+    assert.equal(emitted[emitted.length - 1].event, "ended");
+    assert.equal(result.firstFrameMs, 0);
+    assert.equal(/no frame within 40 ms/.test(result.reason), true);
   });
 
   it("forwards primary User-Agent and Referer as top-level mpv flags", async () => {
