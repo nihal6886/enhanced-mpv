@@ -316,6 +316,9 @@ function buildArgs(payload, subFiles, _mpvBin) {
     // can select a foreign automatic track or none at all on YouTube.
     args.push("--sub-auto=fuzzy");
     args.push("--slang=" + String(cfg.subtitleLangs || DEFAULT_YTDL_SLANGS).slice(0, 120));
+    // mpv.conf may ship sid=no from an older profile; the explicit auto pick
+    // keeps the yt-dlp/auto-generated track selected on YouTube launches.
+    args.push("--sid=auto");
   } else if (isDirectStream || isRelayUrl) {
     // Direct manifest/media URLs or relay URLs: skip yt-dlp entirely
     args.push("--ytdl=no");

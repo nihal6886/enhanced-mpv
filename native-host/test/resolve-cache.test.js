@@ -149,11 +149,20 @@ describe("resolve-cache pure helpers", () => {
     const missArgs = buildLaunchArgs({
       playUrl: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
       useYtdl: true,
+      ytdlExtractorArgs: DEFAULT_YTDL_EXTRACTOR_ARGS,
       startTime: 10,
       ipcPipe: "\\\\.\\pipe\\enhanced-mpv-1000",
     });
     assert.ok(missArgs.includes("--ytdl=yes"));
     assert.ok(missArgs.includes("--start=+10"));
+    assert.ok(missArgs.includes("--sub-auto=fuzzy"));
+    assert.ok(missArgs.includes("--sid=auto"));
+    assert.ok(missArgs.some((a) => a.startsWith("--slang=en")));
+    const ytdlRaw = missArgs.find((a) => a.startsWith("--ytdl-raw-options="));
+    assert.ok(ytdlRaw.includes("write-subs="));
+    assert.ok(ytdlRaw.includes("write-auto-subs="));
+    assert.ok(ytdlRaw.includes("sub-langs="));
+    assert.ok(ytdlRaw.includes("player_client=default,web"));
     assert.ok(!missArgs.some((a) => a.startsWith("--audio-file=")));
     assert.equal(missArgs[missArgs.length - 1], "https://www.youtube.com/watch?v=jNQXAC9IVRw");
 
