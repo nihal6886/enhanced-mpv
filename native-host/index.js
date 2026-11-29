@@ -9,7 +9,7 @@ const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, reso
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl, headerFields, joinHeaderFields } = require("./sanitizer");
-const { LAVF_IO_OPTION_LIST, readaheadRampSeconds } = require("./mpv-options");
+const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
@@ -408,7 +408,9 @@ async function launchThin(msg, deps = {}) {
 
   let resolved;
   try {
-    resolved = await cacheResolver(msg, deps.cacheOptions || {});
+    const cacheOptions = { ...(deps.cacheOptions || {}) };
+    if (cacheOptions.ytdlpUnpackedDir === undefined) cacheOptions.ytdlpUnpackedDir = cfg.ytdlpUnpackedDir;
+    resolved = await cacheResolver(msg, cacheOptions);
   } catch {
     resolved = {
       videoId: resolveCache.extractVideoId(msg.url),
@@ -442,6 +444,8 @@ async function launchThin(msg, deps = {}) {
     configDir: msg.configDir || "",
     readaheadRamp: cfg.readaheadRamp === true,
     startReadaheadSecs: cfg.startReadaheadSecs,
+    ytdlPath: planYtdlPath(cfg, deps),
+    ytdlpUnpackedDir: cfg.ytdlpUnpackedDir,
   });
 
   if (reusePlayer && recorded && !newWindow && await livePlayerState(recorded, deps)) {
@@ -669,8 +673,26 @@ function planHeaderFlags(primary) {
   return flags;
 }
 
-function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null) {
+// Card O5-3a: the planned player spawns yt-dlp through ytdl_hook for page
+// rungs, so hand it the same binary the host resolved. A bare "yt-dlp" is the
+// hook's default and is left out; stream-controller-ladder=1 always stays.
+function planYtdlPath(cfg, deps = {}) {
+  const resolveBin = deps.resolveYtDlpBinary || resolveCache.resolveYtDlpBinary;
+  try {
+    return resolveBin({
+      unpackedDir: cfg && cfg.ytdlpUnpackedDir,
+      env: deps.env,
+      platform: deps.platform,
+      existsSync: deps.existsSync,
+    });
+  } catch {
+    return "";
+  }
+}
+
+function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, deps = {}) {
   const rampStart = readaheadRampSeconds(cfg);
+  const scriptOpts = buildScriptOptsValue({ ladder: true, ytdlPath: planYtdlPath(cfg, deps) });
   return [
     "--force-window=immediate",
     "--no-terminal",
@@ -678,7 +700,7 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null) {
     "--input-ipc-server=" + ipcPipe,
     "--sid=auto",
     "--sub-auto=fuzzy",
-    "--script-opts=stream-controller-ladder=1",
+    "--script-opts=" + scriptOpts,
     ...(rampStart ? ["--demuxer-readahead-secs=" + rampStart] : []),
     "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
     // rw_timeout/reconnect bound a stalled CDN read; allowed_extensions=ALL
@@ -993,7 +1015,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
-  const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg);
+  const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, deps);
   let child;
   try {
     child = (deps.spawn || spawn)(mpvBin, args, {

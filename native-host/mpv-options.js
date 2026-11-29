@@ -1,5 +1,7 @@
 "use strict";
 
+const { isSafeLocalPath } = require("./sanitizer");
+
 // Common baseline for fresh CLI launches and daemon loadfile commands.
 const FAST_START_OPTIONS = Object.freeze({
   cache: "yes",
@@ -97,6 +99,26 @@ function buildPerFileOptions(overrides = {}) {
   });
 }
 
+// Card O5-3a: mpv's ytdl_hook must spawn the same binaries as the host. mpv
+// splits script-opts on ',', so a path containing one is skipped rather than
+// corrupting the list; a bare "yt-dlp" is ytdl_hook's own default.
+function ytdlHookScriptOpt(ytdlPath) {
+  const value = String(ytdlPath || "").trim();
+  if (!value || value === "yt-dlp" || value.includes(",")) return null;
+  if (!isSafeLocalPath(value)) return null;
+  return "ytdl_hook-ytdl_path=" + value;
+}
+
+// One --script-opts value, because a second flag would replace the first and
+// silently drop stream-controller-ladder=1.
+function buildScriptOptsValue(options = {}) {
+  const parts = [];
+  if (options.ladder !== false) parts.push("stream-controller-ladder=1");
+  const hook = ytdlHookScriptOpt(options.ytdlPath);
+  if (hook) parts.push(hook);
+  return parts.join(",");
+}
+
 // Card O5-2: a launcher-lowered demuxer readahead is opt-in only. Returns the
 // start value as a string (mpv per-file options must be strings) or null.
 function readaheadRampSeconds(cfg) {
@@ -119,5 +141,7 @@ module.exports = {
   buildYtdlRawOptions,
   fastStartOptions,
   buildPerFileOptions,
+  ytdlHookScriptOpt,
+  buildScriptOptsValue,
   readaheadRampSeconds,
 };
