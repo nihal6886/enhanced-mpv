@@ -60,7 +60,7 @@ Status: [x]
 Summary: Player spawns without windowsHide, stale hidden recorded players are retired before reuse, and window-icon.lua calls SW_SHOWNORMAL before restoring and raising; the maintainer's live Brave evidence confirms the MPV window is visible.
 
 ## Card 6g: Restore launch loading screen and pre-6a direct-stream behavior
-Status: [ ]
+Status: [skip]
 Remaining: loading-screen.lua now arms on start-file, before the HTTP seek or first frame, and the audit confirms thin-host direct launches still pass headers, Referer, and start. lint and unit tests are green; the maintainer needs to confirm a cold launch and a player.json replacement on febbox render the overlay immediately and resume at the tab timestamp.
 
 ## Gate G1: Live test of the thin host in Brave (maintainer, manual)
@@ -85,11 +85,8 @@ Summary: Added temp-dir FFmpeg fixtures (MP4, dual-variant HLS, preview HLS, and
 
 ## Card S1: Capture and now-playing signals (extension only)
 Status: [ ]
-Budget: 35
-Read: docs/DESIGN-streams.md sections 2 and 3; in background.js rg for webRequest and scoreStreamCandidate and read the existing sniffing code first (evolve it, do not rewrite); content.js; media-hook.js; manifest.json permissions
-Edit: those files (manifest permissions only if missing)
-Change: implement the section 2 and 3 capture: exact request headers, content-type classification, segment inference, the nowPlaying model, storage in chrome.storage.session with caps. No change to launch behavior yet.
-Acceptance: unit tests for classification and segment inference (pure functions with fixtures); on an S0 fixture page the service worker console lists candidates with kind and nowPlaying; lint green.
+Summary: Captures sent headers and response metadata, classifies content types and URL shapes, retains bounded candidates/segment evidence/session state, reports page nowPlaying, and passively observes MAIN-world requests/MSE without changing launch behavior; pure classification/segment tests, S0 fixture smoke, lint:js, lint:lua, and 139 tests pass.
+Remaining: needs maintainer to open an S0 fixture page in a real browser and confirm the service-worker console reports candidate kind plus nowPlaying.
 
 ## Card S1b: Copy diagnostics (candidates only)
 Status: [ ]
