@@ -2483,6 +2483,39 @@ function buildLaunchPlanMessage(payload) {
     .map(cleanCandidate)
     .filter(Boolean)
     .slice(0, 50);
+  // Page <track> subtitles (including same-origin frames) and HLS subtitle
+  // renditions need to travel with the intent. stream-plan.js pairs them with
+  // the selected variant, so they must not be left in the thin fallback only.
+  const cleanSubtitle = (raw) => {
+    if (!raw || typeof raw.url !== "string" || !raw.url) return null;
+    let href;
+    try {
+      const parsed = new URL(raw.url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      href = parsed.href;
+    } catch {
+      return null;
+    }
+    const kind = String(raw.kind || "subtitles").toLowerCase() === "captions" ? "captions" : "subtitles";
+    const headers = {};
+    for (const [name, value] of Object.entries(raw.headers && typeof raw.headers === "object" ? raw.headers : {})) {
+      const key = String(name).slice(0, 80);
+      if (!/^[A-Za-z0-9-]+$/.test(key) || typeof value !== "string" || !value) continue;
+      headers[key] = value.slice(0, 4000);
+    }
+    return {
+      url: href,
+      kind,
+      language: String(raw.language || raw.srclang || "").slice(0, 20),
+      srclang: String(raw.srclang || raw.language || "").slice(0, 20),
+      label: String(raw.label || raw.name || "").slice(0, 80),
+      headers,
+    };
+  };
+  const subtitles = (Array.isArray(source.subtitles) ? source.subtitles : [])
+    .map(cleanSubtitle)
+    .filter(Boolean)
+    .slice(0, 20);
   const now = source.nowPlaying && typeof source.nowPlaying === "object" ? source.nowPlaying : null;
   const height = Number(source.height) || Number(now && now.height) || 0;
   // Keep the thin launch payload alongside the intent: the host falls back to
@@ -2498,12 +2531,15 @@ function buildLaunchPlanMessage(payload) {
       pageUrl: typeof source.pageUrl === "string" ? source.pageUrl : "",
       tabId: Number.isInteger(source.tabId) ? source.tabId : null,
       candidates,
+      tracks: subtitles,
+      subtitles,
       currentTime: Number.isFinite(Number(source.startTime)) ? Math.max(0, Number(source.startTime)) : 0,
       duration: Number.isFinite(Number(source.duration)) ? Math.max(0, Number(source.duration)) : 0,
       nowPlaying: now ? {
         height: Number(now.height) || 0,
         duration: Number(now.duration) || 0,
         currentTime: Math.max(0, Number(now.currentTime) || 0),
+        subLang: String(now.subLang || "").slice(0, 20),
       } : null,
     },
     prefs: { maxHeight: Number.isFinite(height) && height > 0 ? Math.round(height) : 0 },

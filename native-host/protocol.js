@@ -178,16 +178,40 @@ function validateLaunchPlan(msg, options = {}) {
       return { ...clean, frameId: finite(c.frameId), staticScore: score === null ? 0 : score };
     })
     .filter(Boolean);
+
+  // Subtitles arrive from page <track> elements and from HLS renditions found
+  // by stream-plan.js. Validate the URL with the same policy as candidates and
+  // keep language/label/headers so a protected CDN can still serve the file.
+  const subEntry = (raw) => {
+    if (!raw || typeof raw !== "object") return null;
+    const rawUrl = raw.url || raw.src;
+    if (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, urlPolicy)) return null;
+    const kind = /^(subtitles|captions|vtt|srt|ass)$/i.test(String(raw.kind || "")) ? String(raw.kind) : "subtitles";
+    return {
+      url: String(rawUrl),
+      kind,
+      language: cleanText(raw.language || raw.srclang, 20),
+      label: cleanText(raw.label || raw.name, 80),
+      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+    };
+  };
+  const rawSubs = Array.isArray(rawIntent.subs) ? rawIntent.subs
+    : Array.isArray(rawIntent.subtitles) ? rawIntent.subtitles
+      : Array.isArray(rawIntent.tracks) ? rawIntent.tracks : [];
+  const subs = rawSubs.map(subEntry).filter(Boolean).slice(0, 20);
+
   const intent = {
     pageUrl: isSafePlanUrl(rawIntent.pageUrl, urlPolicy) ? String(rawIntent.pageUrl) : "",
     tabId: finite(rawIntent.tabId),
     candidates,
+    subs,
     currentTime: Math.max(0, finite(rawIntent.currentTime) || 0),
     duration: Math.max(0, finite(rawIntent.duration) || 0),
     nowPlaying: {
       height: finite(now.height) || 0,
       duration: finite(now.duration) || 0,
       currentTime: Math.max(0, finite(now.currentTime) || 0),
+      subLang: cleanText(now.subLang, 20),
     },
   };
   const rawPrefs = msg.prefs && typeof msg.prefs === "object" ? msg.prefs : {};

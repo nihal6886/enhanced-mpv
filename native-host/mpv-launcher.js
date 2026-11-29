@@ -1374,6 +1374,7 @@ module.exports = {
   isNativeMpv,
   resumeStart,
   resolveYtdlFormat,
+  materializeSubtitles,
   cleanStaleTempSubs,
   launchLogPath,
   sendIpc,
