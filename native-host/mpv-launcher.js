@@ -64,11 +64,19 @@ function cleanStaleTempSubs() {
 function resolveMpvBin() {
   if (cachedMpvBin && fs.existsSync(cachedMpvBin)) return cachedMpvBin;
   
+  const local = process.env.LOCALAPPDATA || "";
   const preferred = isWindows()
-    ? path.join(process.env.LOCALAPPDATA || "", "Programs", "EnhancedMPV", "enhanced-mpv.exe")
+    ? path.join(local, "EnhancedMPV", "enhanced-mpv.exe")
     : "";
   if (preferred && fs.existsSync(preferred) && isNativeMpv(preferred)) {
     cachedMpvBin = preferred;
+    return cachedMpvBin;
+  }
+  const legacyPreferred = isWindows()
+    ? path.join(local, "Programs", "EnhancedMPV", "enhanced-mpv.exe")
+    : "";
+  if (legacyPreferred && fs.existsSync(legacyPreferred) && isNativeMpv(legacyPreferred)) {
+    cachedMpvBin = legacyPreferred;
     return cachedMpvBin;
   }
 
