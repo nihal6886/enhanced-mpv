@@ -120,11 +120,8 @@ Steps:
 4. Set Status to [x] when done. Claude tunes the S2 weights from your results.
 
 ## Card 7: Make the README honest
-Status: [ ]
-Budget: 15
-Edit: README.md only
-Change: replace every performance claim with measured numbers from docs/diagnosis and the G2 and G3 results (floors, warm and cold, direct vs YouTube). Remove the daemon and hot-path description. Fix option mismatches.
-Acceptance: no number in the README without a source in docs/diagnosis.
+Status: [x]
+Summary: Replaced the unsourced Speed claim with the measured yt-dlp numbers (2434 ms median extraction vs 3895 ms defaults, 1378 ms startup floor) sourced to docs/diagnosis/ytdlp-budget.md, and rebuilt the Benchmarks section to list what is measured and what is not (click-to-first-frame and 144 Hz pacing still unmeasured), removing the daemon, persistent-socket and hot/cold-latency rows; removed the removed hover pill and pipeline/stage-pill wording, dropped all daemon/hot-path text, renamed Architecture and fixed its anchors, and corrected option mismatches (50 tracked streams, 2.5 s manifest and 1.5 s liveness timeouts, demuxer-readahead-secs=10, cache/cache-secs flags, ytdl raw options with extractor-args, 8 MiB ring on low-RAM machines, last-launch.log contents, .cursorrules reference). README only, so no code checks were needed; the two real-site results referenced by earlier cards remain UNKNOWN until Gate G2.
 
 ## Card S6: Site memory (optional)
 Status: [hold]
