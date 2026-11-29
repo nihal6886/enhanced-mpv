@@ -97,6 +97,14 @@ function buildPerFileOptions(overrides = {}) {
   });
 }
 
+// Card O5-2: a launcher-lowered demuxer readahead is opt-in only. Returns the
+// start value as a string (mpv per-file options must be strings) or null.
+function readaheadRampSeconds(cfg) {
+  if (!cfg || cfg.readaheadRamp !== true) return null;
+  const start = Number(cfg.startReadaheadSecs);
+  return Number.isFinite(start) && start > 0 ? String(start) : null;
+}
+
 module.exports = {
   FAST_START_OPTIONS,
   DEFAULT_YTDL_EXTRACTOR_ARGS,
@@ -111,4 +119,5 @@ module.exports = {
   buildYtdlRawOptions,
   fastStartOptions,
   buildPerFileOptions,
+  readaheadRampSeconds,
 };

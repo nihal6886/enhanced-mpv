@@ -16,6 +16,7 @@
 //   BENCH_RUNS=5          runs per scenario
 //   BENCH_VO=gpu-next     real video output instead of the null VO
 //                         (needed to measure shader-cache cold/warm runs)
+//   BENCH_RAMP=1          seed the temp config with readaheadRamp on
 //   YT_BENCH=1            add the real YouTube scenario
 //   YT_BENCH_URL=<watch>  override the default public test video
 
@@ -159,6 +160,13 @@ async function main() {
   const prevCache = process.env.ENHANCED_MPV_CACHE_DIR;
   process.env.ENHANCED_MPV_CONFIG_DIR = tempRoot;
   process.env.ENHANCED_MPV_CACHE_DIR = path.join(tempRoot, "resolve-cache");
+  if (process.env.BENCH_RAMP === "1") {
+    fs.writeFileSync(path.join(tempRoot, "config.json"), JSON.stringify({
+      readaheadRamp: true,
+      startReadaheadSecs: 1.5,
+      playReadaheadSecs: 15,
+    }));
+  }
   const fixture = await start();
   try {
     // The fixture media routes require the page Referer, exactly like a real

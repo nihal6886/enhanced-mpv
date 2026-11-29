@@ -9,7 +9,7 @@ const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, reso
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl, headerFields, joinHeaderFields } = require("./sanitizer");
-const { LAVF_IO_OPTION_LIST } = require("./mpv-options");
+const { LAVF_IO_OPTION_LIST, readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
@@ -440,6 +440,8 @@ async function launchThin(msg, deps = {}) {
     ipcPipe,
     profile: msg.profile || msg.mpvProfile || "",
     configDir: msg.configDir || "",
+    readaheadRamp: cfg.readaheadRamp === true,
+    startReadaheadSecs: cfg.startReadaheadSecs,
   });
 
   if (reusePlayer && recorded && !newWindow && await livePlayerState(recorded, deps)) {
@@ -573,7 +575,7 @@ function planEntryStartSeconds(entry) {
   return Number.isFinite(start) && start > 0 ? start : 0;
 }
 
-function planEntryOptions(entry) {
+function planEntryOptions(entry, cfg = null) {
   const fields = headerFields({ headers: (entry && entry.headers) || {} });
   const startSeconds = planEntryStartSeconds(entry);
   // A ladder rung's loadfile happens before the HLS proxy playlist has a
@@ -589,6 +591,8 @@ function planEntryOptions(entry) {
     "resume-playback": "no",
     start: startSeconds > 0 && !deferHlsStart ? "+" + String(startSeconds) : "none",
   };
+  const rampStart = readaheadRampSeconds(cfg);
+  if (rampStart) options["demuxer-readahead-secs"] = rampStart;
   const headerList = joinHeaderFields(fields);
   if (headerList) options["http-header-fields"] = headerList;
   // Split audio is attached with audio-add after file-loaded. Passing
@@ -651,7 +655,8 @@ function planHeaderFlags(primary) {
   return flags;
 }
 
-function planLaunchArgs(ipcPipe, extraArgs = [], primary = null) {
+function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null) {
+  const rampStart = readaheadRampSeconds(cfg);
   return [
     "--force-window=immediate",
     "--no-terminal",
@@ -660,6 +665,7 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null) {
     "--sid=auto",
     "--sub-auto=fuzzy",
     "--script-opts=stream-controller-ladder=1",
+    ...(rampStart ? ["--demuxer-readahead-secs=" + rampStart] : []),
     "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
     // rw_timeout/reconnect bound a stalled CDN read; allowed_extensions=ALL
     // accepts disguised HLS segments on every site, not just known proxies.
@@ -693,7 +699,7 @@ async function loadPlanEntry(target, entry, mode, deps = {}) {
   let lastError = null;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      const reply = await ipcSend(["loadfile", entry.url, mode, -1, planEntryOptions(entry)], target, 900);
+      const reply = await ipcSend(["loadfile", entry.url, mode, -1, planEntryOptions(entry, deps.config)], target, 900);
       // mpv answers a rejected option map with error "invalid parameter" and
       // then sits idle forever, so a non-success reply is a load failure.
       if (!reply || (reply.error && reply.error !== "success")) {
@@ -882,6 +888,7 @@ function primaryFallbackMessage(msg, validated, plan) {
 
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
+  const cfg = deps.config || (deps.readConfig || readConfig)();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
   const events = [];
   const emitEvent = (event) => {
@@ -972,7 +979,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
-  const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary);
+  const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg);
   let child;
   try {
     child = (deps.spawn || spawn)(mpvBin, args, {
@@ -1047,8 +1054,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   try {
     await waitForPlanIpc(ipcPipe, deps);
-    await loadPlanEntry(ipcPipe, plan.primary, "replace", deps);
-    for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", deps);
+    const planDeps = { ...deps, config: cfg };
+    await loadPlanEntry(ipcPipe, plan.primary, "replace", planDeps);
+    for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", planDeps);
     const audioAttached = await attachPlannedAudio(plan.primary.audioFiles, ipcPipe, deps);
     if (audioAttached.length) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + audioAttached.length);
