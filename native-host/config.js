@@ -38,6 +38,9 @@ const DEFAULTS = {
   readaheadRamp: false,
   startReadaheadSecs: 1.5,
   playReadaheadSecs: 15,
+  // Card O5-3a: directory of the unpacked yt-dlp build. Empty means
+  // %LOCALAPPDATA%\EnhancedMPV\yt-dlp; ignored on non-Windows platforms.
+  ytdlpUnpackedDir: "",
   profiles: [
     { name: "Anime Upscale", mpvProfile: "anime-upscale" },
     { name: "Battery Saver", mpvProfile: "battery-saver" },

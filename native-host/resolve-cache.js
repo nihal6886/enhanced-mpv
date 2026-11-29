@@ -14,6 +14,7 @@ const {
   buildYtdlRawOptions,
   normalizeYtdlExtractorArgs,
   readaheadRampSeconds,
+  ytdlHookScriptOpt,
 } = require("./mpv-options");
 const {
   isSafeUrl,
@@ -25,8 +26,35 @@ const {
 } = require("./sanitizer");
 const { videoIdFromUrl, chooseFormats } = require("./youtube-resolver");
 
-function resolveYtDlpBinary() {
-  return process.env.YT_DLP_PATH || "yt-dlp";
+// Card O5-3a: prefer the unpacked yt-dlp that install.ps1 provisions, so an
+// onedir build loads without a PATH entry. Windows only; other platforms keep
+// the YT_DLP_PATH-then-PATH order. env, platform and existsSync are injectable
+// so unit tests never probe the real filesystem.
+function unpackedYtDlpPath(env = process.env, platform = process.platform, unpackedDir = "") {
+  if (platform !== "win32") return "";
+  const configured = String(unpackedDir || "").trim();
+  const base = configured || (env && env.LOCALAPPDATA
+    ? path.join(env.LOCALAPPDATA, "EnhancedMPV", "yt-dlp") : "");
+  if (!base) return "";
+  const candidate = path.join(base, "yt-dlp.exe");
+  return isSafeLocalPath(candidate) ? candidate : "";
+}
+
+function resolveYtDlpBinary(options = {}) {
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+  const existsSyncFn = options.existsSync || fs.existsSync;
+  const configured = env && env.YT_DLP_PATH;
+  if (configured) return configured;
+  const unpacked = unpackedYtDlpPath(env, platform, options.unpackedDir);
+  if (unpacked) {
+    try {
+      if (existsSyncFn(unpacked)) return unpacked;
+    } catch {
+      // An unreadable probe must fall back to PATH, never fail the launch.
+    }
+  }
+  return "yt-dlp";
 }
 
 const EXPIRY_MARGIN_MS = 60 * 1000;
@@ -378,6 +406,8 @@ function buildLaunchArgs({
   configDir = "",
   readaheadRamp = false,
   startReadaheadSecs = null,
+  ytdlPath = null,
+  ytdlpUnpackedDir = "",
 }) {
   const fields = headerFields(headersPayload);
   const joinedHeaders = fields.length > 0 ? joinHeaderFields(fields) : "";
@@ -419,6 +449,13 @@ function buildLaunchArgs({
   // a separate audio track is paired. -append keeps the mpv.conf lavf list.
   args.push("--demuxer-lavf-o-append=" + LAVF_ALLOW_ALL_EXTENSIONS);
   if (useYtdl) {
+    // Card O5-3a: mpv's own ytdl_hook must spawn the binary the host resolved.
+    // A plain --script-opts= is safe here: thin launches add no ladder flag.
+    const activeYtdlPath = ytdlPath !== null && ytdlPath !== undefined
+      ? ytdlPath
+      : resolveYtDlpBinary({ unpackedDir: ytdlpUnpackedDir });
+    const hookOpt = ytdlHookScriptOpt(activeYtdlPath);
+    if (hookOpt) args.push("--script-opts=" + hookOpt);
     const activeExtractorArgs = ytdlExtractorArgs === null
       ? null
       : getActiveExtractorArgs({ cacheDir, ytdlExtractorArgs });
@@ -741,7 +778,12 @@ function runSingleYtDlp(pageUrl, rawArgs, options = {}) {
   const timeoutMs = Number(process.env.ENHANCED_MPV_PREWARM_TIMEOUT_MS) ||
     options.timeoutMs ||
     PREWARM_TIMEOUT_MS;
-  const bin = options.ytDlpPath || resolveYtDlpBinary();
+  const bin = options.ytDlpPath || resolveYtDlpBinary({
+    env: options.env,
+    platform: options.platform,
+    existsSync: options.existsSync,
+    unpackedDir: options.ytdlpUnpackedDir,
+  });
   const isJsRunner = /\.(?:mjs|cjs|js)$/i.test(bin);
   const spawnBin = isJsRunner ? process.execPath : bin;
   const args = isJsRunner ? [bin, ...rawArgs] : rawArgs;
@@ -1088,6 +1130,8 @@ module.exports = {
   DEFAULT_YTDLP_FORMAT,
   DEFAULT_YTDL_EXTRACTOR_ARGS,
   defaultCacheDir,
+  unpackedYtDlpPath,
+  resolveYtDlpBinary,
   sanitizeVideoId,
   extractVideoId,
   canonicalYouTubeUrl,

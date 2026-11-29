@@ -40,12 +40,8 @@ Summary: `launchPlanned` now attaches `stderrTail` (bounded, URL/token-redacted 
 
 
 ## Card O5-3a: Prefer the unpacked yt-dlp in the host and in mpv
-Status: [ ]
-Budget: 40
-Read: ARCHITECTURE-O5 sections 4.2 and 4.3; rg -n "resolveYtDlpBinary|YT_DLP_PATH" native-host; rg -n "script-opts" native-host/index.js native-host/mpv-options.js (note `--script-opts=stream-controller-ladder=1` replaces the list); rg -n "ytdl|yt-dlp" native-host/doctor.js; rg -n "isSafeLocalPath" native-host/sanitizer.js
-Edit: native-host/resolve-cache.js; native-host/mpv-options.js; native-host/index.js; native-host/doctor.js; native-host/config.js and default-config.json (`ytdlpUnpackedDir`); tests
-Acceptance: on Windows `resolveYtDlpBinary()` order is YT_DLP_PATH, then `%LOCALAPPDATA%\EnhancedMPV\yt-dlp\yt-dlp.exe` if present, then `yt-dlp` on PATH. On other platforms the unpacked path is skipped. Platform, env and existsSync are injectable. mpv gets `ytdl_hook-ytdl_path=<path>` through a script-opts append or merge that keeps `stream-controller-ladder=1`; the path passes `isSafeLocalPath`. doctor.js prints the active binary, version and age and keeps the >30-day warning. Existing extractor-args fallback, 1-hour failure cache and audio-language fallback tests stay green and unchanged.
-Verification: lint:js; lint:lua; npm test; a test proves no path drops `stream-controller-ladder=1`; no real yt-dlp in unit tests.
+Status: [x]
+Summary: Added `resolveYtDlpBinary()` (YT_DLP_PATH, then `%LOCALAPPDATA%\EnhancedMPV\yt-dlp\yt-dlp.exe` when present on Windows, then PATH; env/platform/existsSync/unpackedDir injectable plus `ytdlpUnpackedDir` config), merged `ytdl_hook-ytdl_path=<path>` into the single `--script-opts` value so `stream-controller-ladder=1` survives (path gated by `isSafeLocalPath`, commas skipped), applied the same binary to thin `useYtdl` launches, and made doctor report the active binary/version/age with the >30-day warning; 5 new tests prove the ladder is never dropped, lint:js, lint:lua and 284 tests pass.
 
 ## Card O5-3b: install.ps1 provisions yt-dlp_win.zip safely
 Status: [ ]

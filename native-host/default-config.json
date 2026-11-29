@@ -18,6 +18,7 @@
   "readaheadRamp": false,
   "startReadaheadSecs": 1.5,
   "playReadaheadSecs": 15,
+  "ytdlpUnpackedDir": "",
   "profiles": [
     { "name": "Anime Upscale", "mpvProfile": "anime-upscale" },
     { "name": "Battery Saver", "mpvProfile": "battery-saver" },

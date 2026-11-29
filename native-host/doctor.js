@@ -8,6 +8,7 @@ const { spawnSync } = require("child_process");
 const { findMpv, isNativeMpv, ipcAlive, ipcPath } = require("./mpv-launcher");
 const { configDir, configPath, readConfig } = require("./config");
 const { platform, isWindows, isMacOS } = require("./platform");
+const { resolveYtDlpBinary } = require("./resolve-cache");
 
 function which(cmd) {
   const probe = isWindows() ? "where" : "which";
@@ -207,7 +208,16 @@ function collectReport(deps = {}) {
   const nowMs = Number.isFinite(deps.nowMs) ? deps.nowMs : Date.now();
   const mpv = deps.findMpv ? deps.findMpv() : findMpv();
   const node = process.execPath;
-  const ytdl = whichFn("yt-dlp") || whichFn("youtube-dl");
+  const cfg = deps.readConfig ? deps.readConfig() : readConfig();
+  // Card O5-3a: report the binary the host actually spawns (YT_DLP_PATH, the
+  // Windows unpacked build, then PATH), not just whatever PATH finds.
+  const resolvedYtdl = resolveYtDlpBinary({
+    unpackedDir: cfg && cfg.ytdlpUnpackedDir,
+    env: deps.env,
+    platform: deps.platform,
+    existsSync: deps.existsSync,
+  });
+  const ytdl = resolvedYtdl !== "yt-dlp" ? resolvedYtdl : (whichFn("yt-dlp") || whichFn("youtube-dl"));
   const ytDlpAge = checkYtDlpAge(ytdl, nowMs, spawnSyncFn);
   const warnings = ytDlpAge && ytDlpAge.warning ? [ytDlpAge.warning] : [];
   const ffmpeg = whichFn("ffmpeg");
@@ -276,7 +286,7 @@ function collectReport(deps = {}) {
     ipcPath: ipc,
     ipcWritable,
     configPath: configPath(),
-    config: redactConfig(readConfig()),
+    config: redactConfig(cfg),
     configPrecedence: [
       "mpv command-line and per-file options override mpv.conf",
       "mpv uses the selected user config directory (reported as mpvConfigDir)",
