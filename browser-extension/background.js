@@ -1,7 +1,7 @@
 "use strict";
 
 const HOST = "com.enhanced.mpv.host";
-const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm)(?:$|[?#])/i;
+const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov)(?:$|[?#])/i;
 const AUDIO_RE = /\.(aac|m4a)(?:$|[?#])/i;
 const SUB_RE = /\.(vtt|srt|ass|ssa|dfxp|ttml)(?:$|[?#])/i;
 const CHUNK_RE = /\.(ts|m4s|cmfv|cmfa)(?:$|[?#])/i;
@@ -82,7 +82,78 @@ const liveTraffic = new Map();
 const liveBoostTimers = new Map();
 const chunkManifestMap = new Map();
 
-const MAX_STREAMS_PER_TAB = 15;
+const MAX_STREAMS_PER_TAB = 50;
+const MAX_CANDIDATES_PER_TAB = 50;
+const SEGMENT_EVIDENCE_TTL_MS = 30000;
+
+function headerValue(headers, name) {
+  if (!headers) return "";
+  return String(headers[String(name).toLowerCase()] || "");
+}
+
+// This is deliberately independent of webRequest so fixtures can exercise the
+// same classification used for both browser traffic and MAIN-world hints.
+function classifyStreamCandidate(url, responseHeaders = {}) {
+  const value = String(url || "");
+  const lower = value.toLowerCase();
+  const contentType = headerValue(responseHeaders, "content-type").toLowerCase();
+  const acceptRanges = headerValue(responseHeaders, "accept-ranges").toLowerCase();
+  if (!value || /^data:/i.test(value) || AD_RE.test(value) || PIXEL_RE.test(value)) return "junk";
+  if (CHUNK_RE.test(value) || /(?:seg(?:ment)?|chunk|frag)[_-]?\d+/i.test(lower)) return "segment";
+  if (/text\/vtt|application\/(?:ttml|x-subrip)|subtitle/i.test(contentType) || SUB_RE.test(value)) return "subtitle";
+  if (/^audio\//i.test(contentType) || AUDIO_RE.test(value) || isAudioPlaylistUrl(value)) return "audio";
+  if (/mpegurl|application\/vnd\.apple\.mpegurl/i.test(contentType) || /\.m3u8?(?:$|[?#])/i.test(value) || /(?:[?&](?:format|type)=m3u8\b|\/(?:master|playlist)(?:[/?#]|$))/i.test(lower)) return "hls";
+  if (/dash\+xml/i.test(contentType) || /\.mpd(?:$|[?#])/i.test(value)) return "dash";
+  if (/^video\/(?:mp4|webm|x-matroska|quicktime)/i.test(contentType) || /\.(?:mp4|webm|mkv|mov)(?:$|[?#])/i.test(value) || acceptRanges === "bytes") return "progressive";
+  return "unknown";
+}
+
+function segmentDirectory(url) {
+  try {
+    const parsed = new URL(url);
+    parsed.search = "";
+    parsed.hash = "";
+    parsed.pathname = parsed.pathname.replace(/\/[^/]*$/, "/");
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
+function isSegmentRequest(url, metadata = {}) {
+  if (classifyStreamCandidate(url, metadata.responseHeaders) === "segment") return true;
+  const range = headerValue(metadata.requestHeaders, "range");
+  const contentRange = headerValue(metadata.responseHeaders, "content-range");
+  const length = Number(headerValue(metadata.responseHeaders, "content-length"));
+  return Boolean((range || contentRange) && Number.isFinite(length) && length > 0 && length < 1024 * 1024);
+}
+
+function inferSegmentEvidence(existing, url, metadata = {}, now = Date.now()) {
+  const directory = segmentDirectory(url);
+  if (!directory || !isSegmentRequest(url, metadata)) return existing || null;
+  const previous = existing && typeof existing === "object" ? existing : {};
+  const siblings = (Array.isArray(previous.siblings) ? previous.siblings : [])
+    .filter((item) => item && now - Number(item.time || 0) <= SEGMENT_EVIDENCE_TTL_MS);
+  const key = String(url).split("?")[0];
+  const idx = siblings.findIndex((item) => item.url === key);
+  if (idx >= 0) siblings[idx] = { url: key, time: now };
+  else siblings.push({ url: key, time: now });
+  const uniqueSiblings = new Set(siblings.map((item) => item.url));
+  return {
+    directory,
+    siblings,
+    lastSeen: now,
+    numbered: /(?:seg(?:ment)?|chunk|frag)[_-]?\d+/i.test(url),
+    ranged: Boolean(headerValue(metadata.requestHeaders, "range") || headerValue(metadata.responseHeaders, "content-range")),
+    active: uniqueSiblings.size >= 3,
+    inferredManifestUrl: uniqueSiblings.size >= 3 ? directory + "index.m3u8" : "",
+  };
+}
+
+function candidateMatchesSegmentDirectory(url, directory) {
+  const candidateDirectory = segmentDirectory(url);
+  return Boolean(candidateDirectory && directory && (candidateDirectory === directory || directory.startsWith(candidateDirectory)));
+}
 const MANIFEST_PROBE_TIMEOUT_MS = 2500;
 const LIVE_TRAFFIC_TTL_MS = 15000;
 
@@ -184,6 +255,10 @@ function emptyState() {
     page: { title: "", url: "", selectedAudioTrack: null },
     cookies: "",
     requestHeaders: new Map(),
+    requestMeta: new Map(),
+    segmentEvidence: new Map(),
+    nowPlaying: null,
+    mse: false,
     frameResources: new Map(),
     pageResources: [],
   };
@@ -199,6 +274,8 @@ async function restoreSessionState() {
       if (tabState.has(tabId)) continue;
       const restored = { ...emptyState(), ...value };
       restored.requestHeaders = new Map(Object.entries(value.requestHeaders || {}));
+      restored.requestMeta = new Map(Object.entries(value.requestMeta || {}));
+      restored.segmentEvidence = new Map(Object.entries(value.segmentEvidence || {}));
       restored.frameResources = new Map(Object.entries(value.frameResources || {}));
       restored.videos = Array.isArray(value.videos) ? value.videos : [];
       restored.audioStreams = Array.isArray(value.audioStreams) ? value.audioStreams : [];
@@ -212,6 +289,74 @@ async function restoreSessionState() {
 function getState(tabId) {
   if (!tabState.has(tabId)) tabState.set(tabId, emptyState());
   return tabState.get(tabId);
+}
+
+function captureRequestHeaders(requestHeaders) {
+  const captured = {};
+  for (const header of requestHeaders || []) {
+    if (!header || !header.name || typeof header.value !== "string") continue;
+    captured[header.name.toLowerCase()] = header.value;
+  }
+  return captured;
+}
+
+function capMap(map, max = MAX_CANDIDATES_PER_TAB) {
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+
+function captureRequestMetadata(tabId, details) {
+  const state = getState(tabId);
+  const headers = captureRequestHeaders(details.requestHeaders);
+  const fallbackReferer = details.initiator || details.documentUrl || "";
+  if (!headers.referer && fallbackReferer) headers.referer = fallbackReferer;
+  state.requestHeaders.set(details.url, headers);
+  state.requestMeta.set(details.url, {
+    frameId: details.frameId == null ? null : details.frameId,
+    initiator: details.initiator || details.documentUrl || "",
+    timestamp: Date.now(),
+    headers,
+  });
+  capMap(state.requestHeaders);
+  capMap(state.requestMeta);
+  if (headers.cookie) state.cookies = headers.cookie;
+  return headers;
+}
+
+function captureResponseMetadata(details) {
+  const headers = {};
+  for (const header of details.responseHeaders || []) {
+    if (header && header.name && typeof header.value === "string") headers[header.name.toLowerCase()] = header.value;
+  }
+  return {
+    status: Number(details.statusCode) || 0,
+    contentType: headerValue(headers, "content-type"),
+    contentLength: Number(headerValue(headers, "content-length")) || 0,
+    contentRange: headerValue(headers, "content-range"),
+    acceptRanges: headerValue(headers, "accept-ranges"),
+    headers,
+  };
+}
+
+function recordSegmentEvidence(tabId, url, metadata, frameId) {
+  const state = getState(tabId);
+  const directory = segmentDirectory(url);
+  if (!directory) return;
+  const next = inferSegmentEvidence(state.segmentEvidence.get(directory), url, metadata);
+  if (!next) return;
+  state.segmentEvidence.set(directory, next);
+  capMap(state.segmentEvidence);
+  const playbackAdvancing = Boolean(state.nowPlaying && !state.nowPlaying.paused &&
+    (Number(state.nowPlaying.decodedByteGrowth) > 0 || Number(state.nowPlaying.currentTime) > 0));
+  if (next.active && playbackAdvancing) {
+    for (const candidate of state.videos) {
+      if (!candidateMatchesSegmentDirectory(candidate.url, directory)) continue;
+      if (frameId != null && candidate.frameId != null && candidate.frameId !== frameId) continue;
+      candidate.segmentEvidence = { directory, lastSeen: next.lastSeen, siblings: new Set(next.siblings.map((item) => item.url)).size, playing: true };
+      candidate.liveBoosted = true;
+    }
+  }
+  if (CHUNK_RE.test(url) || next.numbered || next.ranged) notifyLiveSegment(tabId, url);
+  persist(tabId);
 }
 
 let lastWarmRequest = 0;
@@ -479,6 +624,7 @@ function addAudioStream(tabId, url, extra) {
     languagePreference: Number(extra && extra.languagePreference) || 0,
     frameId,
   }, (a) => a.url.split("?")[0]);
+  capCandidates(state);
   state.audioStreams.sort((a, b) => (b.score || 0) - (a.score || 0));
   pairAllVideoOnly(tabId);
   maybeHotAttachAudio(tabId);
@@ -896,6 +1042,7 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
   if (!url) return { score: -Infinity, kind: "unknown", audioUrl: null, manifestInfo: null, frameId: null };
 
   const u = url.toLowerCase();
+  const classification = classifyStreamCandidate(url, headers);
   let score = 0;
   let kind = "unknown";
   const audioUrl = null;
@@ -910,7 +1057,7 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     return { score: SCORE_YTDLP, kind: "ytdlp", audioUrl: null, manifestInfo: null, frameId: null };
   }
 
-  if (isAudioPlaylistUrl(u) || PROXY_AUDIO_RE.test(u)) {
+  if (classification === "audio" || isAudioPlaylistUrl(u) || PROXY_AUDIO_RE.test(u)) {
     return { score: 100, kind: "hls-audio-only", audioUrl: null, manifestInfo: null, frameId: frameId };
   }
 
@@ -921,12 +1068,12 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     return { score: r.score + liveBonus, kind: r.kind, audioUrl: r.audioUrl, manifestInfo: null, frameId: frameId };
   }
 
-  if (/\.m3u8/i.test(u)) {
+  if (classification === "hls") {
     const r = scoreVideoOnly(url, u, frameId, allVideos, audioStreams, 500);
     return { score: r.score + liveBonus, kind: r.kind, audioUrl: r.audioUrl, manifestInfo: null, frameId: frameId };
   }
 
-  if (/\.mpd/i.test(u)) {
+  if (classification === "dash") {
     kind = "dash";
     score += SCORE_DASH_MPD;
 
@@ -937,7 +1084,7 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     return { score, kind, audioUrl: null, manifestInfo: null, frameId: null };
   }
 
-  if (/\.(mp4|mkv|webm)(?:$|[?#])/i.test(u)) {
+  if (classification === "progressive") {
     kind = "progressive";
     score += SCORE_PROGRESSIVE;
 
@@ -1078,9 +1225,40 @@ function upsert(list, item, keyFn) {
   list.push(item);
 }
 
+function capCandidates(state) {
+  const lists = [state.videos, state.audioStreams];
+  while (lists.reduce((total, list) => total + list.length, 0) > MAX_CANDIDATES_PER_TAB) {
+    let oldest = null;
+    for (const list of lists) {
+      for (let index = 0; index < list.length; index++) {
+        if (!oldest || Number(list[index].time || 0) < Number(oldest.item.time || 0)) {
+          oldest = { list, index, item: list[index] };
+        }
+      }
+    }
+    if (!oldest) return;
+    oldest.list.splice(oldest.index, 1);
+  }
+}
+
+function logCapturedCandidate(candidate) {
+  if (!console || typeof console.debug !== "function") return;
+  const nowPlaying = candidate.nowPlaying ? { ...candidate.nowPlaying } : null;
+  if (nowPlaying && nowPlaying.frameUrl) {
+    try {
+      const frame = new URL(nowPlaying.frameUrl);
+      nowPlaying.frameUrl = frame.origin + frame.pathname;
+    } catch {
+      nowPlaying.frameUrl = "";
+    }
+  }
+  console.debug("[Enhanced MPV] captured candidate", { kind: candidate.kind, nowPlaying });
+}
+
 function addVideo(tabId, url, extra) {
   const extractedYoutubeMedia = extra && extra.type === "youtube-extracted" && isYoutubeMediaUrl(url);
-  if (!VIDEO_RE.test(url) && !/\.m3u8|\.mpd/i.test(url) && !extractedYoutubeMedia) return;
+  const classification = (extra && extra.classification) || classifyStreamCandidate(url, extra && extra.responseHeaders);
+  if (!["hls", "dash", "progressive", "audio"].includes(classification) && !VIDEO_RE.test(url) && !extractedYoutubeMedia) return;
   if (isJunkVideo(url, extra)) return;
   const state = getState(tabId);
   const requestHeaders = state.requestHeaders.get(url) || {};
@@ -1093,7 +1271,7 @@ function addVideo(tabId, url, extra) {
       kind: "youtube-extracted",
       audioUrl: null,
     }
-    : scoreStreamCandidate(url, headers, tabId, state.videos, state.audioStreams, frameId);
+    : scoreStreamCandidate(url, { ...headers, ...(extra?.response?.headers || {}) }, tabId, state.videos, state.audioStreams, frameId);
   const { score, kind, audioUrl } = streamScore;
 
   if (kind === "hls-audio-only") {
@@ -1106,6 +1284,7 @@ function addVideo(tabId, url, extra) {
       headers,
       frameId,
     }, (a) => a.url.split("?")[0]);
+    capCandidates(state);
     state.audioStreams.sort((a, b) => b.score - a.score);
     for (const v of state.videos) {
       if ((v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url)) && !v.audioUrl && !v.playUrl) {
@@ -1131,6 +1310,10 @@ function addVideo(tabId, url, extra) {
     headers,
     frameId,
     liveBoosted: hasLiveTraffic(tabId, url),
+    request: state.requestMeta.get(url) || null,
+    response: extra && extra.response ? extra.response : null,
+    classification,
+    nowPlaying: state.nowPlaying || null,
   };
   if (extractedYoutubeMedia) {
     videoItem.height = Number(extra.height) || 0;
@@ -1142,7 +1325,9 @@ function addVideo(tabId, url, extra) {
   if (extra && Number.isFinite(Number(extra.currentTime))) videoItem.currentTime = Number(extra.currentTime);
   if (extra && Number.isFinite(Number(extra.duration))) videoItem.duration = Number(extra.duration);
   upsert(state.videos, videoItem, (v) => v.url.split("?")[0]);
+  capCandidates(state);
   state.videos.sort((a, b) => b.score - a.score);
+  logCapturedCandidate(videoItem);
 
   persist(tabId);
   scheduleWarmLaunch();
@@ -1354,36 +1539,21 @@ chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
     const url = details.url;
-    if (CHUNK_RE.test(url) || /\.ts(?:$|[?#])/i.test(url)) notifyLiveSegment(details.tabId, url);
-    if (VIDEO_RE.test(url)) addVideo(details.tabId, url, details);
+    const state = getState(details.tabId);
+    const requestHeaders = state.requestHeaders.get(url) || {};
+    recordSegmentEvidence(details.tabId, url, { requestHeaders }, details.frameId);
+    if (VIDEO_RE.test(url)) addVideo(details.tabId, url, { ...details, headers: requestHeaders });
     if (AUDIO_RE.test(url)) addAudioStream(details.tabId, url, details);
     if (SUB_RE.test(url)) addSub(details.tabId, url, details);
   },
   { urls: ["<all_urls>"] }
 );
 
-chrome.webRequest.onBeforeSendHeaders.addListener(
+(chrome.webRequest.onSendHeaders || chrome.webRequest.onBeforeSendHeaders).addListener(
   (details) => {
     if (details.tabId < 0) return;
-    const state = getState(details.tabId);
-    const cookieHeader = details.requestHeaders?.find((h) => h.name.toLowerCase() === "cookie");
-    const refererHeader = details.requestHeaders?.find((h) => h.name.toLowerCase() === "referer");
-    const originHeader = details.requestHeaders?.find((h) => h.name.toLowerCase() === "origin");
-    const uaHeader = details.requestHeaders?.find((h) => h.name.toLowerCase() === "user-agent");
-    if (cookieHeader) {
-      state.cookies = cookieHeader.value;
-      persist(details.tabId);
-    }
-    const requestHeaders = {};
-    if (refererHeader) requestHeaders.referer = refererHeader.value;
-    else if (details.initiator) requestHeaders.referer = details.initiator;
-    else if (details.documentUrl) requestHeaders.referer = details.documentUrl;
-    if (originHeader) requestHeaders.origin = originHeader.value;
-    if (uaHeader) requestHeaders.userAgent = uaHeader.value;
-    if (cookieHeader) requestHeaders.cookie = cookieHeader.value;
-    if (Object.keys(requestHeaders).length > 0) {
-      state.requestHeaders.set(details.url, requestHeaders);
-    }
+    captureRequestMetadata(details.tabId, details);
+    persist(details.tabId);
   },
   { urls: ["<all_urls>"] },
   ["requestHeaders", "extraHeaders"]
@@ -1392,15 +1562,15 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    const headers = {};
-    for (const h of details.responseHeaders || []) {
-      if (h.name && h.value) headers[h.name.toLowerCase()] = h.value;
-    }
-    const ct = headers["content-type"] || "";
+    const response = captureResponseMetadata(details);
+    const headers = response.headers;
     const url = details.url;
-    if (/mpegurl|dash\+xml|application\/vnd\.apple\.mpegurl/i.test(ct) || VIDEO_RE.test(url)) {
-      addVideo(details.tabId, url, details);
-      if (/\.m3u8/i.test(url) && details.tabId > 0) {
+    const classification = classifyStreamCandidate(url, headers);
+    const requestHeaders = getState(details.tabId).requestHeaders.get(url) || {};
+    recordSegmentEvidence(details.tabId, url, { requestHeaders, responseHeaders: headers }, details.frameId);
+    if (["hls", "dash", "progressive"].includes(classification)) {
+      addVideo(details.tabId, url, { ...details, classification, response, responseHeaders: headers, headers: requestHeaders });
+      if (classification === "hls" && details.tabId > 0) {
         const state = getState(details.tabId);
         const requestHeaders = state.requestHeaders.get(url) || {};
         const pageUrl = state.page.url || url;
@@ -1448,7 +1618,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         });
       }
     }
-    if (/text\/vtt|application\/ttml|subtitle/i.test(ct) || SUB_RE.test(url)) {
+    if (classification === "subtitle") {
       addSub(details.tabId, url, { headers });
     }
   },
@@ -1461,6 +1631,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     if (msg.type === "tracks") {
       const state = getState(tabId);
+      if (msg.nowPlaying && typeof msg.nowPlaying === "object") state.nowPlaying = msg.nowPlaying;
       if (msg.page) {
         state.page = {
           title: msg.page.title || state.page.title,
@@ -1471,7 +1642,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         addSub(tabId, t.src, { language: t.srclang, label: t.label });
       }
       for (const v of msg.videos || []) {
-        if (v.src) addVideo(tabId, v.src, { type: "media", frameId: v.frameId, currentTime: v.currentTime, duration: v.duration });
+        if (v.src) addVideo(tabId, v.src, { type: "media", frameId: sender.frameId ?? v.frameId, currentTime: v.currentTime, duration: v.duration });
       }
       if (msg.pageResources && Array.isArray(msg.pageResources)) {
         state.pageResources = msg.pageResources;
@@ -1507,6 +1678,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           }
         }
+      }
+      persist(tabId);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.type === "mediaObserved") {
+      const state = getState(tabId);
+      if (msg.nowPlaying && typeof msg.nowPlaying === "object") state.nowPlaying = msg.nowPlaying;
+      if (msg.kind === "mse") state.mse = true;
+      const url = String(msg.url || "");
+      const classification = classifyStreamCandidate(url);
+      if (classification === "segment") recordSegmentEvidence(tabId, url, {}, sender.frameId);
+      else if (["hls", "dash", "progressive", "audio"].includes(classification)) {
+        addVideo(tabId, url, { type: "media-hook", frameId: sender.frameId, classification });
       }
       persist(tabId);
       sendResponse({ ok: true });
@@ -2015,6 +2200,8 @@ async function persist(tabId) {
   const durable = {
     ...state,
     requestHeaders: Object.fromEntries(state.requestHeaders || []),
+    requestMeta: Object.fromEntries(state.requestMeta || []),
+    segmentEvidence: Object.fromEntries(state.segmentEvidence || []),
     frameResources: Object.fromEntries(state.frameResources || []),
   };
   try {

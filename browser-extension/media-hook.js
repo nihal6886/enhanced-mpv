@@ -17,12 +17,14 @@
 
   const REQ = "__empv_media_req";
   const RES = "__empv_media_res";
+  const MEDIA = "__empv_media_observed";
   const MEDIA_EVENTS = ["play", "playing", "timeupdate", "loadedmetadata", "durationchange"];
   const seen = new WeakSet();
   const refs = [];
   const ids = new WeakMap();
   const lastActive = new WeakMap();
   let nextId = 1;
+  const observedUrls = new Map();
 
   const canWeakRef = typeof WeakRef === "function";
 
@@ -110,6 +112,16 @@
     let src = "";
     try { src = el.currentSrc || el.src || ""; } catch { src = ""; }
     const duration = Number(el.duration);
+    let visibleRatio = 0;
+    try {
+      const r = el.getBoundingClientRect();
+      const total = Math.max(0, r.width) * Math.max(0, r.height);
+      const width = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+      const height = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+      visibleRatio = total > 0 ? (width * height) / total : 0;
+    } catch { /* ignore */ }
+    let subLang = "";
+    try { subLang = [...(el.textTracks || [])].find((track) => track.mode === "showing")?.language || ""; } catch { /* ignore */ }
     return {
       hookId: ids.get(el),
       src,
@@ -120,8 +132,56 @@
       readyState: Number(el.readyState) || 0,
       isVideo: el instanceof HTMLVideoElement,
       area,
+      visibleRatio,
+      muted: Boolean(el.muted),
+      playbackRate: Number(el.playbackRate) || 1,
+      videoWidth: Number(el.videoWidth) || 0,
+      videoHeight: Number(el.videoHeight) || 0,
+      decodedBytes: Number(el.webkitVideoDecodedByteCount) || 0,
+      subLang,
       lastActive: lastActive.get(el) || 0,
     };
+  }
+
+  function mediaLookingUrl(value) {
+    const url = String(value || "");
+    return /\.(?:m3u8|mpd|mp4|webm|mkv|mov|m4a|aac|vtt|srt|ass|ts|m4s)(?:$|[?#])/i.test(url) ||
+      /[?&](?:format|type)=m3u8\b/i.test(url);
+  }
+
+  function observeMedia(url, kind) {
+    const value = String(url || "");
+    if (!value || (kind !== "mse" && !mediaLookingUrl(value))) return;
+    const now = Date.now();
+    const last = observedUrls.get(value) || 0;
+    if (now - last < 2000) return;
+    observedUrls.set(value, now);
+    try { document.dispatchEvent(new CustomEvent(MEDIA, { detail: JSON.stringify({ url: value, kind }) })); } catch { /* ignore */ }
+  }
+
+  const nativeFetch = window.fetch;
+  if (typeof nativeFetch === "function") {
+    window.fetch = function fetch(input, init) {
+      const url = typeof input === "string" ? input : input && input.url;
+      observeMedia(url, "fetch");
+      return nativeFetch.call(this, input, init);
+    };
+  }
+
+  const nativeOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function open(method, url, ...rest) {
+    observeMedia(url, "xhr");
+    return nativeOpen.call(this, method, url, ...rest);
+  };
+
+  if (typeof MediaSource !== "undefined") {
+    try {
+      const nativeCreateObjectURL = URL.createObjectURL;
+      URL.createObjectURL = function createObjectURL(value) {
+        if (value instanceof MediaSource) observeMedia(location.href, "mse");
+        return nativeCreateObjectURL.call(this, value);
+      };
+    } catch { /* URL.createObjectURL may be non-writable */ }
   }
 
   function respond(payload) {

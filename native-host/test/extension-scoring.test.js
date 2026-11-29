@@ -219,6 +219,44 @@ describe("extension candidate identity", () => {
   });
 });
 
+describe("extension stream capture classification", () => {
+  it("classifies content types and URL shapes without relying on filename extensions", () => {
+    assert.equal(bg.classifyStreamCandidate("https://cdn.example.test/watch?format=m3u8", {
+      "content-type": "application/vnd.apple.mpegurl",
+    }), "hls");
+    assert.equal(bg.classifyStreamCandidate("https://cdn.example.test/manifest", {
+      "content-type": "application/dash+xml",
+    }), "dash");
+    assert.equal(bg.classifyStreamCandidate("https://cdn.example.test/download", {
+      "content-type": "video/mp4",
+      "accept-ranges": "bytes",
+    }), "progressive");
+    assert.equal(bg.classifyStreamCandidate("https://cdn.example.test/captions", {
+      "content-type": "text/vtt",
+    }), "subtitle");
+    assert.equal(bg.classifyStreamCandidate("https://cdn.example.test/audio", {
+      "content-type": "audio/mp4",
+    }), "audio");
+  });
+
+  it("keeps segment evidence by directory and activates after three siblings", () => {
+    const first = bg.inferSegmentEvidence(null, "https://cdn.example.test/hls/seg-01.ts", {}, 1000);
+    assert.equal(first.active, false);
+    const second = bg.inferSegmentEvidence(first, "https://cdn.example.test/hls/seg-02.ts", {}, 2000);
+    const third = bg.inferSegmentEvidence(second, "https://cdn.example.test/hls/seg-03.ts", {}, 3000);
+    assert.equal(third.directory, "https://cdn.example.test/hls/");
+    assert.equal(third.active, true);
+    assert.equal(third.inferredManifestUrl, "https://cdn.example.test/hls/index.m3u8");
+  });
+
+  it("recognises small ranged media responses as segment evidence", () => {
+    assert.equal(bg.isSegmentRequest("https://cdn.example.test/video/part", {
+      requestHeaders: { range: "bytes=0-999" },
+      responseHeaders: { "content-length": "1000", "content-range": "bytes 0-999/9999" },
+    }), true);
+  });
+});
+
 describe("YouTube audio and video stream identity", () => {
   it("keeps extracted googlevideo streams visible and pairs the active language through dispatch", async () => {
     const tabId = 9374;

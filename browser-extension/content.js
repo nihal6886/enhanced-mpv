@@ -120,7 +120,45 @@ function scrapeFrames() {
 
 const HOOK_REQ = "__empv_media_req";
 const HOOK_RES = "__empv_media_res";
+const HOOK_MEDIA = "__empv_media_observed";
 let hookSeq = 0;
+const visibilityRatios = new WeakMap();
+const interactionTimes = new WeakMap();
+const decodedSamples = new Map();
+let lastPageInteraction = 0;
+
+const visibilityObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver((entries) => {
+  for (const entry of entries) visibilityRatios.set(entry.target, entry.intersectionRatio || 0);
+}, { threshold: [0, 0.01, 0.25, 0.5, 0.75, 1] }) : null;
+
+function visibleRatio(el) {
+  const observed = visibilityRatios.get(el);
+  if (Number.isFinite(observed)) return observed;
+  try {
+    const rect = el.getBoundingClientRect();
+    const total = Math.max(0, rect.width) * Math.max(0, rect.height);
+    const visibleWidth = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0));
+    const visibleHeight = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
+    return total > 0 ? (visibleWidth * visibleHeight) / total : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function trackVideo(video) {
+  if (!video || video.__empvNowPlayingTracked) return;
+  try { Object.defineProperty(video, "__empvNowPlayingTracked", { value: true }); } catch { return; }
+  if (visibilityObserver) visibilityObserver.observe(video);
+}
+
+document.addEventListener("pointerdown", (event) => {
+  lastPageInteraction = Date.now();
+  for (const video of deepVideos()) {
+    try {
+      if (video === event.target || video.contains(event.target)) interactionTimes.set(video, lastPageInteraction);
+    } catch { /* ignore */ }
+  }
+}, true);
 
 // Async request to the MAIN-world media hook (media-hook.js).
 // Returns a Promise that resolves with the reply or null on timeout/absence.
@@ -191,17 +229,39 @@ function finiteOrZero(n) {
 // players are reported with their true playback position.
 async function videoState() {
   const videos = deepVideos().map((el, index) => {
+    trackVideo(el);
     let src = "";
     try { src = el.currentSrc || el.src || ""; } catch { src = ""; }
+    const textTracks = [];
+    try {
+      for (const track of el.textTracks || []) {
+        if (track.mode === "showing") textTracks.push({ language: track.language || "", label: track.label || "" });
+      }
+    } catch { /* ignore */ }
+    let audioLang = "";
+    try {
+      const track = [...(el.audioTracks || [])].find((item) => item.enabled);
+      audioLang = track ? (track.language || track.label || "") : "";
+    } catch { /* audioTracks is not exposed by every browser */ }
+    const duration = Number(el.duration);
     return {
       index,
       src,
       currentTime: finiteOrZero(el.currentTime),
-      duration: finiteOrZero(el.duration),
+      duration: Number.isNaN(duration) ? 0 : duration,
       paused: Boolean(el.paused),
       ended: Boolean(el.ended),
       readyState: el.readyState || 0,
       area: elementArea(el),
+      visibleRatio: visibleRatio(el),
+      muted: Boolean(el.muted),
+      playbackRate: finiteOrZero(el.playbackRate) || 1,
+      videoWidth: Number(el.videoWidth) || 0,
+      videoHeight: Number(el.videoHeight) || 0,
+      decodedBytes: Number(el.webkitVideoDecodedByteCount) || 0,
+      audioLang,
+      subLang: textTracks.map((track) => track.language).filter(Boolean)[0] || "",
+      recentInteraction: interactionTimes.get(el) || 0,
     };
   });
   const hook = await hookRequest("state");
@@ -218,11 +278,20 @@ async function videoState() {
       hookId: m.hookId,
       src: m.src,
       currentTime: finiteOrZero(m.currentTime),
-      duration: finiteOrZero(m.duration),
+      duration: Number.isNaN(Number(m.duration)) ? 0 : Number(m.duration),
       paused: Boolean(m.paused),
       ended: Boolean(m.ended),
       readyState: m.readyState || 0,
       area: finiteOrZero(m.area),
+      visibleRatio: finiteOrZero(m.visibleRatio),
+      muted: Boolean(m.muted),
+      playbackRate: finiteOrZero(m.playbackRate) || 1,
+      videoWidth: Number(m.videoWidth) || 0,
+      videoHeight: Number(m.videoHeight) || 0,
+      decodedBytes: Number(m.decodedBytes) || 0,
+      audioLang: m.audioLang || "",
+      subLang: m.subLang || "",
+      recentInteraction: Number(m.lastActive) || 0,
     });
   }
   return videos;
@@ -254,8 +323,53 @@ function bestVideo(videos) {
   return ranked[0] || null;
 }
 
+function activeVideo(videos) {
+  const visible = videos.filter((video) => !video.ended && video.area > 0 && video.visibleRatio > 0);
+  const playing = visible.filter((video) => !video.paused);
+  const pool = playing.length ? playing : visible;
+  if (!pool.length) return null;
+  const now = Date.now();
+  return [...pool].sort((a, b) => {
+    const score = (video) => {
+      const interaction = Math.max(Number(video.recentInteraction) || 0, lastPageInteraction);
+      const recent = now - interaction < 30000 ? 1 : 0;
+      return (Number(video.area) || 0) * Math.max(Number(video.visibleRatio) || 0, 0.01) *
+        (video.muted ? 0.5 : 1) * (recent ? 1.25 : 1);
+    };
+    return score(b) - score(a);
+  })[0];
+}
+
+function nowPlayingFor(video) {
+  if (!video) return null;
+  const key = String(video.hookId || video.src || video.index || "media");
+  const now = Date.now();
+  const previous = decodedSamples.get(key);
+  const decodedBytes = Number(video.decodedBytes) || 0;
+  const decodedByteGrowth = previous && now - previous.time >= 2000
+    ? Math.max(0, decodedBytes - previous.bytes) : 0;
+  decodedSamples.set(key, { time: now, bytes: decodedBytes });
+  const duration = Number(video.duration);
+  return {
+    frameUrl: location.href,
+    currentTime: finiteOrZero(video.currentTime),
+    duration: Number.isFinite(duration) ? duration : 0,
+    paused: Boolean(video.paused),
+    videoWidth: Number(video.videoWidth) || 0,
+    videoHeight: Number(video.videoHeight) || 0,
+    playbackRate: finiteOrZero(video.playbackRate) || 1,
+    muted: Boolean(video.muted),
+    isLive: !Number.isFinite(duration) || duration === Infinity,
+    decodedByteGrowth,
+    audioLang: video.audioLang || "",
+    subLang: video.subLang || "",
+  };
+}
+
 async function collect() {
-  const videos = (await videoState()).map((v) => {
+  const media = await videoState();
+  const nowPlaying = nowPlayingFor(activeVideo(media));
+  const videos = media.map((v) => {
     // Skip hidden videos, ads, invalid/zero duration, or already-ended videos
     if (!(v.area > 0)) return null;
     if (v.ended || !(v.duration > 0)) return null;
@@ -264,6 +378,7 @@ async function collect() {
       paused: v.paused,
       duration: v.duration,
       currentTime: v.currentTime,
+      frameId: 0,
     };
   }).filter((v) => v && v.src && !v.src.startsWith("blob:"));
   // Ad overlays are still excluded when the DOM can see them.
@@ -290,6 +405,7 @@ async function collect() {
     page: { title: document.title, url: location.href, referer: document.referrer, userAgent: navigator.userAgent },
     videos,
     tracks,
+    nowPlaying,
     pageResources,
     frames: frameData,
   };
@@ -303,6 +419,18 @@ async function post() {
   }
 }
 
+document.addEventListener(HOOK_MEDIA, (event) => {
+  let observation;
+  try { observation = JSON.parse(String(event.detail || "{}")); } catch { return; }
+  if (!observation || !observation.kind) return;
+  void videoState().then((media) => safeRuntimeSendMessage({
+    type: "mediaObserved",
+    url: observation.url || "",
+    kind: observation.kind,
+    nowPlaying: nowPlayingFor(activeVideo(media)),
+  }));
+});
+
 if (document.visibilityState === "visible") post();
 const obs = new MutationObserver(() => {
   if (document.visibilityState === "visible") post();
@@ -313,6 +441,7 @@ setInterval(() => { if (document.visibilityState === "visible") post(); }, 4000)
 function watchVideo(video) {
   if (video.__empvObserved) return;
   try { Object.defineProperty(video, "__empvObserved", { value: true }); } catch { return; }
+  trackVideo(video);
   const ready = () => { if (video.readyState >= 1) scheduleSpeculativeScan(); };
   video.addEventListener("loadedmetadata", ready, { passive: true });
   video.addEventListener("playing", ready, { passive: true });
