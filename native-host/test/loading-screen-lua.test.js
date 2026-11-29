@@ -15,7 +15,9 @@ test("loading-screen paints the warm off-white canvas with non-FF alpha while ar
   const index = lines.findIndex((line) => line.includes("\\p1}m 0 0"));
   assert.ok(index > 0, "full-screen canvas event not found");
   const background = lines.slice(Math.max(0, index - 2), index + 1).join("\n");
-  assert.match(source, /local CANVAS_HEX = "#F2F2F0"/);
+  assert.match(source, /local CANVAS_HEX = "#EFF3F3"/);
+  assert.match(source, /local COUNTER_HEX = "#AFB2AF"/);
+  assert.match(source, /local COUNTER_FONT = "Goga"/);
   assert.ok(lines.some((line) => line.includes("local back = CANVAS_ASS")), "canvas colour not sourced from CANVAS_ASS");
   assert.match(background, /\.\. back/);
   assert.doesNotMatch(background, /\\alpha&HFF&/, "canvas must not be 100% transparent");
@@ -34,6 +36,13 @@ test("loading-screen keeps the reference layout: clean minimal canvas and 2-digi
   assert.doesNotMatch(source, /Preparing video/);
   assert.doesNotMatch(source, /Taking longer than usual/);
   assert.match(source, /CORE\.odometer_roll/);
+  assert.match(source, /frac = CORE\.digit_offset\(frac\)/);
+  // Exact reference SVG geometry is generated, not hand-approximated.
+  assert.match(source, /pcall\(require, "sticker-geometry"\)/);
+  assert.match(source, /local REFERENCE_STAGGER = 5 \/ 12/);
+  assert.match(source, /local REFERENCE_POP = 0\.2/);
+  assert.match(source, /local TRAIL_LERP = 0\.1/);
+  assert.match(source, /local TRAIL_THRESHOLD = 80/);
   // Exactly two digit columns, ones first, tens second, drawn from clipped glyphs.
   assert.match(source, /for place = 1, 0, -1 do/);
   assert.match(source, /\\clip\(/);
