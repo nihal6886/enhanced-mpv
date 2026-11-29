@@ -31,28 +31,6 @@ function M.ease_power1_in_out(t)
     return x < 0.5 and 2 * x * x or 1 - 2 * (1 - x) * (1 - x)
 end
 
--- GSAP power3.out drives the overlapping exit tween (opacity/scale from 0.4 s).
-function M.ease_power3_out(t)
-    local x = math.max(0, math.min(1, t or 0))
-    return 1 - (1 - x) ^ 3
-end
-
--- Closed four-arc ellipse in ASS drawing space. Three concentric alpha passes
--- of this path form the soft contact shadow beneath a sticker.
-function M.shadow_path(cx, cy, rx, ry)
-    local k = 0.5522847498
-    local x, y = math.floor(cx), math.floor(cy)
-    local a, b = math.max(1, math.floor(rx)), math.max(1, math.floor(ry))
-    local h, v = math.floor(a * k), math.floor(b * k)
-    return string.format(
-        "m %d %d b %d %d %d %d %d %d b %d %d %d %d %d %d " ..
-        "b %d %d %d %d %d %d b %d %d %d %d %d %d",
-        x - a, y, x - a, y - v, x - h, y - b, x, y - b,
-        x + h, y - b, x + a, y - v, x + a, y,
-        x + a, y + v, x + h, y + b, x, y + b,
-        x - h, y + b, x - a, y + v, x - a, y)
-end
-
 function M.progress(shown, target, dt)
     target = math.max(shown, target)
     return math.min(target, shown + math.max(0, dt) * 40)

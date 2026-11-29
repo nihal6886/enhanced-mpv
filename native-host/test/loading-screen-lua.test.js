@@ -105,50 +105,41 @@ test("stickers render via overlay-add in DOM stacking order", () => {
   assert.match(source, /name = "overlay-remove"/);
 });
 
-test("reference cursor tracker: 0.1 lerp, 80 px spawn, newest-on-top ring buffer", () => {
+test("loader trail physics: scaled spacing, interpolated spawns, spring settle", () => {
+  const core = fs.readFileSync(
+    path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
   assert.match(source, /local TRAIL_LERP = 0\.1/);
   assert.match(source, /local TRAIL_THRESHOLD = 80/);
+  assert.match(source, /local TRAIL_REF_HEIGHT = 760/);
+  assert.match(source, /local TRAIL_MAX_PER_TICK = 4/);
   assert.match(source, /CORE\.lerp_factor\(TRAIL_LERP, dt, 1 \/ TRAIL_CADENCE\)/);
-  assert.match(source, /local function spawn_sticker\(now, from_x, from_y, to_x, to_y\)/);
+  assert.match(source, /local spacing = TRAIL_THRESHOLD \* clamp\(math\.min\(w, h\) \/ TRAIL_REF_HEIGHT, 0\.75, 1\.5\)/);
+  assert.match(source, /local function spawn_sticker\(born, from_x, from_y, to_x, to_y\)/);
+  assert.match(source, /local steps = math\.min\(TRAIL_MAX_PER_TICK, math\.floor\(distance \/ spacing\)\)/);
+  assert.match(source, /spawn_sticker\(now - \(steps - k\) \/ 60, cache_x, cache_y, px, py\)/);
+  assert.match(source, /local e = CORE\.ease_power1_in_out\(age \/ TRAIL_ENTRY\) \* TRAIL_SETTLE/);
+  assert.match(source, /CORE\.spring\(b\.x, b\.vx, b\.to_x, dt\)/);
+  assert.match(source, /CORE\.spring\(b\.y, b\.vy, b\.to_y, dt\)/);
   assert.match(source, /z_index = z_index \+ 1/);
   assert.match(source, /img_position = img_position < 12 and img_position \+ 1 or 1/);
-  assert.match(source, /math\.sqrt\(dx \* dx \+ dy \* dy\) > TRAIL_THRESHOLD/);
   assert.match(source, /intro_spawned \* REFERENCE_STAGGER/);
-  assert.match(source, /CORE\.ease_power1_in_out/);
-  assert.match(source, /CORE\.ease_power3_out/);
   assert.match(source, /local TRAIL_LIFETIME = 1\.2/);
   assert.match(source, /TRAIL_LIFETIME \+ REFERENCE_POP/);
   assert.match(source, /table\.sort\(active, function\(a, b\) return a\.spawn_order > b\.spawn_order end\)/);
-  assert.doesNotMatch(source, /push_trajectory|by_delay|head\.vx|TRAIL_HISTORY/,
-    "the v1.2.0 spring chain must be replaced by the exact reference tracker");
-});
-
-test("soft drop shadows sit on the ASS canvas beneath the sticker bitmaps", () => {
-  const core = fs.readFileSync(
-    path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
-  assert.match(source, /local SHADOW_DX, SHADOW_DY = 5, 8/);
-  assert.match(source, /local function draw_shadows\(out, badges, now, alpha\)/);
-  assert.match(source, /CORE\.shadow_path\(/);
-  assert.match(source, /H000000&\\\\alpha&H%s&\\\\p1/);
-  assert.match(core, /function M\.shadow_path\(cx, cy, rx, ry\)/);
+  assert.match(source, /render_sticker_overlays\(active, #active\)/);
+  assert.match(core, /function M\.spring\(position, velocity, target, dt\)/);
   assert.match(core, /function M\.lerp_factor\(per_frame, dt, fps\)/);
   assert.match(core, /function M\.ease_power1_in_out\(t\)/);
-  assert.match(core, /function M\.ease_power3_out\(t\)/);
-  const render = source.slice(source.indexOf("local alpha = fade_started"), source.indexOf("overlay:update()"));
-  assert.match(render, /draw_shadows\(out, active, now, alpha\)/);
-  assert.ok(render.indexOf("draw_shadows") < render.indexOf("render_sticker_overlays"),
-    "shadows must be painted before the sticker overlays are stacked");
-  assert.match(render, /render_sticker_overlays\(active, #active\)/);
+  assert.doesNotMatch(source, /push_trajectory|by_delay|TRAIL_HISTORY/);
 });
 
-test("shadows are removed with stickers on remove_overlay and cleanup", () => {
-  const removals = source.match(/for k in pairs\(shadow_cache\) do shadow_cache\[k\] = nil end/g) || [];
-  assert.ok(removals.length >= 3, "shadow cache must be cleared on render, remove_overlay and cleanup");
-  const removeOverlay = source.slice(source.indexOf("local function remove_overlay()"), source.indexOf("local function cleanup()"));
-  assert.match(removeOverlay, /for k in pairs\(shadow_cache\)/);
-  const cleanup = source.slice(source.indexOf("local function cleanup()"), source.indexOf("local function on_end_file"));
-  assert.match(cleanup, /for k in pairs\(shadow_cache\)/);
-  assert.match(source, /local shadow_cache = \{\}/);
+test("no drop shadows are painted behind the stickers", () => {
+  const core = fs.readFileSync(
+    path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
+  assert.doesNotMatch(source, /shadow_cache|draw_shadows|SHADOW_DX|shadow_path|H000000/);
+  assert.doesNotMatch(core, /shadow_path|ease_power3_out/);
+  const render = source.slice(source.indexOf("local alpha = fade_started"), source.indexOf("overlay:update()"));
+  assert.match(render, /render_sticker_overlays\(active, #active\)/);
 });
 
 test("odometer paints two-tone clipped digits directly on the canvas", () => {
