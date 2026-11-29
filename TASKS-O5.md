@@ -35,17 +35,8 @@ Status: [x]
 Summary: Added readaheadRamp (default false), startReadaheadSecs 1.5 and playReadaheadSecs 15 to config and default-config; planLaunchArgs/planEntryOptions and buildLaunchArgs override the fast-start value only behind the flag, and performance-governor.lua ramps once per file on playback-restart or paused-for-cache without lowering or exceeding cache-secs. New readahead-ramp tests, scripts/live/readahead-ramp-check.js (60 s trace 1.5 to 15, no stall) and on/off bench in o5-baseline.md; no first-frame gain (HLS 433 to 425 ms, mp4 366 to 375 ms), so the flag stays false.
 
 ## Card O5-2b: Diagnose and fix real-site non-YouTube stream launch stalls
-Status: [ ]
-Budget: 45
-Read: ARCHITECTURE-O5 sections 1 and 2; rg -n "launchPlanned|planLaunchArgs|planEntryOptions|attachPlannedAudio|buildPlan" native-host/index.js native-host/stream-plan.js, then ranges around matches; rg -n "buildDiagnostics|launchStatus" browser-extension/background.js
-Edit: native-host/index.js; native-host/stream-plan.js; browser-extension/background.js (diagnostic fields only); tests
-Acceptance:
-- **Capture real `mpv` failure reason in diagnostics**: `launchPlanned` captures bounded, redacted `mpv` stderr lines (`ffmpeg`/`demux`/`cplayer` warnings and errors, stripping all URL query values, tokens, and header values) and surfaces `stderrTail` in the `failed` / `failover` event and `Copy diagnostics` JSON whenever `firstFrameMs === 0`.
-- **Non-blocking `audio-add` & fallback rungs**:
-  - `attachPlannedAudio` runs asynchronously *after* `first-frame` / `vo-configured` (with a 5 s timeout) so a slow or rejected external `hls-audio-only` manifest never blocks video playback from starting.
-  - `buildPlan` always attaches the raw captured candidate URL (and `pageUrl` when `ytdlSupported`) as fallback rungs behind any `hls-video-only` primary (`fallbackCount >= 1`), rather than `fallbackCount: 0`.
-- **Preserve O4 guarantees**: `~/.enhanced-mpv/player.json` single-window reuse, `--demuxer-lavf-o-append` `allowed_extensions=ALL`, comma-joined string-valued IPC `loadfile` option maps, and redacted `Copy diagnostics` stay intact.
-Verification: lint:js (0 warnings); lint:lua (0 warnings, max line 120); npm test (all existing + new unit tests for redacted `stderrTail`, non-blocking post-first-frame `audio-add`, and non-zero fallback rungs on split `hls-video-only`).
+Status: [x]
+Summary: `launchPlanned` now attaches `stderrTail` (bounded, URL/token-redacted mpv stderr, whitelisted in protocol.js) to `failed` and pre-frame `failover` events and Copy diagnostics; split HLS audio is attached in the background only after `first-frame`/exit with a 5 s cap (an unresponsive audio-add no longer blocks `loadfile`/seek/playback); `buildPlan` keeps the raw `hls-video-only` candidate (and a ytdl-supported `pageUrl` rung, loaded with `ytdl=yes`) so the ladder reports at least one rung; player.json reuse, `--demuxer-lavf-o-append` and string-valued IPC options untouched; lint:js, lint:lua and 279 tests pass.
 
 
 ## Card O5-3a: Prefer the unpacked yt-dlp in the host and in mpv

@@ -467,6 +467,11 @@ describe("launchPlanned ladder", () => {
     assert.equal(planLaunchArgs("pipe-1").includes("--sid=auto"), true);
   });
 
+  it("lets only a page-URL rung use ytdl_hook", () => {
+    assert.equal(planEntryOptions({ url: "https://page.example.test/watch", kind: "page" }).ytdl, "yes");
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/a.mp4")).ytdl, "no");
+  });
+
   it("attaches paired split HLS audio with audio-add over IPC after loadfile", async () => {
     const child = new FakeChild();
     const calls = [];
@@ -496,6 +501,10 @@ describe("launchPlanned ladder", () => {
       action: "launchPlan",
       intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
     }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "loadfile"));
+    // The attach waits for the video frame: it must not run before it.
+    assert.equal(calls.some((command) => command[0] === "audio-add"), false);
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":700}\n'));
     await until(() => calls.some((command) => command[0] === "audio-add"));
     child.emit("exit", 0);
     await pending;
@@ -541,18 +550,95 @@ describe("launchPlanned ladder", () => {
     }, () => {}, deps);
     await until(() => calls.some((command) => command[0] === "seek"));
     child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":700}\n'));
+    await until(() => calls.some((command) => command[0] === "audio-add"));
     child.emit("exit", 0);
     await pending;
 
     const load = calls.find((command) => command[0] === "loadfile");
     assert.equal(load[4].start, "none", "HLS start must wait for file-loaded");
     assert.equal("audio-files" in load[4], false, "split audio must not be attached twice");
-    const order = ["loadfile", "audio-add", "seek"].map((name) =>
-      calls.findIndex((command) => command[0] === name));
-    assert.ok(order.every((index) => index >= 0), "loadfile, audio-add and seek must all run");
-    assert.deepEqual([...order].sort((a, b) => a - b), order,
-      "seek must come after loadfile/file-loaded and the audio attach");
+    const loadIndex = calls.findIndex((command) => command[0] === "loadfile");
+    const seekIndex = calls.findIndex((command) => command[0] === "seek");
+    const audioIndex = calls.findIndex((command) => command[0] === "audio-add");
+    assert.ok(loadIndex >= 0 && seekIndex > loadIndex && audioIndex >= 0);
+    // Audio is attached in the background after the frame, never before the
+    // video load/seek path, so a slow audio playlist cannot delay playback.
+    assert.ok(audioIndex > seekIndex, "audio attach must not block the video seek");
     assert.deepEqual(calls.find((command) => command[0] === "audio-add"), ["audio-add", audioUrl, "select"]);
+  });
+
+  it("reports bounded, redacted mpv stderr when a launch never renders a frame", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const ipc = async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null });
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({ primary: entry("http://127.0.0.1:9000/first.mp4"), fallbacks: [], reasons: [] }),
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+    }, (event) => emitted.push(event), deps);
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stderr.emit("data", Buffer.from(
+      "[ffmpeg] http error 403 https://cdn.example.test/a.m3u8?token=SECRETVALUE\n" +
+      "[cplayer] Failed to open https://cdn.example.test/v.mp4\n",
+    ));
+    child.emit("exit", 1);
+    await pending;
+
+    const failed = emitted.find((event) => event.event === "failed");
+    assert.ok(failed, "a launch without a frame must report failed");
+    assert.ok(failed.stderrTail.length >= 1, "failed must carry the mpv stderr tail");
+    for (const line of failed.stderrTail) {
+      assert.equal(line.includes("SECRETVALUE"), false, "query values stay out of stderr tail");
+      assert.equal(/https?:\/\//.test(line), false, "URLs stay out of stderr tail");
+    }
+    assert.ok(failed.stderrTail.join(" ").includes("[url]"));
+  });
+
+  it("does not let a stalled split-audio attach hold the launch", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "audio-add") return new Promise(() => {}); // never answers
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [{ url: audioUrl, headers: {} }],
+        }),
+        fallbacks: [],
+        reasons: [],
+      }),
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "loadfile"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":500}\n'));
+    await until(() => calls.some((command) => command[0] === "audio-add"));
+    child.emit("exit", 0);
+    const result = await pending;
+
+    assert.equal(result.ok, true);
+    assert.ok(result.firstFrameMs > 0);
   });
 
   it("falls back to the direct launch path when the plan is rejected", async () => {

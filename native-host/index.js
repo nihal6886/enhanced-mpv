@@ -543,6 +543,9 @@ const PLAN_EVENT_PREFIX = "ENHANCED_EVENT ";
 // stream-controller.lua time to advance before treating idle as "ladder over".
 const PLAN_IDLE_QUIT_GRACE_MS = 1500;
 const PLAN_STDERR_MAX_LINES = 8;
+// Split audio is attached only after video playback starts; this bounds how long
+// that background attach may wait for a first frame.
+const PLAN_AUDIO_WAIT_MS = 5000;
 // A plan player that is alive but never renders a frame must not hold the
 // launch port open; after this deadline the host retries via launchThin.
 const PLAN_NO_FRAME_TIMEOUT_MS = 20000;
@@ -550,6 +553,15 @@ const STALL = Symbol("plan-no-frame");
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// A pending deadline must never keep the host process (and the launch port)
+// alive on its own.
+function sleepUnref(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, Math.max(0, ms));
+    if (timer.unref) timer.unref();
+  });
 }
 
 // mpv stderr can contain signed URLs and header values. Keep only the error
@@ -582,12 +594,14 @@ function planEntryOptions(entry, cfg = null) {
   // duration, so an entry-level start is dropped. launchPlanned seeks over IPC
   // once file-loaded has given mpv the manifest duration.
   const deferHlsStart = startSeconds > 0 && isHlsEntry(entry);
+  // Only a page-URL rung is meant for mpv's ytdl_hook; direct HLS/MP4 rungs
+  // must not be re-resolved by ytdl_hook (it rejects m3u8_proxy-style URLs).
+  const pageEntry = String((entry && entry.kind) || "").toLowerCase() === "page";
   const options = {
-    // Direct HLS/MP4 rungs must not be re-resolved by ytdl_hook (it rejects
-    // m3u8_proxy-style URLs). Every value must be a string: mpv rejects a
-    // JSON array with "invalid parameter" and refuses the whole loadfile, so
-    // the header list uses the same escaped, comma-joined form as the CLI.
-    ytdl: "no",
+    // Every value must be a string: mpv rejects a JSON array with "invalid
+    // parameter" and refuses the whole loadfile, so the header list uses the
+    // same escaped, comma-joined form as the CLI.
+    ytdl: pageEntry ? "yes" : "no",
     "resume-playback": "no",
     start: startSeconds > 0 && !deferHlsStart ? "+" + String(startSeconds) : "none",
   };
@@ -999,11 +1013,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   let lastProgressAt = Date.now();
   const stderrLines = [];
   const stderrDetail = () => (stderrLines.length ? " mpv stderr: " + stderrLines.join(" | ") : "");
+  // Bounded, redacted stderr lines travel with a failed/failover event so Copy
+  // diagnostics can explain a dark window without exposing URLs or headers.
+  const stderrTail = () => stderrLines.slice(-PLAN_STDERR_MAX_LINES);
+  let releaseFirstFrameWait = () => {};
+  const firstFrameSeen = new Promise((resolve) => { releaseFirstFrameWait = resolve; });
   const failoverTargets = new Set();
   const emitFirstFrame = (ms) => {
     if (firstFrameMs !== null) return;
     firstFrameMs = Math.max(0, Number(ms) || Date.now() - startedAt);
     lastProgressAt = Date.now();
+    releaseFirstFrameWait();
     send("first-frame", { ms: firstFrameMs });
   };
   const emitFailover = (from, to, reason, position) => {
@@ -1011,7 +1031,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (failoverTargets.has(key)) return;
     failoverTargets.add(key);
     lastProgressAt = Date.now();
-    send("failover", { from, to, reason: reason || "error", position: position || 0 });
+    send("failover", {
+      from, to, reason: reason || "error", position: position || 0,
+      ...(firstFrameMs === null ? { stderrTail: stderrTail() } : {}),
+    });
   };
   const handleMarker = (marker) => {
     if (!marker || typeof marker !== "object") return;
@@ -1050,17 +1073,18 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     });
   }
 
-  const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+  const exited = new Promise((resolve) => child.once("exit", (code) => {
+    // A dead player will never render a frame; release the background audio
+    // attach instead of letting it sit on the full timeout.
+    releaseFirstFrameWait();
+    resolve(code);
+  }));
 
   try {
     await waitForPlanIpc(ipcPipe, deps);
     const planDeps = { ...deps, config: cfg };
     await loadPlanEntry(ipcPipe, plan.primary, "replace", planDeps);
     for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", planDeps);
-    const audioAttached = await attachPlannedAudio(plan.primary.audioFiles, ipcPipe, deps);
-    if (audioAttached.length) {
-      appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + audioAttached.length);
-    }
     // HLS start is applied here, after the manifest duration is known, instead
     // of in the loadfile options (see planEntryOptions).
     const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);
@@ -1074,7 +1098,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
   } catch (error) {
     try { child.kill(); } catch { /* already gone */ }
-    send("failed", { reason: String((error && error.message) || error) + stderrDetail(), code: "PLAN_LOAD_FAILED" });
+    send("failed", {
+      reason: String((error && error.message) || error) + stderrDetail(),
+      code: "PLAN_LOAD_FAILED",
+      stderrTail: stderrTail(),
+    });
     const fallbackMsg = primaryFallbackMessage(msg, validated, plan);
     const fallback = fallbackMsg
       ? await startThinFallback(fallbackMsg)
@@ -1089,6 +1117,26 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }
 
   send("started", { pid: child.pid || null });
+
+  // Split audio (FebBox-style external HLS audio playlist) is attached in the
+  // background once the video frame is up: a slow or rejected audio manifest
+  // must never delay or fail the video start.
+  if (plan.primary.audioFiles && plan.primary.audioFiles.length) {
+    (async () => {
+      try {
+        const waitMs = Number.isFinite(Number(deps.audioWaitMs))
+          ? Math.max(0, Number(deps.audioWaitMs)) : PLAN_AUDIO_WAIT_MS;
+        await Promise.race([firstFrameSeen, sleepUnref(waitMs)]);
+        const attached = await Promise.race([
+          attachPlannedAudio(plan.primary.audioFiles, ipcPipe, deps),
+          sleepUnref(waitMs).then(() => []),
+        ]);
+        if (attached.length) {
+          appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + attached.length);
+        }
+      } catch { /* a missing audio track must not touch playback */ }
+    })();
+  }
 
   const pollMs = Math.max(150, Number(deps.pollMs) || 400);
   let quitSent = false;
@@ -1172,9 +1220,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       send("failed", {
         reason: reason + " (raw-manifest fallback: " + String((fallback && fallback.error) || "failed") + ")",
         code: (fallback && fallback.code) || "PLAN_NO_FRAME",
+        stderrTail: stderrTail(),
       });
     } else {
-      send("failed", { reason, code: stalledWithoutFrame ? "PLAN_NO_FRAME" : "MPV_EXIT_" + code });
+      send("failed", {
+        reason,
+        code: stalledWithoutFrame ? "PLAN_NO_FRAME" : "MPV_EXIT_" + code,
+        stderrTail: stderrTail(),
+      });
     }
   }
   send("ended", { code: Number.isFinite(code) ? code : null });

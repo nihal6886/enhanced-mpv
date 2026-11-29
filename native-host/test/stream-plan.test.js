@@ -435,6 +435,34 @@ test("split hls-video-only + hls-audio-only: probed audio URL is paired onto the
   assert.equal(plan.primary.audioFiles[0].url, audioUrl);
   assert.equal(plan.audioFiles[0].url, audioUrl);
   assert.equal(plan.primary.audioFiles[0].headers.Referer, "https://page.test/");
+  // The raw captured video candidate stays as a retry rung behind the split
+  // video-only primary, so the ladder never reports 0 fallbacks.
+  assert.equal(plan.fallbacks.length >= 1, true);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), true);
+});
+
+test("split hls-video-only keeps the page URL as a ytdl fallback rung", async () => {
+  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+  const pageUrl = "https://youtu.be/abc123";
+  const plan = await buildPlan(
+    {
+      pageUrl,
+      candidates: [{ url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: { Referer: "https://youtu.be/" } }],
+    },
+    {},
+    { probe: async (candidate) => ({
+        candidate,
+        ok: true,
+        kind: "hls-media",
+        parsed: null,
+        headers: headerMap(candidate.headers),
+        effectiveUrl: candidate.url,
+        completedAt: Date.now(),
+      }), raceBudgetMs: 100 },
+  );
+  assert.equal(plan.primary.url, videoUrl);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), true);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === pageUrl && rung.kind === "page"), true);
 });
 
 test("no verified probe winner: top captured hls manifest survives with its headers", async () => {

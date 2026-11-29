@@ -1,5 +1,5 @@
 "use strict";
-const { isSafeUrl, sanitizeHeaderValue } = require("./sanitizer");
+const { isSafeUrl, sanitizeHeaderValue, ytdlSupported } = require("./sanitizer");
 
 const PROBE_TIMEOUT_MS = 1500;
 const RACE_BUDGET_MS = 400;
@@ -672,6 +672,41 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       effectiveUrl: primary.sourceUrl,
     });
     if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
+  }
+  // FebBox-style split sites capture one video playlist plus one audio
+  // playlist; the video-only winner has no alternate CDN rung, so a single
+  // transient CDN error ended the ladder with fallbackCount 0. Keep the raw
+  // captured candidate as a retry rung, and the page URL behind it when mpv's
+  // ytdl_hook can resolve that host.
+  if (String((winner && winner.candidate && winner.candidate.kind) || "").toLowerCase() === "hls-video-only" &&
+      primary.kind !== "hls-master") {
+    const rawUrl = String(primary.sourceUrl || (winner.candidate && winner.candidate.url) || "");
+    if (entries.length < MAX_LADDER_RUNGS && rawUrl && isSafeUrl(rawUrl)) {
+      entries.push({
+        url: rawUrl,
+        sourceUrl: rawUrl,
+        kind: primary.kind,
+        headers: primary.headers,
+        start: primary.start,
+        subs: [],
+        audioFiles: [],
+        effectiveUrl: rawUrl,
+      });
+    }
+    const pageUrl = String(intent.pageUrl || "");
+    if (entries.length < MAX_LADDER_RUNGS && pageUrl && ytdlSupported(pageUrl) && isSafeUrl(pageUrl) &&
+        !entries.some((entry) => entry.url === pageUrl)) {
+      entries.push({
+        url: pageUrl,
+        sourceUrl: pageUrl,
+        kind: "page",
+        headers: {},
+        start: primary.start,
+        subs: [],
+        audioFiles: [],
+        effectiveUrl: pageUrl,
+      });
+    }
   }
   return {
     primary: entries[0],
