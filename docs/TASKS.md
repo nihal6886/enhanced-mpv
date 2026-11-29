@@ -104,12 +104,8 @@ Status: [x]
 Summary: Added launchPlan port events (planned/started/first-frame/failover/failed/ended) with sanitized validation, a loopback-only-with-flag URL policy, a loadfile ladder with per-entry options and --force-window=immediate, an env-gated Lua failover/first-frame handler that restores the last time-pos, protocol/ladder tests, and scripts/live/stream-ladder-check.js; lint:js, lint:lua, 181 tests, and live /forbidden-after/1024 failover (6 ms) with playback and ended event passed.
 
 ## Card S4b: Extension and popup event display
-Status: [ ]
-Budget: 30
-Read: docs/DESIGN-streams.md section 6; background.js launch path; popup.js
-Edit: background.js, popup.js, popup.html, tests
-Change: open the launch port, forward events to the popup, show planned, first-frame and failover live, and feed the telemetry strip from events (missing values show a dash).
-Acceptance: dispatcher and popup tests with a fake port; lint green; the maintainer verifies in Brave.
+Status: [x]
+Summary: Play now opens a connectNative launchPlan port (sniffed candidates, captured headers/Referer/Cookie, nowPlaying, prefs.maxHeight) and the host's planned/started/first-frame/failover/quality/failed/ended events update a redacted chrome.storage.session launchStatus plus a runtime broadcast; ended/failed/port disconnect close the port, diagnostics include the redacted launch outcome/events, and the popup shows a live status line with a plan/first-frame/failover/quality telemetry strip (dashes when missing) that survives reopening; queue and no-candidate launches keep the thin host path, with automatic thin fallback when the port cannot open; lint:js, lint:lua and 188 tests pass; the live Brave popup check needs the maintainer.
 
 ## Card S5: Prepare for all sites
 Status: [ ]

@@ -7,7 +7,42 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function createBackgroundHarness({ videoState = null } = {}) {
+function createFakeNativePort(eventsFor) {
+  const messageListeners = [];
+  const disconnectListeners = [];
+  const posted = [];
+  let disconnected = false;
+  const port = {
+    posted,
+    get disconnected() { return disconnected; },
+    onMessage: { addListener: (fn) => messageListeners.push(fn) },
+    onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
+    postMessage: (msg) => {
+      posted.push(msg);
+      const sequence = typeof eventsFor === "function" ? eventsFor(msg) : (eventsFor || []);
+      setTimeout(() => {
+        for (const event of sequence) for (const fn of messageListeners) fn(event);
+      }, 0);
+    },
+    disconnect: () => { disconnected = true; },
+    emit: (msg) => { for (const fn of messageListeners) fn(msg); },
+    emitDisconnect: () => {
+      for (const fn of disconnectListeners) fn();
+    },
+  };
+  return port;
+}
+
+function defaultLaunchEvents(msg) {
+  const candidates = (msg && msg.intent && msg.intent.candidates) || [];
+  const primary = candidates[0] || null;
+  return [
+    { event: "planned", primary: primary ? { url: primary.url, kind: primary.kind } : null, fallbackCount: Math.max(0, candidates.length - 1), reasons: [] },
+    { event: "started", pid: 4242 },
+  ];
+}
+
+function createBackgroundHarness({ videoState = null, launchEvents = defaultLaunchEvents } = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "background.js");
   const code = fs.readFileSync(file, "utf8");
 
@@ -18,6 +53,9 @@ function createBackgroundHarness({ videoState = null } = {}) {
   const onMessageListeners = [];
   const sessionStore = {};
   const localStore = {};
+  const connectedHosts = [];
+  const ports = [];
+  const runtimeBroadcasts = [];
 
   const noop = () => {};
   const emptyListener = { addListener: noop };
@@ -29,6 +67,13 @@ function createBackgroundHarness({ videoState = null } = {}) {
       onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
       onInstalled: emptyListener,
       onStartup: emptyListener,
+      sendMessage: async (msg) => { runtimeBroadcasts.push(msg); return { ok: true }; },
+      connectNative: (host) => {
+        connectedHosts.push(host);
+        const port = createFakeNativePort(launchEvents);
+        ports.push(port);
+        return port;
+      },
       sendNativeMessage: (_host, payload, cb) => {
         nativeCalls.push(payload);
         if (payload && payload.action === "getConfig") {
@@ -118,6 +163,11 @@ function createBackgroundHarness({ videoState = null } = {}) {
     tabMessages,
     onUpdatedListeners,
     onMessageListeners,
+    sessionStore,
+    localStore,
+    connectedHosts,
+    ports,
+    runtimeBroadcasts,
   };
 }
 
@@ -126,11 +176,13 @@ function createPopupHarness({
   startTime = 77.6,
   getStateResponse = { videos: [{ url: "https://www.youtube.com/watch?v=O8yWDJDyu70" }], subs: [] },
   tabScanResponse = null,
+  launchStatus = null,
 } = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "popup.js");
   const code = fs.readFileSync(file, "utf8");
 
   const runtimeMessages = [];
+  const runtimeMessageListeners = [];
   const fetchCalls = [];
   const docListeners = {};
 
@@ -193,6 +245,12 @@ function createPopupHarness({
     ["count", makeElement("count")],
     ["videos", makeElement("videos")],
     ["subs", makeElement("subs")],
+    ["launchStatus", makeElement("launchStatus")],
+    ["launchStatusText", makeElement("launchStatusText")],
+    ["telPlan", makeElement("telPlan")],
+    ["telFirstFrame", makeElement("telFirstFrame")],
+    ["telFailover", makeElement("telFailover")],
+    ["telQuality", makeElement("telQuality")],
   ]);
   elements.get("errorBox").hidden = true;
 
@@ -210,6 +268,7 @@ function createPopupHarness({
     runtime: {
       id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       openOptionsPage: () => {},
+      onMessage: { addListener: (fn) => runtimeMessageListeners.push(fn) },
       sendMessage: async (msg) => {
         runtimeMessages.push(msg);
         if (msg && msg.type === "native" && msg.payload && msg.payload.action === "getConfig") {
@@ -262,6 +321,10 @@ function createPopupHarness({
       local: {
         get: async () => ({}),
       },
+      session: {
+        get: async () => (launchStatus ? { launchStatus } : {}),
+        set: async () => {},
+      },
     },
   };
 
@@ -294,6 +357,7 @@ function createPopupHarness({
     launchProgress,
     steps,
     runtimeMessages,
+    runtimeMessageListeners,
     fetchCalls,
     docListeners,
   };
@@ -342,6 +406,166 @@ describe("Card S1b: copied diagnostics redaction", () => {
     for (const secret of ["secret-token", "secret-signature", "session-secret", "Bearer secret", "trace-secret", "response-secret", "frame-secret"]) {
       assert.equal(text.includes(secret), false, `diagnostics leaked ${secret}`);
     }
+  });
+});
+
+describe("Card S4b: launchPlan message and host event status", () => {
+  it("builds a launchPlan intent from the captured candidates and nowPlaying", () => {
+    const h = createBackgroundHarness();
+    const msg = h.bg.buildLaunchPlanMessage({
+      action: "play",
+      url: "https://page.example.test/watch",
+      pageUrl: "https://page.example.test/watch",
+      tabId: 9,
+      startTime: 42.9,
+      duration: 300,
+      height: 720,
+      nowPlaying: { currentTime: 42.9, duration: 300, width: 1280, height: 720, frameUrl: "https://frame.test/?token=frame-secret" },
+      candidates: [
+        {
+          url: "https://cdn.example.test/a/master.m3u8?token=secret-token",
+          kind: "hls-master",
+          headers: { Referer: "https://page.example.test/watch", Cookie: "sid=secret-cookie" },
+          frameId: 3,
+          score: 5040.4,
+        },
+        { url: "blob:https://page.example.test/1", kind: "blob", headers: {} },
+        { url: "https://cdn.example.test/b/clip.mp4", kind: "mp4", headers: {}, frameId: null, score: "12" },
+      ],
+    });
+
+    assert.equal(msg.action, "launchPlan");
+    assert.equal(msg.intent.pageUrl, "https://page.example.test/watch");
+    assert.equal(msg.intent.tabId, 9);
+    assert.equal(msg.intent.currentTime, 42.9);
+    assert.equal(msg.intent.duration, 300);
+    assert.equal(msg.intent.nowPlaying.height, 720);
+    assert.equal(msg.prefs.maxHeight, 720);
+    assert.deepEqual(msg.intent.candidates.map((c) => c.kind), ["hls-master", "mp4"]);
+    assert.equal(msg.intent.candidates[0].headers.Referer, "https://page.example.test/watch");
+    assert.equal(msg.intent.candidates[0].headers.Cookie, "sid=secret-cookie");
+    assert.equal(msg.intent.candidates[0].staticScore, 5040);
+    assert.equal(msg.intent.candidates[0].frameId, 3);
+    assert.equal(msg.intent.candidates[1].staticScore, 12);
+    assert.equal(JSON.stringify(msg).includes("frame-secret"), false);
+
+    const empty = h.bg.buildLaunchPlanMessage({ url: "https://page.example.test/watch", candidates: [] });
+    assert.equal(empty.intent.candidates.length, 0);
+  });
+
+  it("moves launch status through planned, started, first-frame, failover, quality and ended", () => {
+    const h = createBackgroundHarness();
+    let status = h.bg.applyLaunchEvent(null, {
+      event: "planned",
+      primary: { url: "https://cdn.example.test/a/master.m3u8?token=secret-token", kind: "hls-master" },
+      fallbackCount: 2,
+      reasons: ["top score"],
+    }, 1000);
+    assert.equal(status.state, "planned");
+    assert.equal(status.planned.kind, "hls-master");
+    assert.equal(status.planned.fallbackCount, 2);
+    assert.equal(status.planned.primary.host, "cdn.example.test");
+    assert.equal(JSON.stringify(status).includes("secret-token"), false);
+
+    status = h.bg.applyLaunchEvent(status, { event: "started", pid: 99 }, 1100);
+    assert.equal(status.state, "starting");
+    status = h.bg.applyLaunchEvent(status, { event: "first-frame", ms: 225 }, 1300);
+    assert.equal(status.state, "playing");
+    assert.equal(status.firstFrameMs, 225);
+    status = h.bg.applyLaunchEvent(status, { event: "failover", from: 0, to: 1, reason: "error", position: 12.5 }, 1400);
+    assert.equal(status.state, "failover");
+    assert.equal(status.failoverCount, 1);
+    assert.equal(status.lastFailover.from, 0);
+    assert.equal(status.lastFailover.to, 1);
+    assert.equal(status.lastFailover.reason, "error");
+    status = h.bg.applyLaunchEvent(status, { event: "quality", height: 720, bitrate: 2500 }, 1500);
+    assert.equal(status.quality.height, 720);
+    assert.equal(status.events.length, 5);
+    status = h.bg.applyLaunchEvent(status, { event: "ended", code: 0 }, 2000);
+    assert.equal(status.state, "ended");
+    assert.equal(status.exitCode, 0);
+
+    const failed = h.bg.applyLaunchEvent(null, { event: "failed", reason: "HTTP 403", code: "PLAN_LOAD_FAILED" }, 5);
+    assert.equal(failed.state, "failed");
+    assert.equal(failed.error, "HTTP 403");
+    assert.equal(failed.code, "PLAN_LOAD_FAILED");
+
+    const ignored = h.bg.applyLaunchEvent(null, { event: "bogus-event" }, 6);
+    assert.equal(ignored.events.length, 0);
+  });
+
+  it("launches play over a native port and stores host events in session storage", async () => {
+    const h = createBackgroundHarness();
+    const pageUrl = "https://page.example.test/watch";
+    const streamUrl = "https://cdn.example.test/a/master.m3u8?token=secret-token";
+    const tab = { id: 12, url: pageUrl, title: "Episode" };
+    const state = h.bg.getState(12);
+    state.videos = [{
+      id: "v1",
+      url: streamUrl,
+      kind: "hls-master",
+      score: 5000,
+      headers: { referer: pageUrl, cookie: "sid=secret-cookie" },
+      frameId: 0,
+      currentTime: 40,
+    }];
+    state.nowPlaying = { currentTime: 40, duration: 300, width: 1280, height: 720, paused: false };
+
+    const out = await h.bg.launch(tab, streamUrl, "play", { startTime: 40, duration: 300, startTimeSource: "executeScript" });
+    assert.equal(out.result.ok, true);
+    assert.equal(h.connectedHosts.length, 1);
+    assert.equal(h.connectedHosts[0], "com.enhanced.mpv.host");
+
+    const plan = h.ports[0].posted[0];
+    assert.equal(plan.action, "launchPlan");
+    assert.equal(plan.intent.tabId, 12);
+    assert.equal(plan.intent.candidates.length, 1);
+    assert.equal(plan.intent.candidates[0].url, streamUrl);
+    assert.equal(plan.intent.candidates[0].kind, "hls-master");
+    assert.equal(plan.intent.candidates[0].headers.Referer, pageUrl);
+    assert.equal(plan.intent.candidates[0].headers.Cookie, "sid=secret-cookie");
+    assert.equal(plan.intent.nowPlaying.height, 720);
+    assert.equal(plan.prefs.maxHeight, 720);
+    assert.equal(h.nativeCalls.filter((c) => c.action === "launch").length, 0);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(h.sessionStore.launchStatus.state, "starting");
+    assert.ok(h.runtimeBroadcasts.some((m) => m.type === "launchStatus"));
+
+    h.ports[0].emit({ event: "first-frame", ms: 225 });
+    assert.equal(h.sessionStore.launchStatus.state, "playing");
+    assert.equal(h.sessionStore.launchStatus.firstFrameMs, 225);
+
+    h.ports[0].emit({ event: "failover", from: 0, to: 1, reason: "error", position: 0 });
+    assert.equal(h.sessionStore.launchStatus.state, "failover");
+    assert.equal(h.sessionStore.launchStatus.failoverCount, 1);
+
+    h.ports[0].emit({ event: "ended", code: 0 });
+    assert.equal(h.ports[0].disconnected, true);
+    assert.equal(h.sessionStore.launchStatus.state, "ended");
+    assert.equal(h.bg.getLaunchStatus().state, "ended");
+  });
+
+  it("falls back to the thin launch when the port cannot be opened, and reports failed events", async () => {
+    const h = createBackgroundHarness({ launchEvents: [{ event: "failed", reason: "HTTP 403", code: "PLAN_LOAD_FAILED" }] });
+    const pageUrl = "https://page.example.test/watch";
+    const streamUrl = "https://cdn.example.test/a/master.m3u8";
+    const tab = { id: 13, url: pageUrl, title: "Episode" };
+    h.bg.getState(13).videos = [{ id: "v2", url: streamUrl, kind: "hls-master", score: 5000, headers: { referer: pageUrl } }];
+
+    const failed = await h.bg.launch(tab, streamUrl, "play", { startTime: 0 });
+    assert.equal(failed.result.ok, false);
+    assert.equal(failed.result.code, "PLAN_LOAD_FAILED");
+    assert.equal(h.ports[0].disconnected, true);
+    assert.equal(h.sessionStore.launchStatus.state, "failed");
+    assert.equal(h.sessionStore.launchStatus.error, "HTTP 403");
+
+    const broken = createBackgroundHarness();
+    broken.bg.chrome.runtime.connectNative = undefined;
+    broken.bg.getState(13).videos = [{ id: "v3", url: streamUrl, kind: "hls-master", score: 5000, headers: { referer: pageUrl } }];
+    const thin = await broken.bg.launch(tab, streamUrl, "play", { startTime: 0 });
+    assert.equal(thin.result.ok, true);
+    assert.ok(broken.nativeCalls.some((c) => c.action === "launch"));
   });
 });
 
@@ -588,5 +812,64 @@ describe("Card 6d: popup stream list rendering", () => {
     assert.equal(videosEl.classList.contains("muted"), true);
     assert.equal(videosEl.textContent, "None yet. Play the page video once.");
     assert.equal(p.elements.get("count").textContent, "0");
+  });
+});
+
+describe("Card S4b: popup live launch status", () => {
+  it("renders the stored playing status and telemetry without a spinner", { timeout: 60000 }, async () => {
+    const p = createPopupHarness({
+      launchStatus: {
+        state: "playing",
+        firstFrameMs: 225,
+        failoverCount: 1,
+        planned: { kind: "hls-master", fallbackCount: 2 },
+        quality: { height: 720, bitrate: 2500 },
+        events: [],
+      },
+    });
+
+    await p.popup.load();
+
+    assert.equal(p.elements.get("launchStatus").hidden, false);
+    assert.equal(p.elements.get("launchStatusText").textContent, "Playing");
+    assert.equal(p.elements.get("telPlan").textContent, "2 fallbacks");
+    assert.equal(p.elements.get("telFirstFrame").textContent, "225 ms");
+    assert.equal(p.elements.get("telFailover").textContent, "1");
+    assert.equal(p.elements.get("telQuality").textContent, "720p");
+    assert.equal(p.launchProgress.hidden, true);
+  });
+
+  it("shows the failover state and a dash for missing telemetry values", { timeout: 60000 }, async () => {
+    const p = createPopupHarness({
+      launchStatus: {
+        state: "failover",
+        firstFrameMs: null,
+        failoverCount: 1,
+        planned: { kind: "hls-master", fallbackCount: 0 },
+        quality: null,
+        events: [],
+      },
+    });
+
+    await p.popup.load();
+
+    assert.equal(p.elements.get("launchStatusText").textContent, "Switched to backup source");
+    assert.equal(p.elements.get("telPlan").textContent, "0 fallbacks");
+    assert.equal(p.elements.get("telFirstFrame").textContent, "–");
+    assert.equal(p.elements.get("telQuality").textContent, "–");
+  });
+
+  it("shows a live failed event from the background as an actionable error", { timeout: 60000 }, async () => {
+    const p = createPopupHarness();
+    const listener = p.runtimeMessageListeners[0];
+    assert.equal(typeof listener, "function");
+
+    listener({ type: "launchStatus", status: { state: "failed", error: "HTTP 403", code: "PLAN_LOAD_FAILED" } });
+
+    assert.equal(p.elements.get("launchStatus").hidden, false);
+    assert.equal(p.elements.get("launchStatusText").textContent, "Player failed");
+    assert.equal(p.elements.get("launchStatus").classList.contains("failed"), true);
+    assert.equal(p.elements.get("errorBox").hidden, false);
+    assert.equal(p.elements.get("errorText").textContent, "HTTP 403");
   });
 });
