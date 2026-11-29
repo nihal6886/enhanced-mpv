@@ -435,6 +435,10 @@ describe("Card S4b: launchPlan message and host event status", () => {
     });
 
     assert.equal(msg.action, "launchPlan");
+    // The thin fallback payload must survive on the plan message.
+    assert.equal(msg.url, "https://page.example.test/watch");
+    assert.equal(msg.mode, "play");
+    assert.equal(msg.start, 42);
     assert.equal(msg.intent.pageUrl, "https://page.example.test/watch");
     assert.equal(msg.intent.tabId, 9);
     assert.equal(msg.intent.currentTime, 42.9);

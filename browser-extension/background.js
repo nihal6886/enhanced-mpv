@@ -2475,7 +2475,14 @@ function buildLaunchPlanMessage(payload) {
     .slice(0, 50);
   const now = source.nowPlaying && typeof source.nowPlaying === "object" ? source.nowPlaying : null;
   const height = Number(source.height) || Number(now && now.height) || 0;
+  // Keep the thin launch payload alongside the intent: the host falls back to
+  // yt-dlp when the plan finds nothing, and that fallback needs url/headers.
+  // nowPlaying is dropped because a frame URL can carry tokens; the intent has
+  // the cleaned copy the plan needs.
+  const fallbackPayload = buildThinLaunchMessage(source);
+  delete fallbackPayload.nowPlaying;
   return {
+    ...fallbackPayload,
     action: "launchPlan",
     intent: {
       pageUrl: typeof source.pageUrl === "string" ? source.pageUrl : "",
