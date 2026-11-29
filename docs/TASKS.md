@@ -55,6 +55,14 @@ Summary: Restored `escapeHtml`, `shortUrl`, `qualityBadges`, `COPY_ICON`, `rende
 Status: [x]
 Summary: Host records ~/.enhanced-mpv/player.json (pid, pipe, startedAt, query-free page URL), reuses a live pid+pipe for Launch (loadfile replace + raise) and Queue (append), clears stale state, respawns when loadfile/pipe fails, and honors launchMode "replace" (default) or "new"; 8 fake-pipe/pid unit tests and the live one-player/queue/kill-respawn check passed.
 
+## Card 6f: Player window is hidden after launch
+Status: [x]
+Summary: Player spawns without windowsHide, stale hidden recorded players are retired before reuse, and window-icon.lua calls SW_SHOWNORMAL before restoring and raising; the maintainer's live Brave evidence confirms the MPV window is visible.
+
+## Card 6g: Restore launch loading screen and pre-6a direct-stream behavior
+Status: [ ]
+Remaining: loading-screen.lua now arms on start-file, before the HTTP seek or first frame, and the audit confirms thin-host direct launches still pass headers, Referer, and start. lint and unit tests are green; the maintainer needs to confirm a cold launch and a player.json replacement on febbox render the overlay immediately and resume at the tab timestamp.
+
 ## Gate G1: Live test of the thin host in Brave (maintainer, manual)
 Status: [manual]
 Steps:
