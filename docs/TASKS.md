@@ -92,12 +92,8 @@ Status: [x]
 Summary: Added Copy diagnostics for the active tab. It copies bounded (<50 KB) redacted JSON with candidate kind/type/score, host and path shape, query names and expiry timestamps, frame summaries, nowPlaying, status/content type, header names, and extension version; the regression test proves URL query values plus Cookie, Authorization, and token values are absent.
 
 ## Card S2: Scorer module
-Status: [ ]
-Budget: 35
-Read: docs/DESIGN-streams.md section 4; the current scoreStreamCandidate and native-host/test/extension-scoring.test.js
-Edit: new shared/stream-score.js (must load as a classic script in the extension and via require in Node tests, unless the extension already uses ES modules), the call site in background.js
-Change: implement the gates and weights from one config object, with reasons[]. Evolve the old scorer: keep its tests or update them deliberately. Add at least 25 golden tests covering the section 9 scenarios.
-Acceptance: tests green; print the score table for 5 fixtures with reasons.
+Status: [x]
+Summary: Added a classic-script/CommonJS shared scorer with configured gates, weights, and reasons; background preserves HLS pairing while adding its policy score; 27 golden cases, all checks, and the five-fixture score table pass.
 
 ## Card S3: Host probe and plan
 Status: [ ]

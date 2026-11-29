@@ -1,5 +1,11 @@
 "use strict";
 
+// Keep stream ranking policy usable by both this classic service worker and
+// Node's golden tests.  importScripts is unavailable in the VM test harness,
+// which preloads the same file on globalThis instead.
+if (typeof globalThis.importScripts === "function") globalThis.importScripts("../shared/stream-score.js");
+const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
+
 const HOST = "com.enhanced.mpv.host";
 const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov)(?:$|[?#])/i;
 const AUDIO_RE = /\.(aac|m4a)(?:$|[?#])/i;
@@ -1146,7 +1152,42 @@ function scoreVideoOnly(url, u, frameId, allVideos, audioStreams, baseScore) {
   return { score, kind: "hls-video-only", audioUrl };
 }
 
-function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams = [], frameId = null) {
+function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams = [], frameId = null, metadata = {}) {
+  const state = getState(tabId);
+  const policy = sharedStreamScore && sharedStreamScore.scoreCandidate({
+    url,
+    headers,
+    kind: classifyStreamCandidate(url, headers),
+    frameId,
+    status: metadata.status || (metadata.response && metadata.response.status),
+    contentType: headerValue(headers, "content-type"),
+    duration: metadata.duration,
+    width: metadata.width,
+    height: metadata.height,
+    bandwidth: metadata.bandwidth,
+    evidence: metadata.evidence,
+    playing: metadata.playing,
+    liveOnly: metadata.liveOnly,
+    requiresAuthHeaders: metadata.requiresAuthHeaders,
+    drm: metadata.drm,
+    manifest: metadata.manifest,
+    time: metadata.time,
+  }, state.nowPlaying || {}, {}, metadata.siteMemory || {});
+  if (policy && policy.gated) {
+    return { score: -Infinity, kind: "junk", audioUrl: null, manifestInfo: null, frameId, reasons: policy.reasons, gated: true };
+  }
+  const legacy = legacyScoreStreamCandidate(url, headers, tabId, allVideos, audioStreams, frameId);
+  if (!policy || !Number.isFinite(legacy.score)) return legacy;
+  return {
+    ...legacy,
+    score: legacy.score + policy.score,
+    reasons: policy.reasons,
+    staticScore: policy.score,
+    gated: false,
+  };
+}
+
+function legacyScoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams = [], frameId = null) {
   if (!url) return { score: -Infinity, kind: "unknown", audioUrl: null, manifestInfo: null, frameId: null };
 
   const u = url.toLowerCase();
@@ -1379,8 +1420,22 @@ function addVideo(tabId, url, extra) {
       kind: "youtube-extracted",
       audioUrl: null,
     }
-    : scoreStreamCandidate(url, { ...headers, ...(extra?.response?.headers || {}) }, tabId, state.videos, state.audioStreams, frameId);
-  const { score, kind, audioUrl } = streamScore;
+    : scoreStreamCandidate(url, { ...headers, ...(extra?.response?.headers || {}) }, tabId, state.videos, state.audioStreams, frameId, {
+      response: extra && extra.response,
+      status: extra && extra.response && extra.response.status,
+      duration: extra && extra.duration,
+      width: extra && extra.width,
+      height: extra && extra.height,
+      bandwidth: extra && extra.bitrate,
+      evidence: extra && extra.evidence,
+      playing: extra && extra.playing,
+      liveOnly: extra && extra.liveOnly,
+      requiresAuthHeaders: extra && extra.requiresAuthHeaders,
+      drm: extra && extra.drm,
+      manifest: extra && extra.manifest,
+      time: Date.now(),
+    });
+  const { score, kind, audioUrl, reasons = [] } = streamScore;
 
   if (kind === "hls-audio-only") {
     upsert(state.audioStreams, {
@@ -1391,6 +1446,7 @@ function addVideo(tabId, url, extra) {
       time: Date.now(),
       headers,
       frameId,
+      reasons,
     }, (a) => a.url.split("?")[0]);
     capCandidates(state);
     state.audioStreams.sort((a, b) => b.score - a.score);
@@ -1422,6 +1478,7 @@ function addVideo(tabId, url, extra) {
     response: extra && extra.response ? extra.response : null,
     classification,
     nowPlaying: state.nowPlaying || null,
+    reasons,
   };
   if (extractedYoutubeMedia) {
     videoItem.height = Number(extra.height) || 0;
