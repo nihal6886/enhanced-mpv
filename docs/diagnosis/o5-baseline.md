@@ -71,3 +71,28 @@ about 152 KB of shader files into `mpv-config/cache/shaders`. The gain is
 concentrated in the first run against an empty cache: mp4 1738 to 323 ms and
 HLS 588 to 372 ms. The 5-run medians gain only 24 ms (mp4) and 60 ms (HLS)
 because runs 2 to 5 in the cold invocation are already warm.
+
+## Readahead ramp (Card O5-2)
+
+Flag `readaheadRamp` (default false). With it on, planned and thin launches
+start the file at `startReadaheadSecs` (1.5 s), and performance-governor.lua
+raises `demuxer-readahead-secs` to `playReadaheadSecs` (15 s, capped by
+`cache-secs`) on the first playback-restart, or at once on paused-for-cache.
+mpv.conf's steady `demuxer-readahead-secs=10` is unchanged, and the Lua only
+arms when it sees a value below 10, so an ordinary launch is never touched.
+
+Live trace (`node scripts/live/readahead-ramp-check.js`, 60 s of looped
+fixture HLS over IPC): first sample 1.5 s at 131 ms, 15 s from 331 ms on,
+minimum 1.5, maximum 15, zero paused-for-cache samples, first frame 438 ms.
+
+Bench with the flag off and on (`BENCH_RAMP=1`), 5 runs per scenario:
+
+| Scenario | Off median | Off min | Off max | On median | On min | On max |
+|---|---:|---:|---:|---:|---:|---:|
+| fixture hls-master | 433 | 416 | 489 | 425 | 410 | 427 |
+| fixture mp4 | 366 | 362 | 440 | 375 | 357 | 403 |
+
+No first-frame gain: the HLS fixture's first keyframe is already at the start,
+so the ramp cannot help here (INFERRED). The flag therefore stays false by
+default; the ramp is kept behind it for adaptive streams where the first
+keyframe is late. The trace showed no stall at the 1.5 s start value.

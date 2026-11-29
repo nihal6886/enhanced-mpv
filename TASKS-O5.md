@@ -31,12 +31,22 @@ Status: [x]
 Summary: Confirmed gpu-shader-cache and gpu-shader-cache-dir on the installed mpv, added them to mpv.conf with the existing cache-pause-initial/force-window/load-scripts keys untouched, added native-host/test/mpv-conf-o5.test.js, and recorded the cold/warm bench in docs/diagnosis/o5-baseline.md; first-run gain mp4 1738 to 323 ms and HLS 588 to 372 ms, 5-run medians 346 to 322 and 413 to 353.
 
 ## Card O5-2: Keyframe-first buffer ramp
+Status: [x]
+Summary: Added readaheadRamp (default false), startReadaheadSecs 1.5 and playReadaheadSecs 15 to config and default-config; planLaunchArgs/planEntryOptions and buildLaunchArgs override the fast-start value only behind the flag, and performance-governor.lua ramps once per file on playback-restart or paused-for-cache without lowering or exceeding cache-secs. New readahead-ramp tests, scripts/live/readahead-ramp-check.js (60 s trace 1.5 to 15, no stall) and on/off bench in o5-baseline.md; no first-frame gain (HLS 433 to 425 ms, mp4 366 to 375 ms), so the flag stays false.
+
+## Card O5-2b: Diagnose and fix real-site non-YouTube stream launch stalls
 Status: [ ]
-Budget: 40
-Read: ARCHITECTURE-O5 section 3.2; rg -n "file-loaded|playback-restart|readahead|paused-for-cache" mpv-config/scripts/performance-governor.lua mpv-config/scripts/enhanced-mpv.lua; rg -n "planLaunchArgs|planEntryOptions" native-host/index.js; rg -n "function buildLaunchArgs" native-host/resolve-cache.js; rg -n "prepareStreams|launchMode" native-host/config.js native-host/default-config.json
-Edit: native-host/config.js and default-config.json (`startReadaheadSecs` 1.5, `playReadaheadSecs` 15, `readaheadRamp` default false); native-host/index.js (`planLaunchArgs`, `planEntryOptions`); native-host/resolve-cache.js (`buildLaunchArgs`); mpv-config/scripts/performance-governor.lua; tests
-Acceptance: with `readaheadRamp` true, launches carry `--demuxer-readahead-secs=1.5` and plan entries carry it as a string option; with false nothing changes. mpv.conf steady value (10) is untouched. Lua ramps once per file on the first `playback-restart`, immediately on `paused-for-cache`, never lowers the value and never exceeds cache-secs. A reused player (player.json loadfile replace) gets the low value and ramps again. `--script-opts` handling is not touched in this card. Unit tests cover arg building, string-typed options, config defaults.
-Verification: lint:js; lint:lua; npm test; live: bench with the flag on and off, both medians in o5-baseline.md; trace demuxer-readahead-secs over IPC for 60 s of HLS and confirm 1.5 then 15 with no stall. If there is no first-frame gain, the default stays false and the reason is recorded.
+Budget: 45
+Read: ARCHITECTURE-O5 sections 1 and 2; rg -n "launchPlanned|planLaunchArgs|planEntryOptions|attachPlannedAudio|buildPlan" native-host/index.js native-host/stream-plan.js, then ranges around matches; rg -n "buildDiagnostics|launchStatus" browser-extension/background.js
+Edit: native-host/index.js; native-host/stream-plan.js; browser-extension/background.js (diagnostic fields only); tests
+Acceptance:
+- **Capture real `mpv` failure reason in diagnostics**: `launchPlanned` captures bounded, redacted `mpv` stderr lines (`ffmpeg`/`demux`/`cplayer` warnings and errors, stripping all URL query values, tokens, and header values) and surfaces `stderrTail` in the `failed` / `failover` event and `Copy diagnostics` JSON whenever `firstFrameMs === 0`.
+- **Non-blocking `audio-add` & fallback rungs**:
+  - `attachPlannedAudio` runs asynchronously *after* `first-frame` / `vo-configured` (with a 5 s timeout) so a slow or rejected external `hls-audio-only` manifest never blocks video playback from starting.
+  - `buildPlan` always attaches the raw captured candidate URL (and `pageUrl` when `ytdlSupported`) as fallback rungs behind any `hls-video-only` primary (`fallbackCount >= 1`), rather than `fallbackCount: 0`.
+- **Preserve O4 guarantees**: `~/.enhanced-mpv/player.json` single-window reuse, `--demuxer-lavf-o-append` `allowed_extensions=ALL`, comma-joined string-valued IPC `loadfile` option maps, and redacted `Copy diagnostics` stay intact.
+Verification: lint:js (0 warnings); lint:lua (0 warnings, max line 120); npm test (all existing + new unit tests for redacted `stderrTail`, non-blocking post-first-frame `audio-add`, and non-zero fallback rungs on split `hls-video-only`).
+
 
 ## Card O5-3a: Prefer the unpacked yt-dlp in the host and in mpv
 Status: [ ]

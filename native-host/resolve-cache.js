@@ -13,6 +13,7 @@ const {
   buildPerFileOptions,
   buildYtdlRawOptions,
   normalizeYtdlExtractorArgs,
+  readaheadRampSeconds,
 } = require("./mpv-options");
 const {
   isSafeUrl,
@@ -375,6 +376,8 @@ function buildLaunchArgs({
   ipcPipe,
   profile = "",
   configDir = "",
+  readaheadRamp = false,
+  startReadaheadSecs = null,
 }) {
   const fields = headerFields(headersPayload);
   const joinedHeaders = fields.length > 0 ? joinHeaderFields(fields) : "";
@@ -382,12 +385,16 @@ function buildLaunchArgs({
   const cleanTitle = sanitizeTitle(title);
   const start = computeStartSeconds(startTime, duration, startTimeSource);
 
+  // Card O5-2: override the shared fast-start value instead of adding a second
+  // flag, or the later --demuxer-readahead-secs=10 would win on the CLI.
+  const rampStart = readaheadRampSeconds({ readaheadRamp, startReadaheadSecs });
   const perFile = buildPerFileOptions({
     start: start > 0 ? "+" + String(start) : "none",
     "http-header-fields": joinedHeaders,
     ytdl: useYtdl ? "yes" : "no",
     "audio-file": safeAudio,
     "force-media-title": cleanTitle,
+    ...(rampStart ? { "demuxer-readahead-secs": rampStart } : {}),
   });
 
   const args = [

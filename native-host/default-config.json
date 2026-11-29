@@ -15,6 +15,9 @@
   "ytdlExtractorArgs": "youtube:player_client=default,web;skip=hls,dash",
   "keepWarm": true,
   "performanceGovernorTier": "auto",
+  "readaheadRamp": false,
+  "startReadaheadSecs": 1.5,
+  "playReadaheadSecs": 15,
   "profiles": [
     { "name": "Anime Upscale", "mpvProfile": "anime-upscale" },
     { "name": "Battery Saver", "mpvProfile": "battery-saver" },

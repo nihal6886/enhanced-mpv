@@ -34,6 +34,10 @@ const DEFAULTS = {
   // detached prepare worker; launches then use the 400 ms probe race again.
   prepareStreams: true,
   performanceGovernorTier: "auto",
+  // Card O5-2: launcher-side demuxer readahead ramp. Off until its gate passes.
+  readaheadRamp: false,
+  startReadaheadSecs: 1.5,
+  playReadaheadSecs: 15,
   profiles: [
     { name: "Anime Upscale", mpvProfile: "anime-upscale" },
     { name: "Battery Saver", mpvProfile: "battery-saver" },
