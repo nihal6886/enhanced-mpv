@@ -52,17 +52,8 @@ Status: [x]
 Summary: Restored `escapeHtml`, `shortUrl`, `qualityBadges`, `COPY_ICON`, `renderList`, `needsAudioScan`, `applyPopupState`, and `load()` on `DOMContentLoaded` in `browser-extension/popup.js`, restored `reveal_window(hwnd)` on first window appearance in `mpv-config/scripts/window-icon.lua` using `IsIconic` -> `SW_RESTORE` and `HWND_TOPMOST` -> `HWND_NOTOPMOST` + `BringWindowToTop`/`SetForegroundWindow` (no permanent `--ontop`), and added Card 6d popup harness tests in `native-host/test/extension-thin-host.test.js`; `lint:js`, `lint:lua`, and 127 tests pass, live launch places `enhanced-mpv` above Notepad in Z-order (`GetForegroundWindow()` is `0` in this non-interactive session; Brave popup + unlocked foreground check need the maintainer).
 
 ## Card 6e: One player at a time, and a Queue that works
-Status: [ ]
-Budget: 30
-Read: launchThin and the pipe and spawn code in native-host/index.js and resolve-cache.js (rg first); mpv-options.js; the launch and queue message handling in background.js (rg for queue)
-Edit: native-host/index.js, resolve-cache.js, background.js only if the message needs a new field, tests
-Context: the daemon used to keep one mpv and replace or append to it. The thin host spawns a new mpv with a unique pipe on every launch, so players pile up and Queue in MPV has no pipe to talk to.
-Change:
-- The host records the current player in ~/.enhanced-mpv/player.json: pid, pipe name, startedAt, page URL. No headers, cookies or tokens.
-- On Launch: if the recorded player is alive (pid exists and its pipe answers), reuse it: send loadfile with replace and the per-file options over its pipe, and raise its window. Otherwise spawn a new player and record it. Clean up a stale player.json.
-- On Queue: loadfile append over the recorded pipe. With no live player, behave like Launch.
-- A user config option chooses "replace" or "new window" (default replace); defaults live in native-host code.
-Acceptance: unit tests with a fake pipe and fake pid liveness; live: launch twice and Get-Process mpv shows one process with the second video playing in the same window; Queue appends; after killing mpv, Launch spawns a new player.
+Status: [x]
+Summary: Host records ~/.enhanced-mpv/player.json (pid, pipe, startedAt, query-free page URL), reuses a live pid+pipe for Launch (loadfile replace + raise) and Queue (append), clears stale state, respawns when loadfile/pipe fails, and honors launchMode "replace" (default) or "new"; 8 fake-pipe/pid unit tests and the live one-player/queue/kill-respawn check passed.
 
 ## Gate G1: Live test of the thin host in Brave (maintainer, manual)
 Status: [manual]
