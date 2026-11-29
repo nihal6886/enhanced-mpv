@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const streamScore = require("../../shared/stream-score.js");
+const streamScore = require("../../browser-extension/shared/stream-score.js");
 
 // Load the real background service worker in a sandbox with stubbed chrome APIs
 // so the pure scoring/pairing helpers can be exercised without a browser.
@@ -57,7 +57,7 @@ function loadBackground() {
   sandbox.globalThis = sandbox;
   sandbox.__getBadgeText = () => badgeText;
   vm.createContext(sandbox);
-  const scorerFile = path.join(__dirname, "..", "..", "shared", "stream-score.js");
+  const scorerFile = path.join(__dirname, "..", "..", "browser-extension", "shared", "stream-score.js");
   vm.runInContext(fs.readFileSync(scorerFile, "utf8"), sandbox, { filename: "stream-score.js" });
   vm.runInContext(code, sandbox, { filename: "background.js" });
   return sandbox;

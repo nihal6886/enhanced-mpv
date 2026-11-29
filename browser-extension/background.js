@@ -3,7 +3,7 @@
 // Keep stream ranking policy usable by both this classic service worker and
 // Node's golden tests.  importScripts is unavailable in the VM test harness,
 // which preloads the same file on globalThis instead.
-if (typeof globalThis.importScripts === "function") globalThis.importScripts("../shared/stream-score.js");
+if (typeof globalThis.importScripts === "function") globalThis.importScripts("shared/stream-score.js");
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
 
 const HOST = "com.enhanced.mpv.host";
