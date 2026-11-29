@@ -159,6 +159,7 @@ describe("launch port validation", () => {
     assert.ok(lavf, "planned launch must configure demuxer-lavf-o");
     for (const option of [
       "rw_timeout=8000000", "reconnect=1", "reconnect_streamed=1", "reconnect_delay_max=2",
+      "allowed_extensions=ALL",
     ]) {
       assert.ok(lavf.includes(option), option);
     }
@@ -336,6 +337,46 @@ describe("launchPlanned ladder", () => {
     assert.deepEqual(calls.find((command) => command[0] === "script-message-to"),
       ["script-message-to", "smart_sub_manager", "set-sub-pref", "en"]);
     assert.equal(planLaunchArgs("pipe-1").includes("--sid=auto"), true);
+  });
+
+  it("attaches paired split HLS audio with audio-add over IPC after loadfile", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const ipc = async (command) => {
+      calls.push(command);
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [{ url: audioUrl, headers: { Referer: "https://page.example.test/" } }],
+        }),
+        fallbacks: [],
+        reasons: [],
+        audioFiles: [{ url: audioUrl }],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "audio-add"));
+    child.emit("exit", 0);
+    await pending;
+
+    const audioCalls = calls.filter((command) => command[0] === "audio-add");
+    assert.deepEqual(audioCalls, [["audio-add", audioUrl, "select"]]);
+    assert.ok(calls.findIndex((command) => command[0] === "audio-add") >
+      calls.findIndex((command) => command[0] === "loadfile"),
+    "audio must be attached after the video loadfile");
   });
 
   it("falls back to the direct launch path when the plan is rejected", async () => {

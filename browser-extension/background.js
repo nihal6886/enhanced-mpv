@@ -2297,7 +2297,13 @@ async function buildPayload(tab, url, extra) {
   }
   const suppliedCandidate = extra?.forcePageUrl !== true && extra?.candidate &&
     typeof extra.candidate.url === "string" && extra.candidate.url ? extra.candidate : null;
-  const selected = extra?.forcePageUrl === true ? pageUrl : (url || (state.videos[0] && state.videos[0].url) || pageUrl);
+  // YouTube captions come from the watch page's player response (yt-dlp), not
+  // from a raw googlevideo.com candidate. Without an explicit user selection,
+  // keep Launch on the ytdl page URL so automatic subtitles survive.
+  const youtubePage = isYtdlPage(pageUrl);
+  const selected = extra?.forcePageUrl === true || (youtubePage && !suppliedCandidate)
+    ? pageUrl
+    : (url || (state.videos[0] && state.videos[0].url) || pageUrl);
   const cfg = (await chrome.storage.sync.get("extension")).extension || {};
   const storedVideo = state.videos.find(v => v.url.split("?")[0] === selected.split("?")[0]);
   let selectedVideo = suppliedCandidate

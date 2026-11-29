@@ -29,8 +29,13 @@ test("escapes commas for mpv ytdl-raw-options and omits extractor-args when disa
   assert.ok(withDefault.includes(`extractor-args=${escaped}`));
 
   const withoutArgs = buildYtdlRawOptions({ extractorArgs: "" });
-  assert.equal(withoutArgs, "no-playlist=,no-check-certificates=,write-auto-subs=,sub-langs=en.*");
+  assert.equal(withoutArgs, "no-playlist=,no-check-certificates=,write-subs=,write-auto-subs=,sub-langs=en.*");
   assert.ok(!withoutArgs.includes("extractor-args"));
+
+  const withLangs = buildYtdlRawOptions({ extractorArgs: "", subtitleLangs: "en,fr" });
+  assert.ok(withLangs.includes("write-subs="));
+  assert.ok(withLangs.includes("write-auto-subs="));
+  assert.ok(withLangs.includes("sub-langs=%5%en,fr"), withLangs);
 });
 
 test("daemon stream preparation rejects unsafe video and audio URLs", async () => {
