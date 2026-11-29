@@ -20,7 +20,9 @@ const {
   joinHeaderFields,
 } = require("./sanitizer");
 const { startRelay, startMasterRelay, fetchWithHeaders } = require("./stream-relay");
-const { FAST_START_OPTIONS, buildYtdlRawOptions } = require("./mpv-options");
+const {
+  FAST_START_OPTIONS, DEFAULT_YTDL_SLANGS, LAVF_ALLOW_ALL_EXTENSIONS, buildYtdlRawOptions,
+} = require("./mpv-options");
 const { getActiveExtractorArgs } = require("./resolve-cache");
 const { isWindows, isLinux } = require("./platform");
 
@@ -284,20 +286,17 @@ function buildArgs(payload, subFiles, _mpvBin) {
   const isRelayUrl = RELAY_URL_RE.test(url);
   const isMasterRelay = payload.isMasterRelay === true;
   const relayedAudioUrl = payload.relayedAudioUrl;
-  const audioIsRelayUrl = Boolean(relayedAudioUrl && RELAY_URL_RE.test(relayedAudioUrl));
 
   // mpv forwards --http-header-fields to libavformat itself (real CRLF
   // separators) for the manifest and every HLS/DASH segment, so the headers
   // are not duplicated into --demuxer-lavf-o.
   if (headers.length) args.push("--http-header-fields=" + joinHeaderFields(headers));
 
-  // A separate audio track is paired: ffmpeg must be allowed to read every
-  // extension so the audio .m3u8/.aac/.m4a is never skipped. -append keeps the
-  // reconnect/persistent options from mpv.conf instead of replacing the list.
+  // HLS segments disguised as .png/.jpg/.html/.txt (or no extension) occur on
+  // many CDNs, not just relays. Allow every extension on every launch so the
+  // ffmpeg demuxer never skips them. -append preserves mpv.conf's lavf list.
+  args.push("--demuxer-lavf-o-append=" + LAVF_ALLOW_ALL_EXTENSIONS);
   const hasSeparateAudio = Boolean(audioUrl && !isMasterRelay);
-  if (isRelayUrl || audioIsRelayUrl || hasSeparateAudio) {
-    args.push("--demuxer-lavf-o-append=allowed_extensions=ALL");
-  }
   const profile = payload.profile || payload.mpvProfile;
   if (profile && /^[a-zA-Z0-9._-]+$/.test(profile)) {
     args.push("--profile=" + profile);
@@ -307,12 +306,16 @@ function buildArgs(payload, subFiles, _mpvBin) {
     // match sidecar subtitles loosely so YouTube opens fast with subs ready.
     args.push("--ytdl-format=" + resolveYtdlFormat(payload, cfg));
     args.push("--ytdl-raw-options=" + buildYtdlRawOptions({
+      subtitleLangs: cfg.subtitleLangs || DEFAULT_YTDL_SLANGS,
       extractorArgs: getActiveExtractorArgs({
         cacheDir: payload.cacheDir,
         ytdlExtractorArgs: payload.ytdlExtractorArgs !== undefined ? payload.ytdlExtractorArgs : cfg.ytdlExtractorArgs,
       }),
     }));
+    // Match embedded and sidecar subtitles by language; without --slang mpv
+    // can select a foreign automatic track or none at all on YouTube.
     args.push("--sub-auto=fuzzy");
+    args.push("--slang=" + String(cfg.subtitleLangs || DEFAULT_YTDL_SLANGS).slice(0, 120));
   } else if (isDirectStream || isRelayUrl) {
     // Direct manifest/media URLs or relay URLs: skip yt-dlp entirely
     args.push("--ytdl=no");

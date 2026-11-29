@@ -8,6 +8,8 @@ const { spawn, spawnSync } = require("child_process");
 const { readConfig } = require("./config");
 const {
   DEFAULT_YTDL_EXTRACTOR_ARGS,
+  DEFAULT_YTDL_SLANGS,
+  LAVF_ALLOW_ALL_EXTENSIONS,
   buildPerFileOptions,
   buildYtdlRawOptions,
   sanitizeExtractorArgs,
@@ -405,16 +407,20 @@ function buildLaunchArgs({
     if (val === "" || (key === "start" && val === "none")) continue;
     args.push("--" + key + "=" + val);
   }
-  if (safeAudio) {
-    args.push("--demuxer-lavf-o-append=allowed_extensions=ALL");
-  }
+  // Disguised HLS segment extensions must work on every site, not only when
+  // a separate audio track is paired. -append keeps the mpv.conf lavf list.
+  args.push("--demuxer-lavf-o-append=" + LAVF_ALLOW_ALL_EXTENSIONS);
   if (useYtdl) {
     const activeExtractorArgs = ytdlExtractorArgs === null
       ? null
       : getActiveExtractorArgs({ cacheDir, ytdlExtractorArgs });
     args.push("--ytdl-format=" + String(ytdlFormat || DEFAULT_YTDLP_FORMAT));
-    args.push("--ytdl-raw-options=" + buildYtdlRawOptions({ extractorArgs: activeExtractorArgs }));
+    args.push("--ytdl-raw-options=" + buildYtdlRawOptions({
+      subtitleLangs: DEFAULT_YTDL_SLANGS,
+      extractorArgs: activeExtractorArgs,
+    }));
     args.push("--sub-auto=fuzzy");
+    args.push("--slang=" + DEFAULT_YTDL_SLANGS);
   }
   args.push("--resume-playback=no");
   args.push(playUrl);

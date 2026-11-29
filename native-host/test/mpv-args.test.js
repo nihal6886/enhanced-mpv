@@ -31,6 +31,24 @@ describe("yt-dlp format resolution for page streams", () => {
 });
 
 describe("native mpv stream launch arguments", () => {
+  it("restores automatic YouTube subtitles on the ytdl page path", () => {
+    const args = buildArgs({
+      url: "https://www.youtube.com/watch?v=fixture",
+      title: "Fixture",
+      subtitleLangs: "en,en-US,en-GB",
+    }, [], "C:\\Program Files\\mpv\\mpv.exe");
+    assert.equal(args.at(-1), "https://www.youtube.com/watch?v=fixture");
+    assert.ok(args.includes("--sub-auto=fuzzy"));
+    assert.ok(args.some((arg) => /^--slang=en(?:,en-US,en-GB)?$/.test(arg)));
+    const raw = args.find((arg) => arg.startsWith("--ytdl-raw-options="));
+    assert.ok(raw, "yt-dlp raw options must be present");
+    for (const option of ["write-subs=", "write-auto-subs=", "sub-langs="]) {
+      assert.ok(raw.includes(option), option);
+    }
+    assert.ok(raw.includes("player_client=visionos,tv"), "a caption-capable client fallback is needed");
+    assert.doesNotMatch(raw, /translated_subs/);
+  });
+
   it("prefers native mpv binaries and rejects mpv.net", () => {
     assert.equal(isNativeMpv("C:\\Program Files\\mpv\\mpv.exe"), true);
     assert.equal(isNativeMpv("C:\\Program Files\\mpv\\mpv.com"), true);
@@ -94,8 +112,8 @@ describe("native mpv stream launch arguments", () => {
     assert.ok(ytdlRaw, "--ytdl-raw-options should be present");
     assert.ok(!ytdlRaw.includes("android_vr"), "android_vr should not be in ytdl-raw-options");
     assert.ok(
-      ytdlRaw.includes("extractor-args=%60%youtube:player_client=visionos;skip=hls,dash,translated_subs"),
-      "visionos extractor-args should be %len%-framed in ytdl-raw-options"
+      /extractor-args=%\d+%youtube:player_client=visionos,tv;skip=hls,dash/.test(ytdlRaw),
+      "visionos/tv extractor-args should be %len%-framed in ytdl-raw-options"
     );
 
     const disabledArgs = buildArgs({

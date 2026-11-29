@@ -9,6 +9,7 @@ const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, reso
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl, headerFields, joinHeaderFields } = require("./sanitizer");
+const { LAVF_IO_OPTIONS } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
@@ -535,10 +536,6 @@ const PLAN_EVENT_PREFIX = "ENHANCED_EVENT ";
 // stream-controller.lua time to advance before treating idle as "ladder over".
 const PLAN_IDLE_QUIT_GRACE_MS = 1500;
 const PLAN_STDERR_MAX_LINES = 8;
-// ffmpeg/libavformat waits forever on a stalled CDN read by default. An 8 s
-// I/O timeout plus short reconnects turns a black "starting" window into a
-// failed rung, so the ladder and the thin fallback can actually take over.
-const PLAN_LAVF_IO_OPTIONS = "rw_timeout=8000000,reconnect=1,reconnect_streamed=1,reconnect_delay_max=2";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -605,7 +602,9 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null) {
     "--sub-auto=fuzzy",
     "--script-opts=stream-controller-ladder=1",
     "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
-    "--demuxer-lavf-o=" + PLAN_LAVF_IO_OPTIONS,
+    // rw_timeout/reconnect bound a stalled CDN read; allowed_extensions=ALL
+    // accepts disguised HLS segments on every site, not just known proxies.
+    "--demuxer-lavf-o=" + LAVF_IO_OPTIONS,
     ...planHeaderFlags(primary),
     ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];
@@ -675,6 +674,26 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
   } catch {
     return [];
   }
+}
+
+// Split HLS audio: per-file audio-files options do not reliably initialise the
+// nested HLS demuxer in mpv 0.42. Once loadfile has been issued, attach each
+// paired audio playlist over the same IPC pipe, the way sub-add attaches subs.
+// URLs are validated first and never logged; the global header flags already
+// installed by planLaunchArgs cover these nested audio requests too.
+async function attachPlannedAudio(audioFiles, target, deps = {}) {
+  if (!Array.isArray(audioFiles) || !audioFiles.length) return [];
+  const ipcSend = deps.sendIpc || sendIpc;
+  const attached = [];
+  for (const audio of audioFiles) {
+    const url = audio && audio.url;
+    if (!url || !isSafeUrl(url)) continue;
+    try {
+      await ipcSend(["audio-add", url, "select"], target, 900);
+      attached.push(url);
+    } catch { /* a missing audio track must not stop playback */ }
+  }
+  return attached;
 }
 
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
@@ -897,6 +916,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     await waitForPlanIpc(ipcPipe, deps);
     await loadPlanEntry(ipcPipe, plan.primary, "replace", deps);
     for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", deps);
+    const audioAttached = await attachPlannedAudio(plan.primary.audioFiles, ipcPipe, deps);
+    if (audioAttached.length) {
+      appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + audioAttached.length);
+    }
     const attached = await attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps);
     if (attached.length) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);

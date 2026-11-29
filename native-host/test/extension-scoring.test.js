@@ -362,6 +362,25 @@ describe("YouTube audio and video stream identity", () => {
   });
 });
 
+describe("YouTube launch keeps the ytdl page URL for automatic subtitles", () => {
+  it("routes a plain YouTube Launch through the watch page, not a raw googlevideo candidate", async () => {
+    const tabId = 9381;
+    const pageUrl = "https://www.youtube.com/watch?v=caption-test";
+    const bg = loadBackground();
+    bg.getState(tabId).page.url = pageUrl;
+    bg.addVideo(tabId, "https://rr.googlevideo.com/videoplayback?itag=248", {
+      type: "youtube-extracted", isVideoOnly: true, height: 1080,
+    });
+
+    const payload = await bg.buildPayload({ id: tabId, url: pageUrl, title: "Caption test" }, pageUrl, {
+      startTime: 12,
+      duration: 300,
+    });
+    assert.equal(payload.url, pageUrl);
+    assert.ok(Array.isArray(payload.candidates));
+  });
+});
+
 describe("extension stream scoring: fMP4 initialization segments", () => {
   const page = { duration: 100, videoWidth: 1920, videoHeight: 1080, frameId: 7 };
   const INIT = "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123";
