@@ -66,12 +66,14 @@ local target_progress, shown_progress = 0, 0
 local last_time, fade_started = 0, nil
 local stickers = {}
 local draw_buffer = {}
-local mouse_x, mouse_y, mouse_active, last_mouse_time = 0, 0, false, 0
+local mouse_x, mouse_y, last_mouse_time = 0, 0, 0
 local previous_mouse_x, previous_mouse_y = 0, 0
-local cache_x, cache_y, spawn_x, spawn_y, spawn_cursor = 0, 0, 0, 0, 1
+local cache_x, cache_y = 0, 0
+local frame, trajectory = 0, {}
 local TRAIL_LERP = 0.1
 local TRAIL_THRESHOLD = 80
 local TRAIL_CADENCE = 1 / 60
+local TRAIL_HISTORY = 240
 for i = 1, 12 do stickers[i] = {x=0,y=0,vx=0,vy=0,angle=0,asset=i} end
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
@@ -266,6 +268,19 @@ local function center_and_scale()
     local scale = math.min(width / 1000, height / 760)
     return cx, cy, math.max(0.45, scale)
 end
+-- v1.2.0 trail history: the head samples one point per frame into a bounded
+-- ring; each follower reads the point (i-1)*4 frames behind the head.
+local function push_trajectory(x, y)
+    trajectory[#trajectory + 1] = { x = x, y = y, frame = frame }
+    if #trajectory > TRAIL_HISTORY then table.remove(trajectory, 1) end
+end
+local function by_delay(delay)
+    local target = frame - delay
+    for i = #trajectory, 1, -1 do
+        if trajectory[i].frame <= target then return trajectory[i] end
+    end
+    return trajectory[1]
+end
 local function digit_event(out, x, y, digit, color, band, fs, alpha_hex)
     out[#out + 1] = string.format(
         "{\\an5\\pos(%d,%d)\\bord0\\shad0\\clip(%d,%d,%d,%d)" ..
@@ -325,57 +340,61 @@ local function tick(now)
     local w, h = dimensions()
     local cx, cy, scale = center_and_scale()
     local count = #stickers
-    -- Poll the real pointer every frame. mpv reports hover=false when the
-    -- cursor is idle or outside the window; that switches to the Lissajous head.
+    -- Poll the real pointer every frame. v1.2.0 treats the head as idle when
+    -- the pointer leaves the window or has not moved for 0.8 s; then it follows
+    -- a precessing figure eight instead of the cursor.
     local mouse = mp.get_property_native("mouse-pos")
     local hover = mouse and mouse.hover == true
     if mouse and mouse.x and mouse.y then
         mouse_x, mouse_y = mouse.x, mouse.y
         local mouse_delta = math.abs(mouse_x - previous_mouse_x) + math.abs(mouse_y - previous_mouse_y)
-        if mouse_delta > 1 then last_mouse_time = now end
+        if hover and mouse_delta > 0.7 then last_mouse_time = now end
         previous_mouse_x, previous_mouse_y = mouse_x, mouse_y
-        -- Reference trail: cacheMousePos interpolates 0.1 toward the pointer
-        -- every frame, and a new sticker spawns after 80 px of pointer travel.
-        local blend = 1 - (1 - TRAIL_LERP) ^ (dt * 60)
-        cache_x = cache_x == 0 and mouse_x or cache_x + (mouse_x - cache_x) * blend
-        cache_y = cache_y == 0 and mouse_y or cache_y + (mouse_y - cache_y) * blend
-        local dx, dy = mouse_x - spawn_x, mouse_y - spawn_y
-        if math.sqrt(dx * dx + dy * dy) > TRAIL_THRESHOLD * scale then
-            spawn_cursor = spawn_cursor % 12 + 1
-            local next_badge = stickers[spawn_cursor]
-            next_badge.x, next_badge.y = cache_x, cache_y
-            next_badge.vx, next_badge.vy = 0, 0
-            next_badge.angle = CORE.trail_rotation(spawn_cursor)
-            spawn_x, spawn_y = mouse_x, mouse_y
-        end
+        cache_x = cache_x == 0 and mouse_x or cache_x + (mouse_x - cache_x) * TRAIL_LERP
+        cache_y = cache_y == 0 and mouse_y or cache_y + (mouse_y - cache_y) * TRAIL_LERP
     end
-    mouse_active = hover == true and now - last_mouse_time < 0.8
+    local idle = not hover or now - last_mouse_time > 0.8
     local t = now - started
-    local angle = t * 0.85 + 0.5
-    local tx, ty
-    if mouse_active then
-        tx, ty = cache_x, cache_y
-    else
-        tx = cx + math.min(w, h) * 0.34 * math.sin(angle)
-        ty = cy + math.min(w, h) * 0.14 * math.sin(angle * 2)
-    end
+    local angle = t * 0.58
+    local precession = math.sin(t * 0.13) * 0.23
+    local tx = cx + math.min(w, h) * 0.34 * math.sin(angle)
+    tx = cx + (tx - cx) * math.cos(precession) + math.min(w, h) * 0.042 * math.sin(angle * 0.5)
+    local ty = cy + math.min(w, h) * 0.21 * math.sin(angle * 2) +
+        math.min(w, h) * 0.026 * math.cos(angle * 0.5)
+    if not idle then tx, ty = cache_x, cache_y end
+
+    -- v1.2.0 head integration: accel 0.16, damping 0.72, one step per frame.
     local head = stickers[1]
-    -- Semi-implicit spring integration: stable under a clamped 50 ms time step.
-    head.x, head.vx = CORE.spring(head.x, head.vx, tx, dt)
-    head.y, head.vy = CORE.spring(head.y, head.vy, ty, dt)
-    head.angle = CORE.trail_rotation(1)
-    local gap = 72 * scale
+    local ax, ay = (tx - head.x) * 0.16, (ty - head.y) * 0.16
+    head.vx, head.vy = (head.vx + ax) * 0.72, (head.vy + ay) * 0.72
+    head.x, head.y = head.x + head.vx, head.y + head.vy
+    frame = frame + 1
+    push_trajectory(head.x, head.y)
+
+    -- Followers use a delayed history sample; at speed > 8 they walk back
+    -- until the sample is 34..54 px (v1.2.0's window) from the previous badge.
+    local speed = math.sqrt(head.vx * head.vx + head.vy * head.vy)
     for i = 2, count do
-        local prev = stickers[i - 1]
+        local delay = (i - 1) * 4
+        local point = by_delay(delay)
+        if speed > 8 then
+            local desired = clamp(speed * 4, TRAIL_THRESHOLD * 0.425, TRAIL_THRESHOLD * 0.675)
+            local idx = #trajectory - delay
+            local prev = stickers[i - 1]
+            while idx > 1 do
+                local p = trajectory[idx]
+                if math.sqrt((p.x - prev.x)^2 + (p.y - prev.y)^2) >= desired then
+                    point = p
+                    break
+                end
+                idx = idx - 1
+            end
+        end
         local b = stickers[i]
-        local dx, dy = b.x - prev.x, b.y - prev.y
-        local dist = math.sqrt(dx * dx + dy * dy)
-        local gx = dist > 0.001 and (prev.x + (dx / dist) * gap) or (prev.x - gap)
-        local gy = dist > 0.001 and (prev.y + (dy / dist) * gap) or prev.y
-        b.x, b.vx = CORE.spring(b.x, b.vx, gx, dt)
-        b.y, b.vy = CORE.spring(b.y, b.vy, gy, dt)
-        b.angle = CORE.trail_rotation(i)
+        b.vx, b.vy = (b.vx + (point.x - b.x) * 0.34) * 0.58, (b.vy + (point.y - b.y) * 0.34) * 0.58
+        b.x, b.y = b.x + b.vx, b.y + b.vy
     end
+    for i = 1, count do stickers[i].angle = CORE.trail_rotation(i) end
 
     -- Real milestones only; progress eases monotonically and never invents completion.
     if file_loaded then set_progress(32) end
@@ -421,15 +440,15 @@ arm_cold = function(restart)
     trace("armed; minimum 240ms")
     target_progress, shown_progress = restart and 4 or 0, 0
     dimensions()
-    local cx, cy, scale = center_and_scale()
-    local gap = 72 * scale
-    previous_mouse_x, previous_mouse_y = 0, 0
-    cache_x, cache_y, spawn_x, spawn_y, spawn_cursor = cx, cy, cx, cy, 1
+    local cx, cy = center_and_scale()
+    previous_mouse_x, previous_mouse_y, last_mouse_time = 0, 0, 0
+    cache_x, cache_y = cx, cy
+    -- v1.2.0 starts every badge at the screen centre with a centre-only history.
+    frame, trajectory = 0, { { x = cx, y = cy, frame = 0 } }
     for i = 1, 12 do
         local b = stickers[i]
-        b.x = cx + (6 - i) * gap
-        b.y = cy + math.sin(i * 0.45) * 48 * scale
-        b.vx, b.vy, b.angle = 0, 0, CORE.trail_rotation(i)
+        b.x, b.y, b.vx, b.vy = cx, cy, 0, 0
+        b.angle = CORE.trail_rotation(i)
     end
     local function first_tick()
         if not visible then return end
