@@ -108,11 +108,8 @@ Status: [x]
 Summary: Play now opens a connectNative launchPlan port (sniffed candidates, captured headers/Referer/Cookie, nowPlaying, prefs.maxHeight) and the host's planned/started/first-frame/failover/quality/failed/ended events update a redacted chrome.storage.session launchStatus plus a runtime broadcast; ended/failed/port disconnect close the port, diagnostics include the redacted launch outcome/events, and the popup shows a live status line with a plan/first-frame/failover/quality telemetry strip (dashes when missing) that survives reopening; queue and no-candidate launches keep the thin host path, with automatic thin fallback when the port cannot open; lint:js, lint:lua and 188 tests pass; Brave 158 verified against the S0 fixture (planned 2 fallbacks, started, first-frame 1922 ms, two failovers, popup telemetry/reopen/ended, redacted diagnostics), which exposed and fixed background.js importing the shared scorer from outside the extension root (moved to browser-extension/shared/stream-score.js).
 
 ## Card S5: Prepare for all sites
-Status: [ ]
-Budget: 35
-Read: docs/DESIGN-streams.md section 8; resolve-cache.js
-Edit: native-host (prepare worker), background.js (debounced hints), user config defaults in native-host code
-Acceptance: with prepare done, the click-to-spawn decision takes under 50 ms in the host log; without it under 400 ms; a test greps the cache files and logs and finds no Cookie, Authorization or token values.
+Status: [x]
+Summary: Added native-host/prepare-cache.js (60 s per-candidate cache holding only URL hashes, kind, variant height/bandwidth, verdict and expiry; headers and URLs stay in the detached worker's memory) plus a prepared-plan builder that plays a cached HLS master with --hls-bitrate capped by prefs.maxHeight, a --prepare-worker entry, a prepare action behind the prepareStreams config default, background.js throttled hints on candidate capture and popup open, and scripts/live/stream-prepare-check.js; the host log now records plan decision source/decision_ms; lint:js, lint:lua and 196 tests pass; live fixture check measured a 1 ms prepared decision versus 265 ms for the probe race (under the 400 ms budget) with no Cookie/Authorization/token/URL values in the cache or log, and a real detached worker run wrote 2 playable entries; real-site prepare behaviour still needs maintainer verification under Gate G2.
 
 ## Gate G2: Real-site test and diagnostics (maintainer, manual)
 Status: [manual]

@@ -13,6 +13,7 @@ const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
 const resolveCache = require("./resolve-cache");
+const prepareCache = require("./prepare-cache");
 
 const HOST_NAME = "com.enhanced.mpv.host";
 
@@ -225,6 +226,8 @@ async function handle(msg, deps = {}) {
       return attachAudio(msg);
     case "prewarm":
       return resolveCache.prewarm(msg.url || msg.videoId, msg);
+    case "prepare":
+      return prepareStreams(msg, deps);
     case "launch":
       return launchThin(msg);
     case "launchPlan":
@@ -584,6 +587,44 @@ async function loadPlanEntry(target, entry, mode, deps = {}) {
   throw lastError || new Error("loadfile failed");
 }
 
+// Card S5: prepare. Spawns a short-lived detached worker that probes the top
+// three candidates; the click path then reads only non-secret cache data.
+function prepareStreams(msg, deps = {}) {
+  const startedAt = Date.now();
+  const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
+  if (!validated.ok) return { ok: false, error: validated.error, code: "BAD_PLAN", command: [] };
+  const cfg = deps.config || readConfig();
+  if (cfg.prepareStreams === false) {
+    return { ok: true, error: null, code: "OK", skipped: true, reason: "disabled", command: [] };
+  }
+  const options = { ...(deps.prepareOptions || {}), allowLoopback: validated.allowLoopback };
+  if (options.spawn === undefined) delete options.spawn;
+  const top = validated.intent.candidates.slice(0, prepareCache.MAX_PREPARED);
+  if (top.length && top.every((candidate) => prepareCache.isPreparedFresh(candidate.url, options))) {
+    return { ok: true, error: null, code: "OK", cached: true, prepared: top.length, command: [] };
+  }
+  try {
+    const spawned = prepareCache.spawnPrepareWorker(validated.intent, validated.prefs, {
+      ...options,
+      spawn: deps.spawnPrepare || options.spawn,
+    });
+    appendLaunchLog("[" + new Date().toISOString() + "] prepare started candidates=" + top.length +
+      " hint_ms=" + (Date.now() - startedAt));
+    return {
+      ok: true,
+      error: null,
+      code: "OK",
+      started: true,
+      candidates: top.length,
+      workerPid: spawned.workerPid,
+      command: [],
+    };
+  } catch (error) {
+    appendLaunchLog("[" + new Date().toISOString() + "] prepare skipped: " + String((error && error.message) || error));
+    return { ok: true, error: null, code: "OK", skipped: true, reason: "spawn_failed", command: [] };
+  }
+}
+
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
@@ -608,9 +649,24 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     return { ok: false, error: validated.error, code: "BAD_PLAN", events, command: [] };
   }
 
-  const plan = validated.ladder.length
-    ? { primary: validated.ladder[0], fallbacks: validated.ladder.slice(1), reasons: [] }
-    : await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, deps.planOptions || {});
+  let plan = null;
+  let planSource = "probe";
+  if (validated.ladder.length) {
+    plan = { primary: validated.ladder[0], fallbacks: validated.ladder.slice(1), reasons: [] };
+    planSource = "ladder";
+  } else {
+    plan = prepareCache.planFromPrepared(validated.intent, validated.prefs, deps.prepareOptions || {});
+    if (plan) {
+      planSource = "prepare";
+    } else {
+      plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, deps.planOptions || {});
+    }
+  }
+  appendLaunchLog("[" + new Date().toISOString() + "] plan decision source=" + planSource +
+    " decision_ms=" + (Date.now() - startedAt) +
+    " candidates=" + validated.intent.candidates.length +
+    " primary=" + (plan && plan.primary ? "yes" : "no") +
+    " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0));
 
   if (!plan || !plan.primary) {
     send("planned", {
@@ -634,7 +690,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }
 
   const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, launchSeq++);
-  const args = planLaunchArgs(ipcPipe, deps.extraMpvArgs);
+  const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
+  const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
+  if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
+  const args = planLaunchArgs(ipcPipe, extraArgs);
   let child;
   try {
     child = (deps.spawn || spawn)(mpvBin, args, {
@@ -844,6 +903,12 @@ function startClipboardWatch() {
 }
 
 function main() {
+  if (process.argv.includes("--prepare-worker")) {
+    prepareCache.runPrepareWorkerFromArgv(process.argv)
+      .then(() => process.exit(0))
+      .catch(() => process.exit(1));
+    return;
+  }
   if (process.argv.includes("--resolve-worker")) {
     resolveCache.runWorkerFromArgv(process.argv).catch(() => process.exit(1));
     return;
@@ -904,6 +969,7 @@ module.exports = {
   registerId,
   launchThin,
   launchPlanned,
+  prepareStreams,
   planEntryOptions,
   planLaunchArgs,
   playerStatePath,
