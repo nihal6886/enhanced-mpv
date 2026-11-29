@@ -488,6 +488,11 @@ describe("Card S4b: launchPlan message and host event status", () => {
     status = h.bg.applyLaunchEvent(status, { event: "ended", code: 0 }, 2000);
     assert.equal(status.state, "ended");
     assert.equal(status.exitCode, 0);
+    // A fallback/port-disconnect end has no known code; null must not become 0
+    // (that produced the misleading "ended (code: 0)" while mpv was playing).
+    const unknown = h.bg.applyLaunchEvent(status, { event: "ended", code: null }, 2100);
+    assert.equal(unknown.exitCode, null);
+    assert.equal(unknown.events[unknown.events.length - 1].code, null);
 
     const failed = h.bg.applyLaunchEvent(null, { event: "failed", reason: "HTTP 403", code: "PLAN_LOAD_FAILED" }, 5);
     assert.equal(failed.state, "failed");

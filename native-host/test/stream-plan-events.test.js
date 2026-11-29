@@ -3,9 +3,8 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
-const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
-const { launchPlanned, planEntryOptions, planLaunchArgs } = require("../index");
+const { launchPlanned, planEntryOptions, planLaunchArgs, seekPlannedHlsStart } = require("../index");
 const { buildPlan } = require("../stream-plan");
 
 const LOOPBACK = { allowLoopback: true };
@@ -129,7 +128,7 @@ describe("launch port validation", () => {
     assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
   });
 
-  it("forwards Origin at CLI level and joins external audio with the platform path delimiter", () => {
+  it("forwards Origin at CLI level and keeps external audio out of loadfile options", () => {
     const audioUrls = [
       "https://cdn.example.test/audio/en.m3u8",
       "https://cdn.example.test/audio/es.m3u8",
@@ -146,12 +145,9 @@ describe("launch port validation", () => {
 
     const options = planEntryOptions(primary);
     assert.equal(options["http-header-fields"].includes("Origin: https://page.example.test"), true);
-    assert.equal(options["audio-files"], audioUrls.join(path.delimiter));
-    if (process.platform === "win32") {
-      assert.equal(path.delimiter, ";");
-      assert.equal(options["audio-files"].includes(","), false,
-        "mpv parses audio-files as a path list; ',' only applies to http-header-fields");
-    }
+    // Split audio is attached with audio-add after file-loaded. Repeating it
+    // here makes mpv open the external HLS audio playlist a second time.
+    assert.equal("audio-files" in options, false);
     assert.equal(options.ytdl, "no");
 
     const args = planLaunchArgs("pipe-1", [], primary);
@@ -165,6 +161,56 @@ describe("launch port validation", () => {
       headers: { origin: "https://page.test" },
     }));
     assert.equal(lower.includes("--http-header-fields=Origin: https://page.test"), true);
+  });
+
+  it("defers an HLS start timestamp to the post-load seek", () => {
+    const hls = entry("https://cdn.example.test/video.m3u8", {
+      kind: "hls-media",
+      start: 42,
+      audioFiles: [{ url: "https://cdn.example.test/audio/en.m3u8" }],
+    });
+    const options = planEntryOptions(hls);
+    // mpv has no manifest duration at loadfile time, so the seek is applied by
+    // launchPlanned after file-loaded instead of (and not twice via) the rung.
+    assert.equal(options.start, "none");
+    assert.equal("audio-files" in options, false);
+    // Non-HLS rungs keep the timestamp in the loadfile options.
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/a.mp4", { start: 42 })).start, "+42");
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/a.webm", { start: 2.5 })).start, "+2.5");
+    // An HLS rung without a start needs no deferred seek.
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/b.m3u8", { kind: "hls-master" })).start, "none");
+  });
+
+  it("seeks an HLS start only after the manifest duration is known", async () => {
+    const calls = [];
+    let duration = 0;
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "get_property" && command[1] === "duration") {
+        return { error: "success", data: duration };
+      }
+      return { error: "success", data: null };
+    };
+    const pending = seekPlannedHlsStart(
+      entry("https://cdn.example.test/video.m3u8", { kind: "hls-media", start: 42 }),
+      "pipe-1",
+      { sendIpc: ipc, hlsDurationPollMs: 10, hlsDurationWaitMs: 500 },
+    );
+    // Before file-loaded there is no duration: no seek may be issued yet.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(calls.some((command) => command[0] === "seek"), false);
+    duration = 3600;
+    const result = await pending;
+    assert.equal(result.sought, true);
+    assert.deepEqual(calls.filter((command) => command[0] === "seek"),
+      [["seek", 42, "absolute+exact"]]);
+    // A start past the end of the manifest is not applied.
+    const past = await seekPlannedHlsStart(
+      entry("https://cdn.example.test/video.m3u8", { kind: "hls-media", start: 9999 }),
+      "pipe-2",
+      { sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 100 : null }) },
+    );
+    assert.equal(past.sought, false);
   });
 
   it("bounds ffmpeg network reads with lavf I/O timeout and reconnects", () => {
@@ -393,19 +439,71 @@ describe("launchPlanned ladder", () => {
     "audio must be attached after the video loadfile");
   });
 
+  it("loads an HLS rung without start/audio options, then attaches audio and seeks", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "get_property" && command[1] === "duration") {
+        return { error: "success", data: 3600 };
+      }
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          start: 42,
+          audioFiles: [{ url: audioUrl, headers: {} }],
+        }),
+        fallbacks: [],
+        reasons: [],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "seek"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":700}\n'));
+    child.emit("exit", 0);
+    await pending;
+
+    const load = calls.find((command) => command[0] === "loadfile");
+    assert.equal(load[4].start, "none", "HLS start must wait for file-loaded");
+    assert.equal("audio-files" in load[4], false, "split audio must not be attached twice");
+    const order = ["loadfile", "audio-add", "seek"].map((name) =>
+      calls.findIndex((command) => command[0] === name));
+    assert.ok(order.every((index) => index >= 0), "loadfile, audio-add and seek must all run");
+    assert.deepEqual([...order].sort((a, b) => a - b), order,
+      "seek must come after loadfile/file-loaded and the audio attach");
+    assert.deepEqual(calls.find((command) => command[0] === "audio-add"), ["audio-add", audioUrl, "select"]);
+  });
+
   it("falls back to the direct launch path when the plan is rejected", async () => {
     const emitted = [];
+    let fallbackMessage = null;
     const deps = {
-      launchThin: async () => ({ ok: true, pid: 555 }),
+      launchThin: async (message) => { fallbackMessage = message; return { ok: true, pid: 555 }; },
       spawn: () => { throw new Error("must not spawn"); },
+      isProcessAlive: () => false,
     };
     const result = await launchPlanned({
       url: "https://page.example.test/watch",
       ladder: [entry("http://127.0.0.1:9000/first.mp4")],
     }, (event) => emitted.push(event), deps);
     assert.equal(result.ok, true);
-    assert.deepEqual(emitted.map((event) => event.event), ["started"]);
+    assert.deepEqual(emitted.map((event) => event.event), ["started", "ended"]);
     assert.equal(emitted[0].pid, 555);
+    // A fallback owns a fresh player instead of attaching to player.json.
+    assert.equal(fallbackMessage.noReuse, true);
   });
 
   it("falls back to the intent page URL when the plan has no primary", async () => {
@@ -419,6 +517,7 @@ describe("launchPlanned ladder", () => {
         fallbackMessage = message;
         return { ok: true, pid: 777 };
       },
+      isProcessAlive: () => false,
     };
     const result = await launchPlanned({
       action: "launchPlan",
@@ -428,10 +527,11 @@ describe("launchPlanned ladder", () => {
       },
     }, (event) => emitted.push(event), deps);
 
-    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started"]);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "ended"]);
     assert.equal(emitted[0].primary, null);
     assert.deepEqual(emitted[0].reasons, ["DRM protected"]);
     assert.equal(emitted[1].pid, 777);
+    assert.equal(fallbackMessage.noReuse, true);
     assert.equal(result.ok, true);
     assert.equal(result.planned, false);
     // The plan message carries no top-level url; the thin fallback must still
@@ -452,6 +552,7 @@ describe("launchPlanned ladder", () => {
         fallbackMessage = message;
         return { ok: true, pid: 909 };
       },
+      isProcessAlive: () => false,
     };
     const result = await launchPlanned({
       action: "launchPlan",
@@ -462,7 +563,7 @@ describe("launchPlanned ladder", () => {
     }, (event) => emitted.push(event), deps);
 
     assert.equal(spawned, false);
-    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started"]);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "ended"]);
     assert.deepEqual(emitted[0].reasons, ["No playable stream"]);
     assert.equal(emitted[0].primary, null);
     assert.equal(fallbackMessage && fallbackMessage.url, "https://cdn.test/a.m3u8");
@@ -526,12 +627,15 @@ describe("launchPlanned ladder", () => {
     const child = new FakeChild();
     const emitted = [];
     let fallbackMessage = null;
+    let playerAlive = true;
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => child,
       sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
       allowLoopback: true,
       pollMs: 1000,
+      fallbackPollMs: 20,
+      isProcessAlive: () => playerAlive,
       launchThin: async (message) => {
         fallbackMessage = message;
         return { ok: true, pid: 606 };
@@ -546,6 +650,12 @@ describe("launchPlanned ladder", () => {
     await until(() => emitted.some((event) => event.event === "started"));
     // A clean idle exit (code 0) with no rendered frame must still retry.
     child.emit("exit", 0);
+    await until(() => emitted.some((event) => event.event === "started" && event.pid === 606));
+    // The wrapper exit must not read as "ended" while the fallback mpv is
+    // still running: the host holds its port open until that pid disappears.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(emitted.some((event) => event.event === "ended"), false);
+    playerAlive = false;
     const result = await pending;
 
     assert.equal(result.ok, true);
@@ -553,14 +663,16 @@ describe("launchPlanned ladder", () => {
     assert.ok(fallbackMessage);
     assert.equal(fallbackMessage.url, primary.url);
     assert.equal(fallbackMessage.action, "launch");
+    assert.equal(fallbackMessage.noReuse, true);
     assert.equal(fallbackMessage.headers.Referer, "http://127.0.0.1:9000/page");
     assert.equal(fallbackMessage.headers.Origin, "http://127.0.0.1:9000");
     assert.equal(fallbackMessage.headers["User-Agent"], "Brave/158");
     assert.equal(fallbackMessage.headers.Cookie, "sid=1");
     assert.equal(fallbackMessage.referer, undefined);
     assert.equal(fallbackMessage.userAgent, undefined);
-    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "started"]);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "started", "ended"]);
     assert.equal(emitted[2].pid, 606);
+    assert.equal(emitted[3].code, null);
   });
 
   it("waits through a failover before quitting an idle mpv", async () => {

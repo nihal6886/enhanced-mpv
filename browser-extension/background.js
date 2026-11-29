@@ -2645,7 +2645,10 @@ function launchStatusEvent(event, at) {
     out.reason = String(event.reason || "launch failed").slice(0, 200);
     out.code = String(event.code || "LAUNCH_FAILED").slice(0, 40);
   } else if (event.event === "ended") {
-    out.code = Number.isFinite(Number(event.code)) ? Number(event.code) : null;
+    // A session that ends without a known exit code (thin fallback / port
+    // disconnect) must stay null, not become 0 via Number(null).
+    out.code = event.code === null || event.code === undefined ? null
+      : (Number.isFinite(Number(event.code)) ? Number(event.code) : null);
   }
   return out;
 }
