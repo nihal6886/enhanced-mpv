@@ -145,18 +145,24 @@ describe("launchPlanned ladder", () => {
     assert.equal(emitted[0].pid, 555);
   });
 
-  it("falls back to the direct launch path when the plan has no primary", async () => {
+  it("falls back to the intent page URL when the plan has no primary", async () => {
     const emitted = [];
+    let fallbackMessage = null;
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => { throw new Error("must not spawn"); },
       buildPlan: async () => ({ primary: null, fallbacks: [], reasons: ["DRM protected"] }),
-      launchThin: async () => ({ ok: true, pid: 777 }),
-      allowLoopback: true,
+      launchThin: async (message) => {
+        fallbackMessage = message;
+        return { ok: true, pid: 777 };
+      },
     };
     const result = await launchPlanned({
-      allowLoopback: true,
-      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+      action: "launchPlan",
+      intent: {
+        pageUrl: "https://page.example.test/watch",
+        candidates: [{ url: "https://cdn.example.test/a/master.m3u8", kind: "hls-master", headers: {} }],
+      },
     }, (event) => emitted.push(event), deps);
 
     assert.deepEqual(emitted.map((event) => event.event), ["planned", "started"]);
@@ -165,5 +171,23 @@ describe("launchPlanned ladder", () => {
     assert.equal(emitted[1].pid, 777);
     assert.equal(result.ok, true);
     assert.equal(result.planned, false);
+    // The plan message carries no top-level url; the thin fallback must still
+    // get the click's page URL, or launchThin rejects it with BAD_URL.
+    assert.equal(fallbackMessage && fallbackMessage.url, "https://page.example.test/watch");
+    assert.equal(fallbackMessage && fallbackMessage.action, "launch");
+  });
+
+  it("keeps working when the click payload url is not usable", async () => {
+    const emitted = [];
+    const deps = {
+      launchThin: async () => { throw new Error("must not fall back without a page URL"); },
+      spawn: () => { throw new Error("must not spawn"); },
+    };
+    const result = await launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [] },
+    }, (event) => emitted.push(event), deps);
+    assert.equal(result.ok, false);
+    assert.equal(emitted.some((event) => event.event === "failed"), true);
   });
 });

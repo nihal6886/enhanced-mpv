@@ -625,6 +625,17 @@ function prepareStreams(msg, deps = {}) {
   }
 }
 
+// The plan message may carry no top-level url (an intent-only build), so the
+// click's page URL from the intent is what the thin fallback launches.
+function thinFallbackMessage(msg, validated) {
+  if (msg && isSafeUrl(msg.url)) return msg;
+  const pageUrl = validated && validated.intent && validated.intent.pageUrl;
+  if (pageUrl && isSafeUrl(pageUrl)) {
+    return { ...(msg || {}), action: "launch", url: pageUrl, pageUrl };
+  }
+  return null;
+}
+
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
@@ -638,8 +649,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   if (!validated.ok) {
     // Safety: even a rejected plan must not leave the user without a window.
-    if (msg && isSafeUrl(msg.url)) {
-      const fallback = await (deps.launchThin || launchThin)(msg, deps);
+    const fallbackMsg = thinFallbackMessage(msg, validated);
+    if (fallbackMsg) {
+      const fallback = await (deps.launchThin || launchThin)(fallbackMsg, deps);
       if (fallback.ok) {
         send("started", { pid: fallback.pid });
         return { ...fallback, planned: false, events };
@@ -675,7 +687,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       reasons: (plan && plan.reasons) || ["No playable stream"],
     });
     // Safety: a failed plan must never leave the user without a window.
-    const fallback = await (deps.launchThin || launchThin)(msg, deps);
+    const fallbackMsg = thinFallbackMessage(msg, validated);
+    if (!fallbackMsg) {
+      send("failed", { reason: "no playable stream and no page URL to fall back to", code: "BAD_URL" });
+      return { ok: false, error: "no playable stream and no page URL to fall back to", code: "BAD_URL", events, command: [] };
+    }
+    const fallback = await (deps.launchThin || launchThin)(fallbackMsg, deps);
     if (fallback.ok) send("started", { pid: fallback.pid });
     else send("failed", { reason: fallback.error, code: fallback.code });
     return { ...fallback, planned: false, events };
@@ -753,7 +770,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   } catch (error) {
     try { child.kill(); } catch { /* already gone */ }
     send("failed", { reason: String((error && error.message) || error), code: "PLAN_LOAD_FAILED" });
-    const fallback = await (deps.launchThin || launchThin)(msg, deps);
+    const fallbackMsg = thinFallbackMessage(msg, validated);
+    const fallback = fallbackMsg
+      ? await (deps.launchThin || launchThin)(fallbackMsg, deps)
+      : { ok: false, error: "no page URL to fall back to", code: "BAD_URL" };
     if (fallback.ok) send("started", { pid: fallback.pid });
     else send("failed", { reason: fallback.error, code: fallback.code });
     return { ...fallback, planned: true, events };
