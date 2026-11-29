@@ -80,15 +80,8 @@ Steps:
 3. Send the screenshots and the video frame rates to Claude. Set Status to [x] once sent.
 
 ## Card S0: Local fixture server for stream tests
-Status: [ ]
-Budget: 30
-Read: docs/DESIGN-streams.md section 9 only
-Edit: new scripts/fixtures/server.js and scripts/fixtures/make-media.js, plus a smoke test
-Change:
-- make-media.js uses ffmpeg to generate into the OS temp dir: a 10 s mp4, an HLS master with two variants, a 5 s preview HLS, and a split video and audio HLS pair.
-- server.js (127.0.0.1, node http only, several ports acting as different origins) serves: HLS with a Referer check; mp4 with Range; an iframe-embedded player page; a preview manifest beside the main one; a Widevine-style DASH manifest (ContentProtection only); an expired-token 403; a route that returns 403 after N bytes; a page with two videos. Add an hls.js blob: MSE page only if hls.js already exists in node_modules.
-- Export start() and stop(). Nothing runs at import time.
-Acceptance: the smoke test hits every route and checks status, headers and Referer behaviour; mpv plays the HLS master and the mp4 from it (one live command in the report); lint and tests green.
+Status: [x]
+Summary: Added temp-dir FFmpeg fixtures (MP4, dual-variant HLS, preview HLS, and split HLS), a three-origin Node HTTP fixture server, and route smoke coverage for Referer, Range, iframe, DRM, expiry, failover, two-video, and optional MSE pages; lint and 136 unit tests passed, and one live MPV command played the HLS master followed by MP4 with exit code 0.
 
 ## Card S1: Capture and now-playing signals (extension only)
 Status: [ ]
