@@ -12,7 +12,7 @@ const {
   LAVF_ALLOW_ALL_EXTENSIONS,
   buildPerFileOptions,
   buildYtdlRawOptions,
-  sanitizeExtractorArgs,
+  normalizeYtdlExtractorArgs,
 } = require("./mpv-options");
 const {
   isSafeUrl,
@@ -174,14 +174,14 @@ function readExtractorFailures(options = {}) {
 }
 
 function isExtractorFailed(extractorArgs, options = {}) {
-  const clean = sanitizeExtractorArgs(extractorArgs);
+  const clean = normalizeYtdlExtractorArgs(extractorArgs);
   if (!clean) return false;
   const failures = readExtractorFailures(options);
   return Object.hasOwn(failures, clean);
 }
 
 function recordExtractorFailure(extractorArgs, options = {}) {
-  const clean = sanitizeExtractorArgs(extractorArgs);
+  const clean = normalizeYtdlExtractorArgs(extractorArgs);
   if (!clean) return;
   const cacheDir = options.cacheDir || defaultCacheDir();
   const now = Number.isFinite(options.now) ? options.now : Date.now();
@@ -211,7 +211,7 @@ function buildExtractorFallbackOrder(configuredArgs) {
       raw = DEFAULT_YTDL_EXTRACTOR_ARGS;
     }
   }
-  const clean = sanitizeExtractorArgs(raw);
+  const clean = normalizeYtdlExtractorArgs(raw);
   return clean ? [clean, null] : [null];
 }
 
@@ -228,7 +228,7 @@ function getActiveExtractorArgs(options = {}) {
 function buildYtDlpArgs(pageUrl, options = {}) {
   const format = String(options.ytdlFormat || DEFAULT_YTDLP_FORMAT).trim() || DEFAULT_YTDLP_FORMAT;
   const extractorArgs = options.extractorArgs !== undefined
-    ? (sanitizeExtractorArgs(options.extractorArgs) || null)
+    ? (normalizeYtdlExtractorArgs(options.extractorArgs) || null)
     : getActiveExtractorArgs(options);
   const args = [
     "-J",
@@ -370,6 +370,7 @@ function buildLaunchArgs({
   useYtdl = false,
   ytdlFormat = DEFAULT_YTDLP_FORMAT,
   ytdlExtractorArgs = undefined,
+  subtitleLangs = DEFAULT_YTDL_SLANGS,
   cacheDir = undefined,
   ipcPipe,
   profile = "",
@@ -414,13 +415,15 @@ function buildLaunchArgs({
     const activeExtractorArgs = ytdlExtractorArgs === null
       ? null
       : getActiveExtractorArgs({ cacheDir, ytdlExtractorArgs });
+    const slangs = String(subtitleLangs || DEFAULT_YTDL_SLANGS).trim() || DEFAULT_YTDL_SLANGS;
     args.push("--ytdl-format=" + String(ytdlFormat || DEFAULT_YTDLP_FORMAT));
     args.push("--ytdl-raw-options=" + buildYtdlRawOptions({
-      subtitleLangs: DEFAULT_YTDL_SLANGS,
+      subtitleLangs: slangs,
       extractorArgs: activeExtractorArgs,
     }));
     args.push("--sub-auto=fuzzy");
-    args.push("--slang=" + DEFAULT_YTDL_SLANGS);
+    args.push("--slang=" + slangs);
+    args.push("--sid=auto");
   }
   args.push("--resume-playback=no");
   args.push(playUrl);
@@ -813,7 +816,7 @@ function runSingleYtDlp(pageUrl, rawArgs, options = {}) {
 
 async function resolveWithYtDlp(pageUrl, options = {}) {
   const candidates = options.extractorArgs !== undefined
-    ? [sanitizeExtractorArgs(options.extractorArgs) || null]
+    ? [normalizeYtdlExtractorArgs(options.extractorArgs) || null]
     : getExtractorCandidates(options);
 
   let lastErr = null;

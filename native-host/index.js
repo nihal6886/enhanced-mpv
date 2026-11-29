@@ -431,6 +431,7 @@ async function launchThin(msg, deps = {}) {
     useYtdl: resolved.useYtdl,
     ytdlFormat: resolveYtdlFormat(msg, cfg),
     ytdlExtractorArgs: msg.ytdlExtractorArgs !== undefined ? msg.ytdlExtractorArgs : cfg.ytdlExtractorArgs,
+    subtitleLangs: cfg.subtitleLangs,
     cacheDir: deps.cacheOptions && deps.cacheOptions.cacheDir,
     ipcPipe,
     profile: msg.profile || msg.mpvProfile || "",

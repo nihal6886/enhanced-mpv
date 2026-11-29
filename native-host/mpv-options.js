@@ -12,10 +12,19 @@ const FAST_START_OPTIONS = Object.freeze({
   "cache-pause-initial": "no",
 });
 
-// visionos is fast but its player response can omit captionTracks; keeping a
-// caption-capable tv client as a fallback restores automatic YouTube subtitles.
-const DEFAULT_YTDL_EXTRACTOR_ARGS = "youtube:player_client=visionos,tv;skip=hls,dash";
+// The web/default YouTube clients return captionTracks (creator and
+// auto-generated). The visionos client is faster but its player response omits
+// them, which broke automatic subtitles after v1.2.0.
+const DEFAULT_YTDL_EXTRACTOR_ARGS = "youtube:player_client=default,web;skip=hls,dash";
 const DEFAULT_YTDL_SLANGS = "en,en-US,en-GB";
+
+// Values shipped by older installs. Normalize them at launch time so an
+// existing ~/.enhanced-mpv/config.json does not keep the caption-stripping
+// client after the default changes.
+const LEGACY_YTDL_EXTRACTOR_ARGS = Object.freeze([
+  "youtube:player_client=visionos,tv;skip=hls,dash",
+  "youtube:player_client=visionos;skip=hls,dash,translated_subs",
+]);
 
 // HLS segments disguised as .png/.jpg/.html/.txt (or with no extension) are
 // rejected by libavformat's default allow-list. Allow every extension for
@@ -37,6 +46,13 @@ function sanitizeExtractorArgs(raw) {
   return String(raw).replace(/[\r\n\0]/g, "").trim();
 }
 
+function normalizeYtdlExtractorArgs(raw) {
+  const clean = sanitizeExtractorArgs(raw);
+  if (!clean) return "";
+  const legacy = LEGACY_YTDL_EXTRACTOR_ARGS.some((value) => value.toLowerCase() === clean.toLowerCase());
+  return legacy ? DEFAULT_YTDL_EXTRACTOR_ARGS : clean;
+}
+
 // mpv splits key-value list options like --ytdl-raw-options on ',', so values
 // containing ',' or starting with '%' must use mpv's %<byteLength>%<value> framing.
 function escapeMpvListValue(value) {
@@ -49,10 +65,14 @@ function buildYtdlRawOptions(options = {}) {
   const parts = [...BASE_YTDL_RAW_OPTIONS];
   const langs = String(options.subtitleLangs || "").trim();
   if (langs && langs !== "en.*") {
-    parts[parts.length - 1] = "sub-langs=" + escapeMpvListValue(langs);
+    // Keep en.* so yt-dlp downloads auto-generated English variants too; the
+    // configured list adds other languages without losing en.*.
+    const list = langs.split(",").map((value) => value.trim()).filter(Boolean);
+    if (!list.includes("en.*")) list.unshift("en.*");
+    parts[parts.length - 1] = "sub-langs=" + escapeMpvListValue(list.join(","));
   }
   const rawArgs = options.extractorArgs === undefined ? DEFAULT_YTDL_EXTRACTOR_ARGS : options.extractorArgs;
-  const cleanArgs = sanitizeExtractorArgs(rawArgs);
+  const cleanArgs = normalizeYtdlExtractorArgs(rawArgs);
   if (cleanArgs) {
     parts.push("extractor-args=" + escapeMpvListValue(cleanArgs));
   }
@@ -82,6 +102,7 @@ module.exports = {
   LAVF_IO_OPTIONS,
   BASE_YTDL_RAW_OPTIONS,
   sanitizeExtractorArgs,
+  normalizeYtdlExtractorArgs,
   escapeMpvListValue,
   buildYtdlRawOptions,
   fastStartOptions,

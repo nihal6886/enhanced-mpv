@@ -35,7 +35,18 @@ test("escapes commas for mpv ytdl-raw-options and omits extractor-args when disa
   const withLangs = buildYtdlRawOptions({ extractorArgs: "", subtitleLangs: "en,fr" });
   assert.ok(withLangs.includes("write-subs="));
   assert.ok(withLangs.includes("write-auto-subs="));
-  assert.ok(withLangs.includes("sub-langs=%5%en,fr"), withLangs);
+  assert.ok(withLangs.includes("sub-langs="), withLangs);
+  assert.ok(withLangs.includes("en.*"), withLangs);
+  assert.ok(withLangs.includes("en,fr"), withLangs);
+});
+
+test("migrates the legacy visionos extractor client and keeps en.* captions", () => {
+  const raw = buildYtdlRawOptions({ extractorArgs: "youtube:player_client=visionos,tv;skip=hls,dash" });
+  assert.ok(raw.includes("player_client=default,web"));
+  assert.ok(!raw.includes("visionos"));
+  assert.ok(raw.includes("write-subs="));
+  assert.ok(raw.includes("write-auto-subs="));
+  assert.ok(raw.includes("sub-langs=en.*"));
 });
 
 test("daemon stream preparation rejects unsafe video and audio URLs", async () => {

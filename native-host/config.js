@@ -27,7 +27,7 @@ const DEFAULTS = {
   autoInterceptDomains: [],
   clipboardWatch: false,
   ytdlFormat: "bestvideo*+bestaudio/best",
-  ytdlExtractorArgs: "youtube:player_client=visionos,tv;skip=hls,dash",
+  ytdlExtractorArgs: "youtube:player_client=default,web;skip=hls,dash",
   subtitleLangs: "en,en-US,en-GB",
   keepWarm: true,
   // Card S5: hint-driven prepare of the stream plan. false disables the
