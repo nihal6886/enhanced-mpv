@@ -492,11 +492,10 @@ end
 
 mp.register_event("start-file", function()
     file_loaded, tracks_ready, current_frame_ready = false, false, false
-    if cold_armed then
-        arm_cold(true)
-    else
-        cleanup()
-    end
+    -- start-file fires before mpv waits for network data or a --start seek.
+    -- Arm here so a fresh CLI launch and an IPC replacement both draw while
+    -- the window is visible but no video frame exists yet.
+    arm_cold(true)
 end)
 mp.register_event("file-loaded", function()
     file_loaded = true
@@ -509,7 +508,7 @@ mp.register_event("playback-restart", frame_arrived)
 mp.register_event("end-file", on_end_file)
 mp.register_event("shutdown", cleanup)
 
--- Only cold launch explicitly arms the loader; the hot focus message is a no-op.
+-- Hosts may arm early too; start-file is the reliable cold and reuse fallback.
 mp.register_script_message("enhanced-mpv-loading", function() arm_cold(true) end)
 mp.register_script_message("enhanced-mpv-focus", function() end)
 local function set_tier(value)
