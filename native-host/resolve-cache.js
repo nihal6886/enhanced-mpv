@@ -1106,6 +1106,7 @@ module.exports = {
   waitForInFlight,
   resolveWithYtDlp,
   prewarm,
+  readJsonSafe,
   resolveLaunchSource,
   runWorkerFromArgv,
 };

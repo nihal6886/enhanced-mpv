@@ -463,6 +463,10 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
       spawn: fakeSpawn,
       readConfig: () => ({ videoQuality: "1080" }),
       cacheOptions: { cacheDir },
+      playerFile: path.join(cacheDir, "player.json"),
+      isProcessAlive: () => false,
+      processLooksLikeMpv: () => false,
+      sendIpc: async () => { throw new Error("no live player in this test"); },
     };
 
     const hitRes = await launchThin({

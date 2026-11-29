@@ -22,6 +22,7 @@ const DEFAULTS = {
   opensubtitles: { apiKey: "", username: "", password: "" },
   videoQuality: "best",
   queueMode: "replace",
+  launchMode: "replace",
   autoIntercept: false,
   autoInterceptDomains: [],
   clipboardWatch: false,

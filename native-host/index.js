@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer } = require("./protocol");
-const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, resolveYtdlFormat } = require("./mpv-launcher");
+const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan } = require("./mpv-launcher");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl } = require("./sanitizer");
@@ -216,7 +216,7 @@ async function handle(msg) {
     case "register_id":
       return registerId(msg.extensionId);
     case "queue":
-      return fastDispatch(msg, "queue");
+      return launchThin({ ...msg, action: "launch", mode: "queue" });
     case "play":
     case "playNow":
       return fastDispatch(msg, "replace");
@@ -252,19 +252,98 @@ async function handle(msg) {
 
 let launchSeq = 0;
 
+const PLAYER_STATE_FILE = "player.json";
+const NEW_WINDOW_MODES = new Set(["new", "new-window", "newwindow"]);
+
+function playerStatePath(deps = {}) {
+  return deps.playerFile || path.join(configDir(), PLAYER_STATE_FILE);
+}
+
+// Keep only the origin and path: query strings and fragments can carry
+// signed tokens or cookies, and this file must never hold secrets.
+function pageUrlForState(raw) {
+  try {
+    const parsed = new URL(String(raw));
+    return parsed.origin + parsed.pathname;
+  } catch {
+    return "";
+  }
+}
+
+function readPlayerState(file) {
+  const raw = resolveCache.readJsonSafe(file);
+  if (!raw || typeof raw !== "object") return null;
+  const pid = Number(raw.pid);
+  const pipe = typeof raw.pipe === "string" ? raw.pipe : "";
+  if (!Number.isInteger(pid) || pid <= 0 || !pipe) return null;
+  return {
+    pid,
+    pipe,
+    startedAt: typeof raw.startedAt === "string" ? raw.startedAt : "",
+    url: typeof raw.url === "string" ? raw.url : "",
+  };
+}
+
+function writePlayerState(file, state) {
+  try {
+    ensureDir(path.dirname(file));
+    const tmp = file + ".tmp." + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearPlayerState(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    // Already gone or not writable: nothing to clean up.
+  }
+}
+
+async function livePlayerState(state, deps = {}) {
+  if (!state) return false;
+  const alive = deps.isProcessAlive || isProcessAlive;
+  const looksLikeMpv = deps.processLooksLikeMpv || processLooksLikeMpv;
+  const ipcSend = deps.sendIpc || sendIpc;
+  try {
+    if (!alive(state.pid) || !looksLikeMpv(state.pid)) return false;
+    const reply = await ipcSend(["get_property", "pid"], state.pipe, 500);
+    return Boolean(reply && reply.error === "success");
+  } catch {
+    return false;
+  }
+}
+
+async function raisePlayerWindow(pipe, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  try {
+    await ipcSend(["script-message", "bring-to-front"], pipe, 300);
+    const ontop = await ipcSend(["get_property", "ontop"], pipe, 300);
+    if (ontop && ontop.error === "success" && ontop.data === false) {
+      await ipcSend(["set_property", "ontop", true], pipe, 300);
+      await ipcSend(["set_property", "ontop", false], pipe, 300);
+    }
+  } catch {
+    // Best effort: the window is visible, just possibly behind another app.
+  }
+}
+
 async function launchThin(msg, deps = {}) {
   if (!msg || typeof msg !== "object" || !isSafeUrl(msg.url)) {
     return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
-  }
-  const mpvFinder = deps.findMpv || findMpv;
-  const mpvBin = mpvFinder();
-  if (!mpvBin) {
-    return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
   }
   const cfgReader = deps.readConfig || readConfig;
   const cfg = cfgReader();
   const spawnFn = deps.spawn || spawn;
   const cacheResolver = deps.resolveLaunchSource || resolveCache.resolveLaunchSource;
+  const queue = msg.mode === "queue" || msg.action === "queue";
+  const newWindow = !queue && NEW_WINDOW_MODES.has(String(cfg.launchMode || "replace").toLowerCase());
+  const stateFile = playerStatePath(deps);
+  const recorded = readPlayerState(stateFile);
   const ipcPipe = resolveCache.uniqueIpcPipe(process.pid, launchSeq++);
 
   let resolved;
@@ -284,12 +363,13 @@ async function launchThin(msg, deps = {}) {
     };
   }
 
+  const startTime = msg.start !== undefined ? msg.start : msg.startTime;
   const args = resolveCache.buildLaunchArgs({
     playUrl: resolved.playUrl,
     audioUrl: resolved.audioUrl,
     headersPayload: resolved.headersPayload,
     title: resolved.title,
-    startTime: msg.start !== undefined ? msg.start : msg.startTime,
+    startTime,
     duration: resolved.duration,
     startTimeSource: msg.startTimeSource,
     useYtdl: resolved.useYtdl,
@@ -300,6 +380,47 @@ async function launchThin(msg, deps = {}) {
     profile: msg.profile || msg.mpvProfile || "",
     configDir: msg.configDir || "",
   });
+
+  if (recorded && !newWindow && await livePlayerState(recorded, deps)) {
+    const ipcLoader = deps.loadFileIpc || loadFileIpc;
+    try {
+      await ipcLoader(resolved.playUrl, queue ? "append" : "replace", startTime, recorded.pipe, {
+        duration: resolved.duration,
+        startTimeSource: msg.startTimeSource,
+        title: resolved.title,
+        options: loadfilePlan(args).options,
+      });
+      if (!queue) {
+        await raisePlayerWindow(recorded.pipe, deps);
+        writePlayerState(stateFile, { ...recorded, url: pageUrlForState(msg.url) });
+      }
+      return {
+        ok: true,
+        error: null,
+        code: "OK",
+        pid: recorded.pid,
+        ipcPipe: recorded.pipe,
+        reused: true,
+        queued: queue,
+        cacheHit: Boolean(resolved.cacheHit),
+        ytdl: Boolean(resolved.useYtdl),
+        inFlightWaited: Boolean(resolved.inFlightWaited),
+        command: [],
+      };
+    } catch (err) {
+      appendLaunchLog("[" + new Date().toISOString() + "] player reuse failed, spawning a new window: " +
+        String((err && err.message) || err));
+      clearPlayerState(stateFile);
+    }
+  } else if (recorded && !newWindow) {
+    clearPlayerState(stateFile);
+  }
+
+  const mpvFinder = deps.findMpv || findMpv;
+  const mpvBin = mpvFinder();
+  if (!mpvBin) {
+    return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
+  }
 
   try {
     const child = spawnFn(mpvBin, args, {
@@ -312,12 +433,22 @@ async function launchThin(msg, deps = {}) {
     if (typeof child.unref === "function") {
       child.unref();
     }
+    if (Number.isInteger(child.pid) && child.pid > 0) {
+      writePlayerState(stateFile, {
+        pid: child.pid,
+        pipe: ipcPipe,
+        startedAt: new Date().toISOString(),
+        url: pageUrlForState(msg.url),
+      });
+    }
     return {
       ok: true,
       error: null,
       code: "OK",
       pid: child.pid || null,
       ipcPipe,
+      reused: false,
+      queued: queue,
       cacheHit: Boolean(resolved.cacheHit),
       ytdl: Boolean(resolved.useYtdl),
       inFlightWaited: Boolean(resolved.inFlightWaited),
@@ -487,4 +618,8 @@ module.exports = {
   writeOut,
   registerId,
   launchThin,
+  playerStatePath,
+  readPlayerState,
+  writePlayerState,
+  pageUrlForState,
 };

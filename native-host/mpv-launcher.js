@@ -1377,6 +1377,8 @@ module.exports = {
   cleanStaleTempSubs,
   launchLogPath,
   sendIpc,
+  isProcessAlive,
+  processLooksLikeMpv,
   loadFileIpc,
   loadfilePlan,
   ipcAlive,
