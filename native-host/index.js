@@ -3,11 +3,12 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
-const { encodeMessage, createFramer } = require("./protocol");
+const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan } = require("./protocol");
+const { buildPlan } = require("./stream-plan");
 const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan } = require("./mpv-launcher");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
-const { isSafeUrl } = require("./sanitizer");
+const { isSafeUrl, headerFields, joinHeaderFields } = require("./sanitizer");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
@@ -197,7 +198,7 @@ function registerId(extensionId) {
   };
 }
 
-async function handle(msg) {
+async function handle(msg, deps = {}) {
   if (!msg || typeof msg !== "object") {
     return { ok: false, error: "invalid payload", code: "BAD_URL", command: [] };
   }
@@ -226,6 +227,8 @@ async function handle(msg) {
       return resolveCache.prewarm(msg.url || msg.videoId, msg);
     case "launch":
       return launchThin(msg);
+    case "launchPlan":
+      return launchPlanned(msg, deps.emit || writeOut, deps);
     case "startRelay": {
       // Start localhost HLS relay for protected streams
       const { url, headers } = msg;
@@ -520,6 +523,232 @@ async function launchThin(msg, deps = {}) {
   }
 }
 
+// Card S4a: launch-port path. The ladder is loaded as an mpv playlist with
+// per-entry options, the host stays alive while mpv runs, and lifecycle events
+// are framed on stdout for the extension's connectNative port.
+const PLAN_IPC_TIMEOUT_MS = 5000;
+const PLAN_EVENT_PREFIX = "ENHANCED_EVENT ";
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function planEntryOptions(entry) {
+  const fields = headerFields({ headers: (entry && entry.headers) || {} });
+  return {
+    ytdl: "no",
+    "resume-playback": "no",
+    start: entry && entry.start > 0 ? "+" + String(entry.start) : "none",
+    "http-header-fields": fields.length ? joinHeaderFields(fields) : "",
+  };
+}
+
+function planLaunchArgs(ipcPipe, extraArgs = []) {
+  return [
+    "--force-window=immediate",
+    "--no-terminal",
+    "--idle=yes",
+    "--input-ipc-server=" + ipcPipe,
+    "--script-opts=stream-controller-ladder=1",
+    ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
+  ];
+}
+
+async function waitForPlanIpc(target, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  const deadline = Date.now() + PLAN_IPC_TIMEOUT_MS;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      await ipcSend(["get_property", "idle-active"], target, 600);
+      return;
+    } catch (error) {
+      lastError = error;
+      await sleep(150);
+    }
+  }
+  throw lastError || new Error("mpv IPC did not become ready");
+}
+
+async function loadPlanEntry(target, entry, mode, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  let lastError = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      return await ipcSend(["loadfile", entry.url, mode, -1, planEntryOptions(entry)], target, 900);
+    } catch (error) {
+      lastError = error;
+      await sleep(120);
+    }
+  }
+  throw lastError || new Error("loadfile failed");
+}
+
+async function launchPlanned(msg, emit = () => {}, deps = {}) {
+  const startedAt = Date.now();
+  const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
+  const events = [];
+  const emitEvent = (event) => {
+    if (!event) return;
+    events.push(event);
+    try { emit(event); } catch { /* a closed port must not stop playback */ }
+  };
+  const send = (name, data) => emitEvent(sanitizeEvent({ event: name, ...(data || {}) }, { allowLoopback: validated.allowLoopback }));
+
+  if (!validated.ok) {
+    // Safety: even a rejected plan must not leave the user without a window.
+    if (msg && isSafeUrl(msg.url)) {
+      const fallback = await (deps.launchThin || launchThin)(msg, deps);
+      if (fallback.ok) {
+        send("started", { pid: fallback.pid });
+        return { ...fallback, planned: false, events };
+      }
+    }
+    send("failed", { reason: validated.error, code: "BAD_PLAN" });
+    return { ok: false, error: validated.error, code: "BAD_PLAN", events, command: [] };
+  }
+
+  const plan = validated.ladder.length
+    ? { primary: validated.ladder[0], fallbacks: validated.ladder.slice(1), reasons: [] }
+    : await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, deps.planOptions || {});
+
+  if (!plan || !plan.primary) {
+    send("planned", {
+      primary: null,
+      fallbackCount: (plan && plan.fallbacks ? plan.fallbacks.length : 0),
+      reasons: (plan && plan.reasons) || ["No playable stream"],
+    });
+    // Safety: a failed plan must never leave the user without a window.
+    const fallback = await (deps.launchThin || launchThin)(msg, deps);
+    if (fallback.ok) send("started", { pid: fallback.pid });
+    else send("failed", { reason: fallback.error, code: fallback.code });
+    return { ...fallback, planned: false, events };
+  }
+
+  send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
+
+  const mpvBin = (deps.findMpv || findMpv)();
+  if (!mpvBin) {
+    send("failed", { reason: "mpv was not found on PATH", code: "MPV_NOT_FOUND" });
+    return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", events, command: [] };
+  }
+
+  const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, launchSeq++);
+  const args = planLaunchArgs(ipcPipe, deps.extraMpvArgs);
+  let child;
+  try {
+    child = (deps.spawn || spawn)(mpvBin, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: false,
+      shell: false,
+      env: { ...process.env, ENHANCED_MPV_LADDER: "1" },
+    });
+  } catch (error) {
+    send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
+    return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
+  }
+
+  let firstFrameMs = null;
+  let lastPlaylistPos = -1;
+  let stdoutBuffer = "";
+  const failoverTargets = new Set();
+  const emitFirstFrame = (ms) => {
+    if (firstFrameMs !== null) return;
+    firstFrameMs = Math.max(0, Number(ms) || Date.now() - startedAt);
+    send("first-frame", { ms: firstFrameMs });
+  };
+  const emitFailover = (from, to, reason, position) => {
+    const key = String(to);
+    if (failoverTargets.has(key)) return;
+    failoverTargets.add(key);
+    send("failover", { from, to, reason: reason || "error", position: position || 0 });
+  };
+  const handleMarker = (marker) => {
+    if (!marker || typeof marker !== "object") return;
+    if (marker.event === "first-frame") emitFirstFrame(marker.ms);
+    else if (marker.event === "failover") emitFailover(marker.from, marker.to, marker.reason, marker.position);
+  };
+
+  if (child.stdout) {
+    child.stdout.on("data", (chunk) => {
+      stdoutBuffer += chunk.toString("utf8");
+      let index = stdoutBuffer.indexOf("\n");
+      while (index !== -1) {
+        const line = stdoutBuffer.slice(0, index).trim();
+        stdoutBuffer = stdoutBuffer.slice(index + 1);
+        if (line.startsWith(PLAN_EVENT_PREFIX)) {
+          try { handleMarker(JSON.parse(line.slice(PLAN_EVENT_PREFIX.length))); } catch { /* ignore malformed markers */ }
+        }
+        index = stdoutBuffer.indexOf("\n");
+      }
+    });
+  }
+  if (child.stderr) child.stderr.on("data", () => {});
+
+  const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+
+  try {
+    await waitForPlanIpc(ipcPipe, deps);
+    await loadPlanEntry(ipcPipe, plan.primary, "replace", deps);
+    for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", deps);
+  } catch (error) {
+    try { child.kill(); } catch { /* already gone */ }
+    send("failed", { reason: String((error && error.message) || error), code: "PLAN_LOAD_FAILED" });
+    const fallback = await (deps.launchThin || launchThin)(msg, deps);
+    if (fallback.ok) send("started", { pid: fallback.pid });
+    else send("failed", { reason: fallback.error, code: fallback.code });
+    return { ...fallback, planned: true, events };
+  }
+
+  send("started", { pid: child.pid || null });
+
+  const pollMs = Math.max(150, Number(deps.pollMs) || 400);
+  let quitSent = false;
+  const poll = setInterval(async () => {
+    try {
+      const ipcSend = deps.sendIpc || sendIpc;
+      const posReply = await ipcSend(["get_property", "playlist-pos"], ipcPipe, 500);
+      const pos = Number(posReply && posReply.data);
+      if (Number.isFinite(pos)) {
+        if (lastPlaylistPos >= 0 && pos > lastPlaylistPos) emitFailover(lastPlaylistPos, pos, "error", 0);
+        lastPlaylistPos = pos;
+      }
+      if (firstFrameMs === null) {
+        const timeReply = await ipcSend(["get_property", "time-pos"], ipcPipe, 500);
+        if (Number(timeReply && timeReply.data) > 0) emitFirstFrame(Date.now() - startedAt);
+      }
+      // mpv is kept idle while the ladder loads (so a fast failure has a next
+      // entry); once it falls back to idle, the ladder is over.
+      if (!quitSent && (firstFrameMs !== null || failoverTargets.size > 0)) {
+        const idleReply = await ipcSend(["get_property", "idle-active"], ipcPipe, 500);
+        if (idleReply && idleReply.data === true) {
+          quitSent = true;
+          await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
+        }
+      }
+    } catch { /* mpv is exiting */ }
+  }, pollMs);
+  if (poll.unref) poll.unref();
+
+  const code = await exited;
+  clearInterval(poll);
+  if (firstFrameMs === null) {
+    send("failed", { reason: "mpv exited before playback", code: "MPV_EXIT_" + code });
+  }
+  send("ended", { code: Number.isFinite(code) ? code : null });
+  return {
+    ok: true,
+    error: null,
+    code: "OK",
+    pid: child.pid || null,
+    ipcPipe,
+    planned: true,
+    firstFrameMs,
+    events,
+    command: publicCommand(mpvBin, args),
+  };
+}
+
 function relayLog(message) {
   appendLaunchLog("[" + new Date().toISOString() + "] " + message);
 }
@@ -637,8 +866,9 @@ function main() {
   const framer = createFramer(async (msg) => {
     inFlight += 1;
     try {
-      const result = await handle(msg);
+      const result = await handle(msg, { emit: writeOut });
       writeOut(result);
+      if (msg && msg.action === "launchPlan") stdinEnded = true;
     } catch (err) {
       writeOut({
         ok: false,
@@ -673,6 +903,9 @@ module.exports = {
   writeOut,
   registerId,
   launchThin,
+  launchPlanned,
+  planEntryOptions,
+  planLaunchArgs,
   playerStatePath,
   readPlayerState,
   writePlayerState,

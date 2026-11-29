@@ -18,6 +18,12 @@ local mp = require("mp")
 local msg = require("mp.msg")
 local utils = require("mp.utils")
 
+-- Card S4a: the host asks for ladder lifecycle markers only on planned
+-- launches (--script-opts=stream-controller-ladder=1). Everything below keeps
+-- the legacy candidate state machine out of that path.
+local ladder_mode = os.getenv("ENHANCED_MPV_LADDER") == "1" or
+  mp.get_opt("ladder") == "1" or mp.get_opt("ladder") == "yes"
+
 local advance_candidate, build_header_fields, get_stream_type
 
 -- Pipeline stages from daemon
@@ -85,6 +91,10 @@ local function is_idle_or_dummy_source(path)
 end
 
 local function arm_failover()
+  if ladder_mode then
+    state.failover_armed = false
+    return false
+  end
   if state.failover_timer then
     state.failover_timer:kill()
     state.failover_timer = nil
@@ -554,8 +564,11 @@ mp.register_script_message("bridge-status", function(json)
   end
 end)
 
--- Load candidates from sources.json on startup
-load_candidates()
+-- Load candidates from sources.json on startup (never in ladder mode: the
+-- host owns the playlist there).
+if not ladder_mode then
+  load_candidates()
+end
 
 -- Initial state broadcast
 send_state_update("initialized", {
@@ -564,5 +577,67 @@ send_state_update("initialized", {
   bridge_connected = state.bridge_connected,
   bridge_candidate_count = state.bridge_candidate_count
 })
+
+-- Card S4a: ladder lifecycle markers. The host spawns mpv with the ladder as
+-- a playlist; mpv advances to the next entry when one fails, and this block
+-- restores the last position on the new entry and reports the events.
+if ladder_mode then
+  local ladder = { pos = 0, resume = 0, entry = -1, first_frame = false }
+
+  local function emit_host_event(name, data)
+    data = data or {}
+    data.event = name
+    local ok, json = pcall(utils.format_json, data)
+    if not ok or not json then return end
+    io.stdout:write("ENHANCED_EVENT " .. json .. "\n")
+    io.stdout:flush()
+  end
+
+  mp.observe_property("time-pos", "number", function(_, value)
+    if value and value > 0 then ladder.pos = value end
+  end)
+
+
+  mp.register_event("end-file", function(reason)
+    reason = reason or {}
+    -- A load failure can fire end-file before file-loaded, so fall back to the
+    -- playlist entry id (the host's ladder starts at id 1).
+    local from = ladder.entry
+    if from < 0 and type(reason.playlist_entry_id) == "number" and reason.playlist_entry_id > 0 then
+      from = reason.playlist_entry_id - 1
+    end
+    local count = mp.get_property_number("playlist-count") or 0
+    local has_next = from >= 0 and from + 1 < count
+    -- An entry that ends with an error, or one that advanced before playing
+    -- (a truncated response can look like a normal EOF), is a failover.
+    local failed = reason.error or ladder.pos < 1
+    if not (has_next and failed) then return end
+    ladder.resume = ladder.pos
+    emit_host_event("failover", {
+      from = from,
+      to = from + 1,
+      reason = tostring(reason.error or "no playback"),
+      position = ladder.resume,
+    })
+  end)
+
+  mp.register_event("file-loaded", function()
+    ladder.entry = ladder.entry + 1
+    ladder.pos = 0
+    if ladder.resume and ladder.resume > 1 then
+      mp.commandv("seek", string.format("%.3f", ladder.resume), "absolute")
+    end
+    ladder.resume = 0
+  end)
+
+  mp.register_event("playback-restart", function()
+    if ladder.first_frame then return end
+    if (mp.get_property_number("width") or 0) <= 0 then return end
+    ladder.first_frame = true
+    emit_host_event("first-frame", { position = ladder.pos })
+  end)
+
+  msg.info("stream-controller: ladder events enabled")
+end
 
 msg.info("stream-controller.lua loaded")
