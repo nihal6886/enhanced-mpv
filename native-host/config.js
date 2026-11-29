@@ -29,6 +29,9 @@ const DEFAULTS = {
   ytdlFormat: "bestvideo*+bestaudio/best",
   ytdlExtractorArgs: "youtube:player_client=visionos;skip=hls,dash,translated_subs",
   keepWarm: true,
+  // Card S5: hint-driven prepare of the stream plan. false disables the
+  // detached prepare worker; launches then use the 400 ms probe race again.
+  prepareStreams: true,
   performanceGovernorTier: "auto",
   profiles: [
     { name: "Anime Upscale", mpvProfile: "anime-upscale" },

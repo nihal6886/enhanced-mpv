@@ -398,6 +398,48 @@ function scheduleWarmLaunch() {
     .finally(() => { warmInFlight = null; });
 }
 
+// Card S5: prepare hints. The host probes the top candidates ahead of a click;
+// hints are throttled per tab so a busy page cannot spawn workers in a loop.
+const PREPARE_HINT_MIN_GAP_MS = 5000;
+const prepareHintAt = new Map();
+const prepareHintTimers = new Map();
+
+function schedulePrepareHint(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  const now = Date.now();
+  const wait = PREPARE_HINT_MIN_GAP_MS - (now - (prepareHintAt.get(tabId) || 0));
+  if (wait <= 0) {
+    prepareHintAt.set(tabId, now);
+    void sendPrepareHint(tabId);
+    return;
+  }
+  if (prepareHintTimers.has(tabId)) return;
+  const timer = setTimeout(() => {
+    prepareHintTimers.delete(tabId);
+    schedulePrepareHint(tabId);
+  }, wait);
+  prepareHintTimers.set(tabId, timer);
+}
+
+function clearPrepareHint(tabId) {
+  const timer = prepareHintTimers.get(tabId);
+  if (timer) clearTimeout(timer);
+  prepareHintTimers.delete(tabId);
+  prepareHintAt.delete(tabId);
+}
+
+async function sendPrepareHint(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || !tab.url || !/^https?:/i.test(tab.url)) return;
+    if (!getState(tabId).videos.length) return;
+    const payload = await buildPayload(tab, tab.url, { action: "play" });
+    const planMessage = buildLaunchPlanMessage(payload);
+    if (!planMessage.intent.candidates.length) return;
+    await nativeSend({ ...planMessage, action: "prepare" });
+  } catch { /* prepare is best effort; the click still probes */ }
+}
+
 function pageStreamItem(url) {
   if (!isYtdlPage(url)) return null;
   return {
@@ -1438,6 +1480,7 @@ function addVideo(tabId, url, extra) {
   const requestHeaders = state.requestHeaders.get(url) || {};
   const headers = { ...requestHeaders, ...(extra?.headers || {}) };
   const frameId = extra?.frameId || null;
+  schedulePrepareHint(tabId);
 
   const streamScore = extractedYoutubeMedia
     ? {
@@ -1915,6 +1958,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === "getState") {
       const id = msg.tabId || tabId;
+      schedulePrepareHint(id);
       let pageUrl = getState(id).page.url;
       try {
         const t = await chrome.tabs.get(id);
@@ -2882,6 +2926,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabState.delete(tabId);
   liveTraffic.delete(tabId);
   chunkManifestMap.delete(tabId);
+  clearPrepareHint(tabId);
   const timer = liveBoostTimers.get(tabId);
   if (timer) clearTimeout(timer);
   liveBoostTimers.delete(tabId);

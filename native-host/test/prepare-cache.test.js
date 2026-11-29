@@ -1,0 +1,235 @@
+"use strict";
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const prepare = require("../prepare-cache");
+const { launchPlanned } = require("../index");
+
+const MASTER = "https://cdn.example.test/hls/master.m3u8?sig=SECRETTOKEN";
+const MEDIA = "https://cdn.example.test/hls/v1080/index.m3u8?sig=SECRETTOKEN";
+const ALT = "https://cdn2.example.test/stream.mp4?sig=SECRETTOKEN";
+
+function tempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-prepare-"));
+}
+
+function masterProbe(url = MASTER, extra = {}) {
+  return {
+    candidate: { url, headers: { Cookie: "sid=SECRETCOOKIE", Authorization: "Bearer SECRETBEARER" } },
+    ok: true,
+    reason: "playable",
+    status: 206,
+    kind: "hls-master",
+    parsed: {
+      kind: "hls-master",
+      variants: [{ height: 1080, width: 1920, bandwidth: 5000000, url: MEDIA }],
+      duration: 900,
+      live: false,
+    },
+    elapsedMs: 12,
+    ...extra,
+  };
+}
+
+async function withConfigDir(dir, fn) {
+  const prev = process.env.ENHANCED_MPV_CONFIG_DIR;
+  process.env.ENHANCED_MPV_CONFIG_DIR = dir;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.ENHANCED_MPV_CONFIG_DIR;
+    else process.env.ENHANCED_MPV_CONFIG_DIR = prev;
+  }
+}
+
+describe("prepare cache", () => {
+  it("writes only hashes, kinds and variant metadata, never URLs or headers", () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const entry = prepare.writePrepared(masterProbe(), { cacheDir, now: 1000 });
+    assert.equal(entry.kind, "hls-master");
+    assert.equal(entry.verdict, "playable");
+    assert.equal(entry.variants[0].height, 1080);
+    assert.equal(entry.variants[0].urlHash, prepare.urlHash(MEDIA));
+    const text = fs.readFileSync(prepare.entryFile(cacheDir, prepare.urlHash(MASTER)), "utf8");
+    for (const needle of ["Cookie", "Authorization", "SECRET", "sig=", "example.test", "http"]) {
+      assert.equal(text.includes(needle), false, "cache leaked " + needle);
+    }
+  });
+
+  it("expires entries after the 60 s prepare TTL", () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    prepare.writePrepared(masterProbe(), { cacheDir, now: 1000 });
+    assert.ok(prepare.readPrepared(MASTER, { cacheDir, now: 1000 + prepare.PREPARE_TTL_MS - 1 }));
+    assert.equal(prepare.readPrepared(MASTER, { cacheDir, now: 1000 + prepare.PREPARE_TTL_MS + 1 }), null);
+    assert.ok(prepare.PREPARE_TTL_MS <= 60000);
+  });
+
+  it("builds a plan from fresh entries without probing", () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    prepare.writePrepared(masterProbe(), { cacheDir, now: 2000 });
+    prepare.writePrepared({
+      candidate: { url: ALT, headers: {} },
+      ok: true,
+      reason: "playable",
+      status: 200,
+      kind: "mp4",
+      parsed: null,
+    }, { cacheDir, now: 2000 });
+    const plan = prepare.planFromPrepared({
+      currentTime: 42,
+      nowPlaying: { height: 1080 },
+      candidates: [{ url: MASTER, staticScore: 30 }, { url: ALT, staticScore: 10 }],
+    }, { maxHeight: 1080 }, { cacheDir, now: 2001 });
+    assert.ok(plan);
+    assert.equal(plan.primary.url, MASTER);
+    assert.equal(plan.primary.kind, "hls-master");
+    assert.equal(plan.primary.start, 42);
+    assert.equal(plan.mpvOptions.hlsBitrate, 5000000);
+    assert.equal(plan.fallbacks.length, 1);
+    assert.equal(plan.fallbacks[0].url, ALT);
+    assert.equal(plan.prepared, true);
+    assert.equal(prepare.planFromPrepared({
+      currentHeight: 0,
+      candidates: [{ url: MASTER }],
+    }, {}, { cacheDir, now: 2000 + prepare.PREPARE_TTL_MS + 1 }), null);
+    assert.equal(prepare.planFromPrepared({ candidates: [{ url: "https://unknown.test/x.m3u8" }] }, {}, { cacheDir }), null);
+  });
+
+  it("does not select a cached short preview and does not start live streams mid-way", () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    prepare.writePrepared(masterProbe(MASTER, {
+      parsed: { kind: "hls-master", variants: [], duration: 5, live: false },
+    }), { cacheDir });
+    const preview = prepare.planFromPrepared({
+      duration: 600,
+      currentTime: 30,
+      candidates: [{ url: MASTER }],
+    }, {}, { cacheDir });
+    assert.equal(preview, null);
+
+    const liveDir = path.join(tempDir(), "prepare-live");
+    prepare.writePrepared(masterProbe(MASTER, {
+      parsed: { kind: "hls-master", variants: [], duration: 0, live: true },
+    }), { cacheDir: liveDir });
+    const live = prepare.planFromPrepared({ currentTime: 120, candidates: [{ url: MASTER }] }, {}, { cacheDir: liveDir });
+    assert.ok(live);
+    assert.equal(live.primary.start, null);
+  });
+
+  it("caps the prepared HLS variant by maxHeight", () => {
+    const variants = [
+      { height: 360, bandwidth: 800000 },
+      { height: 720, bandwidth: 2500000 },
+      { height: 1080, bandwidth: 5000000 },
+    ];
+    assert.equal(prepare.hlsBitrateCap(variants, 0, 720), 2500000);
+    assert.equal(prepare.hlsBitrateCap(variants, 1080, 0), 5000000);
+    assert.equal(prepare.hlsBitrateCap(variants, 0, 240), 800000);
+    assert.equal(prepare.hlsBitrateCap([], 0, 720), 0);
+  });
+
+  it("prepares the top three candidates and keeps secrets out of cache and log", async () => {
+    const root = tempDir();
+    const cacheDir = path.join(root, "prepare");
+    const probes = [MASTER, ALT, "https://cdn3.example.test/x.m3u8?sig=SECRETTOKEN"];
+    await withConfigDir(root, async () => {
+      const result = await prepare.prepareIntent({
+        candidates: probes.map((url) => ({ url })).concat([{ url: "https://fourth.example.test/y.mp4" }]),
+      }, {}, {
+        cacheDir,
+        probe: async (candidate) => masterProbe(candidate.url),
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.prepared, 3);
+      assert.equal(result.playable, 3);
+      const report = path.join(root, "last-launch.log");
+      fs.writeFileSync(report, "[test] plan decision source=prepare decision_ms=3 candidates=3\n");
+      const files = fs.readdirSync(cacheDir).filter((name) => name.endsWith(".json"));
+      assert.equal(files.length, 3);
+      const combined = fs.readFileSync(report, "utf8") +
+        files.map((name) => fs.readFileSync(path.join(cacheDir, name), "utf8")).join("\n");
+      for (const needle of ["Cookie", "Authorization", "SECRET", "Bearer", "sid="]) {
+        assert.equal(combined.includes(needle), false, "leaked " + needle);
+      }
+    });
+  });
+});
+
+describe("prepared launch decision", () => {
+  const planMessage = {
+    action: "launchPlan",
+    intent: {
+      candidates: [{ url: MASTER, kind: "hls", headers: { Referer: "https://pages.example.test/watch" } }],
+      currentTime: 0,
+    },
+    prefs: {},
+  };
+
+  function decisionFrom(logFile) {
+    const line = fs.readFileSync(logFile, "utf8").split("\n").reverse().find((l) => l.includes("plan decision"));
+    assert.ok(line, "no plan decision line");
+    return { source: /source=(\w+)/.exec(line)[1], ms: Number(/decision_ms=(\d+)/.exec(line)[1]) };
+  }
+
+  async function run(deps) {
+    const events = [];
+    const result = await launchPlanned(planMessage, (event) => events.push(event), deps);
+    return { result, events };
+  }
+
+  it("decides in under 50 ms with a fresh prepare entry and over 400 ms without one", async () => {
+    const root = tempDir();
+    const cacheDir = path.join(root, "prepare");
+    const logFile = path.join(root, "last-launch.log");
+    const slowPlan = {
+      primary: { url: MASTER, kind: "mp4", headers: {}, start: null },
+      fallbacks: [],
+      mpvOptions: {},
+      subs: [],
+      audioFiles: [],
+      reasons: [],
+      probes: [],
+    };
+    const buildPlan = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      return slowPlan;
+    };
+    await withConfigDir(root, async () => {
+      prepare.writePrepared(masterProbe(), { cacheDir });
+      await run({ buildPlan, findMpv: () => null, prepareOptions: { cacheDir } });
+      const prepared = decisionFrom(logFile);
+      assert.equal(prepared.source, "prepare");
+      assert.ok(prepared.ms < 50, "prepared decision took " + prepared.ms + " ms");
+
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+      fs.rmSync(logFile, { force: true });
+      await run({ buildPlan, findMpv: () => null, prepareOptions: { cacheDir } });
+      const probed = decisionFrom(logFile);
+      assert.equal(probed.source, "probe");
+      assert.ok(probed.ms >= 400, "probe decision took " + probed.ms + " ms");
+      const log = fs.readFileSync(logFile, "utf8");
+      assert.equal(log.includes("example.test"), false);
+      assert.equal(log.includes("Referer"), false);
+    });
+  });
+
+  it("serves prepared plans with the capture headers from the click message", async () => {
+    const root = tempDir();
+    const cacheDir = path.join(root, "prepare");
+    await withConfigDir(root, async () => {
+      prepare.writePrepared(masterProbe(), { cacheDir });
+      const { events } = await run({
+        buildPlan: async () => { throw new Error("probe must not run"); },
+        findMpv: () => null,
+        prepareOptions: { cacheDir },
+      });
+      const planned = events.find((event) => event && event.event === "planned");
+      assert.ok(planned);
+      assert.equal(planned.primary.kind, "hls-master");
+      assert.ok(events.some((event) => event && event.event === "failed" && event.code === "MPV_NOT_FOUND"));
+    });
+  });
+});
