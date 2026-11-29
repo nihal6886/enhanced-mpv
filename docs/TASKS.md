@@ -85,7 +85,7 @@ Summary: Added temp-dir FFmpeg fixtures (MP4, dual-variant HLS, preview HLS, and
 
 ## Card S1: Capture and now-playing signals (extension only)
 Status: [ ]
-Summary: Captures sent headers and response metadata, classifies content types and URL shapes, retains bounded candidates/segment evidence/session state, reports page nowPlaying, and passively observes MAIN-world requests/MSE without changing launch behavior; pure classification/segment tests, S0 fixture smoke, lint:js, lint:lua, and 139 tests pass.
+Summary: Captures sent headers and response metadata, classifies content types and URL shapes, retains bounded candidates/segment evidence/session state, reports page nowPlaying, and passively observes MAIN-world requests/MSE without changing launch behavior; non-HTTP page URLs now produce empty capture Referer/Origin rather than rejecting; lint:js, lint:lua, and 140 tests pass.
 Remaining: needs maintainer to open an S0 fixture page in a real browser and confirm the service-worker console reports candidate kind plus nowPlaying.
 
 ## Card S1b: Copy diagnostics (candidates only)

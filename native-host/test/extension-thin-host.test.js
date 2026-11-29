@@ -328,6 +328,38 @@ describe("Card 6b: host getConfig omits daemon settings", () => {
 });
 
 describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
+  it("captures streams without rejecting for invalid or non-HTTP page URLs", async () => {
+    for (const pageUrl of ["", "about:blank", "blob:https://example.test/id", "data:text/plain,stream", "/relative"]) {
+      const h = createBackgroundHarness();
+      const tabId = 73;
+      h.bg.getState(tabId).page.url = pageUrl;
+
+      const response = await new Promise((resolve) => {
+        h.onMessageListeners[0]({
+          type: "extractedStreams",
+          data: {
+            videoStreams: [{
+              url: "https://media.example.test/video.mp4",
+              approxDuration: 60000,
+              height: 720,
+              width: 1280,
+              bitrate: 1000000,
+            }],
+            audioStreams: [{
+              url: "https://media.example.test/audio.m4a",
+              bitrate: 128000,
+            }],
+          },
+        }, { tab: { id: tabId } }, resolve);
+      });
+
+      assert.equal(response.ok, true, pageUrl || "empty URL");
+      const state = h.bg.getState(tabId);
+      assert.equal(state.videos[0].headers.origin, "", pageUrl || "empty URL");
+      assert.equal(state.audioStreams[0].headers.origin, "", pageUrl || "empty URL");
+    }
+  });
+
   it("launches via sendNativeMessage without HTTP calls", { timeout: 60000 }, async () => {
     const h = createBackgroundHarness();
     const tab = { id: 12, url: "https://www.youtube.com/watch?v=O8yWDJDyu70", title: "Dubbed Video" };

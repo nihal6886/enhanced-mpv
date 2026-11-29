@@ -91,6 +91,25 @@ function headerValue(headers, name) {
   return String(headers[String(name).toLowerCase()] || "");
 }
 
+function parseHttpUrl(value) {
+  try {
+    const parsed = new URL(String(value || ""));
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function pageCaptureHeaders(state) {
+  const pageUrl = parseHttpUrl(state && state.page && state.page.url);
+  return {
+    referer: pageUrl ? pageUrl.href : "",
+    origin: pageUrl ? pageUrl.origin : "",
+    userAgent: navigator.userAgent,
+    cookie: state.cookies,
+  };
+}
+
 // This is deliberately independent of webRequest so fixtures can exercise the
 // same classification used for both browser traffic and MAIN-world hints.
 function classifyStreamCandidate(url, responseHeaders = {}) {
@@ -1810,12 +1829,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           state.page.selectedAudioTrack = normalizeAudioTrack(data.selectedAudioTrack);
         }
         for (const stream of data.videoStreams) {
-          const headers = {
-            referer: state.page.url,
-            origin: new URL(state.page.url).origin,
-            userAgent: navigator.userAgent,
-            cookie: state.cookies,
-          };
+          const headers = pageCaptureHeaders(state);
           addVideo(tabId, stream.url, {
             type: "youtube-extracted",
             frameId: null,
@@ -1849,12 +1863,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         if (data.audioStreams && data.audioStreams.length) {
           for (const audio of data.audioStreams) {
-            const headers = {
-              referer: state.page.url,
-              origin: new URL(state.page.url).origin,
-              userAgent: navigator.userAgent,
-              cookie: state.cookies,
-            };
+            const headers = pageCaptureHeaders(state);
             addAudioStream(tabId, audio.url, {
               source: "youtube-extracted",
               headers,
@@ -1877,12 +1886,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const url = msg.url;
       const playerType = msg.playerType || "unknown";
       if (url && (url.includes(".m3u8") || url.includes(".mpd"))) {
-        const headers = {
-          referer: state.page.url,
-          origin: new URL(state.page.url).origin,
-          userAgent: navigator.userAgent,
-          cookie: state.cookies,
-        };
+        const headers = pageCaptureHeaders(state);
         addVideo(tabId, url, {
           type: "manifest-hook",
           frameId: null,
