@@ -204,6 +204,49 @@ describe("launchPlanned ladder", () => {
     assert.equal(result.events.length, 5);
   });
 
+  it("forwards primary User-Agent and Referer as top-level mpv flags", async () => {
+    const primary = entry("http://127.0.0.1:9000/first.mp4", {
+      headers: {
+        Referer: "http://127.0.0.1:9000/",
+        "User-Agent": "Brave/158",
+        Cookie: "not-a-real-secret",
+      },
+    });
+    const args = planLaunchArgs("pipe-1", [], primary);
+    assert.equal(args.includes("--user-agent=Brave/158"), true);
+    assert.equal(args.includes("--referrer=http://127.0.0.1:9000/"), true);
+    // CRLF/NUL in a header must never reach a CLI argument.
+    const dirty = planLaunchArgs("pipe-1", [], entry("https://cdn.example.test/a.mp4", {
+      headers: { "User-Agent": "Brave\r\nX: 1", Referer: "https://page.example.test/\0" },
+    }));
+    assert.equal(dirty.some((a) => /[\r\n\0]/.test(a)), false);
+
+    const child = new FakeChild();
+    let spawnArgs = [];
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: (bin, spawnedArgs) => { spawnArgs = spawnedArgs; return child; },
+      sendIpc: async () => ({ error: "success", data: null }),
+      allowLoopback: true,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      pollMs: 1000,
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      ladder: [primary, entry("http://127.0.0.1:9000/second.mp4")],
+    }, () => {}, deps);
+    await until(() => spawnArgs.length > 0);
+    assert.equal(spawnArgs.includes("--user-agent=Brave/158"), true);
+    assert.equal(spawnArgs.includes("--referrer=http://127.0.0.1:9000/"), true);
+    assert.equal(spawnArgs.includes("--idle=yes"), true);
+    assert.equal(spawnArgs.some((a) => a.includes("not-a-real-secret")), false);
+    child.emit("exit", 0);
+    const result = await pending;
+    assert.equal(result.ok, true);
+    assert.equal(result.command.includes("--user-agent=<redacted>"), true);
+    assert.equal(result.command.includes("--referrer=<redacted>"), true);
+  });
+
   it("attaches plan.subs with sub-add after the ladder is loaded", async () => {
     const child = new FakeChild();
     const calls = [];

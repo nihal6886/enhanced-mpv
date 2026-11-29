@@ -26,7 +26,7 @@ const MODULE_PATH = path.join(ROOT, "mpv-config", "scripts", "script-modules", "
 const CORE_PATH = path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua");
 
 const COUNT = 12;
-const TARGET = 115; // longest sticker side in px (~11% of a ~1045 px window)
+const TARGET = 210; // longest sticker side in px (~20% of a ~1045 px window)
 const PAD = 2;      // even AA safety margin around the rotated bounds (1 px/side)
 
 function pad2(n) {
@@ -192,14 +192,17 @@ function svgSize(svg) {
 
 function renderSticker(browser, entry, index, rotDeg, tmpDir) {
     const { w, h } = svgSize(entry.svg);
-    const scale = TARGET / Math.max(w, h);
-    const sw = w * scale;
-    const sh = h * scale;
     const rad = (rotDeg * Math.PI) / 180;
     const cos = Math.abs(Math.cos(rad));
     const sin = Math.abs(Math.sin(rad));
-    const ow = Math.ceil(sw * cos + sh * sin) + PAD;
-    const oh = Math.ceil(sw * sin + sh * cos) + PAD;
+    // TARGET is the longest side of the finished overlay. Solve against the
+    // rotated bounding box so the baked-in angle cannot inflate it past TARGET.
+    const span = Math.max(w * cos + h * sin, w * sin + h * cos);
+    const scale = TARGET / span;
+    const sw = w * scale;
+    const sh = h * scale;
+    const ow = Math.ceil(sw * cos + sh * sin - 1e-9) + PAD;
+    const oh = Math.ceil(sw * sin + sh * cos - 1e-9) + PAD;
 
     const rootTag = entry.svg.match(/<svg\b[^>]*>/i)[0];
     const stripped = rootTag.replace(/\s(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*')/gi, "");
