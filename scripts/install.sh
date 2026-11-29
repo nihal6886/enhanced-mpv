@@ -148,6 +148,13 @@ copy_our_config() {
   done
   mkdir -p "$MPV_DIR/scripts/script-modules"
   cp -f "$ROOT/mpv-config/scripts/script-modules/"*.lua "$MPV_DIR/scripts/script-modules/"
+  # Sticker overlay assets (raw BGRA) -> $MPV_DIR/assets
+  if [ -d "$ROOT/mpv-config/assets" ]; then
+    mkdir -p "$MPV_DIR/assets"
+    cp -a "$ROOT/mpv-config/assets/." "$MPV_DIR/assets/"
+  else
+    echo "Warning: mpv-config/assets missing - run: node scripts/build-sticker-assets.js"
+  fi
   for f in "$ROOT"/mpv-config/script-opts/*; do
     [[ "$(basename "$f")" == "uosc.conf" ]] || cp -f "$f" "$MPV_DIR/script-opts/"
   done
