@@ -20,6 +20,27 @@ test("proxy manifests win via MIME, magic, probe kind, and path hints", () => {
   assert.equal(classifyKind({ url: "https://c/get?format=m3u8" }), "hls-media");
 });
 
+test("non-media scripts and assets are gated before they can score 830 as progressive", () => {
+  const script = scoreCandidate({
+    url: "https://www.gstatic.com/recaptcha/releases/abc/recaptcha__en.js",
+    contentType: "text/javascript", headers: { Referer: "https://page.test/" },
+  }, {}, {}, {}, opts);
+  assert.equal(script.gated, true);
+  assert.equal(script.score, -Infinity);
+  assert.deepEqual(script.reasons, ["gate: non-media"]);
+
+  const byExtension = scoreCandidate({ url: "https://cdn.test/player/app.mjs?v=3" }, {}, {}, {}, opts);
+  assert.equal(byExtension.gated, true);
+  assert.deepEqual(byExtension.reasons, ["gate: non-media"]);
+  for (const url of [
+    "https://cdn.test/site.css", "https://cdn.test/logo.svg", "https://cdn.test/poster.png",
+    "https://cdn.test/thumb.jpg", "https://cdn.test/goga.woff2",
+  ]) {
+    assert.equal(scoreCandidate({ url }, {}, {}, {}, opts).gated, true, url);
+  }
+  assert.equal(scoreCandidate({ url: "https://cdn.test/movie.mp4" }, {}, {}, {}, opts).gated, false);
+});
+
 test("media segments are gated; playing evidence rescues progressive-looking names", () => {
   const chunk = scoreCandidate({ url: "https://c/chunk_00012.m4s", playing: true }, {}, {}, {}, opts);
   assert.equal(chunk.gated, true);

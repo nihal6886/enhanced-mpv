@@ -60,6 +60,22 @@
     return path.toLowerCase();
   }
 
+  // Third-party scripts, stylesheets and page assets must never occupy a probe
+  // slot or outrank a real stream. The FebBox diagnostic dump showed a
+  // gstatic.com .js response scoring 830 as "progressive" because only MIME
+  // families were inspected. Gate by both MIME and a conservative extension
+  // list; text/html keeps its legacy reason for the extension's policy table.
+  const NON_MEDIA_EXT_RE = /\.(?:js|mjs|css|html|svg|png|jpg|woff2)(?:$|[?#])/i;
+  function nonMediaReason(item) {
+    const candidate = item || {};
+    const type = String(candidate.contentType || candidate.mimeType || candidate.responseType || "").toLowerCase();
+    if (/^(?:text\/javascript|application\/javascript|text\/css)$/.test(type) ||
+        type.startsWith("image/") || type.startsWith("font/")) return "gate: non-media";
+    const path = pathOf(candidate.url);
+    if (!NON_MEDIA_EXT_RE.test(path)) return "";
+    return /\.html(?:$|[?#])/.test(path) ? "gate: non-media HTML response" : "gate: non-media";
+  }
+
   // fMP4/DASH initialization boxes (_init.mp4, init.m4s, init-123.cmfv, ...).
   const INIT_SEGMENT_RE = /(?:^|[/_.-])init[-_.]?\d*\.(?:mp4|m4s|cmfv|cmfa)$/i;
   function isInitSegment(value) { return INIT_SEGMENT_RE.test(pathOf(value)); }
@@ -201,6 +217,8 @@
     const duration = number(item.duration);
 
     if (/^(blob|data):/i.test(url)) return gate("gate: browser-only URL");
+    const nonMedia = nonMediaReason(item);
+    if (nonMedia) return gate(nonMedia);
     if (isInitSegment(url)) return gate("gate: fMP4 initialization segment");
     if (isSegmentCandidate(item)) return gate("gate: media segment");
     if (item.drm === true || probe.drm === true || probe.reason === "DRM protected" ||

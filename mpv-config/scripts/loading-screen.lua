@@ -69,12 +69,20 @@ local draw_buffer = {}
 local mouse_x, mouse_y, last_mouse_time = 0, 0, 0
 local previous_mouse_x, previous_mouse_y = 0, 0
 local cache_x, cache_y = 0, 0
-local frame, trajectory = 0, {}
+local last_spawn_x, last_spawn_y = 0, 0
+local img_position, z_index, intro_spawned = 0, 1, 0
+local shadow_cache = {}
 local TRAIL_LERP = 0.1
 local TRAIL_THRESHOLD = 80
 local TRAIL_CADENCE = 1 / 60
-local TRAIL_HISTORY = 240
-for i = 1, 12 do stickers[i] = {x=0,y=0,vx=0,vy=0,angle=0,asset=i} end
+-- Exact reference-site GSAP timeline: entry 0.8 s (power1.inOut), exit starts
+-- at 0.4 s (power3.out, 0.8 s), so a badge lives 1.2 s before removal.
+local TRAIL_ENTRY = 0.8
+local TRAIL_EXIT_AT = 0.4
+local TRAIL_EXIT = 0.8
+local TRAIL_LIFETIME = 1.2
+local SHADOW_DX, SHADOW_DY = 5, 8
+for i = 1, 12 do stickers[i] = {x=0,y=0,angle=0,asset=i} end
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 local function rgb_to_ass(hex)
@@ -218,6 +226,9 @@ local function remove_overlay()
         mp.command_native({ name = "overlay-remove", id = id })
     end
     for k in pairs(overlay_cache) do overlay_cache[k] = nil end
+    -- Shadows live on the ASS canvas; clearing it and the cache removes them
+    -- together with the sticker overlays above.
+    for k in pairs(shadow_cache) do shadow_cache[k] = nil end
     overlay.data = ""
     overlay:remove()
     visible = false
@@ -232,6 +243,7 @@ local function cleanup()
     target_progress, shown_progress = 0, 0
     tracks_ready, file_loaded, current_frame_ready = false, false, false
     playback_restarted, has_video_track = false, true
+    for k in pairs(shadow_cache) do shadow_cache[k] = nil end
 end
 local function on_end_file(event)
     -- Replacing a paused prewarm item or a fast 403/404 emits end-file during a
@@ -268,18 +280,51 @@ local function center_and_scale()
     local scale = math.min(width / 1000, height / 760)
     return cx, cy, math.max(0.45, scale)
 end
--- v1.2.0 trail history: the head samples one point per frame into a bounded
--- ring; each follower reads the point (i-1)*4 frames behind the head.
-local function push_trajectory(x, y)
-    trajectory[#trajectory + 1] = { x = x, y = y, frame = frame }
-    if #trajectory > TRAIL_HISTORY then table.remove(trajectory, 1) end
+-- Exact reference-site tracker: distance from lastMousePos > 80 advances the
+-- 12-item ring buffer; the newest spawn is always drawn on top (overlay id 22).
+local function spawn_sticker(now, from_x, from_y, to_x, to_y)
+    z_index = z_index + 1
+    img_position = img_position < 12 and img_position + 1 or 1
+    local b = stickers[img_position]
+    local asset = STICKER_ASSETS[b.asset]
+    local half_w = asset and asset.w * 0.5 or 0
+    local half_h = asset and asset.h * 0.5 or 0
+    b.from_x, b.from_y = from_x - half_w, from_y - half_h
+    b.to_x, b.to_y = to_x - half_w, to_y - half_h
+    b.x, b.y = b.from_x, b.from_y
+    b.born, b.active, b.spawn_order = now, true, z_index
+    b.angle = CORE.trail_rotation(b.asset)
+    last_spawn_x, last_spawn_y = to_x, to_y
+    return b
 end
-local function by_delay(delay)
-    local target = frame - delay
-    for i = #trajectory, 1, -1 do
-        if trajectory[i].frame <= target then return trajectory[i] end
+
+-- Three concentric, diffused alpha passes offset down-right so each sticker
+-- casts a soft shadow onto the #EFF3F3 canvas without touching its bitmap.
+local function draw_shadows(out, badges, now, alpha)
+    for k in pairs(shadow_cache) do shadow_cache[k] = nil end
+    for i = #badges, 1, -1 do
+        local badge = badges[i]
+        local asset = STICKER_ASSETS[badge.asset]
+        if asset then
+            local radius = math.min(asset.w, asset.h) * 0.38
+            local age = now - badge.born
+            local base = math.floor(math.min(255, 0xC0 + alpha))
+            if age > TRAIL_EXIT_AT then
+                local exit_t = math.min(1, (age - TRAIL_EXIT_AT) / TRAIL_EXIT)
+                base = math.floor(base + (255 - base) * CORE.ease_power3_out(exit_t))
+            end
+            for layer = 1, 3 do
+                local spread = 1 + (3 - layer) * 0.18
+                local layer_alpha = string.format("%02X", math.min(255, base + (3 - layer) * 10))
+                out[#out + 1] = string.format(
+                    "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H000000&\\alpha&H%s&\\p1}%s{\\p0}",
+                    layer_alpha,
+                    CORE.shadow_path(badge.x + SHADOW_DX, badge.y + SHADOW_DY,
+                        radius * spread, radius * spread * 0.86))
+            end
+            shadow_cache[badge.spawn_order] = true
+        end
     end
-    return trajectory[1]
 end
 local function digit_event(out, x, y, digit, color, band, fs, alpha_hex)
     out[#out + 1] = string.format(
@@ -340,9 +385,9 @@ local function tick(now)
     local w, h = dimensions()
     local cx, cy, scale = center_and_scale()
     local count = #stickers
-    -- Poll the real pointer every frame. v1.2.0 treats the head as idle when
-    -- the pointer leaves the window or has not moved for 0.8 s; then it follows
-    -- a precessing figure eight instead of the cursor.
+    -- Poll the real pointer every frame. mpv reports hover=false when the
+    -- pointer leaves the window; with no movement there is no mousePos delta,
+    -- so drive the same cursor along the established Lissajous idle path.
     local mouse = mp.get_property_native("mouse-pos")
     local hover = mouse and mouse.hover == true
     if mouse and mouse.x and mouse.y then
@@ -350,8 +395,6 @@ local function tick(now)
         local mouse_delta = math.abs(mouse_x - previous_mouse_x) + math.abs(mouse_y - previous_mouse_y)
         if hover and mouse_delta > 0.7 then last_mouse_time = now end
         previous_mouse_x, previous_mouse_y = mouse_x, mouse_y
-        cache_x = cache_x == 0 and mouse_x or cache_x + (mouse_x - cache_x) * TRAIL_LERP
-        cache_y = cache_y == 0 and mouse_y or cache_y + (mouse_y - cache_y) * TRAIL_LERP
     end
     local idle = not hover or now - last_mouse_time > 0.8
     local t = now - started
@@ -361,40 +404,44 @@ local function tick(now)
     tx = cx + (tx - cx) * math.cos(precession) + math.min(w, h) * 0.042 * math.sin(angle * 0.5)
     local ty = cy + math.min(w, h) * 0.21 * math.sin(angle * 2) +
         math.min(w, h) * 0.026 * math.cos(angle * 0.5)
-    if not idle then tx, ty = cache_x, cache_y end
+    if not idle then tx, ty = mouse_x, mouse_y end
 
-    -- v1.2.0 head integration: accel 0.16, damping 0.72, one step per frame.
-    local head = stickers[1]
-    local ax, ay = (tx - head.x) * 0.16, (ty - head.y) * 0.16
-    head.vx, head.vy = (head.vx + ax) * 0.72, (head.vy + ay) * 0.72
-    head.x, head.y = head.x + head.vx, head.y + head.vy
-    frame = frame + 1
-    push_trajectory(head.x, head.y)
+    -- cacheMousePos: exactly 0.1 of the remaining distance per 60 Hz frame,
+    -- normalized by dt so a dropped frame does not slow the follower.
+    local factor = CORE.lerp_factor(TRAIL_LERP, dt, 1 / TRAIL_CADENCE)
+    cache_x = cache_x + (tx - cache_x) * factor
+    cache_y = cache_y + (ty - cache_y) * factor
 
-    -- Followers use a delayed history sample; at speed > 8 they walk back
-    -- until the sample is 34..54 px (v1.2.0's window) from the previous badge.
-    local speed = math.sqrt(head.vx * head.vx + head.vy * head.vy)
-    for i = 2, count do
-        local delay = (i - 1) * 4
-        local point = by_delay(delay)
-        if speed > 8 then
-            local desired = clamp(speed * 4, TRAIL_THRESHOLD * 0.425, TRAIL_THRESHOLD * 0.675)
-            local idx = #trajectory - delay
-            local prev = stickers[i - 1]
-            while idx > 1 do
-                local p = trajectory[idx]
-                if math.sqrt((p.x - prev.x)^2 + (p.y - prev.y)^2) >= desired then
-                    point = p
-                    break
-                end
-                idx = idx - 1
-            end
+    -- The first 12 badges enter on the reference 5/12 s stagger. Afterwards a
+    -- pointer move beyond 80 px from the last spawn advances the ring buffer.
+    if intro_spawned < count and now - started >= intro_spawned * REFERENCE_STAGGER then
+        spawn_sticker(now, cache_x, cache_y, tx, ty)
+        intro_spawned = intro_spawned + 1
+    else
+        local dx, dy = tx - last_spawn_x, ty - last_spawn_y
+        if math.sqrt(dx * dx + dy * dy) > TRAIL_THRESHOLD then
+            spawn_sticker(now, cache_x, cache_y, tx, ty)
         end
-        local b = stickers[i]
-        b.vx, b.vy = (b.vx + (point.x - b.x) * 0.34) * 0.58, (b.vy + (point.y - b.y) * 0.34) * 0.58
-        b.x, b.y = b.x + b.vx, b.y + b.vy
     end
-    for i = 1, count do stickers[i].angle = CORE.trail_rotation(i) end
+
+    -- Entry tween is power1.inOut; the overlapping 0.4 s exit tween fades the
+    -- shadow with power3.out. Removal is staggered by 0.2 s across the ring.
+    local active = {}
+    for i = 1, count do
+        local b = stickers[i]
+        local age = now - b.born
+        local retire_at = TRAIL_LIFETIME + REFERENCE_POP * (b.asset - 1) / count
+        if b.active and age < retire_at then
+            local e = CORE.ease_power1_in_out(age / TRAIL_ENTRY)
+            b.x = b.from_x + (b.to_x - b.from_x) * e
+            b.y = b.from_y + (b.to_y - b.from_y) * e
+            active[#active + 1] = b
+        else
+            b.active = false
+        end
+    end
+    table.sort(active, function(a, b) return a.spawn_order > b.spawn_order end)
+    if idle and intro_spawned >= count and #active == 0 and z_index ~= 1 then z_index = 1 end
 
     -- Real milestones only; progress eases monotonically and never invents completion.
     if file_loaded then set_progress(32) end
@@ -414,8 +461,10 @@ local function tick(now)
     out[#out + 1] = "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H" .. back ..
         "&\\alpha&H" .. alpha_hex .. "&\\p1}m 0 0 l " .. w .. " 0 l " .. w .. " " .. h ..
         " l 0 " .. h .. " l 0 0{\\p0}"
-    local staged = math.min(count, math.max(1, math.floor((now - started) / REFERENCE_STAGGER) + 1))
-    render_sticker_overlays(stickers, staged)
+    -- Shadows share the canvas ASS layer (z=2000), which sits below the
+    -- overlay-add sticker bitmaps; the newest active badge keeps id 22 on top.
+    draw_shadows(out, active, now, alpha)
+    render_sticker_overlays(active, #active)
     draw_digit(out, scale, alpha_hex)
     overlay.res_x, overlay.res_y, overlay.data = w, h, table.concat(out, "\n")
     pcall(function() overlay.z = 2000 end)
@@ -443,11 +492,14 @@ arm_cold = function(restart)
     local cx, cy = center_and_scale()
     previous_mouse_x, previous_mouse_y, last_mouse_time = 0, 0, 0
     cache_x, cache_y = cx, cy
-    -- v1.2.0 starts every badge at the screen centre with a centre-only history.
-    frame, trajectory = 0, { { x = cx, y = cy, frame = 0 } }
+    last_spawn_x, last_spawn_y = cx, cy
+    img_position, z_index, intro_spawned = 0, 1, 0
+    for k in pairs(shadow_cache) do shadow_cache[k] = nil end
     for i = 1, 12 do
         local b = stickers[i]
-        b.x, b.y, b.vx, b.vy = cx, cy, 0, 0
+        b.x, b.y = cx, cy
+        b.from_x, b.from_y, b.to_x, b.to_y = cx, cy, cx, cy
+        b.born, b.active, b.spawn_order = 0, false, 0
         b.angle = CORE.trail_rotation(i)
     end
     local function first_tick()

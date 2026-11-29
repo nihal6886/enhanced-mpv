@@ -44,6 +44,12 @@ function urlPath(value) {
 const INIT_SEGMENT_RE = /(?:^|[/_.-])init[-_.]?\d*\.(?:mp4|m4s|cmfv|cmfa)$/i;
 function isInitSegmentUrl(value) { return INIT_SEGMENT_RE.test(urlPath(value)); }
 
+// Playlist probes must be plain GETs. Ranged playlist requests are rejected by
+// proxies such as hls.shegu.net/m3u8_proxy, which then looks like a dead stream
+// and leaves the plan with primary: null. Byte ranges stay on media files only.
+const MANIFEST_EXT_RE = /\.(?:m3u8|mpd)$/i;
+function isManifestUrl(value) { return MANIFEST_EXT_RE.test(urlPath(value)); }
+
 const FRAGMENT_EXT_RE = /\.(?:ts|m4s|cmfv|cmfa|cmft)$/i;
 const NUMBERED_SEGMENT_RE = /(?:^|[/_.-])(?:seg|segment|chunk|frag|fragment|slice|media|part|audio)[-_]?\d+\.(?:mp4|m4v|m4a|mov|ts|m4s|aac|cmfv|cmfa|mp3|webm|mkv)$/i;
 const PROGRESSIVE_EXT_RE = /\.(?:mp4|m4v|mov|webm|mkv|aac|m4a|mp3)$/i;
@@ -312,7 +318,7 @@ async function probeCandidate(candidate, options = {}) {
     const timer = setTimeout(() => controller.abort(), Math.max(1, remaining));
     try {
       const headers = { ...baseHeaders };
-      if (attempt === 0) headers.Range = `bytes=0-${PROBE_RANGE_BYTES - 1}`;
+      if (attempt === 0 && !isManifestUrl(url)) headers.Range = `bytes=0-${PROBE_RANGE_BYTES - 1}`;
       const response = await fetchImpl(url, { method: "GET", headers, signal: controller.signal });
       const ttfbMs = Date.now() - startedAt;
       lastStatus = response.status;
@@ -419,7 +425,7 @@ async function readHlsMedia(url, headers, options = {}) {
     const timer = setTimeout(() => controller.abort(), Math.max(1, remaining));
     try {
       const requestHeaders = { ...headers };
-      if (attempt === 0) requestHeaders.Range = `bytes=0-${MEDIA_PLAYLIST_CAP - 1}`;
+      if (attempt === 0 && !isManifestUrl(url)) requestHeaders.Range = `bytes=0-${MEDIA_PLAYLIST_CAP - 1}`;
       const response = await fetchImpl(url, { method: "GET", headers: requestHeaders, signal: controller.signal });
       if (attempt === 0 && RETRY_STATUSES.has(response.status)) {
         try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
@@ -553,10 +559,73 @@ function orderLadder(winner, playable) {
   return ordered;
 }
 
+// FebBox-style sites capture video and audio as two separate HLS playlists.
+// The video is the top candidate; its audio sibling is probed in the same race
+// but classified hls-audio-only, so attach it to the chosen entry explicitly.
+function splitAudioFor(winner, intent, raceResults) {
+  if (!winner || !winner.candidate ||
+      String(winner.candidate.kind || "").toLowerCase() !== "hls-video-only") return null;
+  const results = Array.isArray(raceResults) ? raceResults : [];
+  const probed = results.find((result) => result && result.ok && result.candidate &&
+    String(result.candidate.kind || "").toLowerCase() === "hls-audio-only");
+  if (probed) {
+    const url = probed.effectiveUrl || probed.candidate.url;
+    return {
+      url,
+      language: probed.candidate.language || "",
+      name: probed.candidate.name || "",
+      headers: headersForUrl(probed.headers || {}, probed.candidate.url, url),
+    };
+  }
+  const captured = ((intent && intent.candidates) || []).find((candidate) => candidate &&
+    String(candidate.kind || "").toLowerCase() === "hls-audio-only" &&
+    candidate.url && isSafeUrl(candidate.url));
+  if (!captured) return null;
+  return {
+    url: captured.url,
+    language: captured.language || "",
+    name: captured.name || "",
+    headers: headerMap(captured.headers),
+  };
+}
+
+// Proxy quirks can fail every probe even though the top captured manifest is
+// playable. Allow the highest-scored captured HLS manifest (>= 1000) through
+// with its captured headers rather than returning primary: null.
+function fallbackManifestResult(intent) {
+  const candidates = (intent && Array.isArray(intent.candidates)) ? intent.candidates : [];
+  const top = candidates.filter((candidate) => {
+    if (!candidate || !candidate.url || !isSafeUrl(candidate.url)) return false;
+    if (!/^hls-(?:master|media|video-only)$/i.test(String(candidate.kind || ""))) return false;
+    return (Number(candidate.staticScore) || 0) >= 1000;
+  }).sort((a, b) => (Number(b.staticScore) || 0) - (Number(a.staticScore) || 0))[0];
+  if (!top) return null;
+  return {
+    candidate: top,
+    ok: true,
+    reason: "unverified manifest fallback",
+    kind: /master/i.test(String(top.kind)) ? "hls-master" : "hls-media",
+    parsed: null,
+    headers: headerMap(top.headers),
+    effectiveUrl: top.url,
+    status: 200,
+    completedAt: Date.now(),
+    elapsedMs: 0,
+  };
+}
+
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
   const race = await probeRace(intent.candidates, options);
   const playable = race.results.filter((result) => result.ok && !previewGate(result, intent));
-  const winner = race.winner && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
+  let winner = race.winner && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
+  if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {
+    const fallbackResult = fallbackManifestResult(intent);
+    if (fallbackResult) {
+      race.results.push(fallbackResult);
+      playable.push(fallbackResult);
+      winner = fallbackResult;
+    }
+  }
   let entryDrm = false;
   let entryPreview = false;
   const failPlan = (extraReason) => {
@@ -586,6 +655,10 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // with the probe result). Keep that raw manifest as a rung behind the variant:
   // mpv's own demuxer can often play it when the direct variant fails.
   const primary = entries[0];
+  const splitAudio = splitAudioFor(winner, intent, race.results);
+  if (splitAudio && !(primary.audioFiles || []).some((audio) => audio && audio.url === splitAudio.url)) {
+    primary.audioFiles = [...(primary.audioFiles || []), splitAudio];
+  }
   if (primary.kind === "hls-media" && primary.sourceUrl && primary.sourceUrl !== primary.url &&
       !entries.some((entry) => entry.url === primary.sourceUrl)) {
     entries.splice(1, 0, {
@@ -617,6 +690,7 @@ module.exports = {
   SCORE_GRACE_MS,
   headerMap,
   isInitSegmentUrl,
+  isManifestUrl,
   isSegmentUrl,
   mp4Boxes,
   initOnlyBody,
@@ -634,4 +708,6 @@ module.exports = {
   headersForUrl,
   pickAudioRendition,
   orderLadder,
+  splitAudioFor,
+  fallbackManifestResult,
 };

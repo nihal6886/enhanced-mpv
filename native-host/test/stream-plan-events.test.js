@@ -335,6 +335,36 @@ describe("launchPlanned ladder", () => {
     assert.equal(fallbackMessage && fallbackMessage.action, "launch");
   });
 
+  it("never spawns mpv on 'No playable stream': uses the top captured stream URL", async () => {
+    const emitted = [];
+    let spawned = false;
+    let fallbackMessage = null;
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { spawned = true; throw new Error("must not spawn an empty playlist"); },
+      buildPlan: async () => ({ primary: null, fallbacks: [], reasons: ["No playable stream"] }),
+      launchThin: async (message) => {
+        fallbackMessage = message;
+        return { ok: true, pid: 909 };
+      },
+    };
+    const result = await launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [
+        { url: "https://cdn.test/a.m3u8", kind: "hls-media", staticScore: 3000 },
+        { url: "https://cdn.test/b.mp4", kind: "progressive", staticScore: 800 },
+      ] },
+    }, (event) => emitted.push(event), deps);
+
+    assert.equal(spawned, false);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started"]);
+    assert.deepEqual(emitted[0].reasons, ["No playable stream"]);
+    assert.equal(emitted[0].primary, null);
+    assert.equal(fallbackMessage && fallbackMessage.url, "https://cdn.test/a.m3u8");
+    assert.equal(result.ok, true);
+    assert.equal(result.planned, false);
+  });
+
   it("keeps working when the click payload url is not usable", async () => {
     const emitted = [];
     const deps = {
