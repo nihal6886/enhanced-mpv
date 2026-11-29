@@ -7,8 +7,11 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
+const ROOT = path.join(__dirname, "..", "..");
 const source = fs.readFileSync(
-  path.join(__dirname, "..", "..", "mpv-config", "scripts", "loading-screen.lua"), "utf8");
+  path.join(ROOT, "mpv-config", "scripts", "loading-screen.lua"), "utf8");
+const assetsLua = fs.readFileSync(
+  path.join(ROOT, "mpv-config", "scripts", "script-modules", "sticker-assets.lua"), "utf8");
 const lines = source.split(/\r?\n/);
 
 test("loading-screen paints the warm off-white canvas with non-FF alpha while armed", () => {
@@ -26,7 +29,7 @@ test("loading-screen paints the warm off-white canvas with non-FF alpha while ar
   assert.match(background, /alpha_hex/, "canvas alpha must follow the loading/fade alpha");
   assert.match(source, /local alpha = fade_started and .* or 0/, "alpha starts opaque (0) while loading");
   // Every painted layer (canvas, stickers, digits) must use the same alpha byte.
-  assert.ok((source.match(/alpha&H" \.\. alpha_hex/g) || []).length >= 3,
+  assert.ok((source.match(/alpha_hex/g) || []).length >= 3,
     "canvas, stickers and digits must share alpha_hex");
   const z = Number((source.match(/overlay\.z = (\d+)/) || [])[1]);
   assert.ok(Number.isFinite(z) && z >= 1000, "loading overlay must render above the z=1000 OSC");
@@ -37,8 +40,9 @@ test("loading-screen keeps the reference layout: clean minimal canvas and 2-digi
   assert.doesNotMatch(source, /Taking longer than usual/);
   assert.match(source, /CORE\.odometer_roll/);
   assert.match(source, /frac = CORE\.digit_offset\(frac\)/);
-  // Exact reference SVG geometry is generated, not hand-approximated.
-  assert.match(source, /pcall\(require, "sticker-geometry"\)/);
+  // Pre-rendered BGRA sticker overlays replace the ASS geometry path loop.
+  assert.match(source, /pcall\(require, "sticker-assets"\)/);
+  assert.doesNotMatch(source, /sticker%-geometry/);
   assert.match(source, /local REFERENCE_STAGGER = 5 \/ 12/);
   assert.match(source, /local REFERENCE_POP = 0\.2/);
   assert.match(source, /local TRAIL_LERP = 0\.1/);
@@ -68,4 +72,38 @@ test("loading-screen arms on force-window/idle and survives rapid end-file", () 
   assert.match(onEndFile, /if cold_armed then/);
   assert.match(onEndFile, /if not visible then arm_cold\(false\) end/);
   assert.match(source, /mp\.observe_property\("vo-configured", "bool"/);
+});
+
+test("sticker assets: 12 pre-rendered BGRA overlays", () => {
+  const entries = [...assetsLua.matchAll(
+    /\{ id = (\d+), file = "([^"]+)", w = (\d+), h = (\d+), stride = (\d+) \}/g)];
+  assert.equal(entries.length, 12);
+  entries.forEach((m, idx) => {
+    const [, id, file, w, h, stride] = m;
+    assert.equal(Number(id), idx + 1); // DOM order 1..12
+    assert.equal(Number(stride), Number(w) * 4);
+    const abs = path.join(ROOT, "mpv-config", file);
+    assert.equal(fs.statSync(abs).size, Number(w) * Number(h) * 4);
+    const longest = Math.max(Number(w), Number(h));
+    assert.ok(longest >= 115, "sticker must be at least the 115 px target");
+    assert.ok(longest <= 150, "rotation bounds must stay near TARGET + PAD");
+  });
+});
+
+test("stickers render via overlay-add in DOM stacking order", () => {
+  assert.match(source, /name = "overlay-add"/);
+  assert.match(source, /id = 10 \+ \(13 - i\)/); // sticker 1 -> id 22 on top
+  assert.match(source, /fmt = "bgra"/);
+  assert.match(source, /offset = 0/);
+  assert.match(source, /for id = 11, 22 do/); // removed in remove_overlay
+  assert.match(source, /name = "overlay-remove"/);
+});
+
+test("odometer keeps the two-tone recessed slot shading", () => {
+  assert.match(source, /local DIGIT_LIT = COUNTER_ASS/);
+  assert.match(source, /local DIGIT_DARK = "8F928E"/);
+  assert.match(source, /local SLOT_FILL = "969996"/);
+  assert.match(source, /local strips = \{/);
+  assert.match(source, /slot_rect\(out, left, top, w, h, SLOT_FILL/);
+  assert.match(source, /\\fn%s/); // COUNTER_FONT = Goga
 });

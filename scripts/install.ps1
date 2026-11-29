@@ -602,6 +602,16 @@ Get-ChildItem $BundledMpvConfig -File -Recurse | ForEach-Object {
   Copy-Item -LiteralPath $_.FullName -Destination $target -Force
 }
 
+# Sticker overlay assets (raw BGRA) -> %APPDATA%\mpv\assets\
+$assetsSource = Join-Path $BundledMpvConfig "assets"
+$assetsTarget = Join-Path $MpvDir "assets"
+if (Test-Path $assetsSource -PathType Container) {
+  New-Item -ItemType Directory -Force -Path $assetsTarget | Out-Null
+  Copy-Item -Path (Join-Path $assetsSource "*") -Destination $assetsTarget -Recurse -Force
+} else {
+  Write-Warning "mpv-config/assets missing - run: node scripts/build-sticker-assets.js"
+}
+
 # Custom player icon used by window-icon.lua and the Start Menu shortcut.
 $MpvIco = Join-Path $MpvDir "enhanced-mpv.ico"
 Copy-Item (Join-Path $Root "assets\enhanced-mpv.ico") $MpvIco -Force

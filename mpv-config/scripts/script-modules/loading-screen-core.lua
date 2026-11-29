@@ -27,11 +27,11 @@ end
 
 -- Reference trail spawn rotation is a random integer in [10, 19] with a random
 -- sign; the loader uses a deterministic per-sticker seed instead of math.random.
-function M.trail_rotation(vx, seed)
-    local index = math.abs(math.floor(seed or 0)) % 10
-    local sign = (math.floor(seed or 0) % 2 == 0) and 1 or -1
+function M.trail_rotation(i)
+    local index = math.floor(math.abs(i)) % 10
+    local sign = 1 - 2 * (math.abs(i) % 2)
     local base = (10 + index) * sign
-    return math.max(-14, math.min(14, (vx or 0) * 0.025)) + base
+    return base
 end
 
 -- Two-digit odometer roll: ones roll continuously; tens roll across x9 -> (x+1)0.

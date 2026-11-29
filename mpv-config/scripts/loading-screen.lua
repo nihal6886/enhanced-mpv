@@ -38,12 +38,20 @@ if not ok_core then
     msg.error("enhanced-mpv-loading: failed to load loading-screen-core: " .. tostring(CORE))
     return
 end
-local ok_sticker, STICKER = pcall(require, "sticker-geometry")
+local ok_sticker, STICKER_ASSETS = pcall(require, "sticker-assets")
 if not ok_sticker then
     -- The overlay must never block playback when a generated asset is absent.
-    msg.warn("enhanced-mpv-loading: sticker geometry unavailable: " .. tostring(STICKER))
-    STICKER = { size = 100, order = {}, stickers = {} }
+    msg.warn("enhanced-mpv-loading: sticker assets unavailable: " .. tostring(STICKER_ASSETS))
+    STICKER_ASSETS = {}
 end
+local sticker_paths = {}
+for i, asset in ipairs(STICKER_ASSETS) do
+    sticker_paths[i] = mp.find_config_file(asset.file)
+    if not sticker_paths[i] then
+        msg.warn("missing sticker asset: " .. asset.file .. " (re-run scripts/install.ps1)")
+    end
+end
+local overlay_cache = {}
 
 local overlay = mp.create_osd_overlay("ass-events")
 pcall(function() overlay.z = 2000 end)
@@ -64,7 +72,7 @@ local cache_x, cache_y, spawn_x, spawn_y, spawn_cursor = 0, 0, 0, 0, 1
 local TRAIL_LERP = 0.1
 local TRAIL_THRESHOLD = 80
 local badge_count, cadence = 12, 1 / 60
-for i = 1, 12 do stickers[i] = {x=0,y=0,vx=0,vy=0,angle=0} end
+for i = 1, 12 do stickers[i] = {x=0,y=0,vx=0,vy=0,angle=0,asset=i} end
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 local function rgb_to_ass(hex)
@@ -81,8 +89,9 @@ local COUNTER_ASS = rgb_to_ass(COUNTER_HEX)
 local COUNTER_FONT = "Goga"
 local REFERENCE_STAGGER = 5 / 12
 local REFERENCE_POP = 0.2
--- Generated from the reference SVGs in exact DOM stacking order (back to front).
-local GEOMETRY = STICKER.stickers or {}
+local DIGIT_LIT = COUNTER_ASS
+local DIGIT_DARK = "8F928E"
+local SLOT_FILL = "969996"
 local function set_progress(value)
     target_progress = math.max(target_progress, clamp(value, 0, 99))
 end
@@ -96,6 +105,39 @@ local MAX_VISIBLE_SECONDS = clamp(tonumber(opts.max_visible) or 20, 2, 300)
 local END_FILE_GRACE = clamp(tonumber(opts.end_file_grace) or 1.5, 0.1, 10)
 local fallback_traced = false
 local end_file_timer
+
+-- Sticker overlays: exact pre-rendered BGRA bitmaps, ids 11..22.
+-- Sticker 1 is leading and gets id 22 (top); sticker 12 gets id 11 (bottom).
+local function render_sticker_overlays(badges, count)
+    for i = 1, count do
+        local id = 10 + (13 - i)
+        local badge = badges[i]
+        local cached = overlay_cache[id]
+        if badge and sticker_paths[badge.asset] then
+            local asset = STICKER_ASSETS[badge.asset]
+            local x = math.floor(badge.x - asset.w / 2)
+            local y = math.floor(badge.y - asset.h / 2)
+            if not cached or cached.x ~= x or cached.y ~= y or cached.asset ~= badge.asset then
+                mp.command_native({
+                    name = "overlay-add", id = id, x = x, y = y,
+                    file = sticker_paths[badge.asset], offset = 0, fmt = "bgra",
+                    w = asset.w, h = asset.h, stride = asset.stride,
+                })
+                overlay_cache[id] = { x = x, y = y, asset = badge.asset }
+            end
+        elseif cached then
+            mp.command_native({ name = "overlay-remove", id = id })
+            overlay_cache[id] = nil
+        end
+    end
+    for id = 11, 22 - count do
+        if overlay_cache[id] then
+            mp.command_native({ name = "overlay-remove", id = id })
+            overlay_cache[id] = nil
+        end
+    end
+end
+
 local function vo_passes_count()
     local passes = mp.get_property_native("vo-passes")
     if type(passes) ~= "table" then return nil end
@@ -171,6 +213,10 @@ local function frame_arrived()
 end
 local function remove_overlay()
     if timer then timer:kill(); timer = nil end
+    for id = 11, 22 do
+        mp.command_native({ name = "overlay-remove", id = id })
+    end
+    for k in pairs(overlay_cache) do overlay_cache[k] = nil end
     overlay.data = ""
     overlay:remove()
     visible = false
@@ -221,19 +267,38 @@ local function center_and_scale()
     local scale = math.min(width / 1000, height / 760)
     return cx, cy, math.max(0.45, scale)
 end
+local function slot_rect(out, x, y, w, h, color, alpha_hex)
+    out[#out + 1] = string.format(
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H%s&\\alpha&H%s&\\p1}" ..
+        "m 0 0 l %d 0 l %d %d l 0 %d l 0 0{\\p0}",
+        x, y, color, alpha_hex, w, w, h, h)
+end
+local function digit_event(out, x, y, digit, color, band, fs, alpha_hex)
+    out[#out + 1] = string.format(
+        "{\\an5\\pos(%d,%d)\\bord0\\shad0\\clip(%d,%d,%d,%d)" ..
+        "\\1c&H%s&\\alpha&H%s&\\fn%s\\fs%d}%d",
+        x, y, band[1], band[2], band[3], band[4], color, alpha_hex, COUNTER_FONT, fs, digit)
+end
 local function digit_column(out, value, place, x, y, scale, alpha_hex)
     local h = math.floor(165 * scale)
-    local clip_h = h * 1.05
+    local w = math.floor(h * 0.76)
     local curr, next_d, frac = CORE.odometer_roll(value, place)
     frac = CORE.digit_offset(frac)
-    local left, top = math.floor(x - h * 0.38), math.floor(y - clip_h * 0.5)
-    local right, bottom = math.floor(x + h * 0.38), math.floor(y + clip_h * 0.5)
-    local common = "\\an5\\clip(" .. left .. "," .. top .. "," .. right .. "," .. bottom ..
-        ")\\fs" .. h .. "\\fn" .. COUNTER_FONT .. "\\bord0\\shad0\\1c&H" .. COUNTER_ASS ..
-        "&\\alpha&H" .. alpha_hex .. "}"
-    out[#out + 1] = "{\\pos(" .. math.floor(x) .. "," .. math.floor(y - frac * h) .. ")" .. common .. curr
-    if frac > 0.005 then
-        out[#out + 1] = "{\\pos(" .. math.floor(x) .. "," .. math.floor(y + (1 - frac) * h) .. ")" .. common .. next_d
+    local left, top = math.floor(x - w * 0.5), math.floor(y - h * 0.5)
+    local right, bottom = left + w, top + h
+    local mid = math.floor((top + bottom) * 0.5)
+    slot_rect(out, left, top, w, h, SLOT_FILL, alpha_hex)
+    slot_rect(out, left, top, w, 1, DIGIT_DARK, alpha_hex)
+    local strips = {
+        {DIGIT_DARK, {left, top, right, mid}},
+        {DIGIT_LIT, {left, mid, right, bottom}},
+    }
+    for _, strip in ipairs(strips) do
+        local color, band = strip[1], strip[2]
+        digit_event(out, math.floor(x), math.floor(y - frac * h), curr, color, band, h, alpha_hex)
+        if frac > 0.005 then
+            digit_event(out, math.floor(x), math.floor(y + (1 - frac) * h), next_d, color, band, h, alpha_hex)
+        end
     end
 end
 local function draw_digit(out, scale, alpha_hex)
@@ -246,27 +311,6 @@ local function draw_digit(out, scale, alpha_hex)
         digit_column(out, shown, place, x, base_y, scale, alpha_hex)
     end
 end
-local function draw_sticker(out, badge, index, scale, alpha_hex, time)
-    -- Reference mobile entry: 5/12 s stagger, 0.2 s pop from 1.8 -> 1 with
-    -- the GSAP overshoot easing (0.14, 1.65, 0.36, 1).
-    local t = clamp((time - started - (index - 1) * REFERENCE_STAGGER) / REFERENCE_POP, 0, 1)
-    local inv = 1 - t
-    local overshoot = 1 - 2.2 * inv ^ 3 + 1.2 * inv ^ 2
-    local pop = 1.8 - 0.8 * overshoot
-    local exit = fade_started and clamp(1 - (time - fade_started - (12 - index) * 0.012) / 0.2, 0, 1) or 1
-    local size = math.floor(300 * scale * pop * exit)
-    local angle = badge.angle
-    local x, y = math.floor(badge.x), math.floor(badge.y)
-    local transform = string.format("\\frz%.1f\\fscx%d\\fscy%d", angle, size, size)
-    for _, shape in ipairs(GEOMETRY[index] or {}) do
-        local border = shape.stroke ~= "" and "\\bord1\\2c&H" .. rgb_to_ass("#" .. shape.stroke) .. "&" or "\\bord0"
-        local fill = shape.fill ~= "" and rgb_to_ass("#" .. shape.fill) or COUNTER_ASS
-        local tags = "\\an7\\pos(" .. x .. "," .. y .. ")\\shad0\\alpha&H" .. alpha_hex .. "&" ..
-            transform .. border .. "\\1c&H" .. fill .. "&\\p1"
-        out[#out + 1] = "{" .. tags .. "}" .. shape.drawing .. "{\\p0}"
-    end
-end
-
 local function tick(now)
     if not visible then return end
     if not started then return end
@@ -296,7 +340,7 @@ local function tick(now)
         badge_count, cadence, slow_since = tier >= 2 and 4 or 12, tier >= 2 and 0.03 or 1 / 60, nil
         if timer then timer:kill(); timer = mp.add_periodic_timer(cadence, function() tick(mp.get_time()) end) end
     end
-    if fade_started and now - fade_started >= 0.15 then cleanup(); return end
+    if fade_started and now - fade_started >= REFERENCE_POP then cleanup(); return end
 
     local w, h = dimensions()
     local cx, cy, scale = center_and_scale()
@@ -321,7 +365,7 @@ local function tick(now)
             local next_badge = stickers[spawn_cursor]
             next_badge.x, next_badge.y = cache_x, cache_y
             next_badge.vx, next_badge.vy = 0, 0
-            next_badge.angle = CORE.trail_rotation(stickers[1].vx, spawn_cursor)
+            next_badge.angle = CORE.trail_rotation(spawn_cursor)
             spawn_x, spawn_y = mouse_x, mouse_y
         end
     end
@@ -339,7 +383,7 @@ local function tick(now)
     -- Semi-implicit spring integration: stable under a clamped 50 ms time step.
     head.x, head.vx = CORE.spring(head.x, head.vx, tx, dt)
     head.y, head.vy = CORE.spring(head.y, head.vy, ty, dt)
-    head.angle = CORE.trail_rotation(head.vx, 1)
+    head.angle = CORE.trail_rotation(1)
     local gap = 27 * scale
     for i = 2, count do
         local prev = stickers[i - 1]
@@ -350,7 +394,7 @@ local function tick(now)
         local gy = dist > 0.001 and (prev.y + (dy / dist) * gap) or prev.y
         b.x, b.vx = CORE.spring(b.x, b.vx, gx, dt)
         b.y, b.vy = CORE.spring(b.y, b.vy, gy, dt)
-        b.angle = CORE.trail_rotation(b.vx, i)
+        b.angle = CORE.trail_rotation(i)
     end
 
     -- Real milestones only; progress eases monotonically and never invents completion.
@@ -361,7 +405,7 @@ local function tick(now)
     shown_progress = clamp(CORE.progress(shown_progress, target_progress, dt), 0, 99)
     if current_frame_ready then shown_progress = 99 end
 
-    local alpha = fade_started and math.floor(clamp((now - fade_started) / 0.15, 0, 1) * 255) or 0
+    local alpha = fade_started and math.floor(clamp((now - fade_started) / REFERENCE_POP, 0, 1) * 255) or 0
     local alpha_hex = string.format("%02X", alpha)
     local out = draw_buffer
     for i = #out, 1, -1 do out[i] = nil end
@@ -371,7 +415,8 @@ local function tick(now)
     out[#out + 1] = "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H" .. back ..
         "&\\alpha&H" .. alpha_hex .. "&\\p1}m 0 0 l " .. w .. " 0 l " .. w .. " " .. h ..
         " l 0 " .. h .. " l 0 0{\\p0}"
-    for i = count, 1, -1 do draw_sticker(out, stickers[i] or head, i, scale, alpha_hex, now) end
+    local staged = math.min(count, math.max(1, math.floor((now - started) / REFERENCE_STAGGER) + 1))
+    render_sticker_overlays(stickers, staged)
     draw_digit(out, scale, alpha_hex)
     overlay.res_x, overlay.res_y, overlay.data = w, h, table.concat(out, "\n")
     pcall(function() overlay.z = 2000 end)
@@ -408,7 +453,7 @@ arm_cold = function(restart)
         local b = stickers[i]
         b.x = cx + (6 - i) * gap
         b.y = cy + math.sin(i * 0.45) * 26 * scale
-        b.vx, b.vy, b.angle = 0, 0, CORE.trail_rotation(0, i)
+        b.vx, b.vy, b.angle = 0, 0, CORE.trail_rotation(i)
     end
     local function first_tick()
         if not visible then return end
