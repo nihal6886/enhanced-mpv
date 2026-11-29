@@ -531,14 +531,33 @@ async function launchThin(msg, deps = {}) {
 // are framed on stdout for the extension's connectNative port.
 const PLAN_IPC_TIMEOUT_MS = 5000;
 const PLAN_EVENT_PREFIX = "ENHANCED_EVENT ";
+// A load failure can leave mpv momentarily idle between ladder rungs. Give
+// stream-controller.lua time to advance before treating idle as "ladder over".
+const PLAN_IDLE_QUIT_GRACE_MS = 1500;
+const PLAN_STDERR_MAX_LINES = 8;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// mpv stderr can contain signed URLs and header values. Keep only the error
+// text that explains a failed load, with credentials and URLs removed.
+function redactMpvStderr(text) {
+  return String(text || "")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[url]")
+    .replace(/(cookie|authorization|token|signature|key|secret)=[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/([?&][^=&\s]*(?:key|token|sig|sign|auth|secret)[^=&\s]*=)[^&\s]+/gi, "$1[redacted]")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 600);
+}
+
 function planEntryOptions(entry) {
   const fields = headerFields({ headers: (entry && entry.headers) || {} });
   return {
+    // Direct HLS/MP4 rungs must not be re-resolved by ytdl_hook (it rejects
+    // m3u8_proxy-style URLs). Values stay strings for mpv's loadfile options.
     ytdl: "no",
     "resume-playback": "no",
     start: entry && entry.start > 0 ? "+" + String(entry.start) : "none",
@@ -555,6 +574,7 @@ function planLaunchArgs(ipcPipe, extraArgs = []) {
     "--sid=auto",
     "--sub-auto=fuzzy",
     "--script-opts=stream-controller-ladder=1",
+    "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
     ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];
 }
@@ -665,8 +685,15 @@ function prepareStreams(msg, deps = {}) {
 
 // The plan message may carry no top-level url (an intent-only build), so the
 // click's page URL from the intent is what the thin fallback launches.
-function thinFallbackMessage(msg, validated) {
+function thinFallbackMessage(msg, validated, plan) {
   if (msg && isSafeUrl(msg.url)) return msg;
+  // With no top-level URL, retry the original manifest rather than only the
+  // page: launchThin owns header handling and its own HLS/yt-dlp heuristics.
+  const rawUrl = plan && plan.primary && (plan.primary.sourceUrl || plan.primary.url);
+  if (rawUrl && isSafeUrl(rawUrl)) {
+    const pageUrl = validated && validated.intent && validated.intent.pageUrl;
+    return { ...(msg || {}), action: "launch", url: rawUrl, pageUrl };
+  }
   const pageUrl = validated && validated.intent && validated.intent.pageUrl;
   if (pageUrl && isSafeUrl(pageUrl)) {
     return { ...(msg || {}), action: "launch", url: pageUrl, pageUrl };
@@ -765,16 +792,21 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   let firstFrameMs = null;
   let lastPlaylistPos = -1;
   let stdoutBuffer = "";
+  let lastProgressAt = Date.now();
+  const stderrLines = [];
+  const stderrDetail = () => (stderrLines.length ? " mpv stderr: " + stderrLines.join(" | ") : "");
   const failoverTargets = new Set();
   const emitFirstFrame = (ms) => {
     if (firstFrameMs !== null) return;
     firstFrameMs = Math.max(0, Number(ms) || Date.now() - startedAt);
+    lastProgressAt = Date.now();
     send("first-frame", { ms: firstFrameMs });
   };
   const emitFailover = (from, to, reason, position) => {
     const key = String(to);
     if (failoverTargets.has(key)) return;
     failoverTargets.add(key);
+    lastProgressAt = Date.now();
     send("failover", { from, to, reason: reason || "error", position: position || 0 });
   };
   const handleMarker = (marker) => {
@@ -797,7 +829,22 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       }
     });
   }
-  if (child.stderr) child.stderr.on("data", () => {});
+  if (child.stderr) {
+    if (child.stderr.setEncoding) child.stderr.setEncoding("utf8");
+    let pending = "";
+    child.stderr.on("data", (chunk) => {
+      pending += chunk.toString("utf8");
+      const lines = pending.split(/\r?\n/);
+      pending = lines.pop() || "";
+      for (const line of lines) {
+        if (!/error|failed|cannot|unable|forbidden|not found|403|401|404|timeout|invalid/i.test(line)) continue;
+        const clean = redactMpvStderr(line);
+        if (!clean || stderrLines.includes(clean)) continue;
+        stderrLines.push(clean);
+        if (stderrLines.length > PLAN_STDERR_MAX_LINES) stderrLines.shift();
+      }
+    });
+  }
 
   const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
 
@@ -811,8 +858,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
   } catch (error) {
     try { child.kill(); } catch { /* already gone */ }
-    send("failed", { reason: String((error && error.message) || error), code: "PLAN_LOAD_FAILED" });
-    const fallbackMsg = thinFallbackMessage(msg, validated);
+    send("failed", { reason: String((error && error.message) || error) + stderrDetail(), code: "PLAN_LOAD_FAILED" });
+    const fallbackMsg = thinFallbackMessage(msg, validated, plan);
     const fallback = fallbackMsg
       ? await (deps.launchThin || launchThin)(fallbackMsg, deps)
       : { ok: false, error: "no page URL to fall back to", code: "BAD_URL" };
@@ -839,8 +886,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         if (Number(timeReply && timeReply.data) > 0) emitFirstFrame(Date.now() - startedAt);
       }
       // mpv is kept idle while the ladder loads (so a fast failure has a next
-      // entry); once it falls back to idle, the ladder is over.
-      if (!quitSent && (firstFrameMs !== null || failoverTargets.size > 0)) {
+      // entry). Only quit after a grace period with no new frame/failover, or
+      // stream-controller.lua could still be advancing the ladder.
+      const graceMs = Number.isFinite(Number(deps.idleQuitGraceMs))
+        ? Number(deps.idleQuitGraceMs) : PLAN_IDLE_QUIT_GRACE_MS;
+      if (!quitSent && (firstFrameMs !== null || failoverTargets.size > 0) &&
+          Date.now() - lastProgressAt >= graceMs) {
         const idleReply = await ipcSend(["get_property", "idle-active"], ipcPipe, 500);
         if (idleReply && idleReply.data === true) {
           quitSent = true;
@@ -853,8 +904,31 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   const code = await exited;
   clearInterval(poll);
-  if (firstFrameMs === null) {
-    send("failed", { reason: "mpv exited before playback", code: "MPV_EXIT_" + code });
+  // A clean user close (exit 0, no quit sent) is not a launch failure. A fatal
+  // exit or our own idle quit means every rung failed: retry the raw manifest
+  // through launchThin and report the real mpv error if that also fails.
+  if (firstFrameMs === null && (quitSent || (Number.isFinite(code) && code !== 0))) {
+    const reason = "mpv exited before playback" + stderrDetail();
+    const fallbackMsg = thinFallbackMessage(msg, validated, plan);
+    if (fallbackMsg) {
+      let fallback = null;
+      try {
+        fallback = await (deps.launchThin || launchThin)(fallbackMsg, deps);
+      } catch (error) {
+        fallback = { ok: false, error: String((error && error.message) || error), code: "THIN_FALLBACK_FAILED" };
+      }
+      if (fallback && fallback.ok) {
+        send("started", { pid: fallback.pid });
+        appendLaunchLog("[" + new Date().toISOString() + "] planned ladder had no frame; raw-manifest fallback started pid=" + fallback.pid);
+        return { ...fallback, planned: true, events, stderr: stderrDetail() };
+      }
+      send("failed", {
+        reason: reason + " (raw-manifest fallback: " + String((fallback && fallback.error) || "failed") + ")",
+        code: (fallback && fallback.code) || "PLAN_NO_FRAME",
+      });
+    } else {
+      send("failed", { reason, code: "MPV_EXIT_" + code });
+    }
   }
   send("ended", { code: Number.isFinite(code) ? code : null });
   return {

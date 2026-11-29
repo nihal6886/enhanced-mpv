@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
 const { launchPlanned, planEntryOptions, planLaunchArgs } = require("../index");
+const { buildPlan } = require("../stream-plan");
 
 const LOOPBACK = { allowLoopback: true };
 
@@ -96,15 +97,64 @@ describe("launch port validation", () => {
   });
 
   it("builds string-valued per-entry options and force-window immediate args", () => {
-    const options = planEntryOptions(entry("https://cdn.example.test/a.mp4", { start: 2.5, headers: { Referer: "https://page.example.test/" } }));
+    const options = planEntryOptions(entry("https://cdn.example.test/a.mp4", {
+      start: 2.5,
+      headers: { Referer: "https://page.example.test/", "User-Agent": "Brave/158" },
+    }));
     for (const value of Object.values(options)) assert.equal(typeof value, "string");
     assert.equal(options.start, "+2.5");
-    assert.equal(options["http-header-fields"], "Referer: https://page.example.test/");
+    // mpv loadfile takes ONE comma-delimited string, not an object/array.
+    assert.equal(options["http-header-fields"], "Referer: https://page.example.test/,User-Agent: Brave/158");
+    assert.equal(options.ytdl, "no");
     assert.equal(planEntryOptions(entry("https://cdn.example.test/a.mp4")).start, "none");
     const args = planLaunchArgs("pipe-1");
     assert.equal(args.includes("--force-window=immediate"), true);
     assert.equal(args.includes("--idle=yes"), true);
     assert.equal(args.includes("--script-opts=stream-controller-ladder=1"), true);
+    assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
+  });
+
+  it("keeps the raw HLS master as a fallback rung when a variant is picked", async () => {
+    const master = "https://hls.shegu.net/m3u8_proxy/8700/master.m3u8";
+    const variant = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+    const playlist = Buffer.from("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4,\nseg.ts\n");
+    const masterBody = Buffer.from("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n" +
+      "video_720.m3u8\n");
+    const plan = await buildPlan(
+      {
+        pageUrl: "https://page.example.test/watch",
+        candidates: [{ url: master, kind: "hls-master", headers: { Referer: "https://page.example.test/" } }],
+        nowPlaying: { height: 720 },
+      },
+      { maxHeight: 1080 },
+      {
+        probe: async (candidate) => ({
+          ok: true,
+          candidate,
+          kind: "hls-master",
+          effectiveUrl: master,
+          headers: { Referer: "https://page.example.test/" },
+          parsed: {
+            kind: "hls-master",
+            variants: [{ url: variant, height: 720, bandwidth: 2000000 }],
+            groups: {},
+          },
+          completedAt: Date.now(),
+          elapsedMs: 1,
+        }),
+        fetch: async (url) => ({
+          status: 200,
+          url,
+          headers: { get: () => "application/vnd.apple.mpegurl" },
+          arrayBuffer: async () => (url === master ? masterBody : playlist),
+        }),
+      }
+    );
+    assert.equal(plan.primary.url, variant);
+    assert.equal(plan.primary.kind, "hls-media");
+    assert.equal(plan.fallbacks.length >= 1, true);
+    assert.equal(plan.fallbacks[0].url, master);
+    assert.equal(plan.fallbacks[0].kind, "hls-master");
   });
 });
 
@@ -254,5 +304,66 @@ describe("launchPlanned ladder", () => {
     }, (event) => emitted.push(event), deps);
     assert.equal(result.ok, false);
     assert.equal(emitted.some((event) => event.event === "failed"), true);
+  });
+
+  it("reports mpv stderr and retries the raw manifest when no frame arrives", async () => {
+    const master = "https://hls.shegu.net/m3u8_proxy/8700/master.m3u8";
+    const emitted = [];
+    let fallbackUrl = null;
+    const child = new FakeChild();
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async (message) => { fallbackUrl = message.url; return { ok: false, error: "BAD_URL", code: "BAD_URL" }; },
+      buildPlan: async () => ({ primary: entry(master, { kind: "hls-master" }), fallbacks: [], reasons: [] }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { pageUrl: "https://page.example.test/watch", candidates: [{ url: master, kind: "hls-master" }] },
+    }, (event) => emitted.push(event), deps);
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stderr.emit("data", Buffer.from('[ffmpeg] Failed to open URL: ' + master + '?KEY7=secret\n'));
+    child.stderr.emit("data", Buffer.from('[demux] hls.shegu.net/seg.ts?KEY7=secret forbidden\n'));
+    child.emit("exit", 1);
+    await pending;
+    const failed = emitted.find((event) => event.event === "failed");
+    assert.ok(failed);
+    assert.match(failed.reason, /Failed to open URL/);
+    assert.doesNotMatch(failed.reason, /KEY7=secret/);
+    assert.equal(fallbackUrl, master);
+  });
+
+  it("waits through a failover before quitting an idle mpv", async () => {
+    const child = new FakeChild();
+    const quits = [];
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => {
+        if (command[0] === "quit") quits.push(command);
+        return {
+          error: "success",
+          data: command[0] === "get_property" && command[1] === "idle-active" ? true : 0,
+        };
+      },
+      allowLoopback: true,
+      pollMs: 20,
+      idleQuitGraceMs: 50,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+    };
+    const pending = launchPlanned({
+      ladder: [entry("http://127.0.0.1:9000/first.mp4"), entry("http://127.0.0.1:9000/second.mp4")],
+    }, () => {}, deps);
+    await until(() => quits.length === 0 && child.listenerCount("exit") > 0);
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403"}\n'));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(quits.length, 0);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(quits.length > 0, true);
+    child.emit("exit", 0);
+    await pending;
   });
 });
