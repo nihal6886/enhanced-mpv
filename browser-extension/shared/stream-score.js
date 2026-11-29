@@ -11,7 +11,7 @@
     gates: Object.freeze({ minVodDurationRatio: 0.2, minVodDurationSeconds: 60, supportedSmoothStreaming: false }),
     weights: Object.freeze({
       playingEvidence: 60, activeFrame: 10, matchingResolution: 20, matchingDuration: 15,
-      hlsMaster: 20, dash: 15, hlsMedia: 12, progressive: 10, webmOrMkv: 6,
+      hlsMaster: 20, dash: 15, hlsMedia: 12, progressive: 10, webmOrMkv: 6, segmentInit: -100,
       audioOnlyWithVideo: -40, probeVerified: 40, fastProbe: 10, capturedHeaders: 10,
       fresh: 10, failedEarlier: -50, liveOnlyOnVod: -15, lowBandwidth: -20,
       missingAuthHeaders: -30, siteMemoryMin: -10, siteMemoryMax: 20,
@@ -39,9 +39,19 @@
     return false;
   }
 
+  // fMP4/DASH initialization boxes (_init.mp4, -init.mp4, /init.mp4, init.m4s,
+  // init.cmfv, init.cmfa) only carry ftyp/moov; they are never standalone streams.
+  const INIT_SEGMENT_RE = /(?:^|[/_.-])init\.(?:mp4|m4s|cmfv|cmfa)$/;
+
+  function isInitSegment(value) {
+    const path = String(value || "").split(/[?#]/)[0].toLowerCase();
+    return INIT_SEGMENT_RE.test(path);
+  }
+
   function kindWeight(candidate, weights) {
     const kind = String(candidate.kind || "").toLowerCase();
     const url = String(candidate.url || "").toLowerCase();
+    if (isInitSegment(url)) return [weights.segmentInit, "fMP4 init segment"];
     if (kind === "audio" || kind === "hls-audio-only") return [weights.audioOnlyWithVideo, "audio-only with video"];
     if (kind === "hls-master") return [weights.hlsMaster, "HLS master"];
     if (kind === "dash" || /\.mpd(?:$|[?#])/.test(url)) return [weights.dash, "DASH"];
@@ -61,6 +71,7 @@
     const gate = (text) => ({ id: item.id || url, score: -Infinity, gated: true, reasons: [text], candidate: item });
 
     if (/^(blob|data):/i.test(url)) return gate("gate: browser-only URL");
+    if (isInitSegment(url)) return gate("gate: fMP4 initialization segment");
     if (item.drm === true || /widevine|playready|streamingkeydelivery|sample-aes/.test(String(item.manifest || "").toLowerCase())) return gate("gate: DRM protected");
     if (item.isHtml || /text\/html/i.test(String(item.contentType || item.responseType || ""))) return gate("gate: HTML response");
     if (number(item.status) >= 400 || number(item.probe && item.probe.status) >= 400) return gate("gate: HTTP 4xx/5xx");
@@ -120,5 +131,5 @@
       .sort((a, b) => b.score - a.score || String(a.id).localeCompare(String(b.id)));
   }
 
-  return Object.freeze({ STREAM_SCORE_CONFIG, scoreCandidate, scoreCandidates });
+  return Object.freeze({ STREAM_SCORE_CONFIG, isInitSegment, scoreCandidate, scoreCandidates });
 });

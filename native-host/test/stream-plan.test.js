@@ -6,6 +6,9 @@ const { start, stop } = require("../../scripts/fixtures/server");
 const {
   PROBE_TIMEOUT_MS,
   parseHls,
+  isInitSegmentUrl,
+  mp4Boxes,
+  initOnlyBody,
   probeCandidate,
   probeRace,
   buildPlan,
@@ -106,5 +109,112 @@ describe("stream planning probes", () => {
     const result = await probeCandidate({ url: fixture.urls.mp4 }, { fetch: stalledFetch });
     assert.equal(result.reason, "probe timeout");
     assert.ok(Date.now() - startedAt <= PROBE_TIMEOUT_MS + 250);
+  });
+});
+
+describe("stream planning: fMP4 initialization segments", () => {
+  function box(type, size) {
+    const buffer = Buffer.alloc(size);
+    buffer.writeUInt32BE(size, 0);
+    buffer.write(type, 4, "ascii");
+    return buffer;
+  }
+  function fakeHeaders(map) {
+    return { get: (name) => map[String(name).toLowerCase()] ?? null };
+  }
+  function response(body, headers) {
+    return async () => ({ status: 206, headers: fakeHeaders(headers), arrayBuffer: async () => body });
+  }
+
+  it("recognises init boxes before query params", () => {
+    const initUrls = [
+      "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123",
+      "https://cdn.test/video-4k-init.mp4",
+      "https://cdn.test/init.mp4",
+      "https://cdn.test/init.m4s?token=1",
+      "https://cdn.test/init.cmfv",
+      "https://cdn.test/init.cmfa",
+    ];
+    for (const url of initUrls) assert.equal(isInitSegmentUrl(url), true, url);
+    assert.equal(isInitSegmentUrl("https://cdn.test/video.mp4"), false);
+    assert.equal(isInitSegmentUrl("https://cdn.test/video-initless.mp4"), false);
+    assert.equal(isInitSegmentUrl("https://cdn.test/master.m3u8"), false);
+  });
+
+  it("rejects an init URL before spending a network probe", async () => {
+    let calls = 0;
+    const result = await probeCandidate(
+      { url: "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123" },
+      { fetch: async () => { calls += 1; throw new Error("should not fetch"); } });
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "init segment");
+    assert.equal(calls, 0);
+  });
+
+  it("rejects a 1 KB ftyp/moov probe that has no mdat", async () => {
+    const body = Buffer.concat([box("ftyp", 24), box("moov", 1000)]);
+    const result = await probeCandidate(
+      { url: "https://cdn.test/video-init-box.mp4" },
+      { fetch: response(body, { "content-type": "video/mp4", "content-range": "bytes 0-1023/1024" }) });
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "init segment (no mdat)");
+    assert.equal(result.kind, "mp4");
+  });
+
+  it("keeps a progressive mp4 (ftyp + mdat) playable", async () => {
+    const body = Buffer.concat([box("ftyp", 24), box("mdat", 1000)]);
+    assert.equal(initOnlyBody(body, fakeHeaders({ "content-range": "bytes 0-1023/1048576" })), false);
+    const result = await probeCandidate(
+      { url: "https://cdn.test/fixture.mp4" },
+      { fetch: response(body, { "content-type": "video/mp4", "content-range": "bytes 0-1023/1048576" }) });
+    assert.equal(result.ok, true);
+    assert.equal(result.reason, "playable");
+  });
+
+  it("does not reject a truncated moov that may continue past the probe", () => {
+    const truncated = Buffer.concat([box("ftyp", 24), box("moov", 5000)]).subarray(0, 1024);
+    assert.equal(mp4Boxes(truncated).truncated, "moov");
+    assert.equal(initOnlyBody(truncated, fakeHeaders({ "content-length": "1024" })), false);
+  });
+
+  it("drops init candidates before the top-three probe slots are chosen", async () => {
+    const probed = [];
+    const init = (name) => ({ url: `https://cdn.test/${name}_init.mp4?KEY7=abc123`, staticScore: 999 });
+    const hls = hlsCandidate(fixture.urls.master, 10);
+    const race = await probeRace([init("a"), init("b"), init("c"), hls], {
+      probe: async (candidate) => {
+        probed.push(candidate.url);
+        return { candidate, ok: true, completedAt: Date.now() };
+      },
+      raceBudgetMs: 50,
+      scoreGraceMs: 0,
+    });
+    assert.deepEqual(probed, [fixture.urls.master]);
+    assert.equal(race.winner.candidate.url, fixture.urls.master);
+    assert.equal(race.results.length, 1);
+  });
+
+  it("picks the sibling .m3u8 manifest over an init box", async () => {
+    const plan = await buildPlan({
+      currentTime: 3,
+      nowPlaying: { height: 180 },
+      candidates: [
+        { url: "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123", kind: "mp4", staticScore: 100 },
+        hlsCandidate(fixture.urls.master, 10),
+      ],
+    }, { maxHeight: 180 });
+    assert.ok(plan.primary);
+    assert.match(plan.primary.url, /\.m3u8(\?|$)/);
+    assert.equal(plan.probes.length, 1);
+    assert.equal(plan.probes[0].candidate.url, fixture.urls.master);
+  });
+
+  it("never plans an init-only candidate as the primary stream", async () => {
+    const body = Buffer.concat([box("ftyp", 24), box("moov", 1000)]);
+    const plan = await buildPlan({
+      candidates: [{ url: "https://cdn.test/init.mp4?KEY7=abc123", kind: "mp4" }],
+    }, {}, { fetch: response(body, { "content-type": "video/mp4", "content-range": "bytes 0-1023/1024" }) });
+    assert.equal(plan.primary, null);
+    assert.deepEqual(plan.reasons, ["No playable stream"]);
   });
 });

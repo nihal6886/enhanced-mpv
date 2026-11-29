@@ -361,3 +361,47 @@ describe("YouTube audio and video stream identity", () => {
     }), /selected YouTube audio language is not available/);
   });
 });
+
+describe("extension stream scoring: fMP4 initialization segments", () => {
+  const page = { duration: 100, videoWidth: 1920, videoHeight: 1080, frameId: 7 };
+  const INIT = "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123";
+  const HLS = "https://cdn.test/video_4k_hdr.m3u8?KEY7=abc123";
+
+  it("classifies init boxes as segment-init and never progressive", () => {
+    const urls = [
+      INIT,
+      "https://cdn.test/video-4k-init.mp4?KEY7=abc123",
+      "https://cdn.test/init.mp4",
+      "https://cdn.test/init.m4s",
+      "https://cdn.test/init.cmfv",
+      "https://cdn.test/init.cmfa",
+    ];
+    for (const url of urls) {
+      assert.equal(bg.classifyStreamCandidate(url), "segment-init", url);
+      assert.equal(bg.isDisplayVideo({ kind: bg.classifyStreamCandidate(url), url }), false, url);
+    }
+    assert.equal(bg.classifyStreamCandidate("https://cdn.test/video.mp4"), "progressive");
+    assert.equal(bg.classifyStreamCandidate(HLS), "hls");
+  });
+
+  it("gates an init box and lets the sibling HLS manifest win", () => {
+    const init = streamScore.scoreCandidate(
+      { url: INIT, kind: "progressive", headers: { referer: "https://page.test" } }, page, {}, {}, { nowMs: Date.now() });
+    assert.equal(init.gated, true);
+    assert.match(init.reasons.join(" "), /initialization segment/);
+
+    const ranked = streamScore.scoreCandidates([
+      { id: "init", url: INIT, kind: "progressive", time: Date.now() },
+      { id: "hls", url: HLS, kind: "hls", time: Date.now() },
+    ], page, {}, {}, { nowMs: Date.now() });
+    assert.equal(ranked[0].id, "hls");
+    assert.equal(ranked[0].gated, false);
+  });
+
+  it("scores an init box as an unplayable segment-init candidate", () => {
+    const r = bg.scoreStreamCandidate(INIT, {}, 1, [], [], null);
+    assert.equal(r.kind, "segment-init");
+    assert.equal(r.score, -Infinity);
+    assert.equal(bg.isJunkVideo(INIT), true);
+  });
+});
