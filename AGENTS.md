@@ -45,3 +45,6 @@ When the user's message is exactly "next":
 6. If green: commit, set Status to [x], keep the Status line directly under the heading, replace the rest of the card with one Summary line, add one PROGRESS.md line, and stop. If the card is only partly done but green: commit, keep Status [ ], add a "Remaining:" line to the card, log it, and stop.
 7. If not green after one small fix attempt: revert, set Status to [blocked] with a one-line reason under it, and stop.
 8. Never start a second card. Report in under 15 lines.
+
+Safety: "Never delete code with multi-line regex scripts. Delete exact line ranges you have read, one hunk at a time, and run lint:js after each file."
+Safety: "The bash tool may be Windows PowerShell 5.1: no && (use ;), no wc, grep or head, rg takes -g not --include, and the working directory is already the repo root."
