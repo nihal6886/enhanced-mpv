@@ -30,6 +30,23 @@ function isSafeUrl(raw) {
   return true;
 }
 
+// Loopback is legitimate for the local relay, but plan/probe candidates from a
+// page must not be pointed at the user's machine unless a test/fixture path
+// explicitly opts in.
+function isLoopbackUrl(raw) {
+  try {
+    const host = new URL(stripNul(raw).trim()).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]" || host.endsWith(".localhost");
+  } catch {
+    return false;
+  }
+}
+
+function isSafePlanUrl(raw, options = {}) {
+  if (!isSafeUrl(raw)) return false;
+  return options.allowLoopback === true || !isLoopbackUrl(raw);
+}
+
 function isSafeLocalPath(raw) {
   const value = stripNul(raw).trim();
   if (!value || /[\r\n\0]/.test(value)) return false;
@@ -117,6 +134,8 @@ function mpvArgv(mpvBin, args) {
 
 module.exports = {
   isSafeUrl,
+  isLoopbackUrl,
+  isSafePlanUrl,
   isSafeLocalPath,
   sanitizeHeaderValue,
   sanitizeTitle,

@@ -83,4 +83,133 @@ async function readExact(stream, n) {
   return Buffer.concat(chunks, n);
 }
 
-module.exports = { encodeMessage, createFramer, readExact, MAX_MESSAGE };
+// Card S4a: launch-port events. The host emits these on the connectNative port;
+// they carry no header values, cookies or tokens.
+const HOST_EVENTS = new Set(["planned", "started", "first-frame", "failover", "failed", "ended", "quality"]);
+const MAX_LADDER = 3;
+
+function cleanText(value, max = 300) {
+  return String(value == null ? "" : value).replace(/[\0\r\n]/g, " ").slice(0, max);
+}
+
+function finite(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function cleanHeaders(headers, sanitizeHeaderValue) {
+  const out = {};
+  if (!headers || typeof headers !== "object") return out;
+  for (const [name, value] of Object.entries(headers)) {
+    const key = String(name).replace(/[^\w-]/g, "");
+    if (!key || /^(host|connection|content-length|range)$/i.test(key)) continue;
+    const clean = sanitizeHeaderValue(value);
+    if (clean) out[key] = clean;
+  }
+  return out;
+}
+
+// Normalizes an outbound host event. Unknown events and unknown fields are
+// dropped; URLs must pass the plan URL policy (loopback needs an explicit flag).
+function sanitizeEvent(event, options = {}) {
+  if (!event || typeof event !== "object") return null;
+  const name = String(event.event || "");
+  if (!HOST_EVENTS.has(name)) return null;
+  const { isSafePlanUrl } = require("./sanitizer");
+  const out = { event: name };
+  if (name === "planned") {
+    const primary = event.primary;
+    const url = primary && typeof primary === "object" ? primary.url : "";
+    out.primary = url && isSafePlanUrl(url, options)
+      ? { url: String(url), kind: cleanText(primary.kind, 40) }
+      : null;
+    out.fallbackCount = Math.max(0, Math.min(MAX_LADDER, Number(event.fallbackCount) || 0));
+    out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => cleanText(r, 200));
+  } else if (name === "started") {
+    out.pid = finite(event.pid);
+  } else if (name === "first-frame") {
+    out.ms = Math.max(0, finite(event.ms) || 0);
+  } else if (name === "failover") {
+    out.from = finite(event.from);
+    out.to = finite(event.to);
+    out.reason = cleanText(event.reason || "error", 120);
+    out.position = Math.max(0, finite(event.position) || 0);
+  } else if (name === "failed") {
+    out.reason = cleanText(event.reason || "launch failed", 200);
+    out.code = cleanText(event.code || "LAUNCH_FAILED", 40);
+  } else if (name === "ended") {
+    out.code = finite(event.code);
+  } else if (name === "quality") {
+    out.height = finite(event.height);
+    out.bitrate = finite(event.bitrate);
+  }
+  return out;
+}
+
+// Validates an inbound launchPlan message. Returns normalized intent, prefs,
+// an optional explicit ladder, and whether loopback (fixture) URLs are allowed.
+function validateLaunchPlan(msg, options = {}) {
+  const { isSafePlanUrl, sanitizeHeaderValue } = require("./sanitizer");
+  if (!msg || typeof msg !== "object") return { ok: false, error: "invalid plan message" };
+  const allowLoopback = options.allowLoopback === true || msg.allowLoopback === true;
+  const urlPolicy = { allowLoopback };
+
+  const entry = (raw) => {
+    if (!raw || typeof raw !== "object" || !isSafePlanUrl(raw.url, urlPolicy)) return null;
+    const start = finite(raw.start);
+    const height = finite(raw.height);
+    return {
+      url: String(raw.url),
+      kind: cleanText(raw.kind || "stream", 40),
+      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+      start: start && start > 0 ? Math.min(start, 86400) : 0,
+      height: height && height > 0 ? height : 0,
+    };
+  };
+
+  const rawIntent = msg.intent && typeof msg.intent === "object" ? msg.intent : {};
+  const now = rawIntent.nowPlaying && typeof rawIntent.nowPlaying === "object" ? rawIntent.nowPlaying : {};
+  const candidates = (Array.isArray(rawIntent.candidates) ? rawIntent.candidates : [])
+    .slice(0, 50)
+    .map((c) => {
+      const clean = entry(c);
+      if (!clean) return null;
+      const score = finite(c.staticScore);
+      return { ...clean, frameId: finite(c.frameId), staticScore: score === null ? 0 : score };
+    })
+    .filter(Boolean);
+  const intent = {
+    pageUrl: isSafePlanUrl(rawIntent.pageUrl, urlPolicy) ? String(rawIntent.pageUrl) : "",
+    tabId: finite(rawIntent.tabId),
+    candidates,
+    currentTime: Math.max(0, finite(rawIntent.currentTime) || 0),
+    duration: Math.max(0, finite(rawIntent.duration) || 0),
+    nowPlaying: {
+      height: finite(now.height) || 0,
+      duration: finite(now.duration) || 0,
+      currentTime: Math.max(0, finite(now.currentTime) || 0),
+    },
+  };
+  const rawPrefs = msg.prefs && typeof msg.prefs === "object" ? msg.prefs : {};
+  const maxHeight = finite(rawPrefs.maxHeight);
+  const prefs = { maxHeight: maxHeight && maxHeight > 0 ? maxHeight : 0 };
+  const ladder = (Array.isArray(msg.ladder) ? msg.ladder : [])
+    .map(entry)
+    .filter(Boolean)
+    .slice(0, MAX_LADDER);
+  if (!ladder.length && !candidates.length) return { ok: false, error: "no usable candidates" };
+  return { ok: true, allowLoopback, intent, prefs, ladder };
+}
+
+module.exports = {
+  encodeMessage,
+  createFramer,
+  readExact,
+  MAX_MESSAGE,
+  HOST_EVENTS,
+  MAX_LADDER,
+  cleanText,
+  cleanHeaders,
+  sanitizeEvent,
+  validateLaunchPlan,
+};

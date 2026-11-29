@@ -100,12 +100,8 @@ Status: [x]
 Summary: Added native-host/stream-plan.js (top-3 concurrent probe with a 1500 ms ceiling, magic/HLS parsing, DRM and short-preview gates, 300 ms / 15-point race, variant pick, fallback ladder), fixture tests including the iframe-origin Referer case, and scripts/live/stream-plan-check.js; lint:js, lint:lua, 174 tests, and live HLS+mp4 mpv playback passed.
 
 ## Card S4a: Host events, fallback ladder and in-mpv failover
-Status: [ ]
-Budget: 35
-Read: docs/DESIGN-streams.md section 6 and the last bullet of section 5; native-host/index.js launch path, protocol.js, sanitizer.js; stream-controller.lua (rg first)
-Edit: native-host/index.js, protocol.js, sanitizer.js, stream-controller.lua, tests
-Change: a connectNative port per launch (host alive only while mpv runs) emitting planned, started, first-frame, failover, failed and ended events; the ladder built as an mpv playlist with per-entry options (verify the loadfile append and per-entry option syntax on the installed mpv); a Lua handler that advances on failure and restores start to the last time-pos.
-Acceptance: protocol validation tests; live with the S0 route that returns 403 after N bytes: mpv advances to the second entry and resumes within 2 s of the same position, and the host logs the events.
+Status: [x]
+Summary: Added launchPlan port events (planned/started/first-frame/failover/failed/ended) with sanitized validation, a loopback-only-with-flag URL policy, a loadfile ladder with per-entry options and --force-window=immediate, an env-gated Lua failover/first-frame handler that restores the last time-pos, protocol/ladder tests, and scripts/live/stream-ladder-check.js; lint:js, lint:lua, 181 tests, and live /forbidden-after/1024 failover (6 ms) with playback and ended event passed.
 
 ## Card S4b: Extension and popup event display
 Status: [ ]
