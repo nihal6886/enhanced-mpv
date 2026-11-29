@@ -582,6 +582,24 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     entries.push(entry);
   }
   if (entries.length === 0) return failPlan(entryDrm ? "DRM protected" : entryPreview ? "short preview" : undefined);
+  // A picked HLS variant hides the original master URL (both share effectiveUrl
+  // with the probe result). Keep that raw manifest as a rung behind the variant:
+  // mpv's own demuxer can often play it when the direct variant fails.
+  const primary = entries[0];
+  if (primary.kind === "hls-media" && primary.sourceUrl && primary.sourceUrl !== primary.url &&
+      !entries.some((entry) => entry.url === primary.sourceUrl)) {
+    entries.splice(1, 0, {
+      url: primary.sourceUrl,
+      sourceUrl: primary.sourceUrl,
+      kind: "hls-master",
+      headers: primary.headers,
+      start: primary.start,
+      subs: [],
+      audioFiles: [],
+      effectiveUrl: primary.sourceUrl,
+    });
+    if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
+  }
   return {
     primary: entries[0],
     fallbacks: entries.slice(1),
