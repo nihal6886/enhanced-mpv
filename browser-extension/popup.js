@@ -138,6 +138,67 @@ function showError(result) {
   $("errorText").textContent = why;
 }
 
+// Card S4b: live launch status from native-host events.
+function launchStatusLabel(status) {
+  switch (status && status.state) {
+    case "planning": return "Planning stream…";
+    case "planned":
+    case "starting": return "Starting player…";
+    case "playing": return "Playing";
+    case "failover": return "Switched to backup source";
+    case "ended": return "Player closed";
+    case "failed": return "Player failed";
+    default: return "";
+  }
+}
+
+function telemetryValue(value) {
+  return value === null || value === undefined || value === "" ? "–" : String(value);
+}
+
+function renderLaunchStatus(status) {
+  const box = $("launchStatus");
+  if (!box) return;
+  if (!status || !status.state) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const live = ["planning", "planned", "starting", "playing", "failover"].includes(status.state);
+  box.classList.toggle("live", live);
+  box.classList.toggle("failed", status.state === "failed");
+  if ($("launchStatusText")) $("launchStatusText").textContent = launchStatusLabel(status);
+  const planned = status.planned || null;
+  if ($("telPlan")) {
+    $("telPlan").textContent = planned
+      ? telemetryValue(planned.fallbackCount === 1 ? "1 fallback" : planned.fallbackCount + " fallbacks")
+      : "–";
+  }
+  if ($("telFirstFrame")) {
+    $("telFirstFrame").textContent = status.firstFrameMs != null && Number.isFinite(Number(status.firstFrameMs))
+      ? Math.round(Number(status.firstFrameMs)) + " ms"
+      : "–";
+  }
+  if ($("telFailover")) {
+    $("telFailover").textContent = Number(status.failoverCount) > 0 ? String(status.failoverCount) : "–";
+  }
+  if ($("telQuality")) {
+    $("telQuality").textContent = status.quality && Number(status.quality.height) > 0
+      ? Number(status.quality.height) + "p"
+      : "–";
+  }
+}
+
+async function refreshLaunchStatus() {
+  try {
+    if (!chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== "function") return;
+    const stored = await chrome.storage.session.get("launchStatus");
+    const status = stored && stored.launchStatus;
+    renderLaunchStatus(status);
+    if (status && status.state === "failed") showError({ ok: false, error: status.error, code: status.code });
+  } catch { /* no stored status yet */ }
+}
+
 async function activeTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   return tabs[0];
@@ -207,6 +268,7 @@ async function load() {
     const last = stored && stored.lastLaunch;
     if (last && last.result) showError(last.result);
   }
+  await refreshLaunchStatus();
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -669,6 +731,16 @@ $("linkExtension").addEventListener("click", async () => {
   btn.disabled = false;
   await refreshLinkStatus();
 });
+
+if (chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === "function") {
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.type !== "launchStatus") return;
+    renderLaunchStatus(msg.status);
+    if (msg.status && msg.status.state === "failed") {
+      showError({ ok: false, error: msg.status.error || "Launch failed", code: msg.status.code });
+    }
+  });
+}
 
 bindList($("videos"));
 bindList($("subs"));

@@ -82,6 +82,8 @@ const PAGE_STREAM_LABEL = "Page Stream via yt-dlp (Best Video + Audio + Captions
 
 const tabState = new Map();
 const sessionRestorePromise = restoreSessionState();
+let launchStatus = null;
+let activeLaunchPort = null;
 const manifestResolution = new Map();
 const preResolveInFlight = new Map();
 const liveTraffic = new Map();
@@ -510,6 +512,28 @@ function diagnosticFrames(state) {
   }));
 }
 
+function diagnosticLaunch(status) {
+  if (!status || typeof status !== "object") return null;
+  const numberOrNull = (value) => (Number.isFinite(Number(value)) ? Number(value) : null);
+  return {
+    state: String(status.state || "").slice(0, 20),
+    tabId: Number.isInteger(status.tabId) ? status.tabId : null,
+    thinFallback: status.thinFallback === true,
+    firstFrameMs: numberOrNull(status.firstFrameMs),
+    failoverCount: numberOrNull(status.failoverCount) || 0,
+    quality: status.quality ? { height: numberOrNull(status.quality.height), bitrate: numberOrNull(status.quality.bitrate) } : null,
+    planned: status.planned ? {
+      kind: String(status.planned.kind || "").slice(0, 40),
+      fallbackCount: numberOrNull(status.planned.fallbackCount) || 0,
+      primary: status.planned.primary || null,
+      reasons: (Array.isArray(status.planned.reasons) ? status.planned.reasons : []).slice(0, 6).map((r) => String(r).slice(0, 200)),
+    } : null,
+    error: status.error ? String(status.error).slice(0, 200) : null,
+    code: status.code ? String(status.code).slice(0, 40) : null,
+    events: (Array.isArray(status.events) ? status.events : []).slice(-20),
+  };
+}
+
 function buildDiagnostics(tabId) {
   const state = getState(tabId);
   const diagnostics = {
@@ -518,6 +542,7 @@ function buildDiagnostics(tabId) {
     frames: diagnosticFrames(state),
     nowPlaying: diagnosticNowPlaying(state.nowPlaying),
     mse: Boolean(state.mse),
+    launch: diagnosticLaunch(getLaunchStatus()),
   };
   while (diagnostics.candidates.length && JSON.stringify(diagnostics).length > MAX_DIAGNOSTICS_CHARS) {
     diagnostics.candidates.pop();
@@ -2274,13 +2299,30 @@ async function buildPayload(tab, url, extra) {
   const title = (tab && tab.title) || state.page.title || "";
   const candidates = rankedCandidates(state, selectedVideo, title, selectedAudioTrack);
   const qualities = selectedVideo ? buildQualityTiers(selectedVideo, manifestInfo) : [];
+  // nowPlaying is forwarded to the plan worker; keep it free of the frame URL
+  // (it can carry signed query tokens) and of anything not needed to plan.
+  const nowPlaying = state.nowPlaying && typeof state.nowPlaying === "object"
+    ? {
+        currentTime: Number(state.nowPlaying.currentTime) || 0,
+        duration: Number(state.nowPlaying.duration) || 0,
+        width: Number(state.nowPlaying.width) || 0,
+        height: Number(state.nowPlaying.height) || 0,
+        paused: state.nowPlaying.paused === true,
+        playbackRate: Number(state.nowPlaying.playbackRate) || 0,
+        isLive: state.nowPlaying.isLive === true,
+        audioLang: String(state.nowPlaying.audioLang || "").slice(0, 20),
+        subLang: String(state.nowPlaying.subLang || "").slice(0, 20),
+      }
+    : null;
 
   // Merge per-domain cookies onto every candidate and its paired audio track
   const domainCookies = await getDomainCookies(pageUrl);
   const enrichedCandidates = candidates.map(c => ({
     ...c,
     cookies: c.cookies || domainCookies,
-    headers: { ...httpHeaderObject(c.headers || {}), Cookie: c.cookies || domainCookies },
+    // Candidate headers are already proper HTTP names (Referer, Origin, ...);
+    // re-mapping them would drop those names.
+    headers: { ...(c.headers || {}), Cookie: c.cookies || domainCookies },
     audioHeaders: c.audioHeaders ? { ...c.audioHeaders, Cookie: c.audioHeaders.Cookie || domainCookies } : { Cookie: domainCookies },
   }));
 
@@ -2308,6 +2350,7 @@ async function buildPayload(tab, url, extra) {
     selectedAudioTrack,
     manifestInfo,
     isVerifiedMaster,
+    nowPlaying,
     candidates: enrichedCandidates,
     qualities,
   };
@@ -2347,6 +2390,298 @@ function nativeSend(payload) {
 
 function bgLog(msg) {
   try { console.log('[' + new Date().toISOString() + '] ' + msg); } catch { /* ignore */ }
+}
+
+// Card S4b: build the launchPlan message consumed by native-host protocol.js
+// validateLaunchPlan (action, intent, prefs).
+function buildLaunchPlanMessage(payload) {
+  const source = payload && typeof payload === "object" ? payload : {};
+  const cleanCandidate = (candidate) => {
+    if (!candidate || typeof candidate.url !== "string" || !candidate.url) return null;
+    let href;
+    try {
+      const parsed = new URL(candidate.url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      href = parsed.href;
+    } catch {
+      return null;
+    }
+    // Candidate headers are already proper HTTP names (Referer, Cookie, ...);
+    // pass them through after cleaning, do not re-map them as logical keys.
+    const rawHeaders = candidate.headers && typeof candidate.headers === "object" ? candidate.headers : {};
+    const headers = {};
+    for (const [name, value] of Object.entries(rawHeaders)) {
+      const key = String(name).slice(0, 80);
+      if (!/^[A-Za-z0-9-]+$/.test(key) || typeof value !== "string" || !value) continue;
+      headers[key] = value.slice(0, 4000);
+    }
+    return {
+      url: href,
+      kind: String(candidate.kind || candidate.streamType || "stream").slice(0, 40),
+      headers,
+      frameId: Number.isInteger(candidate.frameId) ? candidate.frameId : null,
+      staticScore: Number.isFinite(Number(candidate.score)) ? Math.round(Number(candidate.score)) : 0,
+    };
+  };
+  // Only sniffed candidates enter the plan. A page URL with no captured stream
+  // goes down the thin (yt-dlp) launch instead, per the design's last rung.
+  const candidates = (Array.isArray(source.candidates) ? source.candidates : [])
+    .map(cleanCandidate)
+    .filter(Boolean)
+    .slice(0, 50);
+  const now = source.nowPlaying && typeof source.nowPlaying === "object" ? source.nowPlaying : null;
+  const height = Number(source.height) || Number(now && now.height) || 0;
+  return {
+    action: "launchPlan",
+    intent: {
+      pageUrl: typeof source.pageUrl === "string" ? source.pageUrl : "",
+      tabId: Number.isInteger(source.tabId) ? source.tabId : null,
+      candidates,
+      currentTime: Number.isFinite(Number(source.startTime)) ? Math.max(0, Number(source.startTime)) : 0,
+      duration: Number.isFinite(Number(source.duration)) ? Math.max(0, Number(source.duration)) : 0,
+      nowPlaying: now ? {
+        height: Number(now.height) || 0,
+        duration: Number(now.duration) || 0,
+        currentTime: Math.max(0, Number(now.currentTime) || 0),
+      } : null,
+    },
+    prefs: { maxHeight: Number.isFinite(height) && height > 0 ? Math.round(height) : 0 },
+  };
+}
+
+const MAX_LAUNCH_EVENTS = 20;
+const LAUNCH_PORT_TIMEOUT_MS = 8000;
+
+function launchStatusBase(planMessage) {
+  const intent = (planMessage && planMessage.intent) || {};
+  const at = Date.now();
+  return {
+    state: "planning",
+    tabId: Number.isInteger(intent.tabId) ? intent.tabId : null,
+    startedAt: at,
+    updatedAt: at,
+    firstFrameMs: null,
+    failoverCount: 0,
+    planned: null,
+    quality: null,
+    error: null,
+    code: null,
+    events: [],
+  };
+}
+
+// Normalizes one host event into a status patch. URLs are reduced to
+// host/path-shape/parameter-name parts so the stored status is safe to copy
+// into diagnostics.
+function launchStatusEvent(event, at) {
+  const time = Number.isFinite(Number(at)) ? Number(at) : Date.now();
+  const out = { event: String(event.event), at: time };
+  if (event.event === "planned") {
+    const primary = event.primary && typeof event.primary === "object" ? event.primary : null;
+    out.primary = primary ? {
+      kind: String(primary.kind || "").slice(0, 40),
+      ...(primary.url ? diagnosticUrlParts(primary.url) : {}),
+    } : null;
+    out.fallbackCount = Math.max(0, Number(event.fallbackCount) || 0);
+    out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => String(r).slice(0, 200));
+  } else if (event.event === "started") {
+    out.pid = Number.isFinite(Number(event.pid)) ? Number(event.pid) : null;
+  } else if (event.event === "first-frame") {
+    out.ms = Math.max(0, Number(event.ms) || 0);
+  } else if (event.event === "failover") {
+    out.from = Number.isFinite(Number(event.from)) ? Number(event.from) : null;
+    out.to = Number.isFinite(Number(event.to)) ? Number(event.to) : null;
+    out.reason = String(event.reason || "error").slice(0, 120);
+    out.position = Math.max(0, Number(event.position) || 0);
+  } else if (event.event === "quality") {
+    out.height = Number.isFinite(Number(event.height)) ? Number(event.height) : null;
+    out.bitrate = Number.isFinite(Number(event.bitrate)) ? Number(event.bitrate) : null;
+  } else if (event.event === "failed") {
+    out.reason = String(event.reason || "launch failed").slice(0, 200);
+    out.code = String(event.code || "LAUNCH_FAILED").slice(0, 40);
+  } else if (event.event === "ended") {
+    out.code = Number.isFinite(Number(event.code)) ? Number(event.code) : null;
+  }
+  return out;
+}
+
+const LAUNCH_EVENT_NAMES = new Set(["planned", "started", "first-frame", "failover", "quality", "failed", "ended"]);
+
+function applyLaunchEvent(status, event, at) {
+  const base = status && typeof status === "object" ? status : launchStatusBase();
+  if (!event || typeof event !== "object" || !LAUNCH_EVENT_NAMES.has(event.event)) return base;
+  const detail = launchStatusEvent(event, at);
+  const next = {
+    ...base,
+    updatedAt: detail.at,
+    events: [...(Array.isArray(base.events) ? base.events : []), detail].slice(-MAX_LAUNCH_EVENTS),
+  };
+  if (detail.event === "planned") {
+    next.state = "planned";
+    next.planned = {
+      kind: (detail.primary && detail.primary.kind) || "",
+      fallbackCount: detail.fallbackCount,
+      reasons: detail.reasons,
+      primary: detail.primary,
+    };
+  } else if (detail.event === "started") {
+    if (next.state !== "failed") next.state = "starting";
+  } else if (detail.event === "first-frame") {
+    if (next.state !== "failed") next.state = "playing";
+    next.firstFrameMs = detail.ms;
+  } else if (detail.event === "failover") {
+    if (next.state !== "failed") next.state = "failover";
+    next.failoverCount = (Number(next.failoverCount) || 0) + 1;
+    next.lastFailover = { from: detail.from, to: detail.to, reason: detail.reason };
+  } else if (detail.event === "quality") {
+    next.quality = { height: detail.height, bitrate: detail.bitrate };
+  } else if (detail.event === "failed") {
+    next.state = "failed";
+    next.error = detail.reason;
+    next.code = detail.code;
+  } else if (detail.event === "ended") {
+    if (next.state !== "failed") next.state = "ended";
+    next.exitCode = detail.code;
+  }
+  return next;
+}
+
+function emitLaunchStatus(next) {
+  launchStatus = next;
+  try {
+    if (chrome.storage && chrome.storage.session) chrome.storage.session.set({ launchStatus: next });
+  } catch { /* session storage is best effort */ }
+  try {
+    if (chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+      const sent = chrome.runtime.sendMessage({ type: "launchStatus", status: next });
+      if (sent && typeof sent.catch === "function") sent.catch(() => {});
+    }
+  } catch { /* popup may not be open */ }
+  return next;
+}
+
+function recordLaunchEvent(event) {
+  return emitLaunchStatus(applyLaunchEvent(launchStatus, event, Date.now()));
+}
+
+function markThinLaunchFallback(result) {
+  const base = launchStatus || launchStatusBase();
+  return emitLaunchStatus({
+    ...base,
+    state: result && result.ok ? "playing" : "failed",
+    thinFallback: true,
+    updatedAt: Date.now(),
+    error: result && result.ok ? null : (result && result.error) || "launch failed",
+    code: result && result.ok ? "OK" : (result && result.code) || "LAUNCH_FAILED",
+  });
+}
+
+// Opens the connectNative launch port and resolves as soon as playback has
+// started (or failed). The port stays open across playback so host events keep
+// updating the stored status, and is closed on ended/failed.
+function openLaunchPort(planMessage) {
+  return new Promise((resolve) => {
+    let port = null;
+    let settled = false;
+    let sawEvent = false;
+    let timer = null;
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+    const closePort = () => {
+      if (activeLaunchPort === port) activeLaunchPort = null;
+      try { if (port) port.disconnect(); } catch { /* already closed */ }
+    };
+    try {
+      port = chrome.runtime.connectNative(HOST);
+    } catch (error) {
+      settle({ portFailed: true, error: String((error && error.message) || error) });
+      return;
+    }
+    if (!port || typeof port.postMessage !== "function") {
+      settle({ portFailed: true, error: "connectNative returned no port" });
+      return;
+    }
+    activeLaunchPort = port;
+    emitLaunchStatus(launchStatusBase(planMessage));
+    if (port.onMessage && typeof port.onMessage.addListener === "function") {
+      port.onMessage.addListener((message) => {
+        if (!message || typeof message !== "object") return;
+        if (typeof message.event === "string") {
+          sawEvent = true;
+          const status = recordLaunchEvent(message);
+          if (message.event === "started") {
+            settle({ result: { ok: true, error: null, code: "OK", pid: Number(message.pid) || null, planned: true, command: [] } });
+          } else if (message.event === "first-frame") {
+            settle({ result: { ok: true, error: null, code: "OK", planned: true, firstFrameMs: status.firstFrameMs, command: [] } });
+          } else if (message.event === "failed") {
+            closePort();
+            settle({ result: { ok: false, error: message.reason || "launch failed", code: message.code || "LAUNCH_FAILED", command: [] } });
+          } else if (message.event === "ended") {
+            closePort();
+            settle({ result: { ok: status.state !== "failed", error: null, code: "OK", planned: true, command: [] } });
+          }
+          return;
+        }
+        // The host's final framed reply arrives after mpv exits.
+        if (message.ok === false) {
+          closePort();
+          settle({ result: { ok: false, error: message.error || "launch failed", code: message.code || "LAUNCH_FAILED", command: [] } });
+        }
+      });
+    }
+    if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+      port.onDisconnect.addListener(() => {
+        const lastError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
+        if (activeLaunchPort === port) activeLaunchPort = null;
+        const pending = launchStatus && (launchStatus.state === "planning" || launchStatus.state === "planned" || launchStatus.state === "starting");
+        if (!settled) {
+          if (!sawEvent) settle({ portFailed: true, error: lastError || "native host disconnected" });
+          else settle({ result: { ok: false, error: lastError || "native host disconnected", code: "HOST_DISCONNECTED", command: [] } });
+        } else if (pending) {
+          recordLaunchEvent({ event: "ended", code: null });
+        }
+      });
+    }
+    timer = setTimeout(() => {
+      closePort();
+      settle({ result: { ok: false, error: "native host did not respond", code: "HOST_TIMEOUT", command: [] } });
+    }, LAUNCH_PORT_TIMEOUT_MS);
+    if (timer && timer.unref) timer.unref();
+    try {
+      port.postMessage(planMessage);
+    } catch (error) {
+      closePort();
+      settle({ portFailed: true, error: String((error && error.message) || error) });
+    }
+  });
+}
+
+async function launchPlanDispatch(payload) {
+  const planMessage = buildLaunchPlanMessage(payload);
+  const hasCandidate = planMessage && planMessage.intent && planMessage.intent.candidates.length > 0;
+  if (!hasCandidate || typeof chrome.runtime.connectNative !== "function") {
+    // No sniffed stream (page-URL fallback) or an old browser: keep the thin
+    // launch so the user still gets a player window.
+    const result = await nativeSend(buildThinLaunchMessage(payload));
+    markThinLaunchFallback(result);
+    return result;
+  }
+  const outcome = await openLaunchPort(planMessage);
+  if (outcome && outcome.portFailed) {
+    bgLog("launchPlan port unavailable: " + String(outcome.error || "unknown") + "; falling back to thin launch");
+    const result = await nativeSend(buildThinLaunchMessage(payload));
+    markThinLaunchFallback(result);
+    return result;
+  }
+  return outcome.result;
+}
+
+function getLaunchStatus() {
+  return launchStatus;
 }
 
 // Persist tab state to storage
@@ -2489,7 +2824,10 @@ async function launch(tab, url, action, extra) {
   bgLog("launch dispatch begin action=" + payload.action + " candidate=" + String(payload.candidateId || "unknown"));
   let result = null;
 
-  if (payload.action === "play" || payload.action === "queue") {
+  if (payload.action === "play") {
+    result = await launchPlanDispatch(payload);
+  } else if (payload.action === "queue") {
+    // The plan path always starts playback, so queueing keeps the thin host.
     result = await nativeSend(buildThinLaunchMessage(payload));
   } else {
     result = await nativeSend(payload);

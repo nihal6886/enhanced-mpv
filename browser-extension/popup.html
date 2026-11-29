@@ -989,6 +989,80 @@
       color: var(--emerald-bright) !important;
     }
 
+    /* Live host-event status and telemetry strip */
+    .launch-status {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin: 0 !important;
+      padding: 9px 10px;
+      background: var(--surface-card) !important;
+      border: 1px solid var(--emerald-border) !important;
+      border-radius: var(--radius-panel);
+      animation: slideIn 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    .launch-status[hidden] {
+      display: none !important;
+    }
+
+    .launch-status.failed {
+      border-color: var(--rose-border) !important;
+      border-left: 3px solid var(--rose) !important;
+    }
+
+    .launch-status-line {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .launch-status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-dim);
+      flex-shrink: 0;
+    }
+
+    .launch-status.live .launch-status-dot {
+      background: var(--emerald-bright);
+      box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+    }
+
+    .launch-status.failed .launch-status-dot {
+      background: var(--rose);
+    }
+
+    .launch-status-text {
+      font-family: var(--ui-font);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted) !important;
+    }
+
+    .launch-status.live .launch-status-text {
+      color: var(--emerald-bright) !important;
+    }
+
+    .launch-status.failed .launch-status-text {
+      color: #FFE4E6 !important;
+    }
+
+    .telemetry-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 12px;
+      font-family: var(--term-font);
+      font-size: 10px;
+      color: var(--text-dim) !important;
+    }
+
+    .telemetry-strip b {
+      color: var(--text-muted) !important;
+      font-weight: 600;
+    }
+
     /* Grouped Preferences Container */
     .toggles-group {
       display: flex;
@@ -1382,6 +1456,20 @@
         <div class="progress-step" data-step="3">
           <span class="step-icon">3</span>
           <span class="step-label">Opening Enhanced MPV...</span>
+        </div>
+      </div>
+
+      <!-- Live launch status from native-host events (hidden until a launch) -->
+      <div id="launchStatus" class="launch-status" hidden>
+        <div class="launch-status-line">
+          <span class="launch-status-dot" aria-hidden="true"></span>
+          <span id="launchStatusText" class="launch-status-text"></span>
+        </div>
+        <div class="telemetry-strip">
+          <span>plan <b id="telPlan">–</b></span>
+          <span>first frame <b id="telFirstFrame">–</b></span>
+          <span>failover <b id="telFailover">–</b></span>
+          <span>quality <b id="telQuality">–</b></span>
         </div>
       </div>
 
