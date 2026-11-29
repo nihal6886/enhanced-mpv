@@ -20,21 +20,35 @@ function safeFile(root, relative) {
   return file.startsWith(path.resolve(root) + path.sep) ? file : null;
 }
 
-function serveFile(res, file, headers = {}) {
+async function pipeMaybeSlow(req, res, stream, throttle) {
+  if (!throttle) return stream.pipe(res);
+  try {
+    for await (const chunk of stream) {
+      if (res.destroyed || req.aborted) return;
+      await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.round(chunk.length / throttle))));
+      if (!res.write(chunk)) await new Promise((resolve) => res.once("drain", resolve));
+    }
+    if (!res.destroyed) res.end();
+  } catch {
+    if (!res.destroyed) res.destroy();
+  }
+}
+
+function serveFile(req, res, file, headers = {}, throttle) {
   if (!file || !fs.existsSync(file)) {
     res.writeHead(404).end("not found");
     return;
   }
   res.writeHead(200, { "content-type": contentType(file), "content-length": fs.statSync(file).size, ...headers });
-  fs.createReadStream(file).pipe(res);
+  void pipeMaybeSlow(req, res, fs.createReadStream(file), throttle);
 }
 
-function serveRange(req, res, file) {
+function serveRange(req, res, file, throttle, seekDelay) {
   const size = fs.statSync(file).size;
   const match = /^bytes=(\d*)-(\d*)$/i.exec(String(req.headers.range || ""));
   if (!match) {
     res.writeHead(200, { "content-type": "video/mp4", "content-length": size, "accept-ranges": "bytes" });
-    fs.createReadStream(file).pipe(res);
+    void pipeMaybeSlow(req, res, fs.createReadStream(file), throttle);
     return;
   }
   const start = Math.min(Number(match[1] || 0), size - 1);
@@ -47,7 +61,11 @@ function serveRange(req, res, file) {
     "content-type": "video/mp4", "content-length": end - start + 1, "content-range": "bytes " + start + "-" + end + "/" + size,
     "accept-ranges": "bytes",
   });
-  fs.createReadStream(file, { start, end }).pipe(res);
+  if (match[1] && Number(match[1]) > 0 && seekDelay > 0) {
+    setTimeout(() => void pipeMaybeSlow(req, res, fs.createReadStream(file, { start, end }), throttle), seekDelay);
+    return;
+  }
+  void pipeMaybeSlow(req, res, fs.createReadStream(file, { start, end }), throttle);
 }
 
 function listen(server, port) {
@@ -72,11 +90,12 @@ async function start(options = {}) {
   let appOrigin = "";
   let iframeOrigin = "";
   let mediaOrigin = "";
+  const throttle = options.slowBytesPerSecond || 0;
   const mediaServer = http.createServer((req, res) => {
     const url = new URL(req.url, "http://" + req.headers.host);
     const referer = String(req.headers.referer || "");
     const cors = { "access-control-allow-origin": "*" };
-    if (url.pathname === "/fixture.mp4") return serveRange(req, res, media.mp4);
+    if (url.pathname === "/fixture.mp4") return serveRange(req, res, media.mp4, throttle, Number(options.slowSeekDelayMs) || 0);
     if (url.pathname === "/dash/widevine.mpd") {
       res.writeHead(200, { "content-type": "application/dash+xml", ...cors }).end("<?xml version=\"1.0\"?><MPD><Period><AdaptationSet><ContentProtection schemeIdUri=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"/></AdaptationSet></Period></MPD>");
       return;
@@ -91,9 +110,9 @@ async function start(options = {}) {
     }
     if (url.pathname.startsWith("/hls/")) {
       if (!referer.startsWith(appOrigin) && !referer.startsWith(iframeOrigin)) return res.writeHead(403, cors).end("referer required");
-      return serveFile(res, safeFile(media.root, url.pathname.slice(1)), cors);
+      return serveFile(req, res, safeFile(media.root, url.pathname.slice(1)), cors, throttle);
     }
-    if (url.pathname.startsWith("/preview/") || url.pathname.startsWith("/split/")) return serveFile(res, safeFile(media.root, url.pathname.slice(1)), cors);
+    if (url.pathname.startsWith("/preview/") || url.pathname.startsWith("/split/")) return serveFile(req, res, safeFile(media.root, url.pathname.slice(1)), cors, throttle);
     res.writeHead(404, cors).end("not found");
   });
   const iframeServer = http.createServer((req, res) => {
@@ -111,7 +130,7 @@ async function start(options = {}) {
     if (url.pathname === "/iframe.html") return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><iframe src=\"" + iframeOrigin + "/player.html\"></iframe>");
     if (url.pathname === "/two-videos.html") return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><video src=\"/media/hls/master.m3u8\"></video><video src=\"" + mediaOrigin + "/fixture.mp4\"></video>");
     if (url.pathname === "/mse.html" && mseAvailable) return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><script src=\"/hls.js\"></script><video id=\"v\"></video><script>const h=new Hls();h.loadSource('/media/hls/master.m3u8');h.attachMedia(v)</script>");
-    if (url.pathname === "/hls.js" && mseAvailable) return serveFile(res, hlsJs);
+    if (url.pathname === "/hls.js" && mseAvailable) return serveFile(req, res, hlsJs);
     res.writeHead(404).end("not found");
   });
   const mediaPort = await listen(mediaServer, options.mediaPort || 0);
