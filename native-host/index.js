@@ -555,7 +555,7 @@ function redactMpvStderr(text) {
 
 function planEntryOptions(entry) {
   const fields = headerFields({ headers: (entry && entry.headers) || {} });
-  return {
+  const options = {
     // Direct HLS/MP4 rungs must not be re-resolved by ytdl_hook (it rejects
     // m3u8_proxy-style URLs). Values stay strings for mpv's loadfile options.
     ytdl: "no",
@@ -563,16 +563,30 @@ function planEntryOptions(entry) {
     start: entry && entry.start > 0 ? "+" + String(entry.start) : "none",
     "http-header-fields": fields.length ? joinHeaderFields(fields) : "",
   };
+  // audio-files is a PATH list in mpv: Windows uses ';' (path.delimiter), not
+  // the ',' used by --http-header-fields. A ',' here makes mpv parse the URL
+  // list as one broken entry and the paired split-audio stream never starts.
+  const audio = (entry && Array.isArray(entry.audioFiles)) ? entry.audioFiles : [];
+  const audioUrls = audio
+    .map((track) => track && track.url)
+    .filter((url) => typeof url === "string" && url && isSafeUrl(url));
+  if (audioUrls.length) options["audio-files"] = audioUrls.join(path.delimiter);
+  return options;
 }
 
-// The ffmpeg HLS/DASH demuxer forwards these two options to nested variant
-// playlists and segments; per-file http-header-fields stops at the master.
-// Reuse launchThin's sanitizer so values cannot carry CRLF or NUL into mpv.
+// The ffmpeg HLS/DASH demuxer forwards these globals to nested variant
+// playlists and segments; per-file http-header-fields stops at the master, so
+// Origin must also be installed globally as --http-header-fields. No Cookie or
+// Authorization is ever promoted to a global flag. Values reuse launchThin's
+// sanitizer so they cannot carry CRLF or NUL into mpv.
 function planHeaderFlags(primary) {
   const flags = [];
   for (const field of headerFields({ headers: (primary && primary.headers) || {} })) {
-    if (field.startsWith("User-Agent: ")) flags.push("--user-agent=" + field.slice(12));
-    else if (field.startsWith("Referer: ")) flags.push("--referrer=" + field.slice(9));
+    if (/^User-Agent:/i.test(field)) flags.push("--user-agent=" + field.slice(field.indexOf(":") + 1).trim());
+    else if (/^Referer:/i.test(field)) flags.push("--referrer=" + field.slice(field.indexOf(":") + 1).trim());
+    else if (/^Origin:/i.test(field)) {
+      flags.push("--http-header-fields=" + joinHeaderFields(["Origin: " + field.slice(field.indexOf(":") + 1).trim()]));
+    }
   }
   return flags;
 }

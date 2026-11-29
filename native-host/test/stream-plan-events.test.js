@@ -3,6 +3,7 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
+const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
 const { launchPlanned, planEntryOptions, planLaunchArgs } = require("../index");
 const { buildPlan } = require("../stream-plan");
@@ -112,6 +113,44 @@ describe("launch port validation", () => {
     assert.equal(args.includes("--idle=yes"), true);
     assert.equal(args.includes("--script-opts=stream-controller-ladder=1"), true);
     assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
+  });
+
+  it("forwards Origin at CLI level and joins external audio with the platform path delimiter", () => {
+    const audioUrls = [
+      "https://cdn.example.test/audio/en.m3u8",
+      "https://cdn.example.test/audio/es.m3u8",
+    ];
+    const primary = entry("https://hls.shegu.net/m3u8_proxy/8700/video.m3u8", {
+      headers: {
+        Referer: "https://page.example.test/",
+        Origin: "https://page.example.test",
+        "User-Agent": "Brave/158",
+        Cookie: "must-stay-per-file-only",
+      },
+      audioFiles: audioUrls.map((url) => ({ url, headers: {} })),
+    });
+
+    const options = planEntryOptions(primary);
+    assert.match(options["http-header-fields"], /Origin: https:\/\/page\.example\.test/);
+    assert.equal(options["audio-files"], audioUrls.join(path.delimiter));
+    if (process.platform === "win32") {
+      assert.equal(path.delimiter, ";");
+      assert.equal(options["audio-files"].includes(","), false,
+        "mpv parses audio-files as a path list; ',' only applies to http-header-fields");
+    }
+    assert.equal(options.ytdl, "no");
+
+    const args = planLaunchArgs("pipe-1", [], primary);
+    assert.equal(args.includes("--http-header-fields=Origin: https://page.example.test"), true);
+    assert.equal(args.includes("--referrer=https://page.example.test/"), true);
+    assert.equal(args.includes("--user-agent=Brave/158"), true);
+    // Secrets stay per-file; no Cookie/Authorization is promoted to a global flag.
+    assert.equal(args.some((arg) => /cookie|authorization/i.test(arg)), false);
+    // Lower-cased captured names must still be recognised.
+    const lower = planLaunchArgs("pipe-2", [], entry("https://cdn.example.test/a.m3u8", {
+      headers: { origin: "https://page.test" },
+    }));
+    assert.equal(lower.includes("--http-header-fields=Origin: https://page.test"), true);
   });
 
   it("keeps the raw HLS master as a fallback rung when a variant is picked", async () => {
