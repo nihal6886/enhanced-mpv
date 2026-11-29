@@ -30,6 +30,7 @@ local LR_LOADFROMFILE = 0x00000010
 
 -- Window show/restore/foreground constants
 local SW_SHOW = 5
+local SW_SHOWNORMAL = 1
 local SW_RESTORE = 9
 local HWND_TOPMOST = -1
 local HWND_NOTOPMOST = -2
@@ -276,6 +277,10 @@ end
 -- Reveal window to foreground immediately: ShowWindow + SetWindowPos + SetForegroundWindow
 local function reveal_window(hwnd)
   if revealed_hwnd == hwnd then return end
+  local h = ffi.cast("void*", hwnd)
+  if user32.IsWindowVisible(h) == 0 then
+    user32.ShowWindow(h, SW_SHOWNORMAL)
+  end
   force_foreground(hwnd)
   revealed_hwnd = hwnd
 end

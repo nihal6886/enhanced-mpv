@@ -36,6 +36,7 @@ function baseDeps(playerFile, overrides = {}) {
     spawn: () => ({ pid: 6000, unref() {} }),
     isProcessAlive: () => true,
     processLooksLikeMpv: () => true,
+    isPlayerWindowVisible: () => true,
     sendIpc: async (command) => ({ error: "success", data: command[1] === "pid" ? 4321 : false }),
     loadFileIpc: async () => true,
     ...overrides,
@@ -153,6 +154,25 @@ describe("launchThin player reuse", () => {
     assert.equal(res.reused, false);
     assert.equal(spawns, 1);
     assert.equal(readPlayerState(playerFile).pid, 8888);
+  });
+
+  it("replaces a live player whose recorded window is hidden", async () => {
+    writeLivePlayer();
+    let spawns = 0;
+    let closed = null;
+    const deps = baseDeps(playerFile, {
+      isPlayerWindowVisible: () => false,
+      closeHiddenPlayer: async (state) => { closed = state; },
+      spawn: () => { spawns += 1; return { pid: 9999, unref() {} }; },
+    });
+
+    const res = await launchThin({ action: "launch", mode: "play", url: PAGE_URL }, deps);
+
+    assert.equal(res.ok, true);
+    assert.equal(res.reused, false);
+    assert.equal(spawns, 1);
+    assert.equal(closed.pid, 4321);
+    assert.equal(readPlayerState(playerFile).pid, 9999);
   });
 
   it("spawns a new window when launchMode is new", async () => {

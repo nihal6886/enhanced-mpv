@@ -318,6 +318,55 @@ async function livePlayerState(state, deps = {}) {
   }
 }
 
+function playerWindowVisible(pid) {
+  if (!isWindows()) return true;
+  const script = [
+    "Add-Type -TypeDefinition @'",
+    "using System; using System.Runtime.InteropServices;",
+    "public static class EnhancedMpvWindowProbe {",
+    "  delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);",
+    "  [DllImport(\"user32.dll\")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);",
+    "  [DllImport(\"user32.dll\")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);",
+    "  [DllImport(\"user32.dll\")] static extern bool IsWindowVisible(IntPtr hwnd);",
+    "  [DllImport(\"user32.dll\")] static extern bool IsIconic(IntPtr hwnd);",
+    "  public static bool HasVisibleWindow(uint wantedPid) { bool found = false; EnumWindows((hwnd, unused) => { uint pid; GetWindowThreadProcessId(hwnd, out pid); if (pid == wantedPid && IsWindowVisible(hwnd) && !IsIconic(hwnd)) { found = true; return false; } return true; }, IntPtr.Zero); return found; }",
+    "}",
+    "'@; if ([EnhancedMpvWindowProbe]::HasVisibleWindow(" + Number(pid) + ")) { exit 0 } else { exit 1 }",
+  ].join("\n");
+  try {
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      windowsHide: true,
+      timeout: 3000,
+    });
+    return result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function closeHiddenPlayer(state, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  try {
+    await ipcSend(["quit"], state.pipe, 500);
+  } catch {
+    // A hidden player may not answer IPC; terminate only its recorded mpv PID.
+  }
+  const alive = deps.isProcessAlive || isProcessAlive;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (!alive(state.pid)) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  try {
+    if (isWindows()) {
+      spawnSync("taskkill", ["/F", "/T", "/PID", String(state.pid)], { windowsHide: true, timeout: 3000 });
+    } else {
+      process.kill(state.pid, "SIGKILL");
+    }
+  } catch {
+    // The process may have exited between the liveness check and the kill.
+  }
+}
+
 async function raisePlayerWindow(pipe, deps = {}) {
   const ipcSend = deps.sendIpc || sendIpc;
   try {
@@ -382,6 +431,11 @@ async function launchThin(msg, deps = {}) {
   });
 
   if (recorded && !newWindow && await livePlayerState(recorded, deps)) {
+    const isVisible = deps.isPlayerWindowVisible || playerWindowVisible;
+    if (!isVisible(recorded.pid)) {
+      await (deps.closeHiddenPlayer || closeHiddenPlayer)(recorded, deps);
+      clearPlayerState(stateFile);
+    } else {
     const ipcLoader = deps.loadFileIpc || loadFileIpc;
     try {
       await ipcLoader(resolved.playUrl, queue ? "append" : "replace", startTime, recorded.pipe, {
@@ -411,6 +465,7 @@ async function launchThin(msg, deps = {}) {
       appendLaunchLog("[" + new Date().toISOString() + "] player reuse failed, spawning a new window: " +
         String((err && err.message) || err));
       clearPlayerState(stateFile);
+    }
     }
   } else if (recorded && !newWindow) {
     clearPlayerState(stateFile);
@@ -622,4 +677,5 @@ module.exports = {
   readPlayerState,
   writePlayerState,
   pageUrlForState,
+  playerWindowVisible,
 };
