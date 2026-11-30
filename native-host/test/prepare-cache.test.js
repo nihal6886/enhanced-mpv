@@ -7,6 +7,7 @@ const os = require("os");
 const path = require("path");
 const prepare = require("../prepare-cache");
 const { launchPlanned } = require("../index");
+const { buildPlan } = require("../stream-plan");
 
 const MASTER = "https://cdn.example.test/hls/master.m3u8?sig=SECRETTOKEN";
 const MEDIA = "https://cdn.example.test/hls/v1080/index.m3u8?sig=SECRETTOKEN";
@@ -67,7 +68,7 @@ describe("prepare cache", () => {
     assert.ok(prepare.PREPARE_TTL_MS <= 60000);
   });
 
-  it("builds a plan from fresh entries without probing", () => {
+  it("builds a plan from fresh entries without probing", async () => {
     const cacheDir = path.join(tempDir(), "prepare");
     prepare.writePrepared(masterProbe(), { cacheDir, now: 2000 });
     prepare.writePrepared({
@@ -78,44 +79,52 @@ describe("prepare cache", () => {
       kind: "mp4",
       parsed: null,
     }, { cacheDir, now: 2000 });
-    const plan = prepare.planFromPrepared({
+    const intent = {
       currentTime: 42,
       nowPlaying: { height: 1080 },
       candidates: [{ url: MASTER, staticScore: 30 }, { url: ALT, staticScore: 10 }],
-    }, { maxHeight: 1080 }, { cacheDir, now: 2001 });
-    assert.ok(plan);
+    };
+    const results = prepare.preparedResults(intent, { maxHeight: 1080 }, { cacheDir, now: 2001 });
+    assert.equal(results.length, 2);
+    assert.equal(results[0].kind, "hls-master");
+    assert.equal(results[0].hlsBitrate, 5000000);
+    assert.equal(results[0].prepared, true);
+    // The single planner turns the cached results into the same ladder shape.
+    const plan = await buildPlan(intent, { maxHeight: 1080 }, { prepared: results });
     assert.equal(plan.primary.url, MASTER);
     assert.equal(plan.primary.kind, "hls-master");
     assert.equal(plan.primary.start, 42);
     assert.equal(plan.mpvOptions.hlsBitrate, 5000000);
     assert.equal(plan.fallbacks.length, 1);
     assert.equal(plan.fallbacks[0].url, ALT);
-    assert.equal(plan.prepared, true);
-    assert.equal(prepare.planFromPrepared({
+    assert.equal(prepare.preparedResults({
       currentHeight: 0,
       candidates: [{ url: MASTER }],
-    }, {}, { cacheDir, now: 2000 + prepare.PREPARE_TTL_MS + 1 }), null);
-    assert.equal(prepare.planFromPrepared({ candidates: [{ url: "https://unknown.test/x.m3u8" }] }, {}, { cacheDir }), null);
+    }, {}, { cacheDir, now: 2000 + prepare.PREPARE_TTL_MS + 1 }).length, 0);
+    assert.equal(prepare.preparedResults({ candidates: [{ url: "https://unknown.test/x.m3u8" }] }, {}, { cacheDir }).length, 0);
   });
 
-  it("does not select a cached short preview and does not start live streams mid-way", () => {
+  it("does not select a cached short preview and does not start live streams mid-way", async () => {
     const cacheDir = path.join(tempDir(), "prepare");
     prepare.writePrepared(masterProbe(MASTER, {
       parsed: { kind: "hls-master", variants: [], duration: 5, live: false },
     }), { cacheDir });
-    const preview = prepare.planFromPrepared({
+    const previewIntent = {
       duration: 600,
       currentTime: 30,
       candidates: [{ url: MASTER }],
-    }, {}, { cacheDir });
-    assert.equal(preview, null);
+    };
+    const preview = prepare.preparedResults(previewIntent, {}, { cacheDir });
+    assert.equal(preview.length, 0);
 
     const liveDir = path.join(tempDir(), "prepare-live");
     prepare.writePrepared(masterProbe(MASTER, {
       parsed: { kind: "hls-master", variants: [], duration: 0, live: true },
     }), { cacheDir: liveDir });
-    const live = prepare.planFromPrepared({ currentTime: 120, candidates: [{ url: MASTER }] }, {}, { cacheDir: liveDir });
-    assert.ok(live);
+    const liveIntent = { currentTime: 120, candidates: [{ url: MASTER }] };
+    const liveResults = prepare.preparedResults(liveIntent, {}, { cacheDir: liveDir });
+    assert.equal(liveResults.length, 1);
+    const live = await buildPlan(liveIntent, {}, { prepared: liveResults });
     assert.equal(live.primary.start, null);
   });
 
@@ -193,20 +202,21 @@ describe("prepared launch decision", () => {
       reasons: [],
       probes: [],
     };
-    const buildPlan = async () => {
+    const slowBuildPlan = async (intent, prefs, options = {}) => {
+      if (Array.isArray(options.prepared) && options.prepared.length) return slowPlan;
       await new Promise((resolve) => setTimeout(resolve, 450));
       return slowPlan;
     };
     await withConfigDir(root, async () => {
       prepare.writePrepared(masterProbe(), { cacheDir });
-      await run({ buildPlan, findMpv: () => null, prepareOptions: { cacheDir } });
+      await run({ buildPlan: slowBuildPlan, findMpv: () => null, prepareOptions: { cacheDir } });
       const prepared = decisionFrom(logFile);
       assert.equal(prepared.source, "prepare");
       assert.ok(prepared.ms < 50, "prepared decision took " + prepared.ms + " ms");
 
       fs.rmSync(cacheDir, { recursive: true, force: true });
       fs.rmSync(logFile, { force: true });
-      await run({ buildPlan, findMpv: () => null, prepareOptions: { cacheDir } });
+      await run({ buildPlan: slowBuildPlan, findMpv: () => null, prepareOptions: { cacheDir } });
       const probed = decisionFrom(logFile);
       assert.equal(probed.source, "probe");
       assert.ok(probed.ms >= 400, "probe decision took " + probed.ms + " ms");
@@ -221,8 +231,9 @@ describe("prepared launch decision", () => {
     const cacheDir = path.join(root, "prepare");
     await withConfigDir(root, async () => {
       prepare.writePrepared(masterProbe(), { cacheDir });
+      // No buildPlan override: the real planner must serve the cached results
+      // without touching the network (a probe would fail for example.test).
       const { events } = await run({
-        buildPlan: async () => { throw new Error("probe must not run"); },
         findMpv: () => null,
         prepareOptions: { cacheDir },
       });

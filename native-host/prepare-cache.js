@@ -145,51 +145,36 @@ function tooShortPreview(entry, intent) {
   return pageDuration > 60 && streamDuration > 0 && streamDuration < pageDuration * 0.2;
 }
 
-// Builds the same plan shape buildPlan returns, but only from fresh prepare
-// entries. Returns null when anything needed is missing so the caller falls
-// back to the probe race.
-function planFromPrepared(intent = {}, prefs = {}, options = {}) {
+// Fresh prepare entries as probe results. They are handed to buildPlan, which
+// remains the only plan builder, so a warm click walks the same ladder as a
+// cold one instead of a reduced copy.
+function preparedResults(intent = {}, prefs = {}, options = {}) {
   const candidates = (Array.isArray(intent.candidates) ? intent.candidates : [])
     .filter((candidate) => candidate && typeof candidate.url === "string" && candidate.url)
     .slice(0, MAX_PREPARED);
-  const usable = [];
+  const currentHeight = Number(intent.currentHeight) || Number(intent.nowPlaying && intent.nowPlaying.height) || 0;
+  const results = [];
   for (const candidate of candidates) {
     const entry = readPrepared(candidate.url, options);
     if (!entry || entry.verdict !== "playable") continue;
     if (tooShortPreview(entry, intent)) continue;
-    usable.push({ candidate, entry });
-  }
-  if (!usable.length) return null;
-  const currentTime = Number(intent.currentTime) > 0 ? Number(intent.currentTime) : 0;
-  const currentHeight = Number(intent.currentHeight) || Number(intent.nowPlaying && intent.nowPlaying.height) || 0;
-  const entries = usable.map(({ candidate, entry }) => {
-    const master = entry.kind === "hls-master" && entry.variants.length > 0;
-    return {
-      // A master can be played as-is: mpv picks the variant, and the cached
-      // variant metadata caps it without a second network round trip.
-      url: candidate.url,
-      sourceUrl: candidate.url,
+    const master = entry.kind === "hls-master" && Array.isArray(entry.variants) && entry.variants.length > 0;
+    results.push({
+      candidate,
+      ok: true,
+      reason: "prepared",
       kind: entry.kind || "stream",
       headers: (candidate && candidate.headers) || {},
-      start: entry.live || currentTime <= 0 ? null : currentTime,
-      hlsBitrate: master ? hlsBitrateCap(entry.variants, currentHeight, prefs.maxHeight) : 0,
+      parsed: null,
+      live: entry.live === true,
+      effectiveUrl: candidate.url,
+      status: 200,
       prepared: true,
-    };
-  });
-  return {
-    primary: entries[0],
-    fallbacks: entries.slice(1),
-    mpvOptions: {
-      headers: entries[0].headers,
-      start: entries[0].start,
-      hlsBitrate: entries[0].hlsBitrate,
-    },
-    subs: [],
-    audioFiles: [],
-    reasons: [],
-    probes: [],
-    prepared: true,
-  };
+      // A master plays as-is: mpv picks the variant, capped by cached metadata.
+      hlsBitrate: master ? hlsBitrateCap(entry.variants, currentHeight, prefs.maxHeight) : 0,
+    });
+  }
+  return results;
 }
 
 async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
@@ -304,7 +289,7 @@ module.exports = {
   isPreparedFresh,
   prunePrepared,
   hlsBitrateCap,
-  planFromPrepared,
+  preparedResults,
   prepareIntent,
   runPrepareWorkerFromArgv,
   spawnPrepareWorker,

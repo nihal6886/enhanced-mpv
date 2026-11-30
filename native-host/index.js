@@ -236,19 +236,6 @@ async function handle(msg, deps = {}) {
       return launchThin(msg);
     case "launchPlan":
       return launchPlanned(msg, deps.emit || writeOut, deps);
-    case "startRelay": {
-      // Start localhost HLS relay for protected streams
-      const { url, headers } = msg;
-      if (!url || !headers) {
-        return { ok: false, error: "missing url or headers", code: "BAD_URL", command: [] };
-      }
-      try {
-        const relayUrl = await relay.startRelay(url, headers);
-        return { ok: true, error: null, code: "OK", relayUrl, command: [] };
-      } catch (err) {
-        return { ok: false, error: err.message, code: "RELAY_FAILED", command: [] };
-      }
-    }
     case "copyCommand":
       return launchThin({ ...msg, action: "launch", mode: "play" });
     default:
@@ -1016,12 +1003,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     plan = { primary: validated.ladder[0], fallbacks: validated.ladder.slice(1), reasons: [] };
     planSource = "ladder";
   } else {
-    plan = prepareCache.planFromPrepared(validated.intent, validated.prefs, deps.prepareOptions || {});
-    if (plan) {
-      planSource = "prepare";
-    } else {
-      plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, deps.planOptions || {});
-    }
+    // Warm cache only supplies probe results; buildPlan is the sole planner.
+    const prepared = prepareCache.preparedResults(validated.intent, validated.prefs, deps.prepareOptions || {});
+    if (prepared.length) planSource = "prepare";
+    plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, {
+      ...(deps.planOptions || {}),
+      prepared,
+    });
   }
   appendLaunchLog("[" + new Date().toISOString() + "] plan decision source=" + planSource +
     " decision_ms=" + (Date.now() - startedAt) +
