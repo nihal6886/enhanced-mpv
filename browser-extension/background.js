@@ -103,6 +103,8 @@ const chunkManifestMap = new Map();
 
 const MAX_STREAMS_PER_TAB = 50;
 const MAX_CANDIDATES_PER_TAB = 50;
+// Restored chrome.storage.session tab state older than this is discarded.
+const SESSION_STATE_TTL_MS = 30 * 60 * 1000;
 const SEGMENT_EVIDENCE_TTL_MS = 30000;
 
 function headerValue(headers, name) {
@@ -332,11 +334,20 @@ function emptyState() {
 async function restoreSessionState() {
   try {
     const stored = await chrome.storage.session.get(null);
+    const now = Date.now();
     for (const [key, value] of Object.entries(stored || {})) {
       if (!key.startsWith("tab:") || !value || typeof value !== "object") continue;
       const tabId = Number(key.slice(4));
       if (!Number.isInteger(tabId) || tabId < 0) continue;
       if (tabState.has(tabId)) continue;
+      // Session candidates are a short-lived hint. A stale tab entry (an old
+      // worker generation, or a tab id reused after a restart) must never come
+      // back as a launch candidate.
+      const savedAt = Number(value.savedAt) || 0;
+      if (!savedAt || now - savedAt > SESSION_STATE_TTL_MS) {
+        try { await chrome.storage.session.remove(key); } catch { /* best effort */ }
+        continue;
+      }
       const restored = { ...emptyState(), ...value };
       restored.requestHeaders = new Map(Object.entries(value.requestHeaders || {}));
       restored.requestMeta = new Map(Object.entries(value.requestMeta || {}));
@@ -2810,7 +2821,9 @@ function openLaunchPort(planMessage) {
           if (!sawEvent) settle({ portFailed: true, error: lastError || "native host disconnected" });
           else settle({ result: { ok: false, error: lastError || "native host disconnected", code: "HOST_DISCONNECTED", command: [] } });
         } else if (pending) {
-          recordLaunchEvent({ event: "ended", code: null });
+          // The provider port vanished while the player was still ours: that is a
+          // lost host, not a clean end of playback.
+          recordLaunchEvent({ event: "ended", code: null, cause: "host-lost" });
         }
       });
     }
@@ -2865,6 +2878,10 @@ async function persist(tabId) {
   const state = getState(tabId);
   const durable = {
     ...state,
+    // Restore uses savedAt to expire what belongs to a previous worker/tab.
+    savedAt: Date.now(),
+    videos: (state.videos || []).slice(0, MAX_CANDIDATES_PER_TAB),
+    audioStreams: (state.audioStreams || []).slice(0, MAX_CANDIDATES_PER_TAB),
     requestHeaders: Object.fromEntries(state.requestHeaders || []),
     requestMeta: Object.fromEntries(state.requestMeta || []),
     segmentEvidence: Object.fromEntries(state.segmentEvidence || []),

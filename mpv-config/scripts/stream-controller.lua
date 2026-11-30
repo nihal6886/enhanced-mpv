@@ -582,8 +582,6 @@ send_state_update("initialized", {
 -- a playlist; mpv advances to the next entry when one fails, and this block
 -- restores the last position on the new entry and reports the events.
 if ladder_mode then
-  local ladder = { pos = 0, resume = 0, entry = -1, first_frame = false, started = false }
-
   local function emit_host_event(name, data)
     data = data or {}
     data.event = name
@@ -593,58 +591,59 @@ if ladder_mode then
     io.stdout:flush()
   end
 
-  mp.observe_property("time-pos", "number", function(_, value)
-    if value and value > 0 then ladder.pos = value end
-  end)
-
-  -- mpv fires start-file when it begins opening a file, before file-loaded or a
-  -- load error. An end-file with no start-file ever seen is the initial idle
-  -- state, not a rung outcome, so it must never advance the ladder.
-  mp.register_event("start-file", function()
-    ladder.started = true
-  end)
-
-  mp.register_event("end-file", function(reason)
-    reason = reason or {}
-    if not ladder.started then return end
-    -- A load failure can fire end-file before file-loaded, so fall back to the
-    -- playlist entry id (the host's ladder starts at id 1).
-    local from = ladder.entry
-    if from < 0 and type(reason.playlist_entry_id) == "number" and reason.playlist_entry_id > 0 then
-      from = reason.playlist_entry_id - 1
+  -- The ladder rules live in one pure module (script-modules), so the same
+  -- state machine is used here and can be exercised without mpv.
+  local function load_core()
+    local ok, mod = pcall(require, "stream-controller-core")
+    if ok and mod then return mod end
+    local expanded = nil
+    local ok_expand, value = pcall(mp.command_native, { "expand-path", "~~/scripts/script-modules/?.lua" })
+    if ok_expand and type(value) == "string" and value ~= "" then expanded = value end
+    if not expanded then
+      local ok_dir, dir = pcall(mp.command_native, { "expand-path", "~~/scripts" })
+      if ok_dir and type(dir) == "string" and dir ~= "" then
+        expanded = dir .. "/script-modules/?.lua"
+      end
     end
-    local count = mp.get_property_number("playlist-count") or 0
-    local has_next = from >= 0 and from + 1 < count
-    -- An entry that ends with an error, or one that advanced before playing
-    -- (a truncated response can look like a normal EOF), is a failover.
-    local failed = reason.error or reason.file_error or reason.reason == "error" or ladder.pos < 1
-    if not (has_next and failed) then return end
-    ladder.resume = ladder.pos
-    emit_host_event("failover", {
-      from = from,
-      to = from + 1,
-      reason = tostring(reason.file_error or reason.error or reason.reason or "no playback"),
-      position = ladder.resume,
-    })
-  end)
+    if not expanded then return nil end
+    package.path = package.path .. ";" .. expanded
+    local ok_req, required = pcall(require, "stream-controller-core")
+    if ok_req and required then return required end
+    return nil
+  end
 
-  mp.register_event("file-loaded", function()
-    ladder.entry = ladder.entry + 1
-    ladder.pos = 0
-    if ladder.resume and ladder.resume > 1 then
-      mp.commandv("seek", string.format("%.3f", ladder.resume), "absolute")
-    end
-    ladder.resume = 0
-  end)
+  local core_module = load_core()
+  if not core_module then
+    msg.error("stream-controller: script-modules/stream-controller-core.lua missing; ladder events disabled")
+  else
+    local core = core_module.create()
 
-  mp.register_event("playback-restart", function()
-    if ladder.first_frame then return end
-    if (mp.get_property_number("width") or 0) <= 0 then return end
-    ladder.first_frame = true
-    emit_host_event("first-frame", { position = ladder.pos })
-  end)
+    mp.observe_property("time-pos", "number", function(_, value)
+      core.on_position(value)
+    end)
 
-  msg.info("stream-controller: ladder events enabled")
+    mp.register_event("file-loaded", function(event)
+      local entry_id = event and event.playlist_entry_id or nil
+      local position = mp.get_property_number("playlist-pos")
+      if not entry_id and position and position >= 0 then entry_id = position + 1 end
+      local seek_to = core.on_file_loaded(entry_id)
+      if seek_to then
+        mp.commandv("seek", string.format("%.3f", seek_to), "absolute")
+      end
+    end)
+
+    mp.register_event("end-file", function(reason)
+      local event = core.on_end_file(reason, mp.get_property_number("playlist-count") or 0)
+      if event then emit_host_event(event.event, event) end
+    end)
+
+    mp.register_event("playback-restart", function()
+      local event = core.on_playback_restart(mp.get_property_number("width"))
+      if event then emit_host_event(event.event, event) end
+    end)
+
+    msg.info("stream-controller: ladder events enabled")
+  end
 end
 
 msg.info("stream-controller.lua loaded")
