@@ -64,9 +64,11 @@ describe("native mpv stream launch arguments", () => {
     const args = buildArgs({
       url,
       title: "Episode 1",
-      userAgent: "Enhanced MPV",
-      referer: "https://provider.example.test/",
-      cookies: "session=secret; locale=en",
+      headers: {
+        "User-Agent": "Enhanced MPV",
+        Referer: "https://provider.example.test/",
+        Cookie: "session=secret; locale=en",
+      },
       startTime: 42.5,
       duration: 300,  // Provide duration so startTime passes clamping
     }, [subtitle], "C:\\Program Files\\mpv\\mpv.exe");
@@ -82,9 +84,11 @@ describe("native mpv stream launch arguments", () => {
     const url = "https://cdn.example.test/stream.m3u8";
     const args = buildArgs({
       url,
-      userAgent: "Enhanced MPV/1.0",
-      referer: "https://provider.example.test/",
-      cookies: "session=abc123",
+      headers: {
+        "User-Agent": "Enhanced MPV/1.0",
+        Referer: "https://provider.example.test/",
+        Cookie: "session=abc123",
+      },
     }, [], "C:\\Program Files\\mpv\\mpv.exe");
 
     assert.equal(args.find((arg) => /^--demuxer-lavf-o(?:-append)?=headers=/.test(arg)), undefined);
@@ -99,9 +103,11 @@ describe("native mpv stream launch arguments", () => {
     const url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
     const args = buildArgs({
       url,
-      userAgent: "Enhanced MPV/1.0",
-      referer: "https://www.youtube.com/",
-      cookies: "SESSION=secret",
+      headers: {
+        "User-Agent": "Enhanced MPV/1.0",
+        Referer: "https://www.youtube.com/",
+        Cookie: "SESSION=secret",
+      },
     }, [], "C:\\Program Files\\mpv\\mpv.exe");
 
     const lavfArg = args.find((arg) => arg.startsWith("--demuxer-lavf-o=headers="));
@@ -136,8 +142,10 @@ describe("native mpv stream launch arguments", () => {
     for (const url of urls) {
       const args = buildArgs({
         url,
-        userAgent: "Enhanced MPV/1.0",
-        referer: "https://example.com/",
+        headers: {
+          "User-Agent": "Enhanced MPV/1.0",
+          Referer: "https://example.com/",
+        },
       }, [], "C:\\Program Files\\mpv\\mpv.exe");
       const lavfArg = args.find((arg) => arg.startsWith("--demuxer-lavf-o=headers="));
       assert.equal(lavfArg, undefined, `demuxer-lavf-o should be omitted for ${url}`);
@@ -187,7 +195,7 @@ describe("paired external audio for video-only streams", () => {
     const args = buildArgs({
       url: "https://cdn.example.test/video/index.m3u8",
       audioUrl: "https://cdn.example.test/audio/index.m3u8",
-      userAgent: "Enhanced MPV/1.0",
+      headers: { "User-Agent": "Enhanced MPV/1.0" },
     }, [], "C:\\Program Files\\mpv\\mpv.exe");
 
     assert.ok(args.includes("--audio-file=https://cdn.example.test/audio/index.m3u8"));
@@ -200,10 +208,9 @@ describe("paired external audio for video-only streams", () => {
     const args = buildArgs({
       url: "https://cdn.example.test/video/index.m3u8",
       audioUrl: "https://cdn.example.test/audio/index.m3u8",
-      audioHeaders: { cookie: "session=abc" },
+      audioHeaders: { Cookie: "session=abc" },
       relayedAudioUrl: "http://127.0.0.1:8765/ab12cd34/index.m3u8",
-      userAgent: "Enhanced MPV/1.0",
-      cookies: "session=abc",
+      headers: { "User-Agent": "Enhanced MPV/1.0", Cookie: "session=abc" },
     }, [], "C:\\Program Files\\mpv\\mpv.exe");
 
     assert.ok(args.includes("--audio-file=http://127.0.0.1:8765/ab12cd34/index.m3u8"));
@@ -248,7 +255,7 @@ describe("resume bounds and single-instance IPC replacement", () => {
       url: "https://cdn.example.test/video/index.m3u8",
       audioUrl: "https://cdn.example.test/audio/index.m3u8",
       title: "Clip",
-      referer: "https://site.example.test/",
+      headers: { Referer: "https://site.example.test/" },
     }, [], "mpv");
     const plan = loadfilePlan(args);
     assert.equal(plan.options["force-media-title"], "Clip");

@@ -20,8 +20,7 @@ const {
   isSafeUrl,
   isSafeLocalPath,
   sanitizeTitle,
-  headerFields,
-  joinHeaderFields,
+  launchHeaders,
   ytdlSupported,
 } = require("./sanitizer");
 const { videoIdFromUrl, chooseFormats } = require("./youtube-resolver");
@@ -409,8 +408,9 @@ function buildLaunchArgs({
   ytdlPath = null,
   ytdlpUnpackedDir = "",
 }) {
-  const fields = headerFields(headersPayload);
-  const joinedHeaders = fields.length > 0 ? joinHeaderFields(fields) : "";
+  // Same builder as the probe and the planned ladder: one header list, deduped,
+  // browser-only metadata dropped.
+  const joinedHeaders = launchHeaders(headersPayload).fields;
   const safeAudio = audioUrl && isSafeUrl(audioUrl) ? audioUrl : "";
   const cleanTitle = sanitizeTitle(title);
   const start = computeStartSeconds(startTime, duration, startTimeSource);

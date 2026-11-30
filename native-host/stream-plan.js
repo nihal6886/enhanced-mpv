@@ -1,5 +1,5 @@
 "use strict";
-const { isSafeUrl, sanitizeHeaderValue, ytdlSupported } = require("./sanitizer");
+const { isSafeUrl, probeHeaderMap, ytdlSupported } = require("./sanitizer");
 
 const PROBE_TIMEOUT_MS = 1500;
 const RACE_BUDGET_MS = 400;
@@ -16,19 +16,15 @@ function sleep(ms) {
 }
 function compareStrings(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
+// The probe must send exactly what the launcher will send. Kept as a thin
+// wrapper so a bare map and an {headers} entry behave identically.
 function headerMap(headers) {
-  const out = {};
-  if (!headers || typeof headers !== "object") return out;
-  const entries = Array.isArray(headers)
-    ? headers.map((h) => [h && h.name, h && h.value])
-    : Object.entries(headers);
-  for (const [name, value] of entries) {
-    const key = String(name || "").replace(/[^\w-]/g, "");
-    if (!key || /^(host|connection|content-length|range)$/i.test(key)) continue;
-    const clean = sanitizeHeaderValue(value);
-    if (clean) out[key] = clean;
+  if (Array.isArray(headers)) {
+    const map = {};
+    for (const header of headers) if (header && header.name) map[header.name] = header.value;
+    return probeHeaderMap({ headers: map });
   }
-  return out;
+  return probeHeaderMap({ headers: headers || {} });
 }
 
 function urlPath(value) {
