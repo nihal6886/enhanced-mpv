@@ -459,6 +459,23 @@ function pickAudioRendition(groups, variant, prefs = {}, intent = {}) {
 }
 
 async function planEntry(result, intent, prefs, options) {
+  // A warm-cache result already carries the variant metadata the probe would
+  // have found. Replaying it here (rather than in a second planner) keeps warm
+  // and cold clicks on the same entry shape and ladder.
+  if (result.prepared === true) {
+    const preparedTime = Number(intent.currentTime);
+    return {
+      url: result.candidate.url,
+      sourceUrl: result.candidate.url,
+      kind: result.kind || "stream",
+      headers: result.headers || {},
+      start: result.live || !(preparedTime > 0) ? null : preparedTime,
+      subs: [],
+      audioFiles: [],
+      effectiveUrl: result.effectiveUrl || result.candidate.url,
+      hlsBitrate: result.hlsBitrate || 0,
+    };
+  }
   const parsed = result.parsed;
   const baseUrl = result.effectiveUrl || result.candidate.url;
   const currentHeight = intent.currentHeight ||
@@ -611,7 +628,12 @@ function fallbackManifestResult(intent) {
 }
 
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
-  const race = await probeRace(intent.candidates, options);
+  // Prepared results (fresh prepare-cache entries) replace the probe race; they
+  // are not a separate plan. Everything below builds the ladder identically.
+  const prepared = Array.isArray(options.prepared) ? options.prepared.filter(Boolean) : [];
+  const race = prepared.length
+    ? { results: prepared.slice(), winner: prepared[0] }
+    : await probeRace(intent.candidates, options);
   const playable = race.results.filter((result) => result.ok && !previewGate(result, intent));
   let winner = race.winner && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {
@@ -707,7 +729,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   return {
     primary: entries[0],
     fallbacks: entries.slice(1),
-    mpvOptions: { headers: entries[0].headers, start: entries[0].start },
+    mpvOptions: { headers: entries[0].headers, start: entries[0].start, hlsBitrate: entries[0].hlsBitrate || 0 },
     subs: entries[0].subs || [],
     audioFiles: entries[0].audioFiles || [],
     reasons: [],

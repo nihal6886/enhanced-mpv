@@ -164,31 +164,6 @@ function validateLaunchPlan(msg, options = {}) {
   const allowLoopback = options.allowLoopback === true || msg.allowLoopback === true;
   const urlPolicy = { allowLoopback };
 
-  const entry = (raw) => {
-    if (!raw || typeof raw !== "object" || !isSafePlanUrl(raw.url, urlPolicy)) return null;
-    const start = finite(raw.start);
-    const height = finite(raw.height);
-    return {
-      url: String(raw.url),
-      kind: cleanText(raw.kind || "stream", 40),
-      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
-      start: start && start > 0 ? Math.min(start, 86400) : 0,
-      height: height && height > 0 ? height : 0,
-    };
-  };
-
-  const rawIntent = msg.intent && typeof msg.intent === "object" ? msg.intent : {};
-  const now = rawIntent.nowPlaying && typeof rawIntent.nowPlaying === "object" ? rawIntent.nowPlaying : {};
-  const candidates = (Array.isArray(rawIntent.candidates) ? rawIntent.candidates : [])
-    .slice(0, 50)
-    .map((c) => {
-      const clean = entry(c);
-      if (!clean) return null;
-      const score = finite(c.staticScore);
-      return { ...clean, frameId: finite(c.frameId), staticScore: score === null ? 0 : score };
-    })
-    .filter(Boolean);
-
   // Subtitles arrive from page <track> elements and from HLS renditions found
   // by stream-plan.js. Validate the URL with the same policy as candidates and
   // keep language/label/headers so a protected CDN can still serve the file.
@@ -205,6 +180,51 @@ function validateLaunchPlan(msg, options = {}) {
       headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
     };
   };
+  const audioEntry = (raw) => {
+    if (!raw || typeof raw !== "object" || !isSafePlanUrl(raw.url, urlPolicy)) return null;
+    return {
+      url: String(raw.url),
+      language: cleanText(raw.language, 20),
+      name: cleanText(raw.name || raw.label, 80),
+      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+    };
+  };
+  // An explicit ladder entry keeps everything the planner put on it: dropping
+  // sourceUrl/audioFiles/subs/effectiveUrl here made a host-built ladder play a
+  // different stream than the one that was probed.
+  const entry = (raw) => {
+    if (!raw || typeof raw !== "object" || !isSafePlanUrl(raw.url, urlPolicy)) return null;
+    const start = finite(raw.start);
+    const height = finite(raw.height);
+    const sourceUrl = typeof raw.sourceUrl === "string" && isSafePlanUrl(raw.sourceUrl, urlPolicy)
+      ? String(raw.sourceUrl) : "";
+    const effectiveUrl = typeof raw.effectiveUrl === "string" && isSafePlanUrl(raw.effectiveUrl, urlPolicy)
+      ? String(raw.effectiveUrl) : "";
+    return {
+      url: String(raw.url),
+      sourceUrl,
+      effectiveUrl,
+      kind: cleanText(raw.kind || "stream", 40),
+      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+      start: start && start > 0 ? Math.min(start, 86400) : 0,
+      height: height && height > 0 ? height : 0,
+      audioFiles: (Array.isArray(raw.audioFiles) ? raw.audioFiles : []).map(audioEntry).filter(Boolean).slice(0, 20),
+      subs: (Array.isArray(raw.subs) ? raw.subs : []).map(subEntry).filter(Boolean).slice(0, 20),
+    };
+  };
+
+  const rawIntent = msg.intent && typeof msg.intent === "object" ? msg.intent : {};
+  const now = rawIntent.nowPlaying && typeof rawIntent.nowPlaying === "object" ? rawIntent.nowPlaying : {};
+  const candidates = (Array.isArray(rawIntent.candidates) ? rawIntent.candidates : [])
+    .slice(0, 50)
+    .map((c) => {
+      const clean = entry(c);
+      if (!clean) return null;
+      const score = finite(c.staticScore);
+      return { ...clean, frameId: finite(c.frameId), staticScore: score === null ? 0 : score };
+    })
+    .filter(Boolean);
+
   const rawSubs = Array.isArray(rawIntent.subs) ? rawIntent.subs
     : Array.isArray(rawIntent.subtitles) ? rawIntent.subtitles
       : Array.isArray(rawIntent.tracks) ? rawIntent.tracks : [];
