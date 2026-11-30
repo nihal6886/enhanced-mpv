@@ -1,6 +1,12 @@
 {
-  "preferredSubtitleLanguages": ["eng", "spa"],
-  "nativeAudioLanguages": ["eng", "en"],
+  "preferredSubtitleLanguages": [
+    "eng",
+    "spa"
+  ],
+  "nativeAudioLanguages": [
+    "eng",
+    "en"
+  ],
   "opensubtitles": {
     "apiKey": "",
     "username": "",
@@ -8,20 +14,32 @@
   },
   "videoQuality": "best",
   "queueMode": "replace",
+  "launchMode": "replace",
   "autoIntercept": false,
   "autoInterceptDomains": [],
   "clipboardWatch": false,
   "ytdlFormat": "bestvideo*+bestaudio/best",
   "ytdlExtractorArgs": "youtube:player_client=default,web;skip=hls,dash",
+  "subtitleLangs": "en,en-US,en-GB",
   "keepWarm": true,
+  "prepareStreams": true,
   "performanceGovernorTier": "auto",
   "readaheadRamp": false,
   "startReadaheadSecs": 1.5,
   "playReadaheadSecs": 15,
   "ytdlpUnpackedDir": "",
   "profiles": [
-    { "name": "Anime Upscale", "mpvProfile": "anime-upscale" },
-    { "name": "Battery Saver", "mpvProfile": "battery-saver" },
-    { "name": "Cinema HDR", "mpvProfile": "cinema-hdr" }
+    {
+      "name": "Anime Upscale",
+      "mpvProfile": "anime-upscale"
+    },
+    {
+      "name": "Battery Saver",
+      "mpvProfile": "battery-saver"
+    },
+    {
+      "name": "Cinema HDR",
+      "mpvProfile": "cinema-hdr"
+    }
   ]
 }

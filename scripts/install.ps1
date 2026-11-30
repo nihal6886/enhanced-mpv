@@ -739,6 +739,16 @@ if (-not (Test-Path (Join-Path $UserCfg "config.json"))) {
   Copy-Item (Join-Path $Root "native-host\default-config.json") (Join-Path $UserCfg "config.json")
 }
 
+# Record a sha256 per installed script/script-opts file so doctor.js can tell a
+# current install from a stale one. Failure must never break playback.
+if (Get-Command node -ErrorAction SilentlyContinue) {
+  try {
+    node (Join-Path $Root "scripts\install-manifest.js") $MpvDir | Out-Null
+  } catch {
+    Write-Warning "Could not write the installed-file manifest: $_"
+  }
+}
+
 # Zero config: derive the unpacked ID from the installed extension folder and
 # add it to the published store IDs. -ExtensionId is an extra origin, never a
 # replacement for the deterministic local one.

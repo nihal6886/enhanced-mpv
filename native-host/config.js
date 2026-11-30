@@ -57,17 +57,11 @@ function ensureDir(dir) {
 }
 
 function readConfig() {
-  ensureDir(configDir());
+  // Reading never writes: a launch must not create or rewrite state just to
+  // learn a default. config.json is created by the installer or writeConfig.
   const p = configPath();
   try {
-    if (!fs.existsSync(p)) {
-      try {
-        fs.writeFileSync(p, JSON.stringify(DEFAULTS, null, 2), "utf8");
-      } catch {
-        // Ignore write failures in read-only/sandboxed environments
-      }
-      return { ...DEFAULTS };
-    }
+    if (!fs.existsSync(p)) return { ...DEFAULTS };
     const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
     return { ...DEFAULTS, ...parsed, opensubtitles: { ...DEFAULTS.opensubtitles, ...(parsed.opensubtitles || {}) } };
   } catch {
