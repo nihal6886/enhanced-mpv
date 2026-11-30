@@ -129,7 +129,9 @@ describe("launch port validation", () => {
     const args = planLaunchArgs("pipe-1");
     assert.equal(args.includes("--force-window=immediate"), true);
     assert.equal(args.includes("--idle=no"), true, "a planned player must exit with its session");
-    assert.equal(args.includes("--script-opts=stream-controller-ladder=1"), true);
+    // The script-opts value also carries ytdl_hook-ytdl_path when a yt-dlp
+    // build exists on this machine, so match the prefix rather than the whole arg.
+    assert.equal(args.some((arg) => arg.startsWith("--script-opts=stream-controller-ladder=1")), true);
     assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
   });
 

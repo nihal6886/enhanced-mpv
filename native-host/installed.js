@@ -24,6 +24,9 @@ const REQUIRED_OPTS = [
   "script-opts/thumbfast.conf",
 ];
 const TRACKED_DIRS = ["scripts", "script-opts"];
+// The installer rewrites these with this machine's mpv/yt-dlp paths, so they
+// can never match the repo copy; only their presence and recorded hash count.
+const GENERATED_OPTS = ["script-opts/thumbfast.conf", "script-opts/ytdl_hook.conf"];
 const MANIFEST_VERSION = 1;
 
 function sha256File(file) {
@@ -109,6 +112,7 @@ function readManifest(file) {
 function verify(mpvDir, repoRoot, deps = {}) {
   const repoConfig = path.join(repoRoot, "mpv-config");
   const required = deps.required || REQUIRED_SCRIPTS.concat(REQUIRED_OPTS);
+  const generated = new Set(deps.generated || GENERATED_OPTS);
   const missing = [];
   const changed = [];
   const checked = [];
@@ -119,7 +123,7 @@ function verify(mpvDir, repoRoot, deps = {}) {
     checked.push(rel);
     if (!installedHash) {
       missing.push(rel);
-    } else if (installedHash !== repoHash) {
+    } else if (!generated.has(rel) && installedHash !== repoHash) {
       changed.push(rel);
     }
   }
@@ -146,6 +150,7 @@ function verify(mpvDir, repoRoot, deps = {}) {
 module.exports = {
   REQUIRED_SCRIPTS,
   REQUIRED_OPTS,
+  GENERATED_OPTS,
   MANIFEST_VERSION,
   sha256File,
   hashTree,
