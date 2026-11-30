@@ -8,7 +8,7 @@ const { buildPlan } = require("./stream-plan");
 const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan, materializeSubtitles } = require("./mpv-launcher");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
-const { isSafeUrl, headerFields, joinHeaderFields } = require("./sanitizer");
+const { isSafeUrl, launchHeaders, sharedHeaderPromotion, globalHeaderArgs } = require("./sanitizer");
 const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
@@ -595,8 +595,10 @@ function planEntryStartSeconds(entry) {
   return Number.isFinite(start) && start > 0 ? start : 0;
 }
 
-function planEntryOptions(entry, cfg = null) {
-  const fields = headerFields({ headers: (entry && entry.headers) || {} });
+function planEntryOptions(entry, cfg = null, promote = []) {
+  // One header truth: the same builder the probe and the thin launcher use.
+  // Promoted names are installed once as global flags and left out here.
+  const headers = launchHeaders(entry, { promote });
   const startSeconds = planEntryStartSeconds(entry);
   // A ladder rung's loadfile happens before the HLS proxy playlist has a
   // duration, so an entry-level start is dropped. launchPlanned seeks over IPC
@@ -615,8 +617,7 @@ function planEntryOptions(entry, cfg = null) {
   };
   const rampStart = readaheadRampSeconds(cfg);
   if (rampStart) options["demuxer-readahead-secs"] = rampStart;
-  const headerList = joinHeaderFields(fields);
-  if (headerList) options["http-header-fields"] = headerList;
+  if (headers.fields) options["http-header-fields"] = headers.fields;
   // Split audio is attached with audio-add after file-loaded. Passing
   // audio-files here as well makes mpv open the external HLS audio playlist a
   // second time and can fail the loadfile.
@@ -660,22 +661,6 @@ async function seekPlannedHlsStart(entry, target, deps = {}) {
   }
 }
 
-// The ffmpeg HLS/DASH demuxer forwards these globals to nested variant
-// playlists and segments; per-file http-header-fields stops at the master, so
-// Origin must also be installed globally as --http-header-fields. No Cookie or
-// Authorization is ever promoted to a global flag. Values reuse launchThin's
-// sanitizer so they cannot carry CRLF or NUL into mpv.
-function planHeaderFlags(primary) {
-  const flags = [];
-  for (const field of headerFields({ headers: (primary && primary.headers) || {} })) {
-    if (/^User-Agent:/i.test(field)) flags.push("--user-agent=" + field.slice(field.indexOf(":") + 1).trim());
-    else if (/^Referer:/i.test(field)) flags.push("--referrer=" + field.slice(field.indexOf(":") + 1).trim());
-    else if (/^Origin:/i.test(field)) {
-      flags.push("--http-header-fields=" + joinHeaderFields(["Origin: " + field.slice(field.indexOf(":") + 1).trim()]));
-    }
-  }
-  return flags;
-}
 
 // Card O5-3a: the planned player spawns yt-dlp through ytdl_hook for page
 // rungs, so hand it the same binary the host resolved. A bare "yt-dlp" is the
@@ -719,7 +704,9 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
     // http_persistent/fflags list, and a comma-packed -append value is kept as
     // one unparsed item.
     ...LAVF_IO_OPTION_LIST.map((option) => "--demuxer-lavf-o-append=" + option),
-    ...planHeaderFlags(primary),
+    // Promoted headers are installed exactly once here and removed from every
+    // per-file list, so mpv never sends a duplicate Referer/User-Agent.
+    ...globalHeaderArgs(primary, deps.promote || []),
     ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];
 }
@@ -745,7 +732,7 @@ async function loadPlanEntry(target, entry, mode, deps = {}) {
   let lastError = null;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      const reply = await ipcSend(["loadfile", entry.url, mode, -1, planEntryOptions(entry, deps.config)], target, 900);
+      const reply = await ipcSend(["loadfile", entry.url, mode, -1, planEntryOptions(entry, deps.config, deps.promote)], target, 900);
       // mpv answers a rejected option map with error "invalid parameter" and
       // then sits idle forever, so a non-success reply is a load failure.
       if (!reply || (reply.error && reply.error !== "success")) {
@@ -776,12 +763,10 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
     }
     for (const sub of subs) {
       if (!sub || !sub.url) continue;
+      // Subtitle fetches use the page headers plus the subtitle's own; one map.
       const files = await materialize({
         subtitles: [sub],
-        referer: msg && msg.referer,
-        cookies: msg && msg.cookies,
-        headers: msg && msg.headers,
-        userAgent: msg && msg.userAgent,
+        headers: { ...((msg && msg.headers) || {}), ...((sub && sub.headers) || {}) },
       });
       for (const file of files) {
         try {
@@ -905,25 +890,14 @@ function primaryFallbackMessage(msg, validated, plan) {
   if (!rawUrl || !isSafeUrl(rawUrl)) return thinFallbackMessage(msg, validated, plan);
   const pageUrl = (validated && validated.intent && validated.intent.pageUrl) ||
     (msg && msg.url) || "";
-  const headers = {};
-  const source = (primary && primary.headers) || {};
-  for (const [key, value] of Object.entries(source)) headers[key] = value;
+  // The primary entry already owns the complete header map. Only a missing
+  // Referer is backfilled from the page URL, once, in the same map.
+  const headers = { ...((primary && primary.headers) || {}) };
   const has = (name) => Object.keys(headers).some((key) => key.toLowerCase() === name);
-  if (!has("user-agent")) {
-    const userAgent = (msg && (msg.userAgent || msg.user_agent)) || "";
-    if (userAgent) headers["User-Agent"] = userAgent;
-  }
-  if (!has("referer")) {
-    const referer = (msg && (msg.referer || msg.referrer)) || pageUrl || "";
-    if (referer) headers.Referer = referer;
-  }
-  if (!has("cookie")) {
-    const cookies = (msg && msg.cookies) || "";
-    if (cookies) headers.Cookie = cookies;
-  }
+  if (!has("referer") && pageUrl) headers.Referer = pageUrl;
   const fallback = { ...(msg || {}), action: "launch", url: rawUrl, pageUrl, headers };
-  // headerFields() also reads these top-level fields; dropping them avoids a
-  // duplicate Referer/User-Agent/Cookie beside the primary's own headers.
+  // A legacy message may still carry the scalar trio; drop it so the thin
+  // launcher cannot emit a second copy of the same header.
   delete fallback.referer;
   delete fallback.referrer;
   delete fallback.userAgent;
@@ -1036,7 +1010,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
-  const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, deps);
+  // Shared headers across every rung can be installed globally once; rungs that
+  // differ in Referer/Origin/User-Agent keep their own per-file copy.
+  const promotion = sharedHeaderPromotion([plan.primary, ...plan.fallbacks]);
+  const planDeps = { ...deps, promote: promotion };
+  const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, planDeps);
   let child;
   try {
     child = (deps.spawn || spawn)(mpvBin, args, {
@@ -1132,9 +1110,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   try {
     await waitForPlanIpc(ipcPipe, deps);
-    const planDeps = { ...deps, config: cfg };
-    await loadPlanEntry(ipcPipe, plan.primary, "replace", planDeps);
-    for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", planDeps);
+    const loadDeps = { ...planDeps, config: cfg };
+    await loadPlanEntry(ipcPipe, plan.primary, "replace", loadDeps);
+    for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", loadDeps);
     // HLS start is applied here, after the manifest duration is known, instead
     // of in the loadfile options (see planEntryOptions).
     const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);

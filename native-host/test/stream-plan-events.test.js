@@ -6,6 +6,7 @@ const { EventEmitter } = require("events");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
 const { launchPlanned, planEntryOptions, planLaunchArgs, seekPlannedHlsStart } = require("../index");
 const { buildPlan } = require("../stream-plan");
+const { sharedHeaderPromotion } = require("../sanitizer");
 
 const LOOPBACK = { allowLoopback: true };
 
@@ -142,24 +143,31 @@ describe("launch port validation", () => {
       audioFiles: audioUrls.map((url) => ({ url, headers: {} })),
     });
 
-    const options = planEntryOptions(primary);
-    assert.equal(options["http-header-fields"].includes("Origin: https://page.example.test"), true);
+    // Shared rung headers are promoted once; the per-file list leaves them out.
+    const promote = sharedHeaderPromotion([primary]);
+    const options = planEntryOptions(primary, null, promote);
+    assert.equal(options["http-header-fields"].includes("Origin:"), false);
+    assert.equal(options["http-header-fields"].includes("Referer:"), false);
+    assert.equal(options["http-header-fields"].includes("Cookie: must-stay-per-file-only"), true);
     // Split audio is attached with audio-add after file-loaded. Repeating it
     // here makes mpv open the external HLS audio playlist a second time.
     assert.equal("audio-files" in options, false);
     assert.equal(options.ytdl, "no");
 
-    const args = planLaunchArgs("pipe-1", [], primary);
+    const args = planLaunchArgs("pipe-1", [], primary, null, { promote });
     assert.equal(args.includes("--http-header-fields=Origin: https://page.example.test"), true);
     assert.equal(args.includes("--referrer=https://page.example.test/"), true);
     assert.equal(args.includes("--user-agent=Brave/158"), true);
     // Secrets stay per-file; no Cookie/Authorization is promoted to a global flag.
     assert.equal(args.some((arg) => /cookie|authorization/i.test(arg)), false);
     // Lower-cased captured names must still be recognised.
-    const lower = planLaunchArgs("pipe-2", [], entry("https://cdn.example.test/a.m3u8", {
-      headers: { origin: "https://page.test" },
-    }));
+    const lowerEntry = entry("https://cdn.example.test/a.m3u8", { headers: { origin: "https://page.test" } });
+    const lower = planLaunchArgs("pipe-2", [], lowerEntry, null,
+      { promote: sharedHeaderPromotion([lowerEntry]) });
     assert.equal(lower.includes("--http-header-fields=Origin: https://page.test"), true);
+    // No duplicate Referer: the promoted name is absent from the per-file list.
+    const perFile = planEntryOptions(primary, null, promote)["http-header-fields"];
+    assert.equal(perFile.split(",").some((field) => /^Referer:/i.test(field)), false);
   });
 
   it("defers an HLS start timestamp to the post-load seek", () => {
@@ -392,13 +400,18 @@ describe("launchPlanned ladder", () => {
         Cookie: "not-a-real-secret",
       },
     });
-    const args = planLaunchArgs("pipe-1", [], primary);
+    const args = planLaunchArgs("pipe-1", [], primary,
+      null, { promote: sharedHeaderPromotion([primary]) });
     assert.equal(args.includes("--user-agent=Brave/158"), true);
     assert.equal(args.includes("--referrer=http://127.0.0.1:9000/"), true);
+    assert.equal(args.some((a) => a.startsWith("--http-header-fields=") && /user-agent|referer/i.test(a)), false,
+      "promoted headers must not also appear in the global http-header-fields list");
     // CRLF/NUL in a header must never reach a CLI argument.
-    const dirty = planLaunchArgs("pipe-1", [], entry("https://cdn.example.test/a.mp4", {
+    const dirtyEntry = entry("https://cdn.example.test/a.mp4", {
       headers: { "User-Agent": "Brave\r\nX: 1", Referer: "https://page.example.test/\0" },
-    }));
+    });
+    const dirty = planLaunchArgs("pipe-1", [], dirtyEntry,
+      null, { promote: sharedHeaderPromotion([dirtyEntry]) });
     assert.equal(dirty.some((a) => /[\r\n\0]/.test(a)), false);
 
     const child = new FakeChild();
@@ -413,7 +426,9 @@ describe("launchPlanned ladder", () => {
     };
     const pending = launchPlanned({
       allowLoopback: true,
-      ladder: [primary, entry("http://127.0.0.1:9000/second.mp4")],
+      ladder: [primary, entry("http://127.0.0.1:9000/second.mp4", {
+        headers: { Referer: "http://127.0.0.1:9000/", "User-Agent": "Brave/158" },
+      })],
     }, () => {}, deps);
     await until(() => spawnArgs.length > 0);
     assert.equal(spawnArgs.includes("--user-agent=Brave/158"), true);

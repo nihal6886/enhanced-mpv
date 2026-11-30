@@ -64,23 +64,128 @@ function sanitizeTitle(title) {
   return stripNul(title).replace(/[\r\n]/g, " ").slice(0, 300);
 }
 
-function headerFields(payload) {
-  const parts = [];
-  const ua = sanitizeHeaderValue(payload.userAgent || payload.user_agent);
-  const referer = sanitizeHeaderValue(payload.referer);
-  const cookies = sanitizeHeaderValue(payload.cookies);
-  const extra = payload.headers && typeof payload.headers === "object" ? payload.headers : {};
+// One header model. `entry.headers` is the only HTTP header map a launch may
+// carry; the old scalar referer/userAgent/cookies trio is gone because sending
+// both forms produced duplicate Referer headers on the wire (a CDN answered
+// 403 while the browser's single-header request played).
+const HEADER_NAME_RE = /^[A-Za-z0-9-]{1,80}$/;
+const CANONICAL_HEADER_NAMES = Object.freeze({
+  "user-agent": "User-Agent",
+  referer: "Referer",
+  origin: "Origin",
+  cookie: "Cookie",
+  authorization: "Authorization",
+  accept: "Accept",
+  "accept-language": "Accept-Language",
+});
+// Browser/transport metadata that must never be replayed by mpv: hop-by-hop
+// headers, fetch metadata (Sec-Fetch-*, Sec-CH-UA-*), cache validators and
+// headers mpv/ffmpeg set itself (Range, Accept-Encoding).
+const DENIED_HEADERS = new Set([
+  "host", "connection", "content-length", "range", "accept-encoding",
+  "accept-charset", "te", "trailer", "transfer-encoding", "expect",
+  "upgrade-insecure-requests", "priority", "dnt", "cache-control", "pragma",
+  "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
+  "if-range", "proxy-connection", "proxy-authorization", "content-type",
+]);
+const DENIED_HEADER_PREFIXES = ["sec-", ":"];
+// Headers that mpv can also install process-wide, so a ladder rung that shares
+// them does not have to repeat them in its per-file list (and never duplicates).
+const PROMOTABLE_HEADERS = Object.freeze(["user-agent", "referer", "origin"]);
 
-  if (ua) parts.push("User-Agent: " + ua);
-  if (referer) parts.push("Referer: " + referer);
-  if (cookies) parts.push("Cookie: " + cookies);
-  for (const [k, v] of Object.entries(extra)) {
-    const key = String(k).replace(/[^\w-]/g, "");
-    if (!key) continue;
-    if (/^(host|connection|content-length)$/i.test(key)) continue;
-    parts.push(key + ": " + sanitizeHeaderValue(v));
+function isDeniedHeader(name) {
+  const lower = String(name).toLowerCase();
+  if (DENIED_HEADERS.has(lower)) return true;
+  return DENIED_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+// Dedupe by lower-cased name, last value wins, drop unsafe names instead of
+// rewriting them (`"X Yi"` must not silently become `"XYi"`).
+function normalizeHeaderMap(raw) {
+  const out = new Map();
+  if (!raw || typeof raw !== "object") return out;
+  for (const [name, value] of Object.entries(raw)) {
+    const key = String(name).trim();
+    if (!HEADER_NAME_RE.test(key) || isDeniedHeader(key)) continue;
+    const clean = sanitizeHeaderValue(value);
+    if (!clean) continue;
+    const lower = key.toLowerCase();
+    out.set(lower, { name: CANONICAL_HEADER_NAMES[lower] || key, value: clean });
   }
+  return out;
+}
+
+// A launch message carries headers under `headers`; a bare header map is also
+// accepted so stream-prep can pass one directly. A message with no headers must
+// yield an empty map, never treat `url`/`action` as header names.
+function headerMapFrom(payload) {
+  if (!payload || typeof payload !== "object") return new Map();
+  const isMessage = "headers" in payload || "url" in payload || "action" in payload;
+  return normalizeHeaderMap(isMessage ? payload.headers : payload);
+}
+
+function headerLines(map) {
+  const parts = [];
+  for (const item of map.values()) parts.push(item.name + ": " + item.value);
   return parts;
+}
+
+function headerFields(payload) {
+  return headerLines(headerMapFrom(payload));
+}
+
+// The single launch-header builder. Returns the per-file header list plus the
+// map, with any promoted names removed from the list so the caller can install
+// them once as global flags without duplicating a header on the wire.
+function launchHeaders(entry, options = {}) {
+  const map = headerMapFrom(entry);
+  const promote = new Set((options.promote || []).filter((name) => map.has(name)));
+  const lines = [];
+  for (const [lower, item] of map) {
+    if (promote.has(lower)) continue;
+    lines.push(item.name + ": " + item.value);
+  }
+  return { map, lines, fields: joinHeaderFields(lines), promoted: [...promote] };
+}
+
+// A name is promoted only when every rung carries the identical value, so a
+// failover to another CDN can never receive the previous rung's Referer.
+function sharedHeaderPromotion(entries) {
+  const list = (Array.isArray(entries) ? entries : [entries]).filter(Boolean);
+  if (!list.length) return [];
+  const promoted = [];
+  for (const name of PROMOTABLE_HEADERS) {
+    const values = list.map((entry) => {
+      const item = headerMapFrom(entry).get(name);
+      return item ? item.value : "";
+    });
+    if (values[0] && values.every((value) => value === values[0])) promoted.push(name);
+  }
+  return promoted;
+}
+
+// Global flags for promoted headers. Exactly one of each reaches mpv, and the
+// per-file list built by launchHeaders leaves the same names out.
+function globalHeaderArgs(entry, promote = []) {
+  const map = headerMapFrom(entry);
+  const args = [];
+  for (const name of promote) {
+    const item = map.get(name);
+    if (!item) continue;
+    if (name === "user-agent") args.push("--user-agent=" + item.value);
+    else if (name === "referer") args.push("--referrer=" + item.value);
+    else if (name === "origin") args.push("--http-header-fields=" + joinHeaderFields(["Origin: " + item.value]));
+  }
+  return args;
+}
+
+// Plain header object for Node probes: identical to what the launcher will send
+// (after promotion), so a successful probe is evidence about mpv's request.
+function probeHeaderMap(entry) {
+  const map = headerMapFrom(entry);
+  const out = {};
+  for (const item of map.values()) out[item.name] = item.value;
+  return out;
 }
 
 // Hosts where handing the canonical page URL to mpv + yt-dlp is the right move.
@@ -140,6 +245,13 @@ module.exports = {
   sanitizeHeaderValue,
   sanitizeTitle,
   headerFields,
+  normalizeHeaderMap,
+  headerMapFrom,
+  launchHeaders,
+  sharedHeaderPromotion,
+  globalHeaderArgs,
+  probeHeaderMap,
+  PROMOTABLE_HEADERS,
   ytdlSupported,
   escapeHeaderField,
   joinHeaderFields,

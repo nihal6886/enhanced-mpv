@@ -6,6 +6,9 @@ const {
   isSafeUrl,
   isSafeLocalPath,
   headerFields,
+  launchHeaders,
+  sharedHeaderPromotion,
+  globalHeaderArgs,
   ytdlSupported,
   escapeHeaderField,
   joinHeaderFields,
@@ -48,15 +51,67 @@ describe("argument escaping and URL sanitization", () => {
     }
   });
 
-  it("builds header fields without CR/LF injection", () => {
+  it("builds header fields from one map without CR/LF injection", () => {
     const fields = headerFields({
-      userAgent: "Mozilla/5.0",
-      referer: "https://play.example/\r\nX-Injected: 1",
-      cookies: "sid=abc",
-      headers: { Authorization: "Bearer tok\n" },
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Referer: "https://play.example/\r\nX-Injected: 1",
+        Cookie: "sid=abc",
+        Authorization: "Bearer tok\n",
+      },
     });
     assert.ok(fields.some((f) => f.startsWith("User-Agent:")));
     assert.ok(fields.every((f) => !f.includes("\n") && !f.includes("\r")));
+    assert.equal(fields.filter((f) => /^Referer:/i.test(f)).length, 1);
+  });
+
+  it("drops browser-only metadata and duplicates, keeping one value per name", () => {
+    const headers = launchHeaders({
+      headers: {
+        Referer: "https://page.example/",
+        referer: "https://page.example/",
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-CH-UA": "Brave",
+        Priority: "u=1",
+        Range: "bytes=0-1023",
+        "Bad Header": "x",
+        Cookie: "sid=1",
+      },
+    });
+    assert.equal((headers.fields.match(/Referer:/g) || []).length, 1);
+    assert.equal(headers.fields.includes("Sec-Fetch"), false);
+    assert.equal(headers.fields.includes("Priority"), false);
+    assert.equal(headers.fields.includes("Range"), false);
+    assert.equal(headers.fields.includes("Bad"), false);
+    assert.equal(headers.map.get("cookie").name, "Cookie");
+  });
+
+  it("promotes shared headers once and leaves them out of the per-file list", () => {
+    const entries = [
+      { headers: { Referer: "https://site.example/", Origin: "https://site.example", Cookie: "sid=1" } },
+      { headers: { Referer: "https://site.example/", Origin: "https://site.example", Cookie: "sid=1" } },
+    ];
+    const promote = sharedHeaderPromotion(entries);
+    assert.deepEqual(promote.sort(), ["origin", "referer"]);
+    const headers = launchHeaders(entries[0], { promote });
+    assert.equal(headers.fields.includes("Referer:"), false);
+    assert.equal(headers.fields.includes("Origin:"), false);
+    assert.equal(headers.fields.includes("Cookie: sid=1"), true);
+    const globals = globalHeaderArgs(entries[0], promote);
+    assert.deepEqual(globals.sort(), [
+      "--http-header-fields=Origin: https://site.example",
+      "--referrer=https://site.example/",
+    ]);
+  });
+
+  it("does not promote a header that differs between rungs", () => {
+    const promote = sharedHeaderPromotion([
+      { headers: { Referer: "https://a.example/" } },
+      { headers: { Referer: "https://b.example/" } },
+    ]);
+    assert.equal(promote.includes("referer"), false);
+    assert.equal(launchHeaders({ headers: { Referer: "https://a.example/" } }, { promote }).fields,
+      "Referer: https://a.example/");
   });
 
   it("never uses a shell string for mpv argv", () => {

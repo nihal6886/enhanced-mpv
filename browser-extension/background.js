@@ -2420,16 +2420,26 @@ async function buildPayload(tab, url, extra) {
       }
     : null;
 
-  // Merge per-domain cookies onto every candidate and its paired audio track
+  // Merge per-domain cookies onto every candidate and its paired audio track.
+  // `headers` is the only header representation the host accepts; the old
+  // referer/userAgent/cookies scalars made the host emit duplicate headers.
   const domainCookies = await getDomainCookies(pageUrl);
+  const withCookie = (map, cookie) => {
+    const out = { ...(map || {}) };
+    if (cookie && !Object.keys(out).some((key) => key.toLowerCase() === "cookie")) out.Cookie = cookie;
+    return out;
+  };
   const enrichedCandidates = candidates.map(c => ({
     ...c,
-    cookies: c.cookies || domainCookies,
-    // Candidate headers are already proper HTTP names (Referer, Origin, ...);
-    // re-mapping them would drop those names.
-    headers: { ...(c.headers || {}), Cookie: c.cookies || domainCookies },
-    audioHeaders: c.audioHeaders ? { ...c.audioHeaders, Cookie: c.audioHeaders.Cookie || domainCookies } : { Cookie: domainCookies },
+    headers: withCookie(c.headers, c.cookies || domainCookies),
+    audioHeaders: withCookie(c.audioHeaders, domainCookies),
   }));
+  // A stream captured before webRequest had headers may have none; backfill the
+  // three always-safe values so the thin launch is not header-less.
+  const launchHeaderMap = withCookie(
+    backfillStreamHeaders(headers, playUrl, "", pageUrl),
+    requestHeaders.cookie || cookies,
+  );
 
   return {
     action: extra && extra.action ? extra.action : "play",
@@ -2438,10 +2448,7 @@ async function buildPayload(tab, url, extra) {
     url: playUrl,
     pageUrl,
     title,
-    referer: requestHeaders.referer || pageUrl,
-    userAgent: requestHeaders.userAgent || (extra && extra.userAgent) || navigator.userAgent,
-    cookies: requestHeaders.cookie || cookies,
-    headers,
+    headers: launchHeaderMap,
     subtitles: state.subs,
     quality: cfg.videoQuality || "best",
     height: Number(selectedVideo && selectedVideo.height) || 0,
