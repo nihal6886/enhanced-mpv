@@ -25,6 +25,7 @@
   "prepareStreams": true,
   "performanceGovernorTier": "auto",
   "readaheadRamp": false,
+  "pointerPrewarm": true,
   "startReadaheadSecs": 1.5,
   "playReadaheadSecs": 15,
   "ytdlpUnpackedDir": "",

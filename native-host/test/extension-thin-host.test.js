@@ -932,3 +932,29 @@ describe("Card S4b: popup live launch status", () => {
     assert.equal(p.elements.get("errorText").textContent, "HTTP 403");
   });
 });
+
+describe("Card O5-8: pointer prewarm on the Launch button", () => {
+  it("sends one prepare hint for a hover/focus burst and never launches", async () => {
+    const p = createPopupHarness();
+    await p.popup.prewarmOnPointer();
+    await p.popup.prewarmOnPointer();
+    await p.popup.prewarmOnPointer();
+    const hints = p.runtimeMessages.filter((msg) => msg && msg.type === "prewarmHint");
+    assert.equal(hints.length, 1, "a burst must produce exactly one hint");
+    assert.equal(hints[0].tabId, 7, "the hint names the active tab");
+    assert.equal(p.runtimeMessages.some((msg) => msg && msg.type === "launch"), false,
+      "prewarm must never start a launch");
+  });
+
+  it("does nothing when pointerPrewarm is false", async () => {
+    const p = createPopupHarness();
+    const original = p.popup.chrome.runtime.sendMessage;
+    p.popup.chrome.runtime.sendMessage = async (msg) => {
+      if (msg && msg.type === "native") return { ok: true, config: { pointerPrewarm: false } };
+      return original(msg);
+    };
+    await p.popup.loadPointerPrewarm();
+    await p.popup.prewarmOnPointer();
+    assert.equal(p.runtimeMessages.filter((msg) => msg && msg.type === "prewarmHint").length, 0);
+  });
+});
