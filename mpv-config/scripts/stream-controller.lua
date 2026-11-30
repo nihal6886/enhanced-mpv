@@ -582,7 +582,7 @@ send_state_update("initialized", {
 -- a playlist; mpv advances to the next entry when one fails, and this block
 -- restores the last position on the new entry and reports the events.
 if ladder_mode then
-  local ladder = { pos = 0, resume = 0, entry = -1, first_frame = false }
+  local ladder = { pos = 0, resume = 0, entry = -1, first_frame = false, started = false }
 
   local function emit_host_event(name, data)
     data = data or {}
@@ -597,9 +597,16 @@ if ladder_mode then
     if value and value > 0 then ladder.pos = value end
   end)
 
+  -- mpv fires start-file when it begins opening a file, before file-loaded or a
+  -- load error. An end-file with no start-file ever seen is the initial idle
+  -- state, not a rung outcome, so it must never advance the ladder.
+  mp.register_event("start-file", function()
+    ladder.started = true
+  end)
 
   mp.register_event("end-file", function(reason)
     reason = reason or {}
+    if not ladder.started then return end
     -- A load failure can fire end-file before file-loaded, so fall back to the
     -- playlist entry id (the host's ladder starts at id 1).
     local from = ladder.entry
@@ -610,13 +617,13 @@ if ladder_mode then
     local has_next = from >= 0 and from + 1 < count
     -- An entry that ends with an error, or one that advanced before playing
     -- (a truncated response can look like a normal EOF), is a failover.
-    local failed = reason.error or ladder.pos < 1
+    local failed = reason.error or reason.file_error or reason.reason == "error" or ladder.pos < 1
     if not (has_next and failed) then return end
     ladder.resume = ladder.pos
     emit_host_event("failover", {
       from = from,
       to = from + 1,
-      reason = tostring(reason.error or "no playback"),
+      reason = tostring(reason.file_error or reason.error or reason.reason or "no playback"),
       position = ladder.resume,
     })
   end)
