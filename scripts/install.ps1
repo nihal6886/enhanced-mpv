@@ -526,15 +526,22 @@ function Install-UnpackedYtDlp {
     Expand-Archive -LiteralPath $zip -DestinationPath $staging -Force
     $exe = Join-Path $staging "yt-dlp.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "archive has no yt-dlp.exe" }
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $dir "yt-dlp.exe") -Force
+    # yt-dlp_win.zip is a PyInstaller onedir build: yt-dlp.exe needs the
+    # _internal folder beside it, so swap in the whole verified tree.
+    if (-not (Test-Path -LiteralPath (Join-Path $staging "_internal") -PathType Container)) {
+      throw "archive has no _internal folder"
+    }
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Split-Path $dir -Parent) | Out-Null
+    Move-Item -LiteralPath $staging -Destination $dir -Force
+    $staging = $null
     Write-Host "Installed unpacked yt-dlp: $(Join-Path $dir 'yt-dlp.exe')"
     Write-Host "Update with: run this installer again (it keeps the winget yt-dlp as a fallback)."
   } catch {
     Write-Warning "Unpacked yt-dlp not installed: $($_.Exception.Message). The winget yt-dlp remains in use."
   } finally {
     foreach ($path in @($zip, $sums)) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } }
-    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($staging -and (Test-Path -LiteralPath $staging)) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
   }
 }
 
@@ -750,12 +757,20 @@ function Set-YtdlHookPath($Dir, $Bin) {
   $hookDir = Join-Path $Dir "script-opts"
   New-Item -ItemType Directory -Force -Path $hookDir | Out-Null
   $hookFile = Join-Path $hookDir "ytdl_hook.conf"
-  $ytDlpExe = Get-Command yt-dlp -ErrorAction SilentlyContinue
-  if (-not $ytDlpExe) {
-    $ytDlpExe = Get-Command "yt-dlp.exe" -ErrorAction SilentlyContinue
-  }
-  if ($ytDlpExe) {
+  # Card O5-3b: prefer the unpacked build the installer just provisioned; the
+  # winget exe wrapper is only the fallback.
+  $unpackedYtDlpExe = Join-Path $env:LOCALAPPDATA "EnhancedMPV\yt-dlp\yt-dlp.exe"
+  if (Test-Path -LiteralPath $unpackedYtDlpExe -PathType Leaf) {
+    $ytDlpPath = $unpackedYtDlpExe
+  } else {
+    $ytDlpExe = Get-Command yt-dlp -ErrorAction SilentlyContinue
+    if (-not $ytDlpExe) {
+      $ytDlpExe = Get-Command "yt-dlp.exe" -ErrorAction SilentlyContinue
+    }
+    if (-not $ytDlpExe) { return }
     $ytDlpPath = $ytDlpExe.Source
+  }
+  if ($ytDlpPath) {
     [System.IO.File]::WriteAllText($hookFile, "ytdl_path=$ytDlpPath", $Utf8NoBom)
     Write-Host "ytdl_hook: ytdl_path=$ytDlpPath in $hookFile"
   } else {
