@@ -2055,6 +2055,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse(viewState(id, pageUrl));
       return;
     }
+    if (msg.type === "prewarmHint") {
+      // Card O5-8: reuse the S5 prepare hint and its per-tab throttle. A hint
+      // only probes; it can never spawn a player.
+      schedulePrepareHint(Number(msg.tabId));
+      sendResponse({ ok: true });
+      return;
+    }
+
     if (msg.type === "launch") {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
       const tab = tabs[0];

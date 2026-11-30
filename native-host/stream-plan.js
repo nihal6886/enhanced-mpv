@@ -464,14 +464,18 @@ async function planEntry(result, intent, prefs, options) {
   // and cold clicks on the same entry shape and ladder.
   if (result.prepared === true) {
     const preparedTime = Number(intent.currentTime);
+    // A warm result has no parsed manifest, so the split audio sibling comes
+    // from the captured candidates. Dropping it made a cache-warm FebBox launch
+    // play video with no sound while the cold click had audio.
+    const preparedAudio = splitAudioFor(result, intent, []);
     return {
       url: result.candidate.url,
       sourceUrl: result.candidate.url,
       kind: result.kind || "stream",
       headers: result.headers || {},
       start: result.live || !(preparedTime > 0) ? null : preparedTime,
-      subs: [],
-      audioFiles: [],
+      subs: intentSubs(intent, result.candidate.url, result.headers || {}),
+      audioFiles: preparedAudio ? [preparedAudio] : [],
       effectiveUrl: result.effectiveUrl || result.candidate.url,
       hlsBitrate: result.hlsBitrate || 0,
     };
@@ -506,16 +510,7 @@ async function planEntry(result, intent, prefs, options) {
     if (subGroup && sub.groupId !== subGroup) continue;
     subs.push({ url: sub.url, language: sub.language || "", name: sub.name || "", headers: headersForUrl(result.headers, baseUrl, sub.url) });
   }
-  const tracks = Array.isArray(intent.tracks) ? intent.tracks
-    : Array.isArray(intent.subtitles) ? intent.subtitles
-      : Array.isArray(intent.subs) ? intent.subs : [];
-  for (const track of tracks) {
-    if (!track) continue;
-    if (track.kind && !/^(subtitles|captions)$/i.test(String(track.kind))) continue;
-    const trackUrl = absoluteUrl(track.url || track.src, intent.pageUrl || baseUrl);
-    if (!trackUrl || !/\.(?:vtt|srt|ass)(?:$|[?#])/i.test(trackUrl)) continue;
-    subs.push({ url: trackUrl, language: track.language || track.srclang || "", name: track.label || "", headers: result.headers });
-  }
+  subs.push(...intentSubs(intent, baseUrl, result.headers));
 
   return {
     url,
@@ -575,6 +570,22 @@ function orderLadder(winner, playable) {
 // FebBox-style sites capture video and audio as two separate HLS playlists.
 // The video is the top candidate; its audio sibling is probed in the same race
 // but classified hls-audio-only, so attach it to the chosen entry explicitly.
+// Page-reported subtitle/caption tracks, valid for cold and warm entries alike.
+function intentSubs(intent, baseUrl, headers) {
+  const tracks = Array.isArray(intent.tracks) ? intent.tracks
+    : Array.isArray(intent.subtitles) ? intent.subtitles
+      : Array.isArray(intent.subs) ? intent.subs : [];
+  const subs = [];
+  for (const track of tracks) {
+    if (!track) continue;
+    if (track.kind && !/^(subtitles|captions)$/i.test(String(track.kind))) continue;
+    const trackUrl = absoluteUrl(track.url || track.src, intent.pageUrl || baseUrl);
+    if (!trackUrl || !/\.(?:vtt|srt|ass)(?:$|[?#])/i.test(trackUrl)) continue;
+    subs.push({ url: trackUrl, language: track.language || track.srclang || "", name: track.label || "", headers });
+  }
+  return subs;
+}
+
 function splitAudioFor(winner, intent, raceResults) {
   if (!winner || !winner.candidate ||
       String(winner.candidate.kind || "").toLowerCase() !== "hls-video-only") return null;

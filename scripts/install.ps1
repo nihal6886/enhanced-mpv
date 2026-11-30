@@ -498,6 +498,46 @@ function Stop-InstalledAppProcesses {
   } catch { Write-Warning "Could not stop running mpv processes: $($_.Exception.Message)" }
 }
 
+# Card O5-3b: the unpacked yt-dlp_win.zip build starts faster than the winget
+# exe wrapper and is what resolveYtDlpBinary() prefers. Download the latest
+# release asset, verify it against the release's SHA2-256SUMS, and keep any
+# existing install when the download or hash is bad.
+function Install-UnpackedYtDlp {
+  $dir = Join-Path $env:LOCALAPPDATA "EnhancedMPV\yt-dlp"
+  $zip = Join-Path $env:TEMP "yt-dlp_win.zip"
+  $sums = Join-Path $env:TEMP "yt-dlp_SHA2-256SUMS"
+  $staging = Join-Path $env:TEMP ("enhanced-mpv-ytdlp-" + [guid]::NewGuid().ToString("N"))
+  try {
+    $headers = @{ "User-Agent" = "enhanced-mpv-installer" }
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" -UseBasicParsing -Headers $headers -TimeoutSec 60
+    $asset = $release.assets | Where-Object { $_.name -eq "yt-dlp_win.zip" } | Select-Object -First 1
+    $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA2-256SUMS" } | Select-Object -First 1
+    if (-not $asset -or -not $sumsAsset) { throw "release is missing yt-dlp_win.zip or SHA2-256SUMS" }
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -UseBasicParsing -TimeoutSec 180
+    Invoke-WebRequest -Uri $sumsAsset.browser_download_url -OutFile $sums -UseBasicParsing -TimeoutSec 60
+    $expected = $null
+    foreach ($line in Get-Content -LiteralPath $sums) {
+      if ($line -match '^([0-9a-fA-F]{64})\s+\*?yt-dlp_win\.zip$') { $expected = $matches[1].ToLower(); break }
+    }
+    if (-not $expected) { throw "SHA2-256SUMS has no entry for yt-dlp_win.zip" }
+    $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $expected) { throw "checksum mismatch (expected $expected, got $actual)" }
+    New-Item -ItemType Directory -Force -Path $staging | Out-Null
+    Expand-Archive -LiteralPath $zip -DestinationPath $staging -Force
+    $exe = Join-Path $staging "yt-dlp.exe"
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "archive has no yt-dlp.exe" }
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $dir "yt-dlp.exe") -Force
+    Write-Host "Installed unpacked yt-dlp: $(Join-Path $dir 'yt-dlp.exe')"
+    Write-Host "Update with: run this installer again (it keeps the winget yt-dlp as a fallback)."
+  } catch {
+    Write-Warning "Unpacked yt-dlp not installed: $($_.Exception.Message). The winget yt-dlp remains in use."
+  } finally {
+    foreach ($path in @($zip, $sums)) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } }
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+}
+
 if ($Uninstall) {
   Stop-InstalledAppProcesses
   Unregister-NativeHost
@@ -524,6 +564,11 @@ if ($Uninstall) {
   }
   $localMpvIco = Join-Path $env:LOCALAPPDATA "Programs\mpv\enhanced-mpv.ico"
   if (Test-Path $localMpvIco) { Remove-Item $localMpvIco -Force -ErrorAction SilentlyContinue }
+  $unpackedYtDlp = Join-Path $env:LOCALAPPDATA "EnhancedMPV\yt-dlp"
+  if (Test-Path $unpackedYtDlp) {
+    Remove-Item $unpackedYtDlp -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Removed the unpacked yt-dlp build."
+  }
   $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Enhanced MPV.lnk"
   if (Test-Path $shortcut) { Remove-Item $shortcut -Force -ErrorAction SilentlyContinue }
   $nmDir = Join-Path $UserCfg "native-messaging"
@@ -550,6 +595,7 @@ if (-not $SkipDeps) {
   }
   Install-Winget "OpenJS.NodeJS.LTS" "node"
   Install-Winget "yt-dlp.yt-dlp" "yt-dlp"
+  Install-UnpackedYtDlp
   # Optional: only needed for download/merge/remux features, not for playing.
   if ($WithFfmpeg) {
     Install-Winget "Gyan.FFmpeg.Essentials" "ffmpeg"

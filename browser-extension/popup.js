@@ -258,6 +258,7 @@ async function load() {
     }
   }
   if (chrome.storage && chrome.storage.sync && typeof chrome.storage.sync.get === "function") {
+    await loadPointerPrewarm();
     const sync = await chrome.storage.sync.get(["autoIntercept", "autoPlay"]);
     if ($("autoIntercept")) $("autoIntercept").checked = Boolean(sync && sync.autoIntercept);
     if ($("autoPlay")) $("autoPlay").checked = !(sync && sync.autoPlay === false);
@@ -559,6 +560,35 @@ async function selectedYoutubeAudioTrack(tabId) {
   } catch { /* non-YouTube tab, unavailable player API, or activeTab restriction */ }
   return null;
 }
+// Card O5-8: a hover or keyboard focus on Launch is a strong signal a click is
+// coming. Send one prepare hint (the host probes, never spawns) so the click
+// starts warm. Off when the user sets pointerPrewarm to false.
+let pointerPrewarm = true;
+let pointerPrewarmAt = 0;
+const POINTER_PREWARM_GAP_MS = 5000;
+
+async function loadPointerPrewarm() {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: "native", payload: { action: "getConfig" } });
+    if (res && res.ok && res.config && typeof res.config.pointerPrewarm === "boolean") {
+      pointerPrewarm = res.config.pointerPrewarm;
+    }
+  } catch { /* prewarm is an optimization; the click still launches */ }
+}
+
+async function prewarmOnPointer() {
+  if (!pointerPrewarm || launchPending) return;
+  const now = Date.now();
+  if (now - pointerPrewarmAt < POINTER_PREWARM_GAP_MS) return;
+  pointerPrewarmAt = now;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = tabs && tabs[0];
+    if (!tab || tab.id == null) return;
+    await chrome.runtime.sendMessage({ type: "prewarmHint", tabId: tab.id });
+  } catch { /* best effort */ }
+}
+
 async function go(action, explicitUrl, forcePageUrl = false) {
   if (launchPending) return;
   launchPending = true;
@@ -683,6 +713,9 @@ function setStep(container, stepNum, state) {
 }
 
 $("play").addEventListener("click", () => go("play"));
+for (const event of ["pointerenter", "focus"]) {
+  $("play").addEventListener(event, () => { void prewarmOnPointer(); });
+}
 $("queue").addEventListener("click", () => go("queue"));
 $("fallback").addEventListener("click", async () => {
   const tab = await activeTab();

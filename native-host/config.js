@@ -36,6 +36,9 @@ const DEFAULTS = {
   performanceGovernorTier: "auto",
   // Card O5-2: launcher-side demuxer readahead ramp. Off until its gate passes.
   readaheadRamp: false,
+  // Card O5-8: hovering/focusing the popup Launch button sends one throttled
+  // prepare hint so the host can probe before the click.
+  pointerPrewarm: true,
   startReadaheadSecs: 1.5,
   playReadaheadSecs: 15,
   // Card O5-3a: directory of the unpacked yt-dlp build. Empty means
