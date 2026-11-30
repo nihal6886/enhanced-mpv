@@ -5,7 +5,8 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan } = require("./protocol");
 const { buildPlan } = require("./stream-plan");
-const { fastDispatch, findMpv, attachAudio, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan, materializeSubtitles } = require("./mpv-launcher");
+const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan, materializeSubtitles } = require("./mpv-launcher");
+const players = require("./players");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl, launchHeaders, sharedHeaderPromotion, globalHeaderArgs } = require("./sanitizer");
@@ -222,9 +223,11 @@ async function handle(msg, deps = {}) {
       return launchThin({ ...msg, action: "launch", mode: "queue" });
     case "play":
     case "playNow":
-      return fastDispatch(msg, "replace");
+      // One launcher: play is the thin launch that owns window reuse, the
+      // registry and cleanup, instead of the old daemon-era fast dispatch.
+      return launchThin({ ...msg, action: "launch", mode: "play" });
     case "attachAudio":
-      return attachAudio(msg);
+      return attachAudioToPlayer(msg, deps);
     case "prewarm":
       return resolveCache.prewarm(msg.url || msg.videoId, msg);
     case "prepare":
@@ -247,11 +250,11 @@ async function handle(msg, deps = {}) {
       }
     }
     case "copyCommand":
-      return fastDispatch({ ...msg, action: "play" }, "replace");
+      return launchThin({ ...msg, action: "launch", mode: "play" });
     default:
       if (msg.url) {
-        const mode = action === "queue" ? "queue" : "replace";
-        return fastDispatch(msg, mode);
+        const mode = action === "queue" ? "queue" : "play";
+        return launchThin({ ...msg, action: "launch", mode });
       }
       return { ok: false, error: "unknown action", code: "BAD_URL", command: [] };
   }
@@ -259,12 +262,7 @@ async function handle(msg, deps = {}) {
 
 let launchSeq = 0;
 
-const PLAYER_STATE_FILE = "player.json";
 const NEW_WINDOW_MODES = new Set(["new", "new-window", "newwindow"]);
-
-function playerStatePath(deps = {}) {
-  return deps.playerFile || path.join(configDir(), PLAYER_STATE_FILE);
-}
 
 // Keep only the origin and path: query strings and fragments can carry
 // signed tokens or cookies, and this file must never hold secrets.
@@ -277,52 +275,36 @@ function pageUrlForState(raw) {
   }
 }
 
-function readPlayerState(file) {
-  const raw = resolveCache.readJsonSafe(file);
-  if (!raw || typeof raw !== "object") return null;
-  const pid = Number(raw.pid);
-  const pipe = typeof raw.pipe === "string" ? raw.pipe : "";
-  if (!Number.isInteger(pid) || pid <= 0 || !pipe) return null;
-  return {
-    pid,
-    pipe,
-    startedAt: typeof raw.startedAt === "string" ? raw.startedAt : "",
-    url: typeof raw.url === "string" ? raw.url : "",
-  };
-}
-
-function writePlayerState(file, state) {
-  try {
-    ensureDir(path.dirname(file));
-    const tmp = file + ".tmp." + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, file);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function clearPlayerState(file) {
-  try {
-    fs.unlinkSync(file);
-  } catch {
-    // Already gone or not writable: nothing to clean up.
-  }
-}
-
 async function livePlayerState(state, deps = {}) {
   if (!state) return false;
-  const alive = deps.isProcessAlive || isProcessAlive;
-  const looksLikeMpv = deps.processLooksLikeMpv || processLooksLikeMpv;
   const ipcSend = deps.sendIpc || sendIpc;
+  const check = {
+    isProcessAlive: deps.isProcessAlive || isProcessAlive,
+    processLooksLikeMpv: deps.processLooksLikeMpv || processLooksLikeMpv,
+  };
+  if (!players.isLive(state, check)) return false;
   try {
-    if (!alive(state.pid) || !looksLikeMpv(state.pid)) return false;
     const reply = await ipcSend(["get_property", "pid"], state.pipe, 500);
     return Boolean(reply && reply.error === "success");
   } catch {
     return false;
   }
+}
+
+// Sidecars for a reused window: the fresh-spawn path carries --sub-file instead.
+async function attachSubtitleFiles(files, pipe, deps = {}) {
+  if (!Array.isArray(files) || !files.length) return 0;
+  const ipcSend = deps.sendIpc || sendIpc;
+  let attached = 0;
+  for (const file of files) {
+    try {
+      await ipcSend(["sub-add", file, "auto", "", ""], pipe, 900);
+      attached += 1;
+    } catch {
+      // A missing sidecar must not stop playback.
+    }
+  }
+  return attached;
 }
 
 function playerWindowVisible(pid) {
@@ -398,13 +380,14 @@ async function launchThin(msg, deps = {}) {
   const cacheResolver = deps.resolveLaunchSource || resolveCache.resolveLaunchSource;
   const queue = msg.mode === "queue" || msg.action === "queue";
   const newWindow = !queue && NEW_WINDOW_MODES.has(String(cfg.launchMode || "replace").toLowerCase());
-  // A plan fallback must own a fresh player. Attaching to the player.json
-  // instance turns the launch into a loadfile handoff whose process can exit
-  // code 0 while the recorded player keeps running, which reads as "ended".
+  // A plan fallback must own a fresh player: attaching to the recorded
+  // instance turns the launch into a loadfile handoff whose host can exit code 0
+  // while the recorded player keeps running, which reads as "ended".
   const reusePlayer = msg.noReuse !== true && msg.reuse !== false;
-  const stateFile = playerStatePath(deps);
-  const recorded = readPlayerState(stateFile);
-  const ipcPipe = resolveCache.uniqueIpcPipe(process.pid, launchSeq++);
+  const registryFile = players.registryPath(deps);
+  const launchNumber = ++launchSeq;
+  const ipcPipe = resolveCache.uniqueIpcPipe(process.pid, launchNumber);
+  const launchId = "thin-" + process.pid + "-" + launchNumber;
 
   let resolved;
   try {
@@ -423,6 +406,20 @@ async function launchThin(msg, deps = {}) {
       cacheHit: false,
       inFlightWaited: false,
     };
+  }
+
+  // Sidecar subtitles are materialized before the launch so a fresh player can
+  // carry --sub-file and a reused one can sub-add them after loadfile.
+  let subtitleFiles = [];
+  if (Array.isArray(msg.subtitles) && msg.subtitles.length) {
+    try {
+      subtitleFiles = await (deps.materializeSubtitles || materializeSubtitles)({
+        subtitles: msg.subtitles,
+        headers: msg.headers,
+      }) || [];
+    } catch {
+      subtitleFiles = [];
+    }
   }
 
   const startTime = msg.start !== undefined ? msg.start : msg.startTime;
@@ -446,74 +443,103 @@ async function launchThin(msg, deps = {}) {
     startReadaheadSecs: cfg.startReadaheadSecs,
     ytdlPath: planYtdlPath(cfg, deps),
     ytdlpUnpackedDir: cfg.ytdlpUnpackedDir,
+    subtitleFiles,
   });
 
-  if (reusePlayer && recorded && !newWindow && await livePlayerState(recorded, deps)) {
-    const isVisible = deps.isPlayerWindowVisible || playerWindowVisible;
-    if (!isVisible(recorded.pid)) {
-      await (deps.closeHiddenPlayer || closeHiddenPlayer)(recorded, deps);
-      clearPlayerState(stateFile);
-    } else {
-    const ipcLoader = deps.loadFileIpc || loadFileIpc;
-    try {
-      await ipcLoader(resolved.playUrl, queue ? "append" : "replace", startTime, recorded.pipe, {
-        duration: resolved.duration,
-        startTimeSource: msg.startTimeSource,
-        title: resolved.title,
-        options: loadfilePlan(args).options,
-      });
-      if (!queue) {
-        await raisePlayerWindow(recorded.pipe, deps);
-        writePlayerState(stateFile, { ...recorded, url: pageUrlForState(msg.url) });
+  // One lock covers "choose a player, retire the rest, spawn and record" so two
+  // launches cannot both spawn (or both attach to) the same window.
+  const outcome = await players.withLock(registryFile, async () => {
+    const registry = players.readRegistry(registryFile);
+    const recorded = reusePlayer && !newWindow ? players.newestLive(registry, deps) : null;
+    if (recorded) {
+      if (await livePlayerState(recorded, deps)) {
+        const isVisible = deps.isPlayerWindowVisible || playerWindowVisible;
+        if (isVisible(recorded.pid)) {
+          const ipcLoader = deps.loadFileIpc || loadFileIpc;
+          try {
+            await ipcLoader(resolved.playUrl, queue ? "append" : "replace", startTime, recorded.pipe, {
+              duration: resolved.duration,
+              startTimeSource: msg.startTimeSource,
+              title: resolved.title,
+              options: loadfilePlan(args).options,
+            });
+            if (!queue) {
+              await raisePlayerWindow(recorded.pipe, deps);
+              players.updateLaunch(registry, recorded.id, { pageUrl: pageUrlForState(msg.url) });
+              players.writeRegistry(registryFile, registry);
+              await attachSubtitleFiles(subtitleFiles, recorded.pipe, deps);
+            }
+            return {
+              ok: true,
+              error: null,
+              code: "OK",
+              pid: recorded.pid,
+              ipcPipe: recorded.pipe,
+              reused: true,
+              queued: queue,
+              cacheHit: Boolean(resolved.cacheHit),
+              ytdl: Boolean(resolved.useYtdl),
+              inFlightWaited: Boolean(resolved.inFlightWaited),
+              command: [],
+            };
+          } catch (err) {
+            appendLaunchLog("[" + new Date().toISOString() + "] player reuse failed, spawning a new window: " +
+              String((err && err.message) || err));
+          }
+        } else {
+          await (deps.closeHiddenPlayer || closeHiddenPlayer)(recorded, deps);
+        }
       }
-      return {
-        ok: true,
-        error: null,
-        code: "OK",
-        pid: recorded.pid,
-        ipcPipe: recorded.pipe,
-        reused: true,
-        queued: queue,
-        cacheHit: Boolean(resolved.cacheHit),
-        ytdl: Boolean(resolved.useYtdl),
-        inFlightWaited: Boolean(resolved.inFlightWaited),
-        command: [],
-      };
-    } catch (err) {
-      appendLaunchLog("[" + new Date().toISOString() + "] player reuse failed, spawning a new window: " +
-        String((err && err.message) || err));
-      clearPlayerState(stateFile);
+      players.removeLaunch(registry, recorded.id);
     }
-    }
-  } else if (recorded && !newWindow) {
-    clearPlayerState(stateFile);
-  }
 
-  const mpvFinder = deps.findMpv || findMpv;
-  const mpvBin = mpvFinder();
-  if (!mpvBin) {
-    return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
-  }
-
-  try {
-    const child = spawnFn(mpvBin, args, {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: false,
-      shell: false,
-      env: process.env,
+    // Retire every recorded player this launch is not deliberately keeping.
+    // launchMode "new" keeps the existing window by design.
+    await players.retireAll(registry, {
+      ...deps,
+      keepIds: newWindow ? registry.launches.map((entry) => entry.id) : [],
     });
+
+    const mpvFinder = deps.findMpv || findMpv;
+    const mpvBin = mpvFinder();
+    if (!mpvBin) {
+      players.writeRegistry(registryFile, registry);
+      return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
+    }
+
+    let child;
+    try {
+      child = spawnFn(mpvBin, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: false,
+        shell: false,
+        env: process.env,
+      });
+    } catch (err) {
+      players.writeRegistry(registryFile, registry);
+      return {
+        ok: false,
+        error: String((err && err.message) || err),
+        code: "LAUNCH_FAILED",
+        ipcPipe,
+        command: publicCommand(mpvBin, args),
+      };
+    }
     if (typeof child.unref === "function") {
       child.unref();
     }
     if (Number.isInteger(child.pid) && child.pid > 0) {
-      writePlayerState(stateFile, {
+      players.recordLaunch(registry, {
+        id: launchId,
         pid: child.pid,
         pipe: ipcPipe,
+        kind: "thin",
+        pageUrl: pageUrlForState(msg.url),
         startedAt: new Date().toISOString(),
-        url: pageUrlForState(msg.url),
       });
     }
+    players.writeRegistry(registryFile, registry);
     return {
       ok: true,
       error: null,
@@ -527,15 +553,8 @@ async function launchThin(msg, deps = {}) {
       inFlightWaited: Boolean(resolved.inFlightWaited),
       command: publicCommand(mpvBin, args),
     };
-  } catch (err) {
-    return {
-      ok: false,
-      error: String((err && err.message) || err),
-      code: "LAUNCH_FAILED",
-      ipcPipe,
-      command: publicCommand(mpvBin, args),
-    };
-  }
+  }, deps);
+  return outcome;
 }
 
 // Card S4a: launch-port path. The ladder is loaded as an mpv playlist with
@@ -691,7 +710,10 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
     "--terminal=yes",
     "--no-msg-color",
     "--term-status-msg=",
-    "--idle=yes",
+    // The primary file is passed on the command line, so mpv has something to
+    // play before the first IPC command; idle=no then guarantees a finished or
+    // failed session cannot leave a force-window sitting on screen.
+    "--idle=no",
     "--input-ipc-server=" + ipcPipe,
     "--sid=auto",
     "--sub-auto=fuzzy",
@@ -709,6 +731,17 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
     ...globalHeaderArgs(primary, deps.promote || []),
     ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];
+}
+
+// mpv's per-file option group (--{ ... --}), followed by the URL it applies to.
+// Passing the primary at spawn time is what makes --idle=no safe: without a
+// file, an idle=no player exits before the host can send its first command.
+function planPrimaryArgs(entry, cfg = null, promote = []) {
+  if (!entry || !entry.url) return [];
+  const options = planEntryOptions(entry, cfg, promote);
+  const flags = [];
+  for (const [key, value] of Object.entries(options)) flags.push("--" + key + "=" + value);
+  return ["--{", ...flags, "--}", entry.url];
 }
 
 async function waitForPlanIpc(target, deps = {}) {
@@ -799,6 +832,29 @@ async function attachPlannedAudio(audioFiles, target, deps = {}) {
     } catch { /* a missing audio track must not stop playback */ }
   }
   return attached;
+}
+
+// Hot-attach a paired audio playlist to whichever player the registry says is
+// live. There is no second IPC endpoint to guess at any more.
+async function attachAudioToPlayer(msg, deps = {}) {
+  const url = msg && msg.audioUrl;
+  if (!url || !isSafeUrl(url)) {
+    return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
+  }
+  const registryFile = players.registryPath(deps);
+  const live = players.newestLive(players.readRegistry(registryFile), {
+    isProcessAlive: deps.isProcessAlive || isProcessAlive,
+    processLooksLikeMpv: deps.processLooksLikeMpv || processLooksLikeMpv,
+  });
+  if (!live) {
+    return { ok: false, error: "no live player", code: "NO_PLAYER", command: [] };
+  }
+  try {
+    await (deps.sendIpc || sendIpc)(["audio-add", url, "select"], live.pipe, 900);
+    return { ok: true, error: null, code: "OK", pid: live.pid, ipcPipe: live.pipe, command: [] };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err), code: "AUDIO_ATTACH_FAILED", command: [] };
+  }
 }
 
 // A thin fallback is spawned detached and unref'd. Once launchPlanned returns,
@@ -1006,7 +1062,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", events, command: [] };
   }
 
-  const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, launchSeq++);
+  const planLaunchNumber = ++launchSeq;
+  const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
+  const registryFile = players.registryPath(deps);
+  const plannedId = "planned-" + process.pid + "-" + planLaunchNumber;
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
@@ -1015,9 +1074,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const promotion = sharedHeaderPromotion([plan.primary, ...plan.fallbacks]);
   const planDeps = { ...deps, promote: promotion };
   const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, planDeps);
+  // A planned launch is the only player the user asked for: retire every
+  // recorded player before spawning so two windows can never coexist.
+  await players.withLock(registryFile, async () => {
+    const registry = players.readRegistry(registryFile);
+    await players.retireAll(registry, deps);
+    players.writeRegistry(registryFile, registry);
+  }, deps);
   let child;
   try {
-    child = (deps.spawn || spawn)(mpvBin, args, {
+    child = (deps.spawn || spawn)(mpvBin, [...args, ...planPrimaryArgs(plan.primary, cfg, promotion)], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: false,
       shell: false,
@@ -1027,6 +1093,34 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
     return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
   }
+  if (Number.isInteger(child.pid) && child.pid > 0) {
+    await players.withLock(registryFile, async () => {
+      const registry = players.readRegistry(registryFile);
+      players.recordLaunch(registry, {
+        id: plannedId,
+        pid: child.pid,
+        pipe: ipcPipe,
+        kind: "planned",
+        pageUrl: pageUrlForState(msg.pageUrl || msg.url || ""),
+        startedAt: new Date().toISOString(),
+      });
+      players.writeRegistry(registryFile, registry);
+    }, deps);
+  }
+  // If the host dies mid-session (MV3 worker death, port closed), the planned
+  // window must not survive it. Exit handlers may only run synchronous work.
+  const killOnHostExit = () => {
+    if (Number.isInteger(child.pid)) players.killOnExit(registryFile, child.pid);
+  };
+  process.once("exit", killOnHostExit);
+  child.once("exit", () => {
+    process.removeListener("exit", killOnHostExit);
+    void players.withLock(registryFile, async () => {
+      const registry = players.readRegistry(registryFile);
+      players.removeLaunch(registry, plannedId);
+      players.writeRegistry(registryFile, registry);
+    }, deps).catch(() => {});
+  });
 
   let firstFrameMs = null;
   let lastPlaylistPos = -1;
@@ -1110,8 +1204,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   try {
     await waitForPlanIpc(ipcPipe, deps);
+    // The primary already plays from the command line; only the alternates are
+    // appended over IPC, so a slow first load cannot race a second replace.
     const loadDeps = { ...planDeps, config: cfg };
-    await loadPlanEntry(ipcPipe, plan.primary, "replace", loadDeps);
     for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", loadDeps);
     // HLS start is applied here, after the manifest duration is known, instead
     // of in the loadfile options (see planEntryOptions).
@@ -1440,10 +1535,10 @@ module.exports = {
   prepareStreams,
   planEntryOptions,
   planLaunchArgs,
+  planPrimaryArgs,
   seekPlannedHlsStart,
-  playerStatePath,
-  readPlayerState,
-  writePlayerState,
+  attachAudioToPlayer,
   pageUrlForState,
   playerWindowVisible,
+  players,
 };

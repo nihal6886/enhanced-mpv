@@ -5,7 +5,8 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { launchThin, readPlayerState, pageUrlForState } = require("../index");
+const { launchThin, pageUrlForState } = require("../index");
+const players = require("../players");
 
 const PAGE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw&token=SECRET";
 
@@ -27,9 +28,11 @@ function resolvedSource() {
   };
 }
 
-function baseDeps(playerFile, overrides = {}) {
+function baseDeps(registryFile, overrides = {}) {
   return {
-    playerFile,
+    registryFile,
+    lockTimeoutMs: 500,
+    retireTimeoutMs: 0,
     readConfig: () => ({ launchMode: "replace" }),
     resolveLaunchSource: async () => resolvedSource(),
     findMpv: () => "C:\\mpv\\mpv.exe",
@@ -43,13 +46,13 @@ function baseDeps(playerFile, overrides = {}) {
   };
 }
 
-describe("launchThin player reuse", () => {
+describe("launchThin player registry", () => {
   let dir;
-  let playerFile;
+  let registryFile;
 
   beforeEach(() => {
     dir = makeTempDir();
-    playerFile = path.join(dir, "player.json");
+    registryFile = path.join(dir, "players.json");
   });
 
   afterEach(() => {
@@ -61,20 +64,24 @@ describe("launchThin player reuse", () => {
   });
 
   function writeLivePlayer(overrides = {}) {
-    fs.writeFileSync(playerFile, JSON.stringify({
-      pid: 4321,
-      pipe: "\\\\.\\pipe\\enhanced-mpv-4321-0",
-      startedAt: "2026-11-29T10:00:00.000Z",
-      url: "https://www.youtube.com/watch",
-      ...overrides,
-    }), "utf8");
+    players.writeRegistry(registryFile, {
+      launches: [{
+        id: "thin-old",
+        pid: 4321,
+        pipe: "\\\\.\\pipe\\enhanced-mpv-4321-0",
+        kind: "thin",
+        startedAt: "2026-11-29T10:00:00.000Z",
+        pageUrl: "https://www.youtube.com/watch",
+        ...overrides,
+      }],
+    });
   }
 
   it("reuses a live player for Launch and sends loadfile replace", async () => {
     writeLivePlayer();
     const loadCalls = [];
     let spawns = 0;
-    const deps = baseDeps(playerFile, {
+    const deps = baseDeps(registryFile, {
       spawn: () => { spawns += 1; return { pid: 7000, unref() {} }; },
       loadFileIpc: async (url, mode, start, pipe, extra) => {
         loadCalls.push({ url, mode, start, pipe, extra });
@@ -94,14 +101,14 @@ describe("launchThin player reuse", () => {
     assert.equal(loadCalls[0].pipe, "\\\\.\\pipe\\enhanced-mpv-4321-0");
     assert.equal(loadCalls[0].start, 42);
     assert.equal(loadCalls[0].extra.options.ytdl, "no");
-    assert.equal(readPlayerState(playerFile).url, "https://www.youtube.com/watch");
+    assert.equal(players.readRegistry(registryFile).launches[0].pageUrl, "https://www.youtube.com/watch");
   });
 
   it("appends queued files over the recorded pipe", async () => {
     writeLivePlayer();
     const loadCalls = [];
     let spawns = 0;
-    const deps = baseDeps(playerFile, {
+    const deps = baseDeps(registryFile, {
       spawn: () => { spawns += 1; return { pid: 7000, unref() {} }; },
       loadFileIpc: async (url, mode, start, pipe) => {
         loadCalls.push({ url, mode, start, pipe });
@@ -119,10 +126,10 @@ describe("launchThin player reuse", () => {
     assert.equal(loadCalls[0].mode, "append");
   });
 
-  it("spawns a new player when the recorded pid is dead and rewrites player.json", async () => {
+  it("spawns a new player when the recorded pid is dead and rewrites the registry", async () => {
     writeLivePlayer({ pid: 1111, pipe: "\\\\.\\pipe\\enhanced-mpv-old" });
     let spawns = 0;
-    const deps = baseDeps(playerFile, {
+    const deps = baseDeps(registryFile, {
       isProcessAlive: () => false,
       spawn: () => { spawns += 1; return { pid: 7777, unref() {} }; },
     });
@@ -133,18 +140,20 @@ describe("launchThin player reuse", () => {
     assert.equal(res.reused, false);
     assert.equal(spawns, 1);
     assert.equal(res.pid, 7777);
-    const state = readPlayerState(playerFile);
-    assert.equal(state.pid, 7777);
-    assert.equal(state.pipe, res.ipcPipe);
-    assert.ok(state.startedAt);
-    assert.equal(state.url, "https://www.youtube.com/watch");
-    assert.ok(!JSON.stringify(state).includes("SECRET"));
+    const launches = players.readRegistry(registryFile).launches;
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].pid, 7777);
+    assert.equal(launches[0].pipe, res.ipcPipe);
+    assert.equal(launches[0].kind, "thin");
+    assert.ok(launches[0].startedAt);
+    assert.equal(launches[0].pageUrl, "https://www.youtube.com/watch");
+    assert.ok(!JSON.stringify(launches).includes("SECRET"));
   });
 
   it("spawns a new player when the pid lives but the pipe does not answer", async () => {
     writeLivePlayer();
     let spawns = 0;
-    const deps = baseDeps(playerFile, {
+    const deps = baseDeps(registryFile, {
       sendIpc: async () => { throw new Error("ipc connect failed"); },
       spawn: () => { spawns += 1; return { pid: 8888, unref() {} }; },
     });
@@ -153,14 +162,14 @@ describe("launchThin player reuse", () => {
 
     assert.equal(res.reused, false);
     assert.equal(spawns, 1);
-    assert.equal(readPlayerState(playerFile).pid, 8888);
+    assert.equal(players.readRegistry(registryFile).launches[0].pid, 8888);
   });
 
   it("replaces a live player whose recorded window is hidden", async () => {
     writeLivePlayer();
     let spawns = 0;
     let closed = null;
-    const deps = baseDeps(playerFile, {
+    const deps = baseDeps(registryFile, {
       isPlayerWindowVisible: () => false,
       closeHiddenPlayer: async (state) => { closed = state; },
       spawn: () => { spawns += 1; return { pid: 9999, unref() {} }; },
@@ -172,14 +181,14 @@ describe("launchThin player reuse", () => {
     assert.equal(res.reused, false);
     assert.equal(spawns, 1);
     assert.equal(closed.pid, 4321);
-    assert.equal(readPlayerState(playerFile).pid, 9999);
+    assert.equal(players.readRegistry(registryFile).launches[0].pid, 9999);
   });
 
-  it("spawns a new window when launchMode is new", async () => {
+  it("spawns a new window when launchMode is new and keeps the old record", async () => {
     writeLivePlayer();
     let spawns = 0;
     let loads = 0;
-    const deps = baseDeps(playerFile, {
+    const deps = baseDeps(registryFile, {
       readConfig: () => ({ launchMode: "new" }),
       spawn: () => { spawns += 1; return { pid: 9000, unref() {} }; },
       loadFileIpc: async () => { loads += 1; return true; },
@@ -190,11 +199,33 @@ describe("launchThin player reuse", () => {
     assert.equal(res.reused, false);
     assert.equal(spawns, 1);
     assert.equal(loads, 0);
+    assert.equal(players.readRegistry(registryFile).launches.length, 2);
+  });
+
+  it("retires the old live player before spawning the replacement", async () => {
+    writeLivePlayer();
+    const killed = [];
+    let alive = true;
+    const deps = baseDeps(registryFile, {
+      isProcessAlive: () => alive,
+      spawnSync: (cmd, args) => { killed.push(args[args.length - 1]); return { status: 0 }; },
+      spawn: () => { alive = false; return { pid: 5551, unref() {} }; },
+    });
+
+    // noReuse forces the replace path: the old window is retired, not attached to.
+    const res = await launchThin({ action: "launch", mode: "play", url: PAGE_URL, noReuse: true }, deps);
+
+    assert.equal(res.ok, true);
+    // taskkill /F /T on Windows or SIGKILL elsewhere targets the recorded pid.
+    assert.equal(killed.length, 1);
+    assert.equal(killed[0], "4321");
+    assert.equal(players.readRegistry(registryFile).launches.length, 1);
+    assert.equal(players.readRegistry(registryFile).launches[0].pid, 5551);
   });
 
   it("treats Queue with no recorded player like Launch", async () => {
     let spawns = 0;
-    const deps = baseDeps(playerFile, {
+    const deps = baseDeps(registryFile, {
       spawn: () => { spawns += 1; return { pid: 5555, unref() {} }; },
     });
 
@@ -209,7 +240,8 @@ describe("launchThin player reuse", () => {
   it("falls back to a fresh spawn when loadfile over the pipe fails", async () => {
     writeLivePlayer();
     let spawns = 0;
-    const deps = baseDeps(playerFile, {
+    const deps = baseDeps(registryFile, {
+      retireTimeoutMs: 0,
       loadFileIpc: async () => { throw new Error("loadfile rejected"); },
       spawn: () => { spawns += 1; return { pid: 4444, unref() {} }; },
     });
@@ -219,7 +251,7 @@ describe("launchThin player reuse", () => {
     assert.equal(res.ok, true);
     assert.equal(res.reused, false);
     assert.equal(spawns, 1);
-    assert.equal(readPlayerState(playerFile).pid, 4444);
+    assert.equal(players.readRegistry(registryFile).launches[0].pid, 4444);
   });
 
   it("strips query strings and fragments from the stored page URL", () => {

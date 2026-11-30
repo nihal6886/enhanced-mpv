@@ -407,6 +407,7 @@ function buildLaunchArgs({
   startReadaheadSecs = null,
   ytdlPath = null,
   ytdlpUnpackedDir = "",
+  subtitleFiles = [],
 }) {
   // Same builder as the probe and the planned ladder: one header list, deduped,
   // browser-only metadata dropped.
@@ -468,6 +469,12 @@ function buildLaunchArgs({
     args.push("--sub-auto=fuzzy");
     args.push("--slang=" + slangs);
     args.push("--sid=auto");
+  }
+  // Sidecar subtitles materialized by the host: local files only, one flag each.
+  if (Array.isArray(subtitleFiles)) {
+    for (const file of subtitleFiles) {
+      if (typeof file === "string" && isSafeLocalPath(file)) args.push("--sub-file=" + file);
+    }
   }
   args.push("--resume-playback=no");
   args.push(playUrl);

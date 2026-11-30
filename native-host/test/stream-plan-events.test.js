@@ -123,7 +123,7 @@ describe("launch port validation", () => {
     assert.equal("http-header-fields" in planEntryOptions({ url: "https://cdn.example.test/a.mp4", headers: {} }), false);
     const args = planLaunchArgs("pipe-1");
     assert.equal(args.includes("--force-window=immediate"), true);
-    assert.equal(args.includes("--idle=yes"), true);
+    assert.equal(args.includes("--idle=no"), true, "a planned player must exit with its session");
     assert.equal(args.includes("--script-opts=stream-controller-ladder=1"), true);
     assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
   });
@@ -283,6 +283,7 @@ describe("launchPlanned ladder", () => {
   it("opens the ladder, forwards markers and ends with the player", async () => {
     const child = new FakeChild();
     const calls = [];
+    let spawnArgs = [];
     const ipc = async (command) => {
       calls.push(command);
       return { error: "success", data: command[0] === "get_property" ? 0 : null };
@@ -290,7 +291,7 @@ describe("launchPlanned ladder", () => {
     const emitted = [];
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
-      spawn: () => child,
+      spawn: (bin, argv) => { spawnArgs = argv; return child; },
       sendIpc: ipc,
       allowLoopback: true,
       extraMpvArgs: ["--no-config"],
@@ -314,12 +315,15 @@ describe("launchPlanned ladder", () => {
     assert.equal(emitted[3].ms, 850);
     assert.equal(emitted[4].code, 0);
 
+    // The primary is passed on the command line inside a per-file option group,
+    // so only the alternates are appended over IPC after the pipe answers.
+    assert.equal(spawnArgs.at(-1), "http://127.0.0.1:9000/first.mp4");
+    assert.ok(spawnArgs.includes("--{") && spawnArgs.includes("--}"));
     const loads = calls.filter((command) => command[0] === "loadfile");
-    assert.equal(loads.length, 2);
-    assert.equal(loads[0][2], "replace");
-    assert.equal(loads[0][1], "http://127.0.0.1:9000/first.mp4");
-    assert.equal(loads[1][2], "append");
-    assert.equal(loads[1][4].start, "+4");
+    assert.equal(loads.length, 1);
+    assert.equal(loads[0][2], "append");
+    assert.equal(loads[0][1], "http://127.0.0.1:9000/second.mp4");
+    assert.equal(loads[0][4].start, "+4");
     assert.equal(calls.some((command) => command[0] === "set_property" && command[1] === "idle"), false);
     assert.equal(result.ok, true);
     assert.equal(result.events.length, 5);
@@ -334,7 +338,13 @@ describe("launchPlanned ladder", () => {
       : { error: "success", data: null });
     const result = await launchPlanned({
       allowLoopback: true,
-      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+      // The primary plays from the command line, so the IPC loadfile under test
+      // is the first alternate rung.
+      ladder: [
+        entry("http://127.0.0.1:9000/first.mp4"),
+        entry("http://127.0.0.1:9000/second.mp4"),
+      ],
+      noReuse: true,
     }, (event) => emitted.push(event), {
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => child,
@@ -433,13 +443,15 @@ describe("launchPlanned ladder", () => {
     await until(() => spawnArgs.length > 0);
     assert.equal(spawnArgs.includes("--user-agent=Brave/158"), true);
     assert.equal(spawnArgs.includes("--referrer=http://127.0.0.1:9000/"), true);
-    assert.equal(spawnArgs.includes("--idle=yes"), true);
-    assert.equal(spawnArgs.some((a) => a.includes("not-a-real-secret")), false);
+    assert.equal(spawnArgs.includes("--idle=no"), true);
+    // The cookie must reach mpv (it is a per-file header), but never the log.
+    assert.equal(spawnArgs.some((a) => a.includes("not-a-real-secret")), true);
     child.emit("exit", 0);
     const result = await pending;
     assert.equal(result.ok, true);
     assert.equal(result.command.includes("--user-agent=<redacted>"), true);
     assert.equal(result.command.includes("--referrer=<redacted>"), true);
+    assert.equal(result.command.some((a) => a.includes("not-a-real-secret")), false);
   });
 
   it("keeps mpv terminal logging on so a failed launch can carry a diagnostic tail", () => {
@@ -543,7 +555,7 @@ describe("launchPlanned ladder", () => {
     const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
-      spawn: () => child,
+      spawn: () => { calls.push(["spawn"]); return child; },
       sendIpc: ipc,
       allowLoopback: true,
       pollMs: 1000,
@@ -562,7 +574,7 @@ describe("launchPlanned ladder", () => {
       action: "launchPlan",
       intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
     }, () => {}, deps);
-    await until(() => calls.some((command) => command[0] === "loadfile"));
+    await until(() => calls.some((command) => command[0] === "spawn"));
     // The attach waits for the video frame: it must not run before it.
     assert.equal(calls.some((command) => command[0] === "audio-add"), false);
     child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":700}\n'));
@@ -573,8 +585,8 @@ describe("launchPlanned ladder", () => {
     const audioCalls = calls.filter((command) => command[0] === "audio-add");
     assert.deepEqual(audioCalls, [["audio-add", audioUrl, "select"]]);
     assert.ok(calls.findIndex((command) => command[0] === "audio-add") >
-      calls.findIndex((command) => command[0] === "loadfile"),
-    "audio must be attached after the video loadfile");
+      calls.findIndex((command) => command[0] === "spawn"),
+    "audio must be attached after the video itself started loading");
   });
 
   it("loads an HLS rung without start/audio options, then attaches audio and seeks", async () => {
@@ -588,9 +600,10 @@ describe("launchPlanned ladder", () => {
       }
       return { error: "success", data: command[0] === "get_property" ? 0 : null };
     };
+    let spawnArgs = [];
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
-      spawn: () => child,
+      spawn: (bin, argv) => { calls.push(["spawn"]); spawnArgs = argv; return child; },
       sendIpc: ipc,
       allowLoopback: true,
       pollMs: 1000,
@@ -615,10 +628,12 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
 
-    const load = calls.find((command) => command[0] === "loadfile");
-    assert.equal(load[4].start, "none", "HLS start must wait for file-loaded");
-    assert.equal("audio-files" in load[4], false, "split audio must not be attached twice");
-    const loadIndex = calls.findIndex((command) => command[0] === "loadfile");
+    // HLS rungs carry start=none in the spawn-time per-file group (the seek is
+    // applied once the manifest duration is known) and never a second audio list.
+    assert.ok(spawnArgs.includes("--start=none"), "HLS start must wait for file-loaded");
+    assert.equal(spawnArgs.some((a) => a.startsWith("--audio-files")), false,
+      "split audio must not be attached twice");
+    const loadIndex = calls.findIndex((command) => command[0] === "spawn");
     const seekIndex = calls.findIndex((command) => command[0] === "seek");
     const audioIndex = calls.findIndex((command) => command[0] === "audio-add");
     assert.ok(loadIndex >= 0 && seekIndex > loadIndex && audioIndex >= 0);
@@ -674,7 +689,7 @@ describe("launchPlanned ladder", () => {
     };
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
-      spawn: () => child,
+      spawn: () => { calls.push(["spawn"]); return child; },
       sendIpc: ipc,
       allowLoopback: true,
       pollMs: 1000,
@@ -692,7 +707,7 @@ describe("launchPlanned ladder", () => {
       allowLoopback: true,
       intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
     }, () => {}, deps);
-    await until(() => calls.some((command) => command[0] === "loadfile"));
+    await until(() => calls.some((command) => command[0] === "spawn"));
     child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":500}\n'));
     await until(() => calls.some((command) => command[0] === "audio-add"));
     child.emit("exit", 0);
