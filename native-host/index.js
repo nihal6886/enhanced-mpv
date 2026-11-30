@@ -553,6 +553,10 @@ const PLAN_AUDIO_WAIT_MS = 5000;
 // A plan player that is alive but never renders a frame must not hold the
 // launch port open; after this deadline the host retries via launchThin.
 const PLAN_NO_FRAME_TIMEOUT_MS = 20000;
+// Before the thin fallback spawns, the planned player is killed and given this
+// long to actually exit, so its force-window=immediate window cannot linger
+// beside the new player (FebBox left pid 13384 dark on screen).
+const PLAN_RETIRE_TIMEOUT_MS = 1500;
 const STALL = Symbol("plan-no-frame");
 
 function sleep(ms) {
@@ -695,7 +699,13 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
   const scriptOpts = buildScriptOptsValue({ ladder: true, ytdlPath: planYtdlPath(cfg, deps) });
   return [
     "--force-window=immediate",
-    "--no-terminal",
+    // --no-terminal suppresses every mpv log line on Windows (mpv.exe writes
+    // its terminal log to the piped stdout, not stderr), so a failed launch
+    // reported stderrTail: []. Keep the terminal writer on, strip colour and
+    // the status line, and let the host capture error lines from either pipe.
+    "--terminal=yes",
+    "--no-msg-color",
+    "--term-status-msg=",
     "--idle=yes",
     "--input-ipc-server=" + ipcPipe,
     "--sid=auto",
@@ -922,6 +932,17 @@ function primaryFallbackMessage(msg, validated, plan) {
   return fallback;
 }
 
+// A planned player can still own a force-window=immediate window when the
+// no-frame fallback starts. Kill it and wait briefly for the process to exit
+// so a dark orphan window never sits beside the thin player (FebBox pid 13384).
+async function retirePlannedChild(child, exited, timeoutMs) {
+  if (!child) return;
+  try { child.kill(); } catch { /* already gone */ }
+  const waitMs = Number.isFinite(Number(timeoutMs))
+    ? Math.max(0, Number(timeoutMs)) : PLAN_RETIRE_TIMEOUT_MS;
+  await Promise.race([exited || Promise.resolve(), sleepUnref(waitMs)]);
+}
+
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
   const cfg = deps.config || (deps.readConfig || readConfig)();
@@ -1038,6 +1059,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Bounded, redacted stderr lines travel with a failed/failover event so Copy
   // diagnostics can explain a dark window without exposing URLs or headers.
   const stderrTail = () => stderrLines.slice(-PLAN_STDERR_MAX_LINES);
+  // Windows mpv.exe writes its --msg-level terminal log to stdout while Unix
+  // mpv writes it to stderr, so both pipes feed the same bounded, redacted tail.
+  const captureLogLine = (line) => {
+    if (!/error|failed|cannot|unable|forbidden|not found|403|401|404|timeout|invalid/i.test(line)) return;
+    const clean = redactMpvStderr(line);
+    if (!clean || stderrLines.includes(clean)) return;
+    stderrLines.push(clean);
+    if (stderrLines.length > PLAN_STDERR_MAX_LINES) stderrLines.shift();
+  };
   let releaseFirstFrameWait = () => {};
   const firstFrameSeen = new Promise((resolve) => { releaseFirstFrameWait = resolve; });
   const failoverTargets = new Set();
@@ -1073,6 +1103,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         stdoutBuffer = stdoutBuffer.slice(index + 1);
         if (line.startsWith(PLAN_EVENT_PREFIX)) {
           try { handleMarker(JSON.parse(line.slice(PLAN_EVENT_PREFIX.length))); } catch { /* ignore malformed markers */ }
+        } else if (line) {
+          captureLogLine(line);
         }
         index = stdoutBuffer.indexOf("\n");
       }
@@ -1086,11 +1118,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       const lines = pending.split(/\r?\n/);
       pending = lines.pop() || "";
       for (const line of lines) {
-        if (!/error|failed|cannot|unable|forbidden|not found|403|401|404|timeout|invalid/i.test(line)) continue;
-        const clean = redactMpvStderr(line);
-        if (!clean || stderrLines.includes(clean)) continue;
-        stderrLines.push(clean);
-        if (stderrLines.length > PLAN_STDERR_MAX_LINES) stderrLines.shift();
+        captureLogLine(line);
       }
     });
   }
@@ -1119,7 +1147,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
     }
   } catch (error) {
-    try { child.kill(); } catch { /* already gone */ }
+    await retirePlannedChild(child, exited, deps.retireTimeoutMs);
     send("failed", {
       reason: String((error && error.message) || error) + stderrDetail(),
       code: "PLAN_LOAD_FAILED",
@@ -1222,6 +1250,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // if that also fails.
   if (firstFrameMs === null) firstFrameMs = 0;
   if (firstFrameMs === 0) {
+    // Retire the planned player (kill + bounded wait) before spawning the thin
+    // fallback so a dark force-window=immediate window never stays on screen
+    // beside the new one.
+    await retirePlannedChild(child, exited, deps.retireTimeoutMs);
     const reason = (stalledWithoutFrame
       ? "mpv produced no frame within " + stallMs + " ms"
       : "mpv exited before playback") + stderrDetail();

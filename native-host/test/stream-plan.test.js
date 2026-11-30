@@ -465,6 +465,33 @@ test("split hls-video-only keeps the page URL as a ytdl fallback rung", async ()
   assert.equal(plan.fallbacks.some((rung) => rung.url === pageUrl && rung.kind === "page"), true);
 });
 
+test("hls-video-only on a non-ytdl page keeps only the raw manifest rung", async () => {
+  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+  const pageUrl = "https://www.febbox.com/file/abc123";
+  const plan = await buildPlan(
+    {
+      pageUrl,
+      candidates: [{ url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: { Referer: pageUrl } }],
+    },
+    {},
+    { probe: async (candidate) => ({
+        candidate,
+        ok: true,
+        kind: "hls-media",
+        parsed: null,
+        headers: headerMap(candidate.headers),
+        effectiveUrl: candidate.url,
+        completedAt: Date.now(),
+      }), raceBudgetMs: 100 },
+  );
+  assert.equal(plan.primary.url, videoUrl);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), true);
+  // yt-dlp cannot extract a FebBox HTML page, so it must never become a rung.
+  assert.equal(plan.fallbacks.some((rung) => rung.url === pageUrl), false);
+  assert.equal(plan.fallbacks.some((rung) => rung.kind === "page"), false);
+});
+
+
 test("no verified probe winner: top captured hls manifest survives with its headers", async () => {
   const manifest = "https://hls.shegu.net/m3u8_proxy/8700/master.m3u8?KEY=7";
   const plan = await buildPlan(

@@ -369,6 +369,7 @@ describe("launchPlanned ladder", () => {
       allowLoopback: true,
       pollMs: 1000,
       noFrameTimeoutMs: 40,
+      retireTimeoutMs: 20,
       launchThin: async (message) => {
         thinCalls.push(message);
         return { ok: true, pid: 9999, code: "OK" };
@@ -425,6 +426,51 @@ describe("launchPlanned ladder", () => {
     assert.equal(result.command.includes("--user-agent=<redacted>"), true);
     assert.equal(result.command.includes("--referrer=<redacted>"), true);
   });
+
+  it("keeps mpv terminal logging on so a failed launch can carry a diagnostic tail", () => {
+    const args = planLaunchArgs("pipe-1", []);
+    // --no-terminal silences every log line on Windows mpv.exe, which is why
+    // Copy diagnostics reported stderrTail: [] for a failed FebBox launch.
+    assert.equal(args.includes("--no-terminal"), false);
+    assert.equal(args.includes("--terminal=yes"), true);
+    assert.equal(args.includes("--no-msg-color"), true);
+    assert.equal(args.includes("--term-status-msg="), true);
+    assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
+  });
+
+  it("captures Windows mpv terminal errors written to stdout", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      allowLoopback: true,
+      pollMs: 1000,
+      retireTimeoutMs: 20,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({ primary: entry("http://127.0.0.1:9000/first.mp4"), fallbacks: [], reasons: [] }),
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+    }, (event) => emitted.push(event), deps);
+    await until(() => emitted.some((event) => event.event === "started"));
+    // Windows mpv.exe writes --msg-level output to stdout, not stderr.
+    child.stdout.emit("data", Buffer.from(
+      "[curl] error: Could not connect to server\n" +
+      "Failed to open https://cdn.example.test/a.m3u8?token=SECRETVALUE\n",
+    ));
+    child.emit("exit", 1);
+    await pending;
+
+    const failed = emitted.find((event) => event.event === "failed");
+    assert.ok(failed, "a launch without a frame must report failed");
+    assert.ok(failed.stderrTail.length >= 1, "stdout log lines must populate stderrTail");
+    assert.equal(failed.stderrTail.join(" ").includes("SECRETVALUE"), false);
+    assert.equal(/https?:\/\//.test(failed.stderrTail.join(" ")), false);
+  });
+
 
   it("attaches plan.subs with sub-add after the ladder is loaded", async () => {
     const child = new FakeChild();
@@ -814,6 +860,9 @@ describe("launchPlanned ladder", () => {
 
     assert.equal(result.ok, true);
     assert.equal(result.firstFrameMs, 0);
+    // The planned player is retired before the thin fallback spawns, so its
+    // dark force-window=immediate window cannot linger beside the new player.
+    assert.equal(child.killed, true, "planned mpv must be killed before the thin fallback");
     assert.ok(fallbackMessage);
     assert.equal(fallbackMessage.url, primary.url);
     assert.equal(fallbackMessage.action, "launch");
