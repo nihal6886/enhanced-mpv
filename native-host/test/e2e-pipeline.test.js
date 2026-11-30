@@ -8,7 +8,7 @@ const {
   startMasterRelay,
   activeRelays,
 } = require("../stream-relay");
-const { buildArgs } = require("../mpv-launcher");
+const { buildLaunchArgs } = require("../resolve-cache");
 
 // --------------------------------------------------------------- helpers --
 
@@ -190,82 +190,61 @@ test("e2e: upstream requires auth headers; relay forwards them correctly", async
   assert.equal(relayResp.statusCode, 200, "relay should forward stored auth headers to upstream");
 });
 
-test("e2e: buildArgs passes --audio-file for split video-only HLS", () => {
-  const payload = {
-    url: "http://example.com/video.m3u8",
+test("e2e: launch args pass --audio-file for split video-only HLS", () => {
+  const args = buildLaunchArgs({
+    playUrl: "http://example.com/video.m3u8",
     audioUrl: "http://example.com/audio.m3u8",
-    audioHeaders: { Referer: "https://example.com", Cookie: "session=abc" },
-    headers: [{ key: "Referer", value: "https://example.com" }],
+    headersPayload: { headers: { Referer: "https://example.com", Cookie: "session=abc" } },
     title: "Test Video",
-    startTime: 0,
-    duration: 0,
-  };
-
-  // We need to mock readConfig or set up config. buildArgs reads config internally.
-  // Instead, verify the args structure includes --audio-file when split audio.
-  const args = buildArgs(payload, [], "/usr/bin/mpv");
+  });
 
   const audioFileArg = args.find((a) => a.startsWith("--audio-file="));
-  assert.ok(audioFileArg, "buildArgs should include --audio-file for split audio");
+  assert.ok(audioFileArg, "launch args should include --audio-file for split audio");
   assert.ok(audioFileArg.includes("http://example.com/audio.m3u8"), "audio-file should point to the audio URL");
 
   const allowedExtArg = args.find((a) => a.includes("allowed_extensions=ALL"));
-  assert.ok(allowedExtArg, "buildArgs should append allowed_extensions=ALL for split audio");
+  assert.ok(allowedExtArg, "launch args should append allowed_extensions=ALL for split audio");
 });
 
-test("e2e: buildArgs omits --audio-file for verified master relay", () => {
-  const payload = {
-    url: "http://example.com/master.m3u8",
+test("e2e: launch args omit --audio-file when the master already embeds audio", () => {
+  const args = buildLaunchArgs({
+    playUrl: "http://example.com/master.m3u8",
     audioUrl: null,
-    audioHeaders: {},
-    headers: [{ key: "Referer", value: "https://example.com" }],
+    headersPayload: { headers: { Referer: "https://example.com" } },
     title: "Test Video",
-    startTime: 0,
-    duration: 0,
-    isMasterRelay: true,
-  };
-
-  const args = buildArgs(payload, [], "/usr/bin/mpv");
+  });
 
   const audioFileArg = args.find((a) => a.startsWith("--audio-file="));
-  assert.equal(audioFileArg, undefined, "buildArgs should NOT include --audio-file for master relay");
+  assert.equal(audioFileArg, undefined, "launch args should NOT include --audio-file for a muxed master");
 });
 
-test("e2e: buildArgs passes --start=+N for valid resume timestamp", () => {
-  const payload = {
-    url: "http://example.com/video.m3u8",
-    audioUrl: null,
-    audioHeaders: {},
-    headers: [{ key: "Referer", value: "https://example.com" }],
+test("e2e: launch args pass --start=+N for valid resume timestamp", () => {
+  const args = buildLaunchArgs({
+    playUrl: "http://example.com/video.m3u8",
+    headersPayload: { headers: { Referer: "https://example.com" } },
     title: "Test Video",
     startTime: 42,
     duration: 120,
     startTimeSource: "executeScript frame=0",
-  };
-
-  const args = buildArgs(payload, [], "/usr/bin/mpv");
+  });
 
   const startArg = args.find((a) => a.startsWith("--start="));
-  assert.ok(startArg, "buildArgs should include --start for valid resume");
+  assert.ok(startArg, "launch args should include --start for valid resume");
   assert.equal(startArg, "--start=+42", "start should be floored seconds with + prefix");
 });
 
-test("e2e: buildArgs omits --start for out-of-bounds resume timestamp", () => {
-  const payload = {
-    url: "http://example.com/video.m3u8",
-    audioUrl: null,
-    audioHeaders: {},
-    headers: [{ key: "Referer", value: "https://example.com" }],
+test("e2e: launch args omit --start for out-of-bounds resume timestamp", () => {
+  const args = buildLaunchArgs({
+    playUrl: "http://example.com/video.m3u8",
+    headersPayload: { headers: { Referer: "https://example.com" } },
     title: "Test Video",
-    startTime: 5,
-    duration: 10,
+    startTime: 95,
+    duration: 100,
     startTimeSource: "autoIntercept",
-  };
-
-  const args = buildArgs(payload, [], "/usr/bin/mpv");
+  });
 
   const startArg = args.find((a) => a.startsWith("--start="));
-  assert.equal(startArg, undefined, "buildArgs should NOT include --start for out-of-bounds timestamp");
+  assert.equal(startArg, undefined, "launch args should NOT include --start for out-of-bounds timestamp");
 });
 
 test("e2e: relay daemon starts and stops cleanly on Windows named pipe", async () => {

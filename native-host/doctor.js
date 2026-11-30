@@ -5,7 +5,8 @@ const os = require("os");
 const path = require("path");
 const net = require("net");
 const { spawnSync } = require("child_process");
-const { findMpv, isNativeMpv, ipcAlive, ipcPath } = require("./mpv-launcher");
+const { findMpv, isNativeMpv } = require("./mpv-launcher");
+const players = require("./players");
 const { configDir, configPath, readConfig } = require("./config");
 const { platform, isWindows, isMacOS } = require("./platform");
 const { resolveYtDlpBinary } = require("./resolve-cache");
@@ -238,12 +239,17 @@ function collectReport(deps = {}) {
   const customIcon = fs.existsSync(iconPath);
   const subsel = fs.existsSync(path.join(cfgDir, "scripts", "sub-select.lua"));
   const smart = fs.existsSync(path.join(cfgDir, "scripts", "smart-sub-manager.lua"));
-  const ipc = ipcPath();
+  // The registry is the only endpoint a launch can use; a recorded live player
+  // is the closest thing to an "IPC path" the doctor can report.
+  const registryFile = players.registryPath();
+  const recordedPlayers = players.readRegistry(registryFile);
+  const livePlayers = recordedPlayers.launches.filter((entry) => players.isLive(entry));
+  const ipc = livePlayers.length ? livePlayers[livePlayers.length - 1].pipe : registryFile;
   let ipcWritable = true;
   try {
-    fs.mkdirSync(path.dirname(ipc.replace("\\\\.\\pipe\\", "C:\\")), { recursive: true });
+    fs.mkdirSync(path.dirname(registryFile), { recursive: true });
   } catch {
-    ipcWritable = isWindows();
+    ipcWritable = false;
   }
   const manifests = nativeManifestCandidates().map((entry) => {
     if (isWindows() && entry.startsWith("HK")) {
@@ -285,6 +291,8 @@ function collectReport(deps = {}) {
     smartSubManager: smart,
     ipcPath: ipc,
     ipcWritable,
+    playersFile: registryFile,
+    livePlayers: livePlayers.map((entry) => ({ pid: entry.pid, kind: entry.kind, pipe: entry.pipe })),
     configPath: configPath(),
     config: redactConfig(cfg),
     configPrecedence: [
@@ -303,14 +311,12 @@ function collectReport(deps = {}) {
 
 async function main() {
   const report = collectReport();
-  let ipc = false;
-  try {
-    ipc = await ipcAlive();
-  } catch {
-    ipc = false;
-  }
+  const livePlayers = Array.isArray(report.livePlayers) ? report.livePlayers : [];
+  const ipc = livePlayers.length > 0;
   report.ipcAlive = ipc;
-  report.mpvRuntime = ipc ? await queryMpvDiagnostics(report.ipcPath) : { hwdecCurrent: null, governorTier: null };
+  report.mpvRuntime = ipc
+    ? await queryMpvDiagnostics(livePlayers[livePlayers.length - 1].pipe)
+    : { hwdecCurrent: null, governorTier: null };
   const lines = [
     "Enhanced MPV doctor",
     "===================",
