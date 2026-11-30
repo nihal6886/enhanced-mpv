@@ -7,6 +7,7 @@ const net = require("net");
 const { spawnSync } = require("child_process");
 const { findMpv, isNativeMpv } = require("./mpv-launcher");
 const players = require("./players");
+const installed = require("./installed");
 const { configDir, configPath, readConfig } = require("./config");
 const { platform, isWindows, isMacOS } = require("./platform");
 const { resolveYtDlpBinary } = require("./resolve-cache");
@@ -227,6 +228,10 @@ function collectReport(deps = {}) {
   const curl = whichFn("curl");
   const iconv = whichFn("iconv");
   const cfgDir = mpvConfigDir();
+  // Installed files are hashed against this checkout: a config dir that still
+  // holds an older stream-controller.lua is the difference between a bug we
+  // fixed and a bug the user still runs.
+  const install = installed.verify(cfgDir, path.join(__dirname, ".."));
   const modernzScript = path.join(cfgDir, "scripts", "modernz.lua");
   const modernzConfig = path.join(cfgDir, "script-opts", "modernz.conf");
   const modernzIcons = path.join(cfgDir, "fonts", "modernz-icons.ttf");
@@ -258,11 +263,13 @@ function collectReport(deps = {}) {
     return { path: entry, ok: fs.existsSync(entry) };
   });
   const report = {
-    ok: Boolean(mpv && isNativeMpv(mpv) && node && modernz),
+    ok: Boolean(mpv && isNativeMpv(mpv) && node && modernz && install.ok),
     error: !mpv ? "Native mpv.exe/mpv.com was not found"
       : (!isNativeMpv(mpv) ? "Resolved player is not native mpv"
-        : (!modernz ? "ModernZ Lua/config/icon font are not installed" : null)),
-    code: !mpv ? "MPV_NOT_FOUND" : (!modernz ? "MODERNZ_NOT_INSTALLED" : "OK"),
+        : (!modernz ? "ModernZ Lua/config/icon font are not installed"
+          : (!install.ok ? "Installed scripts differ from this checkout (re-run the installer)" : null))),
+    code: !mpv ? "MPV_NOT_FOUND" : (!modernz ? "MODERNZ_NOT_INSTALLED" : (!install.ok ? "INSTALL_OUT_OF_DATE" : "OK")),
+    install,
     command: [],
     mpv,
     node,
@@ -350,6 +357,12 @@ async function main() {
     "player icon:  " + (report.customIcon ? report.iconPath : "NOT INSTALLED (enhanced-mpv.ico)"),
     "sub-select:   " + (report.subSelect ? "ok" : "NOT INSTALLED"),
     "smart-sub:    " + (report.smartSubManager ? "ok" : "NOT INSTALLED"),
+    "installed:    " + (report.install.ok
+      ? "ok (" + report.install.checked.length + " files match this checkout)"
+      : "OUT OF DATE (" + report.install.checked.length + " checked)"),
+    ...(report.install.missing || []).map((rel) => "  missing:      " + rel),
+    ...(report.install.changed || []).map((rel) => "  differs:      " + rel),
+    ...(report.install.manifest ? [] : ["  note:         no installed.json - re-run the installer to record it"]),
     "ipc:          " + report.ipcPath + (report.ipcAlive ? " (live)" : " (idle until mpv starts)")
       + (report.ipcWritable ? "" : " [not writable]"),
     "user config:  " + report.configPath,

@@ -181,6 +181,9 @@ write_user_config() {
   if [[ ! -f "$USER_CFG/config.json" ]]; then
     cp "$ROOT/native-host/default-config.json" "$USER_CFG/config.json"
   fi
+
+  # sha256 per installed file, so doctor.js can detect a stale install.
+  node "$ROOT/scripts/install-manifest.js" "$MPV_DIR" >/dev/null 2>&1 || true
 }
 
 chrome_manifest_dirs() {
