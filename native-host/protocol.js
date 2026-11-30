@@ -86,6 +86,7 @@ async function readExact(stream, n) {
 // Card S4a: launch-port events. The host emits these on the connectNative port;
 // they carry no header values, cookies or tokens.
 const HOST_EVENTS = new Set(["planned", "started", "first-frame", "failover", "failed", "ended", "quality"]);
+const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
 
 function cleanText(value, max = 300) {
@@ -149,6 +150,8 @@ function sanitizeEvent(event, options = {}) {
     out.stderrTail = cleanStderrTail(event.stderrTail);
   } else if (name === "ended") {
     out.code = finite(event.code);
+    // Why the player is gone: a disconnect must never look like a clean eof.
+    out.cause = END_CAUSES.has(event.cause) ? String(event.cause) : "";
   } else if (name === "quality") {
     out.height = finite(event.height);
     out.bitrate = finite(event.bitrate);

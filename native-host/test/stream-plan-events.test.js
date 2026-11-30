@@ -37,7 +37,12 @@ async function until(predicate, timeoutMs = 1000) {
 describe("launch port validation", () => {
   it("sanitizes known events and drops unknown events and fields", () => {
     assert.equal(sanitizeEvent({ event: "mystery" }), null);
-    assert.deepEqual(sanitizeEvent({ event: "ended", code: 0, cookie: "secret" }), { event: "ended", code: 0 });
+    // ended carries why the player is gone; an unknown cause is dropped.
+    assert.deepEqual(sanitizeEvent({ event: "ended", code: 0, cause: "eof", cookie: "secret" }),
+      { event: "ended", code: 0, cause: "eof" });
+    assert.deepEqual(sanitizeEvent({ event: "ended", code: null, cause: "host-lost" }),
+      { event: "ended", code: 0, cause: "host-lost" });
+    assert.deepEqual(sanitizeEvent({ event: "ended", code: 0, cause: "clean" }), { event: "ended", code: 0, cause: "" });
     assert.deepEqual(
       sanitizeEvent({ event: "planned", primary: { url: "https://cdn.example.test/a.mp4", kind: "mp4" }, fallbackCount: 2, reasons: ["ok"], headers: { Cookie: "x" } }),
       { event: "planned", primary: { url: "https://cdn.example.test/a.mp4", kind: "mp4" }, fallbackCount: 2, reasons: ["ok"] },

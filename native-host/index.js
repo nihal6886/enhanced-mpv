@@ -977,9 +977,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
   const finishThinFallback = async (fallback) => {
     await holdFallbackPlayer(fallback, deps);
-    // No exit code is observable for a detached fallback player, so the event
-    // omits it instead of claiming code 0.
-    send("ended", {});
+    // No exit code is observable for a detached fallback player; the host
+    // session ends while the player keeps running, so it is a quit, not an eof.
+    send("ended", { cause: "quit" });
   };
 
   if (!validated.ok) {
@@ -1111,7 +1111,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   });
 
   let firstFrameMs = null;
-  let lastPlaylistPos = -1;
   let stdoutBuffer = "";
   let lastProgressAt = Date.now();
   const stderrLines = [];
@@ -1254,12 +1253,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const poll = setInterval(async () => {
     try {
       const ipcSend = deps.sendIpc || sendIpc;
-      const posReply = await ipcSend(["get_property", "playlist-pos"], ipcPipe, 500);
-      const pos = Number(posReply && posReply.data);
-      if (Number.isFinite(pos)) {
-        if (lastPlaylistPos >= 0 && pos > lastPlaylistPos) emitFailover(lastPlaylistPos, pos, "error", 0);
-        lastPlaylistPos = pos;
-      }
+      // Failover comes from stream-controller.lua's end-file reasons only; the
+      // host no longer infers rung changes from a playlist-pos snapshot.
       if (firstFrameMs === null) {
         const timeReply = await ipcSend(["get_property", "time-pos"], ipcPipe, 500);
         if (Number(timeReply && timeReply.data) > 0) emitFirstFrame(Date.now() - startedAt);
@@ -1345,7 +1340,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       });
     }
   }
-  send("ended", { code: Number.isFinite(code) ? code : null });
+  // An ended event carries why the player is gone: the host quit it after an
+  // idle ladder, mpv reported an error, or it reached end of file. A port that
+  // disappears is tagged host-lost by the extension, never as a clean eof.
+  const endedCause = quitSent ? "quit" : (Number.isFinite(code) && code !== 0 ? "error" : "eof");
+  send("ended", { code: Number.isFinite(code) ? code : null, cause: endedCause });
   return {
     ok: true,
     error: null,
