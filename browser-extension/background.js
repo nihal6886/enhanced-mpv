@@ -2300,6 +2300,7 @@ function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
     bandwidth,
     audioBandwidth: Number((bestAudio && (bestAudio.bandwidth || bestAudio.bitrate)) || (audioInfo && (audioInfo.bandwidth || audioInfo.bitrate))) || 0,
     startTime: Number(video.currentTime) || 0,
+    capturedAt: Number(video.time) || 0,
     codecs: (info && info.bestVariantCodecs) || "",
     score: video.score || 0,
     verified: video.verified || false,
@@ -2310,11 +2311,32 @@ function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
 function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrack) {
   if (!selectedVideo) return [];
   const selectedKey = selectedVideo.url.split("?")[0];
+  const videos = state.videos || [];
+  // FebBox-style sites capture video and audio as two playlists. The audio
+  // sibling is not a display video, so filtering it out here left the host
+  // planner with no audio candidate to pair and the planned launch played
+  // silently. Keep it right behind the video, where the probe race and
+  // splitAudioFor can see it.
+  const selectedNeedsAudio = selectedVideo.type !== "youtube-extracted" &&
+    (selectedVideo.kind === "hls-video-only" ||
+      selectedVideo.isVideoOnly === true || isVideoOnlyVideo(selectedVideo));
+  const audioPool = selectedNeedsAudio
+    ? [...(state.audioStreams || []), ...videos.filter((v) => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url))]
+    : [];
   const ordered = [
     selectedVideo,
-    ...(state.videos || []).filter((v) => isDisplayVideo(v) && v.url.split("?")[0] !== selectedKey),
+    ...audioPool,
+    ...videos.filter((v) => isDisplayVideo(v) && v.url.split("?")[0] !== selectedKey),
   ];
-  return ordered.slice(0, 8).map((v) => candidateFromVideo(state, v, titleFallback, selectedAudioTrack)).filter(Boolean);
+  const seen = new Set();
+  const unique = [];
+  for (const video of ordered) {
+    if (!video || typeof video.url !== "string" || !video.url) continue;
+    if (seen.has(video.url)) continue;
+    seen.add(video.url);
+    unique.push(video);
+  }
+  return unique.slice(0, 8).map((v) => candidateFromVideo(state, v, titleFallback, selectedAudioTrack)).filter(Boolean);
 }
 
 async function buildPayload(tab, url, extra) {
@@ -2529,6 +2551,11 @@ function bgLog(msg) {
 // live player once if the CDN answers 401/403/404.
 const FRESHNESS_TIMEOUT_MS = 2000;
 const STALE_STREAM_STATUS = new Set([401, 403, 404]);
+// A URL captured seconds ago is still the page's own request; probing it again
+// costs one full CDN round trip (up to 2 s) on the click path for no new
+// information. The host planner probes the same URL before spawning mpv anyway,
+// so a dead fresh capture still falls back instead of launching a 403.
+const FRESH_CAPTURE_SKIP_MS = 8000;
 
 function freshnessHeaders(candidate) {
   // Candidates store real HTTP header names (Referer, Cookie, ...), not the
@@ -2602,6 +2629,10 @@ async function refreshStaleCandidate(payload) {
   if (!selected || selected.kind === "page" || selected.url === source.pageUrl) {
     return { checked: false, pageLaunch: false };
   }
+  const capturedAt = Number(selected.capturedAt) || 0;
+  if (capturedAt > 0 && Date.now() - capturedAt < FRESH_CAPTURE_SKIP_MS) {
+    return { checked: false, skipped: "fresh", pageLaunch: false };
+  }
   const probe = await probeStreamUrl(selected);
   if (!probe.stale) return { checked: true, pageLaunch: false, status: probe.status };
   // Dead link: keep it out of the ladder and ask the player for its current one.
@@ -2626,6 +2657,38 @@ async function refreshStaleCandidate(payload) {
     return { checked: true, pageLaunch: true, refreshed: false, status: probe.status };
   }
   return { checked: true, pageLaunch: false, refreshed: false, status: probe.status };
+}
+
+// A signed manifest can die between the click-time probe and mpv's first
+// request (the page's own player rotates its copy, the CDN expires the token).
+// The host then reports a 403 and the click fails even though the tab is still
+// playing. Ask the tab for the URL it is using right now and relaunch once.
+const STALE_LAUNCH_FAILURE_RE = /\b(?:401|403|404)\b|forbidden|expired|token|stale/i;
+
+function isStaleLaunchFailure(result) {
+  if (!result || result.ok !== false) return false;
+  return STALE_LAUNCH_FAILURE_RE.test(String(result.error || "") + " " + String(result.code || ""));
+}
+
+async function retryWithLiveCandidate(payload) {
+  const source = payload && typeof payload === "object" ? payload : {};
+  if (source.liveRetry === true) return null;
+  const tabId = Number.isInteger(source.tabId) ? source.tabId : 0;
+  if (tabId <= 0) return null;
+  let state = null;
+  try { state = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }); } catch { state = null; }
+  const live = liveCandidateFromState(state);
+  if (!live || typeof live.url !== "string" || !live.url) return null;
+  const current = Array.isArray(source.candidates) ? source.candidates[0] : null;
+  if (current && current.url === live.url) return null;
+  const next = { ...live, verified: true };
+  bgLog("launch retry: planned URL died, retrying the tab's live player URL");
+  return launchPlanDispatch({
+    ...source,
+    liveRetry: true,
+    candidates: [next, ...(Array.isArray(source.candidates) ? source.candidates : [])
+      .filter((item) => item && item.url && item.url !== next.url)],
+  });
 }
 
 // Card S4b: build the launchPlan message consumed by native-host protocol.js
@@ -2657,10 +2720,29 @@ function buildLaunchPlanMessage(payload) {
       if (!/^[A-Za-z0-9-]+$/.test(key) || typeof value !== "string" || !value) continue;
       headers[key] = value.slice(0, 4000);
     }
+    // The video candidate already knows its paired audio playlist (FebBox-style
+    // split HLS). Dropping it here forced the host to rediscover audio from a
+    // candidate list that excludes audio-only streams, so the plan had no audio.
+    let audioUrl = "";
+    if (typeof candidate.audioUrl === "string" && candidate.audioUrl) {
+      try {
+        const parsed = new URL(candidate.audioUrl);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") audioUrl = parsed.href;
+      } catch { /* keep it unpaired rather than send a malformed URL */ }
+    }
+    const audioHeaders = {};
+    for (const [name, value] of Object.entries(candidate.audioHeaders && typeof candidate.audioHeaders === "object" ? candidate.audioHeaders : {})) {
+      const key = String(name).slice(0, 80);
+      if (!/^[A-Za-z0-9-]+$/.test(key) || typeof value !== "string" || !value) continue;
+      audioHeaders[key] = value.slice(0, 4000);
+    }
     return {
       url: href,
       kind: String(candidate.kind || candidate.streamType || "stream").slice(0, 40),
       headers,
+      audioUrl,
+      audioHeaders,
+      capturedAt: Number.isFinite(Number(candidate.capturedAt)) ? Number(candidate.capturedAt) : 0,
       frameId: Number.isInteger(candidate.frameId) ? candidate.frameId : null,
       staticScore: Number.isFinite(Number(candidate.score)) ? Math.round(Number(candidate.score)) : 0,
     };
@@ -2938,8 +3020,18 @@ function openLaunchPort(planMessage) {
           } else if (message.event === "first-frame") {
             settle({ result: { ok: true, error: null, code: "OK", planned: true, firstFrameMs: status.firstFrameMs, command: [] } });
           } else if (message.event === "failed") {
+            const wasSettled = settled;
             closePort();
-            settle({ result: { ok: false, error: message.reason || "launch failed", code: message.code || "LAUNCH_FAILED", command: [] } });
+            const failure = { ok: false, error: message.reason || "launch failed", code: message.code || "LAUNCH_FAILED", command: [] };
+            settle({ result: failure });
+            // The port settles at "started", so a manifest that dies later
+            // (403 after the page rotated its signed URL) only shows up here.
+            // Ask the tab for the URL it is playing now and relaunch once.
+            // A failure before "started" is retried by launchPlanDispatch so
+            // the two paths never relaunch twice.
+            if (wasSettled && planMessage.liveRetry !== true && isStaleLaunchFailure(failure)) {
+              void retryWithLiveCandidate(planMessage).catch(() => {});
+            }
           } else if (message.event === "ended") {
             closePort();
             settle({ result: { ok: status.state !== "failed", error: null, code: "OK", planned: true, command: [] } });
@@ -3014,6 +3106,10 @@ async function launchPlanDispatch(payload) {
     const result = await nativeSend(buildThinLaunchMessage(payload));
     markThinLaunchFallback(result);
     return result;
+  }
+  if (outcome && isStaleLaunchFailure(outcome.result)) {
+    const retried = await retryWithLiveCandidate(payload);
+    if (retried) return retried;
   }
   return outcome.result;
 }

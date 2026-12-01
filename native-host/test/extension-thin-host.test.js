@@ -542,6 +542,125 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(result.ok, true);
   });
 
+  it("carries the paired audio playlist and capture time into the plan intent", () => {
+    const h = createBackgroundHarness();
+    const msg = h.bg.buildLaunchPlanMessage({
+      action: "play",
+      url: "https://www.febbox.com/share/abc",
+      pageUrl: "https://www.febbox.com/share/abc",
+      tabId: 7,
+      candidates: [{
+        url: "https://hls.shegu.net/m3u8_proxy/1/video.m3u8?sign=a",
+        kind: "hls-video-only",
+        headers: { Referer: "https://www.febbox.com/share/abc" },
+        audioUrl: "https://hls.shegu.net/m3u8_proxy/1/audio.m3u8?sign=b",
+        audioHeaders: { Origin: "https://www.febbox.com" },
+        capturedAt: 1796097800000,
+        score: 8732,
+      }],
+    });
+    const candidate = msg.intent.candidates[0];
+    assert.equal(candidate.audioUrl, "https://hls.shegu.net/m3u8_proxy/1/audio.m3u8?sign=b");
+    assert.equal(candidate.audioHeaders.Origin, "https://www.febbox.com");
+    assert.equal(candidate.capturedAt, 1796097800000);
+  });
+
+  it("skips the click-time probe for a capture that is only seconds old", async () => {
+    const h = createBackgroundHarness({
+      fetchImpl: () => { throw new Error("a fresh capture must not be re-probed"); },
+    });
+    const result = await h.bg.refreshStaleCandidate({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://www.febbox.com/share/abc",
+      candidates: [{
+        url: "https://hls.shegu.net/m3u8_proxy/1/video.m3u8?sign=a",
+        kind: "hls-media",
+        capturedAt: Date.now() - 1500,
+      }],
+    });
+    assert.equal(result.skipped, "fresh");
+    assert.equal(result.pageLaunch, false);
+    assert.equal(h.fetchCalls.length, 0);
+  });
+
+  it("retries once with the tab's live URL when the planned manifest 403s", async () => {
+    let portNumber = 0;
+    const h = createBackgroundHarness({
+      videoState: {
+        videos: [
+          { url: "https://cdn.example.test/stale.m3u8", kind: "hls-media", currentTime: 0, duration: 900 },
+          { url: "https://cdn.example.test/live.m3u8", kind: "hls-media", currentTime: 53, duration: 900 },
+        ],
+      },
+      fetchImpl: () => ({ ok: true, status: 206 }),
+      launchEvents: () => {
+        portNumber += 1;
+        if (portNumber === 1) {
+          return [
+            { event: "planned", primary: { url: "https://cdn.example.test/stale.m3u8", kind: "hls-media" }, fallbackCount: 0, reasons: [] },
+            { event: "started", pid: 11 },
+            { event: "failed", reason: "mpv exited before playback [curl] HTTP error 403", code: "PLAN_NO_FRAME" },
+          ];
+        }
+        return [
+          { event: "planned", primary: { url: "https://cdn.example.test/live.m3u8", kind: "hls-media" }, fallbackCount: 0, reasons: [] },
+          { event: "started", pid: 12 },
+        ];
+      },
+    });
+    const result = await h.bg.launchPlanDispatch({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://www.febbox.com/share/abc",
+      candidates: [{
+        url: "https://cdn.example.test/stale.m3u8",
+        kind: "hls-media",
+        headers: { Referer: "https://www.febbox.com/share/abc" },
+      }],
+    });
+    for (let i = 0; i < 50 && h.ports.length < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(h.ports.length, 2, "one planned attempt plus one live retry");
+    assert.equal(h.ports[1].posted[0].intent.candidates[0].url, "https://cdn.example.test/live.m3u8");
+    assert.equal(result.ok, true);
+  });
+
+  it("does not relaunch twice when the 403 arrives before started", async () => {
+    let portNumber = 0;
+    const h = createBackgroundHarness({
+      videoState: {
+        videos: [{ url: "https://cdn.example.test/live.m3u8", kind: "hls-media", currentTime: 53, duration: 900 }],
+      },
+      fetchImpl: () => ({ ok: true, status: 206 }),
+      launchEvents: () => {
+        portNumber += 1;
+        if (portNumber === 1) {
+          return [
+            { event: "planned", primary: { url: "https://cdn.example.test/stale.m3u8", kind: "hls-media" }, fallbackCount: 0, reasons: [] },
+            { event: "failed", reason: "HTTP error 403", code: "PLAN_NO_FRAME" },
+          ];
+        }
+        return [
+          { event: "planned", primary: { url: "https://cdn.example.test/live.m3u8", kind: "hls-media" }, fallbackCount: 0, reasons: [] },
+          { event: "started", pid: 12 },
+        ];
+      },
+    });
+    const result = await h.bg.launchPlanDispatch({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://www.febbox.com/share/abc",
+      candidates: [{ url: "https://cdn.example.test/stale.m3u8", kind: "hls-media" }],
+    });
+    for (let i = 0; i < 50 && h.ports.length < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(h.ports.length, 2, "exactly one retry, never two");
+    assert.equal(result.ok, true);
+  });
+
   it("marks an ended launch without a frame as failed and labels host retries", () => {
     const h = createBackgroundHarness();
     let status = h.bg.applyLaunchEvent(null, { event: "started", pid: 1234, thin: false }, 1000);

@@ -558,6 +558,9 @@ function orderLadder(winner, playable) {
   const seen = new Set();
   for (const result of [winner, ...rest]) {
     if (!result) continue;
+    // A split audio playlist is paired onto the video entry; it must never
+    // become a video rung of its own (mpv would try to play audio as video).
+    if (String((result.candidate && result.candidate.kind) || "").toLowerCase() === "hls-audio-only") continue;
     const key = ladderKey(result);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -710,6 +713,23 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   const splitAudio = splitAudioFor(winner, intent, race.results);
   if (splitAudio && !(primary.audioFiles || []).some((audio) => audio && audio.url === splitAudio.url)) {
     primary.audioFiles = [...(primary.audioFiles || []), splitAudio];
+  }
+  // The capture can also carry the paired audio directly on the video
+  // candidate (audioUrl), without the audio playlist ever appearing as its own
+  // candidate. Use it rather than planning a silent video.
+  if (!(primary.audioFiles || []).length) {
+    const pairedAudio = winner && winner.candidate && winner.candidate.audioUrl;
+    if (pairedAudio && isSafeUrl(pairedAudio)) {
+      const audioHeaders = winner.candidate.audioHeaders &&
+        Object.keys(winner.candidate.audioHeaders).length
+        ? winner.candidate.audioHeaders : winner.candidate.headers;
+      primary.audioFiles = [{
+        url: pairedAudio,
+        language: "",
+        name: "",
+        headers: headerMap(audioHeaders),
+      }];
+    }
   }
   if (primary.kind === "hls-media" && primary.sourceUrl && primary.sourceUrl !== primary.url &&
       !entries.some((entry) => entry.url === primary.sourceUrl)) {

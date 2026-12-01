@@ -230,10 +230,14 @@ function validateLaunchPlan(msg, options = {}) {
       ? String(raw.sourceUrl) : "";
     const effectiveUrl = typeof raw.effectiveUrl === "string" && isSafePlanUrl(raw.effectiveUrl, urlPolicy)
       ? String(raw.effectiveUrl) : "";
+    const audioUrl = typeof raw.audioUrl === "string" && isSafePlanUrl(raw.audioUrl, urlPolicy)
+      ? String(raw.audioUrl) : "";
     return {
       url: String(raw.url),
       sourceUrl,
       effectiveUrl,
+      audioUrl,
+      audioHeaders: cleanHeaders(raw.audioHeaders, sanitizeHeaderValue),
       kind: cleanText(raw.kind || "stream", 40),
       headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
       start: start && start > 0 ? Math.min(start, 86400) : 0,

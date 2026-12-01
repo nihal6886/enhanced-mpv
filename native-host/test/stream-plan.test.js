@@ -465,8 +465,7 @@ test("split hls-video-only keeps the page URL as a ytdl fallback rung", async ()
   assert.equal(plan.fallbacks.some((rung) => rung.url === pageUrl && rung.kind === "page"), true);
 });
 
-test("hls-video-only on a non-ytdl page keeps only the raw manifest rung", async () => {
-  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+test("hls-video-only on a non-ytdl page keeps only the raw manifest rung", async () => {  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
   const pageUrl = "https://www.febbox.com/file/abc123";
   const plan = await buildPlan(
     {
@@ -507,4 +506,58 @@ test("no verified probe winner: top captured hls manifest survives with its head
   assert.equal(plan.primary.headers.Referer, "https://page.test/");
   assert.equal(plan.primary.headers.Origin, "https://page.test");
   assert.equal(plan.primary.start, 12);
+});
+
+test("hls-video-only with the paired audio on the candidate attaches it without an audio candidate", async () => {
+  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+  const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+  const plan = await buildPlan(
+    { pageUrl: "https://www.febbox.com/share/abc", candidates: [{
+      url: videoUrl,
+      kind: "hls-video-only",
+      staticScore: 3000,
+      headers: { Referer: "https://www.febbox.com/share/abc" },
+      audioUrl,
+      audioHeaders: { Referer: "https://www.febbox.com/share/abc", Origin: "https://www.febbox.com" },
+    }] },
+    {},
+    { probe: async (candidate) => ({
+        candidate,
+        ok: true,
+        kind: "hls-media",
+        parsed: null,
+        headers: headerMap(candidate.headers),
+        effectiveUrl: candidate.url,
+        completedAt: Date.now(),
+      }), raceBudgetMs: 100 }
+  );
+  assert.equal(plan.primary.url, videoUrl);
+  assert.equal(plan.primary.audioFiles.length, 1);
+  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
+  assert.equal(plan.primary.audioFiles[0].headers.Origin, "https://www.febbox.com");
+  assert.equal(plan.audioFiles[0].url, audioUrl);
+});
+
+test("a split audio playlist never becomes a video rung", async () => {
+  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+  const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+  const plan = await buildPlan(
+    { pageUrl: "https://www.febbox.com/share/abc", candidates: [
+      { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: { Referer: "https://www.febbox.com/share/abc" } },
+      { url: audioUrl, kind: "hls-audio-only", staticScore: 100, headers: { Referer: "https://www.febbox.com/share/abc" } },
+    ] },
+    {},
+    { probe: async (candidate) => ({
+        candidate,
+        ok: true,
+        kind: candidate.kind === "hls-audio-only" ? "hls-audio-only" : "hls-media",
+        parsed: null,
+        headers: headerMap(candidate.headers),
+        effectiveUrl: candidate.url,
+        completedAt: Date.now(),
+      }), raceBudgetMs: 100 }
+  );
+  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
+  assert.equal(plan.primary.url, videoUrl);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === audioUrl), false);
 });
