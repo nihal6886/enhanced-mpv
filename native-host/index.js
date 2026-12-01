@@ -647,7 +647,10 @@ function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null
   return options;
 }
 
-const PLAN_HLS_DURATION_TIMEOUT_MS = 4000;
+// The HLS start seek is best effort and now runs behind "started": a manifest
+// that never reports a duration must cost 1.2 s at most, not the 4 s it used
+// to add to every dead rung before the launch was even reported.
+const PLAN_HLS_DURATION_TIMEOUT_MS = 1200;
 const PLAN_HLS_DURATION_POLL_MS = 100;
 
 // Apply an HLS start timestamp only after the manifest duration is known:
@@ -1282,44 +1285,42 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     resolve(code);
   }));
 
-  try {
-    await waitForPlanIpc(ipcPipe, deps);
-    // HLS start is applied here, after the manifest duration is known, instead
-    // of in the loadfile options (see planEntryOptions).
-    const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);
-    if (hlsSeek.sought) {
-      appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" +
-        String(planEntryStartSeconds(plan.primary)));
-    }
-    // A launch with nothing to attach must not wait on file-loaded at all.
-    const attached = Array.isArray(plan.subs) && plan.subs.length
-      ? await waitForPlanFileLoaded(ipcPipe, deps)
-        .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps))
-      : [];
-    if (attached.length) {
-      appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
-    }
-  } catch (error) {
-    await retirePlannedChild(child, exited, deps.retireTimeoutMs);
-    send("failed", {
-      reason: String((error && error.message) || error) + stderrDetail(),
-      code: "PLAN_LOAD_FAILED",
-      stderrTail: stderrTail(),
-    });
-    const fallbackMsg = primaryFallbackMessage(msg, validated, plan);
-    const fallback = fallbackMsg
-      ? await startThinFallback(fallbackMsg)
-      : { ok: false, error: "no page URL to fall back to", code: "BAD_URL" };
-    if (fallback.ok) {
-      send("started", { pid: fallback.pid });
-      await finishThinFallback(fallback);
-    } else {
-      send("failed", { reason: fallback.error, code: fallback.code });
-    }
-    return { ...fallback, planned: true, firstFrameMs: 0, events };
-  }
+  // The player exists the moment mpv is spawned: report it now. Gating
+  // "started" on the HLS duration poll and the subtitle attach made a rejected
+  // manifest emit "failover" first and "started" 3.9 s later, while the
+  // extension kept the launch in "starting".
+  send("started", { pid: child.pid || null, thin: false });
 
-  send("started", { pid: child.pid || null });
+  // HLS start and subtitles are best effort and must never delay or fail the
+  // launch: they run behind "started" and only log when they cannot be done.
+  let loadFailure = null;
+  void (async () => {
+    try {
+      await waitForPlanIpc(ipcPipe, deps);
+      // HLS start is applied here, after the manifest duration is known,
+      // instead of in the loadfile options (see planEntryOptions).
+      const startSeconds = planEntryStartSeconds(plan.primary);
+      const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);
+      if (hlsSeek.sought) {
+        appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" + String(startSeconds));
+      } else if (startSeconds > 0 && hlsSeek.reason === "duration-unknown") {
+        appendLaunchLog("[" + new Date().toISOString() +
+          "] planned HLS start seek=skipped (duration unknown)");
+      }
+      // A launch with nothing to attach must not wait on file-loaded at all.
+      const attached = Array.isArray(plan.subs) && plan.subs.length
+        ? await waitForPlanFileLoaded(ipcPipe, deps)
+          .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps))
+        : [];
+      if (attached.length) {
+        appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
+      }
+    } catch (error) {
+      loadFailure = error;
+      appendLaunchLog("[" + new Date().toISOString() + "] planned load task failed: " +
+        redactMpvStderr(String((error && error.message) || error)));
+    }
+  })();
 
   // Split audio (FebBox-style external HLS audio playlist) is attached in the
   // background once the video frame is up: a slow or rejected audio manifest
@@ -1410,9 +1411,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     // fallback so a dark force-window=immediate window never stays on screen
     // beside the new one.
     await retirePlannedChild(child, exited, deps.retireTimeoutMs);
+    const loadDetail = loadFailure
+      ? " (load: " + redactMpvStderr(String(loadFailure.message || loadFailure)) + ")"
+      : "";
     const reason = (stalledWithoutFrame
       ? "mpv produced no frame within " + stallMs + " ms"
-      : "mpv exited before playback") + stderrDetail();
+      : "mpv exited before playback") + loadDetail + stderrDetail();
     const fallbackMsg = primaryFallbackMessage(msg, validated, plan);
     if (fallbackMsg) {
       let fallback = null;
