@@ -1051,14 +1051,18 @@ async function resolveLaunchSource(msg, options = {}) {
   }
 
   if (entry) {
+    // A cached entry holds a direct googlevideo.com media URL, which carries no
+    // captionTracks. Launching it with --ytdl=no is why a prewarmed YouTube
+    // click opened with zero subtitle tracks. Hand yt-dlp the watch page
+    // instead so the caption-capable clients resolve subtitles with the media.
     return {
       videoId,
-      playUrl: entry.videoUrl,
-      audioUrl: entry.audioUrl || null,
-      headersPayload: entry.headers ? { headers: entry.headers } : {},
+      playUrl: pageUrl,
+      audioUrl: null,
+      headersPayload: {},
       title: (msg && msg.title) || entry.title || "",
       duration: Number(msg && msg.duration) || Number(entry.duration) || 0,
-      useYtdl: false,
+      useYtdl: true,
       cacheHit: true,
       inFlightWaited,
     };
