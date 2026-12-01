@@ -275,9 +275,9 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
         { cacheDir, inFlightWaitMs: 5000 }
       );
       assert.equal(resolved.cacheHit, true);
-      assert.equal(resolved.useYtdl, false);
-      assert.equal(resolved.playUrl, `https://v.googlevideo.com/v?expire=${expireSec}`);
-      assert.equal(resolved.audioUrl, `https://a.googlevideo.com/a?expire=${expireSec}`);
+      assert.equal(resolved.useYtdl, true);
+      assert.equal(resolved.playUrl, "https://www.youtube.com/watch?v=O8yWDJDyu70");
+      assert.equal(resolved.audioUrl, null);
     } finally {
       if (prevEnv.cache === undefined) delete process.env.ENHANCED_MPV_CACHE_DIR;
       else process.env.ENHANCED_MPV_CACHE_DIR = prevEnv.cache;
@@ -452,6 +452,52 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
     assert.ok(report.warnings.some((w) => w.includes("2026.09.01")));
   });
 
+  it("keeps a warm YouTube launch on the yt-dlp page so automatic captions survive", async () => {
+    const expireSec = Math.floor((Date.now() + 3600 * 1000) / 1000);
+    writeEntry("dQw4w9WgXcQ", {
+      videoUrl: `https://v.googlevideo.com/warm?expire=${expireSec}`,
+      audioUrl: `https://a.googlevideo.com/warm?expire=${expireSec}`,
+      headers: { "User-Agent": "CachedUA" },
+      title: "Warm Video",
+      duration: 213,
+    }, { cacheDir });
+
+    const resolved = await resolveLaunchSource(
+      { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", startTime: 40 },
+      { cacheDir },
+    );
+    // The cache is still reported (telemetry), but the launch must not use its
+    // direct media URL: that URL has no captionTracks.
+    assert.equal(resolved.cacheHit, true);
+    assert.equal(resolved.useYtdl, true);
+    assert.equal(resolved.playUrl, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert.equal(resolved.audioUrl, null);
+
+    const args = buildLaunchArgs({
+      playUrl: resolved.playUrl,
+      audioUrl: resolved.audioUrl,
+      headersPayload: resolved.headersPayload,
+      title: resolved.title,
+      startTime: 40,
+      duration: resolved.duration,
+      useYtdl: resolved.useYtdl,
+      ytdlFormat: "bestvideo*+bestaudio/best",
+      ytdlExtractorArgs: "youtube:player_client=default,web;skip=hls,dash",
+      subtitleLangs: "en,en-US,en-GB",
+      ipcPipe: "\\\\.\\pipe\\captions-test",
+    });
+    assert.ok(args.includes("--ytdl=yes"));
+    assert.equal(args.some((arg) => arg === "--ytdl=no"), false);
+    const rawOptions = args.find((arg) => arg.startsWith("--ytdl-raw-options=")) || "";
+    assert.match(rawOptions, /write-subs=/);
+    assert.match(rawOptions, /write-auto-subs=/);
+    assert.match(rawOptions, /sub-langs=/);
+    assert.ok(args.includes("--sid=auto"));
+    assert.ok(args.includes("--sub-auto=fuzzy"));
+    assert.ok(args.includes("--slang=en,en-US,en-GB"));
+    assert.equal(args[args.length - 1], "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  });
+
   it("handles cache hit, miss, 403 invalidation, non-YouTube URLs, and distinct pipes in launchThin", async () => {
     const expireSec = Math.floor((Date.now() + 3600 * 1000) / 1000);
     writeEntry("jNQXAC9IVRw", {
@@ -485,10 +531,11 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
     }, deps);
     assert.equal(hitRes.ok, true);
     assert.equal(hitRes.cacheHit, true);
-    assert.equal(hitRes.ytdl, false);
-    assert.ok(calls[0].args.includes("--ytdl=no"));
-    assert.ok(calls[0].args.includes(`--audio-file=https://a.googlevideo.com/hit?expire=${expireSec}`));
+    assert.equal(hitRes.ytdl, true);
+    assert.ok(calls[0].args.includes("--ytdl=yes"));
+    assert.ok(!calls[0].args.some((a) => a.startsWith("--audio-file=")));
     assert.ok(calls[0].args.includes("--start=+25"));
+    assert.equal(calls[0].args[calls[0].args.length - 1], "https://www.youtube.com/watch?v=jNQXAC9IVRw");
 
     const forbiddenRes = await launchThin({
       action: "launch",
