@@ -216,4 +216,9 @@ function main() {
   console.log("Generated wizard-small.bmp (499x314)");
 }
 
-main();
+// The icon PNGs are generated at install time and gitignored, so a clean CI
+// checkout has none. lint-manifest requires them, so it imports makePng and
+// materializes only the missing ones instead of failing on a fresh clone.
+if (require.main === module) main();
+
+module.exports = { makePng };

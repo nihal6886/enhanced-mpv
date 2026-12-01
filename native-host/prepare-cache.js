@@ -10,7 +10,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
 const { defaultCacheDir, atomicWriteJson, readJsonSafe } = require("./resolve-cache");
-const { probeRace } = require("./stream-plan");
+const { probeRace, isSignedManifestCandidate } = require("./stream-plan");
 
 const PREPARE_TTL_MS = 60 * 1000;
 const PREPARE_TIMEOUT_MS = 1500;
@@ -182,9 +182,15 @@ async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
     .filter((candidate) => candidate && typeof candidate.url === "string" && candidate.url)
     .slice(0, MAX_PREPARED);
   if (!candidates.length) return { ok: true, prepared: 0, skipped: true };
+  // A tokenized manifest with captured browser headers is handed straight to
+  // mpv; probing it here would spend the signature before the click.
+  const probeable = candidates.filter((candidate) => !isSignedManifestCandidate(candidate));
+  if (!probeable.length) {
+    return { ok: true, prepared: 0, skipped: true, reason: "signed manifest (probe skipped)" };
+  }
   const startedAt = Date.now();
   const budget = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : PREPARE_TIMEOUT_MS;
-  const race = await (options.probeRace || probeRace)(candidates, {
+  const race = await (options.probeRace || probeRace)(probeable, {
     ...(options.probe ? { probe: options.probe } : {}),
     fetch: options.fetch,
     timeoutMs: budget,

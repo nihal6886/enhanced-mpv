@@ -46,6 +46,34 @@ function isInitSegmentUrl(value) { return INIT_SEGMENT_RE.test(urlPath(value)); 
 const MANIFEST_EXT_RE = /\.(?:m3u8|mpd)$/i;
 function isManifestUrl(value) { return MANIFEST_EXT_RE.test(urlPath(value)); }
 
+// Tokenized proxy manifests (FebBox / hls.shegu.net style) sign the URL for the
+// page's own player. Probing one can rotate or spend the signature before mpv
+// asks for it, which surfaced as a 403 on a URL that had just probed 206.
+const SIGNED_QUERY_RE = /^(?:key\d+|sign|signature|token|expires?|expiry|hdnts|policy|sig|auth|auth_key|hash)$/i;
+function isSignedManifestUrl(value) {
+  if (!/\.m3u8$/i.test(urlPath(value))) return false;
+  try {
+    const parsed = new URL(String(value));
+    for (const name of parsed.searchParams.keys()) {
+      if (SIGNED_QUERY_RE.test(name)) return true;
+    }
+  } catch { /* not a parseable URL */ }
+  return false;
+}
+
+// A signed manifest is only safe to hand straight to mpv when the capture also
+// carries the browser's own credentials; without them the request cannot be
+// reproduced and a probe is still the only way to learn the stream is playable.
+function hasCapturedBrowserHeaders(candidate) {
+  const map = headerMap(candidate && candidate.headers);
+  const names = new Set(Object.keys(map).map((name) => name.toLowerCase()));
+  return names.has("origin") && names.has("referer") && names.has("user-agent");
+}
+
+function isSignedManifestCandidate(candidate) {
+  return Boolean(candidate && isSignedManifestUrl(candidate.url) && hasCapturedBrowserHeaders(candidate));
+}
+
 const FRAGMENT_EXT_RE = /\.(?:ts|m4s|cmfv|cmfa|cmft)$/i;
 const NUMBERED_SEGMENT_RE = /(?:^|[/_.-])(?:seg|segment|chunk|frag|fragment|slice|media|part|audio)[-_]?\d+\.(?:mp4|m4v|m4a|mov|ts|m4s|aac|cmfv|cmfa|mp3|webm|mkv)$/i;
 const PROGRESSIVE_EXT_RE = /\.(?:mp4|m4v|mov|webm|mkv|aac|m4a|mp3)$/i;
@@ -664,13 +692,37 @@ function pushPageRung(entries, intent, primary) {
   });
 }
 
+// A signed manifest that already carries the browser's Origin/Referer/UA is
+// promoted exactly like the no-winner fallback: no HTTP request, mpv becomes the
+// first client to touch the token. The paired audio still comes from the
+// captured candidates, so a FebBox video-only manifest keeps its sound.
+function signedManifestResult(candidate) {
+  return {
+    candidate,
+    ok: true,
+    reason: "signed manifest (probe skipped)",
+    kind: /master/i.test(String(candidate.kind)) ? "hls-master" : "hls-media",
+    parsed: null,
+    headers: headerMap(candidate.headers),
+    effectiveUrl: candidate.url,
+    status: 200,
+    completedAt: Date.now(),
+    elapsedMs: 0,
+    probeSkipped: true,
+  };
+}
+
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // Prepared results (fresh prepare-cache entries) replace the probe race; they
   // are not a separate plan. Everything below builds the ladder identically.
   const prepared = Array.isArray(options.prepared) ? options.prepared.filter(Boolean) : [];
+  const candidates = Array.isArray(intent.candidates) ? intent.candidates : [];
+  const skipProbe = prepared.length === 0 && isSignedManifestCandidate(candidates[0]);
   const race = prepared.length
     ? { results: prepared.slice(), winner: prepared[0] }
-    : await probeRace(intent.candidates, options);
+    : skipProbe
+      ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
+      : await probeRace(intent.candidates, options);
   const playable = race.results.filter((result) => result.ok && !previewGate(result, intent));
   let winner = race.winner && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {
@@ -753,7 +805,10 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   if (String((winner && winner.candidate && winner.candidate.kind) || "").toLowerCase() === "hls-video-only" &&
       primary.kind !== "hls-master") {
     const rawUrl = String(primary.sourceUrl || (winner.candidate && winner.candidate.url) || "");
-    if (entries.length < MAX_LADDER_RUNGS && rawUrl && isSafeUrl(rawUrl)) {
+    // A media-playlist entry resolves to the captured URL itself; pushing it
+    // again only duplicated rung 0 (log: rungs=0:403,1:-) and burned a second
+    // request on the same dead signature.
+    if (entries.length < MAX_LADDER_RUNGS && rawUrl && isSafeUrl(rawUrl) && rawUrl !== primary.url) {
       entries.push({
         url: rawUrl,
         sourceUrl: rawUrl,
@@ -788,6 +843,8 @@ module.exports = {
   headerMap,
   isInitSegmentUrl,
   isManifestUrl,
+  isSignedManifestUrl,
+  isSignedManifestCandidate,
   isSegmentUrl,
   mp4Boxes,
   initOnlyBody,

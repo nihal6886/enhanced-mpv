@@ -485,6 +485,9 @@ async function sendPrepareHint(tabId) {
     const payload = await buildPayload(tab, tab.url, { action: "play" });
     const planMessage = buildLaunchPlanMessage(payload);
     if (!planMessage.intent.candidates.length) return;
+    // The host prepare worker probes the top candidates; for a signed manifest
+    // that is another pre-launch request that can spend the token.
+    if (skipPreLaunchProbe(planMessage.intent.candidates[0])) return;
     await nativeSend({ ...planMessage, action: "prepare" });
   } catch { /* prepare is best effort; the click still probes */ }
 }
@@ -939,6 +942,9 @@ function buildQualityTiers(video, info) {
 
 function schedulePreResolve(tabId, url, headers) {
   if (tabId == null || tabId < 0 || !/\.m3u8(?:$|[?#])/i.test(url) || isAudioPlaylistUrl(url)) return;
+  // A signed manifest is resolved by mpv, not by an early manifest GET: the
+  // fetch can spend the signature and leaves the click with a 403.
+  if (skipPreLaunchProbe({ url, headers })) return;
   const state = getState(tabId);
   const entry = state.videos.find((v) => v.url.split("?")[0] === url.split("?")[0]);
   if (entry && entry.preResolvedAt && Date.now() - entry.preResolvedAt < 60000) return;
@@ -1441,7 +1447,7 @@ async function probeLivenessParallel(candidates) {
 
 async function enhanceScoresWithLiveness(candidates, _tabId) {
   const probes = candidates
-    .filter(c => c && c.url && (c.kind === "hls-master" || c.kind === "hls-video-only" || c.kind === "dash" || c.kind === "progressive" || c.url.includes(".m3u8") || c.url.includes(".mpd") || c.url.includes(".mp4") || c.url.includes(".mkv") || c.url.includes(".webm")))
+    .filter(c => c && c.url && !skipPreLaunchProbe(c) && (c.kind === "hls-master" || c.kind === "hls-video-only" || c.kind === "dash" || c.kind === "progressive" || c.url.includes(".m3u8") || c.url.includes(".mpd") || c.url.includes(".mp4") || c.url.includes(".mkv") || c.url.includes(".webm")))
     .slice(0, 12);
   if (!probes.length) return candidates;
 
@@ -2557,6 +2563,34 @@ const STALE_STREAM_STATUS = new Set([401, 403, 404]);
 // so a dead fresh capture still falls back instead of launching a 403.
 const FRESH_CAPTURE_SKIP_MS = 8000;
 
+// Tokenized proxy manifests (FebBox / hls.shegu.net style) sign the URL for the
+// page's own player. Every extension probe (liveness, pre-resolve, prepare hint,
+// click freshness) spends one use of that signature before mpv asks for it, so
+// a URL that just answered 206 can 403 on the launch request. When the capture
+// already carries the browser's Origin/Referer/User-Agent, trust it: mpv is the
+// first HTTP client to touch the manifest and the host promotes it to rung 0.
+const SIGNED_STREAM_QUERY_RE = /^(?:key\d+|sign|signature|token|expires?|expiry|hdnts|policy|sig|auth|auth_key|hash)$/i;
+
+function isSignedStreamUrl(value) {
+  try {
+    const parsed = new URL(String(value));
+    if (!/\.m3u8$/i.test(parsed.pathname)) return false;
+    for (const name of parsed.searchParams.keys()) {
+      if (SIGNED_STREAM_QUERY_RE.test(name)) return true;
+    }
+  } catch { /* not a parseable URL */ }
+  return false;
+}
+
+function hasCapturedBrowserHeaders(candidate) {
+  const names = new Set(Object.keys((candidate && candidate.headers) || {}).map((name) => name.toLowerCase()));
+  return names.has("origin") && names.has("referer") && names.has("user-agent");
+}
+
+function skipPreLaunchProbe(candidate) {
+  return Boolean(candidate && isSignedStreamUrl(candidate.url) && hasCapturedBrowserHeaders(candidate));
+}
+
 function freshnessHeaders(candidate) {
   // Candidates store real HTTP header names (Referer, Cookie, ...), not the
   // logical keys manifestFetchHeaders expects, so forward them as they are.
@@ -2632,6 +2666,9 @@ async function refreshStaleCandidate(payload) {
   const capturedAt = Number(selected.capturedAt) || 0;
   if (capturedAt > 0 && Date.now() - capturedAt < FRESH_CAPTURE_SKIP_MS) {
     return { checked: false, skipped: "fresh", pageLaunch: false };
+  }
+  if (skipPreLaunchProbe(selected)) {
+    return { checked: false, skipped: "signed", pageLaunch: false };
   }
   const probe = await probeStreamUrl(selected);
   if (!probe.stale) return { checked: true, pageLaunch: false, status: probe.status };

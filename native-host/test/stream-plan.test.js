@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const {
   parseAttributeList, parseHls, mp4Boxes, initOnlyBody, classifyBody,
   probeCandidate, probeRace, pickVariant, previewGate, buildPlan,
-  isInitSegmentUrl, isManifestUrl, isSegmentUrl, headersForUrl, headerMap, drmInHls, drmInDash,
+  isInitSegmentUrl, isManifestUrl, isSignedManifestUrl, isSegmentUrl, headersForUrl, headerMap, drmInHls, drmInDash,
 } = require("../stream-plan");
 
 // ---------- fixtures ----------
@@ -435,10 +435,9 @@ test("split hls-video-only + hls-audio-only: probed audio URL is paired onto the
   assert.equal(plan.primary.audioFiles[0].url, audioUrl);
   assert.equal(plan.audioFiles[0].url, audioUrl);
   assert.equal(plan.primary.audioFiles[0].headers.Referer, "https://page.test/");
-  // The raw captured video candidate stays as a retry rung behind the split
-  // video-only primary, so the ladder never reports 0 fallbacks.
-  assert.equal(plan.fallbacks.length >= 1, true);
-  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), true);
+  // The raw captured video URL is the primary itself; repeating it as a rung
+  // only produced a byte-identical retry (log: rungs=0:403,1:-).
+  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), false);
 });
 
 test("split hls-video-only keeps the page URL as a ytdl fallback rung", async () => {
@@ -461,11 +460,14 @@ test("split hls-video-only keeps the page URL as a ytdl fallback rung", async ()
       }), raceBudgetMs: 100 },
   );
   assert.equal(plan.primary.url, videoUrl);
-  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), true);
+  // The raw manifest is the primary already; repeating it as a fallback made
+  // rung 1 a byte-identical copy of rung 0 (log: rungs=0:403,1:-).
+  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), false);
   assert.equal(plan.fallbacks.some((rung) => rung.url === pageUrl && rung.kind === "page"), true);
 });
 
-test("hls-video-only on a non-ytdl page keeps only the raw manifest rung", async () => {  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+test("hls-video-only on a non-ytdl page never duplicates the raw manifest rung", async () => {
+  const videoUrl = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
   const pageUrl = "https://www.febbox.com/file/abc123";
   const plan = await buildPlan(
     {
@@ -484,7 +486,7 @@ test("hls-video-only on a non-ytdl page keeps only the raw manifest rung", async
       }), raceBudgetMs: 100 },
   );
   assert.equal(plan.primary.url, videoUrl);
-  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), true);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), false);
   // yt-dlp cannot extract a FebBox HTML page, so it must never become a rung.
   assert.equal(plan.fallbacks.some((rung) => rung.url === pageUrl), false);
   assert.equal(plan.fallbacks.some((rung) => rung.kind === "page"), false);
@@ -560,4 +562,63 @@ test("a split audio playlist never becomes a video rung", async () => {
   assert.equal(plan.primary.audioFiles[0].url, audioUrl);
   assert.equal(plan.primary.url, videoUrl);
   assert.equal(plan.fallbacks.some((rung) => rung.url === audioUrl), false);
+});
+test("a signed manifest with captured browser headers skips the probe and keeps its audio", async () => {
+  const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k.h265.m3u8?KEY2=1796111259&KEY0=2&KEY7=web_player&KEY8=1127680&sign=abc";
+  const audioUrl = "https://hls.shegu.net/m3u8_proxy/video/1/audio_128.m3u8?KEY2=1796111259&sign=def";
+  const browserHeaders = {
+    Referer: "https://www.febbox.com/share/abc",
+    Origin: "https://www.febbox.com",
+    "User-Agent": "Mozilla/5.0 Brave/158",
+  };
+  let probeCalls = 0;
+  const plan = await buildPlan(
+    {
+      pageUrl: "https://www.febbox.com/share/abc",
+      currentTime: 2589,
+      candidates: [
+        { url: videoUrl, kind: "hls-video-only", staticScore: 313732, headers: browserHeaders },
+        { url: audioUrl, kind: "hls-audio-only", staticScore: 80, headers: browserHeaders },
+      ],
+    },
+    {},
+    { probe: async () => { probeCalls += 1; throw new Error("signed manifest must not be probed"); }, raceBudgetMs: 100 },
+  );
+  assert.equal(probeCalls, 0);
+  assert.equal(plan.primary.url, videoUrl);
+  assert.equal(plan.primary.start, 2589);
+  assert.equal(plan.primary.headers.Origin, "https://www.febbox.com");
+  assert.equal(plan.primary.audioFiles.length, 1);
+  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), false);
+});
+
+test("a signed manifest without captured browser headers is still probed", async () => {
+  const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video.m3u8?sign=abc";
+  let probeCalls = 0;
+  const plan = await buildPlan(
+    { pageUrl: "https://page.test/watch", candidates: [{ url: videoUrl, kind: "hls-media", staticScore: 3000 }] },
+    {},
+    { probe: async (candidate) => {
+        probeCalls += 1;
+        return {
+          candidate,
+          ok: true,
+          kind: "hls-media",
+          parsed: null,
+          headers: headerMap(candidate.headers),
+          effectiveUrl: candidate.url,
+          completedAt: Date.now(),
+        };
+      }, raceBudgetMs: 100 },
+  );
+  assert.equal(probeCalls, 1);
+  assert.equal(plan.primary.url, videoUrl);
+});
+
+test("signed manifest detection needs an m3u8 path and a token parameter", () => {
+  assert.equal(isSignedManifestUrl("https://hls.shegu.net/m3u8_proxy/1/video.m3u8?KEY0=2&sign=abc"), true);
+  assert.equal(isSignedManifestUrl("https://cdn.test/video.m3u8?token=abc"), true);
+  assert.equal(isSignedManifestUrl("https://cdn.test/video.m3u8?quality=720"), false);
+  assert.equal(isSignedManifestUrl("https://cdn.test/video.mp4?sign=abc"), false);
 });
