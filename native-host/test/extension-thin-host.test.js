@@ -542,6 +542,26 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(result.ok, true);
   });
 
+  it("marks an ended launch without a frame as failed and labels host retries", () => {
+    const h = createBackgroundHarness();
+    let status = h.bg.applyLaunchEvent(null, { event: "started", pid: 1234, thin: false }, 1000);
+    status = h.bg.applyLaunchEvent(status, { event: "ended", code: null, cause: "quit" }, 2000);
+    assert.equal(status.state, "failed");
+    assert.equal(status.code, "PLAN_NO_FRAME");
+    assert.match(status.error, /without rendering a frame/);
+    assert.equal(status.firstFrameMs, null);
+
+    const thin = h.bg.applyLaunchEvent(null, { event: "started", pid: 77, thin: true }, 1000);
+    assert.equal(thin.thinFallback, true);
+
+    // Playback that rendered a frame still ends normally.
+    let played = h.bg.applyLaunchEvent(null, { event: "started", pid: 1234 }, 1000);
+    played = h.bg.applyLaunchEvent(played, { event: "first-frame", ms: 850 }, 1500);
+    played = h.bg.applyLaunchEvent(played, { event: "ended", code: 0, cause: "eof" }, 3000);
+    assert.equal(played.state, "ended");
+    assert.equal(played.code, null);
+  });
+
   it("moves launch status through planned, started, first-frame, failover, quality and ended", () => {
     const h = createBackgroundHarness();
     let status = h.bg.applyLaunchEvent(null, {

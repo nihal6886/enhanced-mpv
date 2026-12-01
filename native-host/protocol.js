@@ -152,6 +152,8 @@ function sanitizeEvent(event, options = {}) {
     out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => cleanText(r, 200));
   } else if (name === "started") {
     out.pid = finite(event.pid);
+    // Only a host-internal retry says so; a planned player keeps the old shape.
+    if (event.thin === true) out.thin = true;
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);
   } else if (name === "failover") {
@@ -164,11 +166,13 @@ function sanitizeEvent(event, options = {}) {
     out.reason = cleanText(event.reason || "launch failed", 200);
     out.code = cleanText(event.code || "LAUNCH_FAILED", 40);
     out.stderrTail = cleanStderrTail(event.stderrTail);
+    if (event.thin === true) out.thin = true;
     if (Array.isArray(event.rungs)) out.rungs = cleanRungs(event.rungs);
   } else if (name === "ended") {
     out.code = finite(event.code);
     // Why the player is gone: a disconnect must never look like a clean eof.
     out.cause = END_CAUSES.has(event.cause) ? String(event.cause) : "";
+    if (event.thin === true) out.thin = true;
   } else if (name === "quality") {
     out.height = finite(event.height);
     out.bitrate = finite(event.bitrate);
