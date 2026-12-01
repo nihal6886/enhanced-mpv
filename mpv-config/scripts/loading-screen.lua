@@ -160,6 +160,17 @@ local end_file_timer
 -- frame, which is the cold-start flicker. overlay-add with an existing id
 -- updates the bitmap in place.
 local OFFSCREEN = -100000
+-- Each overlay-add re-reads the badge .bgra and rebuilds its overlay bitmap, so
+-- repainting all 12 on every 60 FPS tick is a full texture re-upload per frame
+-- (frame-to-frame flicker under vo=gpu-next). The canvas keeps 60 FPS; badges
+-- repaint at most STICKER_CADENCE apart and only when their STICKER_GRID pixel
+-- position really moved.
+local STICKER_CADENCE = 1 / 30
+local STICKER_GRID = 2
+local next_sticker_at, last_sticker_count = 0, -1
+local function snap_sticker(value)
+    return math.floor(value / STICKER_GRID + 0.5) * STICKER_GRID
+end
 local function hide_sticker(id)
     local cached = overlay_cache[id]
     if not cached or cached.hidden then return end
@@ -180,8 +191,8 @@ local function render_sticker_overlays(badges, count)
         local cached = overlay_cache[id]
         if badge and sticker_paths[badge.asset] then
             local asset = STICKER_ASSETS[badge.asset]
-            local x = math.floor(badge.x - asset.w / 2)
-            local y = math.floor(badge.y - asset.h / 2)
+            local x = snap_sticker(badge.x - asset.w / 2)
+            local y = snap_sticker(badge.y - asset.h / 2)
             if not cached or cached.x ~= x or cached.y ~= y or cached.asset ~= badge.asset then
                 mp.command_native({
                     name = "overlay-add", id = id, x = x, y = y,
@@ -295,6 +306,7 @@ local function cleanup()
     last_spawn_x, last_spawn_y = 0, 0
     img_position, z_index, intro_spawned = 0, 1, 0
     mouse_blend = 0
+    next_sticker_at, last_sticker_count = 0, -1
 end
 local function on_end_file(event)
     -- Replacing a paused prewarm item or a fast 403/404 emits end-file during a
@@ -598,8 +610,13 @@ local function tick(now)
     out[#out + 1] = "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H" .. back ..
         "&\\alpha&H" .. alpha_hex .. "&\\p1}m 0 0 l " .. w .. " 0 l " .. w .. " " .. h ..
         " l 0 " .. h .. " l 0 0{\\p0}"
-    -- The newest active badge is first, so it keeps overlay id 22 on top.
-    render_sticker_overlays(active, #active)
+    -- The newest active badge is first, so it keeps overlay id 22 on top. A
+    -- count change repaints at once (a freed id must be parked this frame);
+    -- otherwise the badges wait for the next sticker cadence.
+    if now >= next_sticker_at or #active ~= last_sticker_count then
+        render_sticker_overlays(active, #active)
+        next_sticker_at, last_sticker_count = now + STICKER_CADENCE, #active
+    end
     draw_digit(out, scale, alpha_hex)
     overlay.res_x, overlay.res_y, overlay.data = w, h, table.concat(out, "\n")
     pcall(function() overlay.z = 2000 end)
@@ -611,6 +628,9 @@ local function reset_trail(cx, cy)
     last_spawn_x, last_spawn_y = cx, cy
     img_position, z_index, intro_spawned = 0, 1, 0
     mouse_blend = 0
+    -- A fresh arm must paint every badge on its first tick, not up to one
+    -- sticker cadence later.
+    next_sticker_at, last_sticker_count = 0, -1
     for i = 1, 12 do
         local b = stickers[i]
         b.x, b.y, b.vx, b.vy = cx, cy, 0, 0

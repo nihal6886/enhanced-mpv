@@ -736,6 +736,10 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
     "--input-ipc-server=" + ipcPipe,
     "--sid=auto",
     "--sub-auto=fuzzy",
+    // Process-wide, not per-file: mpv.conf enables resume-playback, and a
+    // planned launch always carries its own start (or none), so a watch-later
+    // remembered position must never override the rung it is playing.
+    "--resume-playback=no",
     ...(slangs ? ["--slang=" + slangs] : []),
     ...(ytdlRawOptions ? ["--ytdl-raw-options=" + ytdlRawOptions] : []),
     "--script-opts=" + scriptOpts,
@@ -754,6 +758,13 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
   ];
 }
 
+// Only these options belong in the spawn-time per-file group. mpv 0.42 accepts
+// other option names inside --{ ... --} without an error, but they are not
+// file-local, so they either leak into every file or are silently dropped; a
+// spawn-time group is also the wrong place for anything the whole session needs
+// (headers, readahead, resume), which planLaunchArgs installs once.
+const PRIMARY_GROUP_OPTIONS = new Set(["start", "ytdl", "force-media-title", "http-header-fields"]);
+
 // mpv applies a per-file option group (--{ ... --}) only to the files passed
 // inside it, so the primary URL must sit between the markers: with the URL after
 // --}, mpv discards every option in the group (mpv 0.42: --start=7 and
@@ -765,7 +776,10 @@ function planPrimaryArgs(entry, cfg = null, promote = [], promotedValues = null)
   if (!entry || !entry.url) return [];
   const options = planEntryOptions(entry, cfg, promote, promotedValues);
   const flags = [];
-  for (const [key, value] of Object.entries(options)) flags.push("--" + key + "=" + value);
+  for (const [key, value] of Object.entries(options)) {
+    if (!PRIMARY_GROUP_OPTIONS.has(key)) continue;
+    flags.push("--" + key + "=" + value);
+  }
   return ["--{", entry.url, ...flags, "--}"];
 }
 

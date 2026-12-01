@@ -259,10 +259,35 @@ describe("launch port validation", () => {
     // then applies to the nested HLS segment requests as well.
     const fields = args.find((arg) => arg.startsWith("--http-header-fields="));
     assert.equal(fields, "--http-header-fields=Origin: https://page.example.test,Cookie: sid=1");
+    // Only mpv-verified per-file options may sit in the spawn-time group; mpv
+    // accepts other names there without scoping them, so the group stays lean
+    // and everything process-wide is installed once by planLaunchArgs.
+    const grouped = args.slice(2, -1).map((arg) => arg.slice(2, arg.indexOf("=")));
+    for (const name of grouped) {
+      assert.equal(["start", "ytdl", "force-media-title", "http-header-fields"].includes(name), true,
+        name + " must not be in the primary per-file group");
+    }
+    assert.equal(args.some((arg) => arg.startsWith("--resume-playback")), false);
     // The process-wide flag stays for audio-add / sub-add sub-demuxers.
     const launch = planLaunchArgs("pipe-1", [], primary, null, { promote, promoteValues: values });
     assert.equal(launch.includes("--http-header-fields=Origin: https://page.example.test"), true);
     assert.equal(launch.includes("--referrer=https://page.example.test/"), true);
+    // Resume and the readahead ramp are session-wide, never per-file.
+    assert.equal(launch.includes("--resume-playback=no"), true);
+  });
+
+  it("keeps the readahead ramp and headers out of the primary per-file group", () => {
+    const primary = entry("https://cdn.example.test/live/index.m3u8", {
+      kind: "hls-media",
+      headers: { Referer: "https://page.example.test/", Cookie: "sid=1" },
+    });
+    const cfg = { readaheadRamp: true, startReadaheadSecs: 1.5, playReadaheadSecs: 15 };
+    const args = planPrimaryArgs(primary, cfg);
+    assert.equal(args.includes("--demuxer-readahead-secs=1.5"), false);
+    assert.equal(args.includes("--resume-playback=no"), false);
+    const launch = planLaunchArgs("pipe-1", [], primary, cfg);
+    assert.equal(launch.includes("--demuxer-readahead-secs=1.5"), true);
+    assert.equal(launch.includes("--resume-playback=no"), true);
   });
 
   it("hands ytdl subtitle options to a page-URL launch", () => {
