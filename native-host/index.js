@@ -1034,13 +1034,20 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
   const cfg = deps.config || (deps.readConfig || readConfig)();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
+  // One id for this launch: every event carries it so a superseded session's
+  // late event can be ignored by the extension.
+  const planLaunchNumber = ++launchSeq;
+  const plannedId = "planned-" + process.pid + "-" + planLaunchNumber;
   const events = [];
   const emitEvent = (event) => {
     if (!event) return;
     events.push(event);
     try { emit(event); } catch { /* a closed port must not stop playback */ }
   };
-  const send = (name, data) => emitEvent(sanitizeEvent({ event: name, ...(data || {}) }, { allowLoopback: validated.allowLoopback }));
+  const send = (name, data) => emitEvent(sanitizeEvent(
+    { event: name, launchId: plannedId, ...(data || {}) },
+    { allowLoopback: validated.allowLoopback },
+  ));
   // Every plan fallback is a fresh player: no player.json attach/handoff, and
   // the port stays open for as long as that player runs.
   const startThinFallback = (fallbackMsg) =>
@@ -1122,10 +1129,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", events, command: [] };
   }
 
-  const planLaunchNumber = ++launchSeq;
   const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
   const registryFile = players.registryPath(deps);
-  const plannedId = "planned-" + process.pid + "-" + planLaunchNumber;
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
@@ -1212,6 +1217,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       played: false,
       failed: false,
       httpStatus: null,
+      phase: "",
       reason: "",
     }));
   let currentRung = 0;
@@ -1221,19 +1227,33 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     played: rung.played,
     failed: rung.failed,
     httpStatus: rung.httpStatus,
+    phase: rung.phase,
     reason: rung.reason.slice(0, 60),
   }));
-  // stderr is the only place an HTTP status appears; attribute it to the rung
-  // that is loading right now so a 403 is never reported as "exited early".
+  // Script option resets (an old config key a bundled script no longer takes)
+  // are not playback errors. Leaving them in the 8-line tail pushed the real
+  // curl/demuxer line out, which is how "keeponpause is invalid" ended up as the
+  // explanation for a 403 launch.
+  const isHarmlessOptionWarning = (line) =>
+    /keeponpause value .* is invalid/i.test(line) ||
+    (/\bis invalid\. Resetting to\b/i.test(line) && /^\s*\[/.test(line));
+  // stderr is the only place an HTTP status and the failing request kind appear;
+  // attribute them to the rung that is loading right now so a 403 is never
+  // reported as "exited early".
   const noteRungStatus = (line) => {
-    const match = /\bHTTP error (\d{3})\b/i.exec(line);
-    if (!match) return;
     const rung = rungs[currentRung];
-    if (rung && rung.httpStatus === null) rung.httpStatus = Number(match[1]);
+    if (!rung) return;
+    const match = /\bHTTP error (\d{3})\b/i.exec(line);
+    if (match && rung.httpStatus === null) rung.httpStatus = Number(match[1]);
+    if (/\b(segment|fragment)\b/i.test(line)) rung.phase = "segment";
+    else if (!rung.phase && /\b(failed to open|failed to load|error opening|manifest)\b/i.test(line)) {
+      rung.phase = "manifest";
+    }
   };
   // Windows mpv.exe writes its --msg-level terminal log to stdout while Unix
   // mpv writes it to stderr, so both pipes feed the same bounded, redacted tail.
   const captureLogLine = (line) => {
+    if (isHarmlessOptionWarning(line)) return;
     if (!/error|failed|cannot|unable|forbidden|not found|403|401|404|timeout|invalid/i.test(line)) return;
     const clean = redactMpvStderr(line);
     if (!clean || stderrLines.includes(clean)) return;

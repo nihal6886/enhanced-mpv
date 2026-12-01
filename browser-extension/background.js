@@ -2761,6 +2761,9 @@ function launchStatusBase(planMessage) {
 function launchStatusEvent(event, at) {
   const time = Number.isFinite(Number(at)) ? Number(at) : Date.now();
   const out = { event: String(event.event), at: time };
+  if (typeof event.launchId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(event.launchId)) {
+    out.launchId = event.launchId;
+  }
   if (event.event === "planned") {
     const primary = event.primary && typeof event.primary === "object" ? event.primary : null;
     out.primary = primary ? {
@@ -2804,11 +2807,19 @@ function applyLaunchEvent(status, event, at) {
   const base = status && typeof status === "object" ? status : launchStatusBase();
   if (!event || typeof event !== "object" || !LAUNCH_EVENT_NAMES.has(event.event)) return base;
   const detail = launchStatusEvent(event, at);
+  // A late event from a superseded launch (the user clicked again, or a slow
+  // host answered after the port was replaced) must not move the live status.
+  // Only a new planned event may switch the session id.
+  const knownId = typeof base.launchId === "string" ? base.launchId : "";
+  if (detail.launchId && knownId && detail.launchId !== knownId && detail.event !== "planned") {
+    return base;
+  }
   const next = {
     ...base,
     updatedAt: detail.at,
     events: [...(Array.isArray(base.events) ? base.events : []), detail].slice(-MAX_LAUNCH_EVENTS),
   };
+  if (detail.launchId) next.launchId = detail.launchId;
   if (detail.event === "planned") {
     next.state = "planned";
     next.planned = {

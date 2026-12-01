@@ -117,6 +117,7 @@ function cleanRungs(value) {
       played: rung && rung.played === true,
       failed: rung && rung.failed === true,
       httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+      phase: rung && (rung.phase === "manifest" || rung.phase === "segment") ? rung.phase : "",
       reason: cleanText(rung && rung.reason, 60),
     };
   });
@@ -142,6 +143,11 @@ function sanitizeEvent(event, options = {}) {
   if (!HOST_EVENTS.has(name)) return null;
   const { isSafePlanUrl } = require("./sanitizer");
   const out = { event: name };
+  // Every event of one launch shares an id so a superseded session's late event
+  // cannot overwrite the current one in the extension.
+  if (typeof event.launchId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(event.launchId)) {
+    out.launchId = event.launchId;
+  }
   if (name === "planned") {
     const primary = event.primary;
     const url = primary && typeof primary === "object" ? primary.url : "";
