@@ -42,7 +42,7 @@ function defaultLaunchEvents(msg) {
   ];
 }
 
-function createBackgroundHarness({ videoState = null, launchEvents = defaultLaunchEvents } = {}) {
+function createBackgroundHarness({ videoState = null, launchEvents = defaultLaunchEvents, fetchImpl = null } = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "background.js");
   const code = fs.readFileSync(file, "utf8");
 
@@ -144,6 +144,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
     URL,
     fetch: async (url, init) => {
       fetchCalls.push({ url, init });
+      if (typeof fetchImpl === "function") return fetchImpl(url, init);
       throw new Error("Unexpected HTTP fetch in thin-host mode: " + url);
     },
     AbortController,
@@ -455,6 +456,90 @@ describe("Card S4b: launchPlan message and host event status", () => {
 
     const empty = h.bg.buildLaunchPlanMessage({ url: "https://page.example.test/watch", candidates: [] });
     assert.equal(empty.intent.candidates.length, 0);
+  });
+
+  it("replaces a stale stream with the tab's live player URL before planning", async () => {
+    const h = createBackgroundHarness({
+      videoState: {
+        videos: [
+          { url: "https://cdn.example.test/live.m3u8", kind: "hls-media", currentTime: 53, duration: 900 },
+          { url: "https://cdn.example.test/idle.mp4", kind: "mp4", currentTime: 0, duration: 20 },
+        ],
+      },
+      fetchImpl: (url) => ({ ok: !url.includes("stale"), status: url.includes("stale") ? 403 : 200 }),
+    });
+    const payload = {
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://page.example.test/share/abc",
+      candidates: [
+        { url: "https://cdn.example.test/stale.m3u8", kind: "hls-media", headers: { Referer: "https://page.example.test/share/abc" } },
+        { url: "https://cdn.example.test/backup.mp4", kind: "mp4", headers: {} },
+      ],
+    };
+    const result = await h.bg.refreshStaleCandidate(payload);
+
+    assert.equal(result.pageLaunch, false);
+    assert.equal(result.refreshed, true);
+    assert.equal(payload.candidates[0].url, "https://cdn.example.test/live.m3u8");
+    assert.equal(payload.candidates[0].verified, true);
+    assert.equal(payload.candidates[1].url, "https://cdn.example.test/backup.mp4");
+    assert.deepEqual(h.fetchCalls.map((call) => call.url), [
+      "https://cdn.example.test/stale.m3u8",
+      "https://cdn.example.test/live.m3u8",
+    ]);
+    assert.equal(h.fetchCalls[0].init.method, "GET");
+    assert.equal(h.fetchCalls[0].init.headers.Referer, "https://page.example.test/share/abc");
+    assert.equal(h.fetchCalls[0].init.headers.Range, "bytes=0-0");
+    assert.equal(h.tabMessages.some((entry) => entry.msg.type === "getVideoState"), true);
+  });
+
+  it("leaves a live stream untouched and never asks the tab", async () => {
+    const h = createBackgroundHarness({ fetchImpl: () => ({ ok: true, status: 206 }) });
+    const payload = {
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://page.example.test/watch",
+      candidates: [{ url: "https://cdn.example.test/a.m3u8", kind: "hls-media" }],
+    };
+    const result = await h.bg.refreshStaleCandidate(payload);
+    assert.equal(result.checked, true);
+    assert.equal(result.pageLaunch, false);
+    assert.equal(h.tabMessages.length, 0);
+    assert.equal(payload.candidates[0].url, "https://cdn.example.test/a.m3u8");
+  });
+
+  it("falls back to the page rung when a stale stream cannot be refreshed", async () => {
+    const h = createBackgroundHarness({
+      videoState: { videos: [] },
+      fetchImpl: () => ({ ok: false, status: 403 }),
+    });
+    const payload = {
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      candidates: [{ url: "https://cdn.example.test/stale.m3u8", kind: "hls-media" }],
+    };
+    const result = await h.bg.refreshStaleCandidate(payload);
+    assert.equal(result.pageLaunch, true);
+    assert.equal(payload.candidates[0].verified, false);
+  });
+
+  it("launches the page rung through the host when the click-time probe finds a dead stream", async () => {
+    const h = createBackgroundHarness({
+      videoState: { videos: [] },
+      fetchImpl: () => ({ ok: false, status: 403 }),
+    });
+    const result = await h.bg.launchPlanDispatch({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      candidates: [{ url: "https://cdn.example.test/stale.m3u8", kind: "hls-media" }],
+    });
+    assert.equal(h.nativeCalls.some((message) => message.action === "launch" &&
+      message.url === "https://www.bilibili.com/video/BV1xx411c7mD"), true);
+    assert.equal(h.ports.length, 0, "a dead stream must not open a planned port");
+    assert.equal(result.ok, true);
   });
 
   it("moves launch status through planned, started, first-frame, failover, quality and ended", () => {

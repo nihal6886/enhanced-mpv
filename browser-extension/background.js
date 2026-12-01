@@ -2523,6 +2523,111 @@ function bgLog(msg) {
   try { console.log('[' + new Date().toISOString() + '] ' + msg); } catch { /* ignore */ }
 }
 
+// A sniffed HLS URL can be signed and already dead by the time the user clicks
+// (the page's own player rotates a fresh copy while it plays). Probe the
+// selected stream with the captured headers before planning, and re-read the
+// live player once if the CDN answers 401/403/404.
+const FRESHNESS_TIMEOUT_MS = 2000;
+const STALE_STREAM_STATUS = new Set([401, 403, 404]);
+
+function freshnessHeaders(candidate) {
+  // Candidates store real HTTP header names (Referer, Cookie, ...), not the
+  // logical keys manifestFetchHeaders expects, so forward them as they are.
+  const raw = candidate && candidate.headers && typeof candidate.headers === "object"
+    ? candidate.headers : {};
+  const headers = {};
+  for (const [name, value] of Object.entries(raw)) {
+    if (typeof value === "string" && value) headers[name] = value;
+  }
+  const has = (wanted) => Object.keys(headers).some((name) => name.toLowerCase() === wanted);
+  if (!has("user-agent")) headers["User-Agent"] = navigator.userAgent;
+  // Ask for one byte: a manifest is small, a media playlist segment is not.
+  if (!has("range")) headers.Range = "bytes=0-0";
+  return headers;
+}
+
+async function probeStreamUrl(candidate) {
+  const url = candidate && typeof candidate.url === "string" ? candidate.url : "";
+  if (!url) return { ok: false, status: 0, stale: false, skipped: true };
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { ok: false, status: 0, stale: false, skipped: true };
+    }
+  } catch {
+    return { ok: false, status: 0, stale: false, skipped: true };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FRESHNESS_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      headers: freshnessHeaders(candidate),
+      signal: controller.signal,
+    });
+    const status = Number(res && res.status) || 0;
+    // 416 means the URL is alive and only refused the 1-byte range.
+    if (res && (res.ok || status === 416)) return { ok: true, status, stale: false };
+    return { ok: false, status, stale: STALE_STREAM_STATUS.has(status) };
+  } catch (error) {
+    return { ok: false, status: 0, stale: false, error: String((error && error.name) || error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The tab's player knows which URL still works: prefer the one that is actually
+// playing, then the longest. Header and query values stay in memory only.
+function liveCandidateFromState(state) {
+  const videos = Array.isArray(state && state.videos) ? state.videos : [];
+  return videos
+    .filter((video) => video && typeof video.url === "string" && video.url)
+    .sort((a, b) => {
+      const playing = (Number(b.currentTime) > 0 ? 1 : 0) - (Number(a.currentTime) > 0 ? 1 : 0);
+      if (playing !== 0) return playing;
+      return (Number(b.duration) || 0) - (Number(a.duration) || 0);
+    })[0] || null;
+}
+
+// Returns { pageLaunch: true } when the only remaining rung is the page itself.
+// Mutates payload.candidates only when a fresher URL really replaced the stale
+// one, so the plan message never carries a URL that was just rejected.
+async function refreshStaleCandidate(payload) {
+  const source = payload && typeof payload === "object" ? payload : {};
+  const candidates = Array.isArray(source.candidates) ? source.candidates : [];
+  if (source.action !== "play" || !candidates.length) return { checked: false, pageLaunch: false };
+  const selected = candidates[0];
+  if (!selected || selected.kind === "page" || selected.url === source.pageUrl) {
+    return { checked: false, pageLaunch: false };
+  }
+  const probe = await probeStreamUrl(selected);
+  if (!probe.stale) return { checked: true, pageLaunch: false, status: probe.status };
+  // Dead link: keep it out of the ladder and ask the player for its current one.
+  selected.verified = false;
+  const tabId = Number.isInteger(source.tabId) ? source.tabId : 0;
+  let state = null;
+  if (tabId > 0) {
+    try { state = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }); } catch { state = null; }
+  }
+  const live = liveCandidateFromState(state);
+  if (live && live.url !== selected.url) {
+    const next = { ...live, verified: true };
+    source.candidates = [next, ...candidates.slice(1).filter((item) => item && item.url !== next.url)];
+    const recheck = await probeStreamUrl(next);
+    if (!recheck.stale) {
+      bgLog("stream freshness: stale candidate replaced by the live player URL");
+      return { checked: true, pageLaunch: false, refreshed: true, status: recheck.status };
+    }
+  }
+  if (source.pageUrl && isYtdlPage(source.pageUrl)) {
+    bgLog("stream freshness: stale candidate, falling back to the page rung");
+    return { checked: true, pageLaunch: true, refreshed: false, status: probe.status };
+  }
+  return { checked: true, pageLaunch: false, refreshed: false, status: probe.status };
+}
+
 // Card S4b: build the launchPlan message consumed by native-host protocol.js
 // validateLaunchPlan (action, intent, prefs).
 function buildLaunchPlanMessage(payload) {
@@ -2854,6 +2959,14 @@ async function launchPlanDispatch(payload) {
   // googlevideo.com plan has no captionTracks. Keep this gate before the plan
   // message so a selected candidate cannot bypass it.
   if (payload && isYoutubeVideoPage(payload.pageUrl)) {
+    const result = await nativeSend(buildThinLaunchMessage({ ...payload, url: payload.pageUrl }));
+    markThinLaunchFallback(result);
+    return result;
+  }
+  // A signed URL captured earlier can already be dead: check it at click time
+  // and swap in the tab's live copy before the plan is built.
+  const freshness = await refreshStaleCandidate(payload);
+  if (freshness.pageLaunch) {
     const result = await nativeSend(buildThinLaunchMessage({ ...payload, url: payload.pageUrl }));
     markThinLaunchFallback(result);
     return result;
