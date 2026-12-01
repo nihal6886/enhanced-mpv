@@ -39,6 +39,10 @@ const DEFAULTS = {
   // Card O5-8: hovering/focusing the popup Launch button sends one throttled
   // prepare hint so the host can probe before the click.
   pointerPrewarm: true,
+  // Keep the page (yt-dlp) as the last rung behind every derived HLS ladder: a
+  // signed manifest can be dead by the time mpv opens it, and only the page can
+  // mint a fresh signature. false restores the manifest-only ladder.
+  pageRung: true,
   startReadaheadSecs: 1.5,
   playReadaheadSecs: 15,
   // Card O5-3a: directory of the unpacked yt-dlp build. Empty means

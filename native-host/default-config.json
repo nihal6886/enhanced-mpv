@@ -26,6 +26,7 @@
   "performanceGovernorTier": "auto",
   "readaheadRamp": false,
   "pointerPrewarm": true,
+  "pageRung": true,
   "startReadaheadSecs": 1.5,
   "playReadaheadSecs": 15,
   "ytdlpUnpackedDir": "",
