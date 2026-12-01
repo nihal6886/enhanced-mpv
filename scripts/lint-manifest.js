@@ -7,8 +7,13 @@
 // rewrites that field, so the shipped file must not gain it).
 const fs = require("fs");
 const path = require("path");
+const { makePng } = require("./generate-icons");
 
-const root = path.join(__dirname, "..");
+// EMP_LINT_ROOT lets the test suite point the linter at a scratch checkout
+// (with no generated icons) instead of the working tree.
+const root = process.env.EMP_LINT_ROOT
+  ? path.resolve(process.env.EMP_LINT_ROOT)
+  : path.join(__dirname, "..");
 const extDir = path.join(root, "browser-extension");
 const problems = [];
 
@@ -19,6 +24,20 @@ function readJson(file) {
     problems.push(path.basename(file) + ": invalid JSON (" + error.message + ")");
     return null;
   }
+}
+
+// Icon PNGs are generated at install time and gitignored, so a clean CI
+// checkout has none and every manifest icon would fail requireFile. Materialize
+// just the missing icon sizes; everything else must already be in the tree.
+function ensureIcon(rel) {
+  const file = path.join(extDir, rel);
+  if (fs.existsSync(file)) return;
+  const match = /^icons[\\/]icon(\d+)\.png$/i.exec(String(rel));
+  if (!match) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, makePng(Number(match[1])));
+  } catch { /* requireFile below reports the missing icon */ }
 }
 
 function requireFile(rel, why) {
@@ -39,8 +58,12 @@ if (manifest) {
   const content = (manifest.content_scripts || []).flatMap((entry) => entry.js || []);
   if (!content.length) problems.push("manifest.json: no content_scripts.js entries");
   for (const rel of content) requireFile(rel, "content script");
-  for (const rel of Object.values(manifest.icons || {})) requireFile(rel, "icon");
+  for (const rel of Object.values(manifest.icons || {})) {
+    ensureIcon(rel);
+    requireFile(rel, "icon");
+  }
   for (const rel of Object.values((manifest.action && manifest.action.default_icon) || {})) {
+    ensureIcon(rel);
     requireFile(rel, "action icon");
   }
   if (!manifest.action || !manifest.action.default_popup) {

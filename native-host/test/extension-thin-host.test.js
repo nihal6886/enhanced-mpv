@@ -584,6 +584,50 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(h.fetchCalls.length, 0);
   });
 
+  it("does not probe a signed manifest that already carries the browser headers", async () => {
+    const h = createBackgroundHarness({
+      fetchImpl: () => { throw new Error("a signed manifest must not be probed"); },
+    });
+    const result = await h.bg.refreshStaleCandidate({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://www.febbox.com/share/abc",
+      candidates: [{
+        url: "https://hls.shegu.net/m3u8_proxy/video/1/video.m3u8?KEY2=1796111259&KEY0=2&sign=abc",
+        kind: "hls-video-only",
+        headers: {
+          Referer: "https://www.febbox.com/share/abc",
+          Origin: "https://www.febbox.com",
+          "User-Agent": "Mozilla/5.0 Brave/158",
+        },
+      }],
+    });
+    assert.equal(result.skipped, "signed");
+    assert.equal(result.pageLaunch, false);
+    assert.equal(h.fetchCalls.length, 0);
+  });
+
+  it("routes a YouTube watch page straight to the thin ytdl launch", async () => {
+    const h = createBackgroundHarness();
+    const result = await h.bg.launchPlanDispatch({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://www.youtube.com/watch?v=O8yWDJDyu70",
+      url: "https://rr1---sn.googlevideo.example/videoplayback?expire=1",
+      candidates: [{
+        url: "https://rr1---sn.googlevideo.example/videoplayback?expire=1",
+        kind: "hls-video-only",
+      }],
+    });
+    assert.equal(result.ok, true);
+    assert.equal(h.ports.length, 0, "a YouTube page must not open a launchPlan port");
+    assert.equal(h.fetchCalls.length, 0, "no stream probe before the ytdl page launch");
+    const launch = h.nativeCalls.find((message) => message.action === "launch");
+    assert.ok(launch, "the thin launch message must be sent");
+    assert.equal(launch.url, "https://www.youtube.com/watch?v=O8yWDJDyu70");
+    assert.equal(launch.mode, "play");
+  });
+
   it("retries once with the tab's live URL when the planned manifest 403s", async () => {
     let portNumber = 0;
     const h = createBackgroundHarness({

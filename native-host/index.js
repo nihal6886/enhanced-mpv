@@ -1089,6 +1089,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       ...(deps.planOptions || {}),
       prepared,
     });
+    if (plan && Array.isArray(plan.probes) && plan.probes.some((result) => result && result.probeSkipped)) {
+      planSource = "signed";
+    }
   }
   appendLaunchLog("[" + new Date().toISOString() + "] plan decision source=" + planSource +
     " decision_ms=" + (Date.now() - startedAt) +

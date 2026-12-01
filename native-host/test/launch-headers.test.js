@@ -74,6 +74,7 @@ const HEADERS = {
   "Sec-Fetch-Site": "cross-site",
   "Sec-CH-UA": '"Brave";v="158"',
   Priority: "u=1, i",
+  "Accept-Encoding": "gzip, deflate, br, zstd",
 };
 
 describe("one launch header model", () => {
@@ -99,6 +100,9 @@ describe("one launch header model", () => {
     assert.equal(joined.includes("sec-fetch"), false);
     assert.equal(joined.includes("sec-ch-ua"), false);
     assert.equal(joined.includes("priority"), false);
+    // Forwarding the browser's br/zstd list makes the CDN send an encoding
+    // mpv's curl cannot decode ("Failed writing received data to disk").
+    assert.equal(joined.includes("accept-encoding"), false);
     // A private header still reaches mpv exactly once.
     assert.equal(lines.filter((line) => /^Cookie:/i.test(line)).length, 1);
   });
@@ -113,6 +117,7 @@ describe("one launch header model", () => {
     const lines = launchHeaderLines(args, null);
     assert.deepEqual(duplicateNames(headerNames(lines)), []);
     assert.equal(lines.filter((line) => /^Referer:/i.test(line)).length, 1);
+    assert.equal(lines.join("|").toLowerCase().includes("accept-encoding"), false);
   });
 
   it("never emits the scalar legacy trio beside the header map", () => {
