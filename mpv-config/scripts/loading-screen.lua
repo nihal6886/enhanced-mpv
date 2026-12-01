@@ -155,6 +155,24 @@ local end_file_timer
 
 -- Sticker overlays: exact pre-rendered BGRA bitmaps, ids 11..22.
 -- Sticker 1 is leading and gets id 22 (top); sticker 12 gets id 11 (bottom).
+-- An unused id is parked far off-screen instead of removed: overlay-remove
+-- followed by a later overlay-add blinks the sticker off for one rendered
+-- frame, which is the cold-start flicker. overlay-add with an existing id
+-- updates the bitmap in place.
+local OFFSCREEN = -100000
+local function hide_sticker(id)
+    local cached = overlay_cache[id]
+    if not cached or cached.hidden then return end
+    local asset = STICKER_ASSETS[cached.asset]
+    local path = sticker_paths[cached.asset]
+    if not asset or not path then return end
+    mp.command_native({
+        name = "overlay-add", id = id, x = OFFSCREEN, y = OFFSCREEN,
+        file = path, offset = 0, fmt = "bgra",
+        w = asset.w, h = asset.h, stride = asset.stride,
+    })
+    cached.x, cached.y, cached.hidden = OFFSCREEN, OFFSCREEN, true
+end
 local function render_sticker_overlays(badges, count)
     for i = 1, count do
         local id = 10 + (13 - i)
@@ -173,15 +191,11 @@ local function render_sticker_overlays(badges, count)
                 overlay_cache[id] = { x = x, y = y, asset = badge.asset }
             end
         elseif cached then
-            mp.command_native({ name = "overlay-remove", id = id })
-            overlay_cache[id] = nil
+            hide_sticker(id)
         end
     end
     for id = 11, 22 - count do
-        if overlay_cache[id] then
-            mp.command_native({ name = "overlay-remove", id = id })
-            overlay_cache[id] = nil
-        end
+        hide_sticker(id)
     end
 end
 

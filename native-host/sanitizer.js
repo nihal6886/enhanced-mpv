@@ -136,10 +136,21 @@ function headerFields(payload) {
 
 // The single launch-header builder. Returns the per-file header list plus the
 // map, with any promoted names removed from the list so the caller can install
-// them once as global flags without duplicating a header on the wire.
+// them once as global flags without duplicating a header on the wire. When
+// `promotedValues` is given, a name is only stripped from a rung whose value is
+// exactly what the global flag installed (the primary's). A rung with its own
+// value, or with a header the global flags never installed, keeps its per-file
+// copy, so no header is ever dropped between the two paths.
 function launchHeaders(entry, options = {}) {
   const map = headerMapFrom(entry);
-  const promote = new Set((options.promote || []).filter((name) => map.has(name)));
+  const promotedValues = options.promotedValues || null;
+  const promote = new Set();
+  for (const name of options.promote || []) {
+    const item = map.get(name);
+    if (!item) continue;
+    if (promotedValues && promotedValues[name] !== item.value) continue;
+    promote.add(name);
+  }
   const lines = [];
   for (const [lower, item] of map) {
     if (promote.has(lower)) continue;
@@ -148,20 +159,41 @@ function launchHeaders(entry, options = {}) {
   return { map, lines, fields: joinHeaderFields(lines), promoted: [...promote] };
 }
 
-// A name is promoted only when every rung carries the identical value, so a
-// failover to another CDN can never receive the previous rung's Referer.
+// A name is promoted as long as every rung that carries it agrees on the value.
+// Rungs without the header inherit the global flag; that is what lets an
+// `audio-add` / `sub-add` sub-demuxer (which has no per-file options of its own)
+// authenticate against the same CDN. A rung with a different value keeps its
+// own per-file copy, which overrides the global one for that file only.
 function sharedHeaderPromotion(entries) {
   const list = (Array.isArray(entries) ? entries : [entries]).filter(Boolean);
   if (!list.length) return [];
+  const maps = list.map((entry) => headerMapFrom(entry));
   const promoted = [];
   for (const name of PROMOTABLE_HEADERS) {
-    const values = list.map((entry) => {
-      const item = headerMapFrom(entry).get(name);
-      return item ? item.value : "";
-    });
-    if (values[0] && values.every((value) => value === values[0])) promoted.push(name);
+    let value = "";
+    let agrees = true;
+    for (const map of maps) {
+      const item = map.get(name);
+      if (!item) continue;
+      if (!value) value = item.value;
+      else if (item.value !== value) { agrees = false; break; }
+    }
+    if (value && agrees) promoted.push(name);
   }
   return promoted;
+}
+
+// The exact values the global flags above will install, keyed by lower-case
+// header name. Per-rung builders use it to decide whether a name still needs a
+// per-file copy (only when the rung's value differs).
+function promotedHeaderValues(entry, promote = []) {
+  const map = headerMapFrom(entry);
+  const out = {};
+  for (const name of promote) {
+    const item = map.get(name);
+    if (item) out[name] = item.value;
+  }
+  return out;
 }
 
 // Global flags for promoted headers. Exactly one of each reaches mpv, and the
@@ -249,6 +281,7 @@ module.exports = {
   headerMapFrom,
   launchHeaders,
   sharedHeaderPromotion,
+  promotedHeaderValues,
   globalHeaderArgs,
   probeHeaderMap,
   PROMOTABLE_HEADERS,

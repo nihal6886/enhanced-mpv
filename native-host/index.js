@@ -9,8 +9,10 @@ const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isP
 const players = require("./players");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
-const { isSafeUrl, launchHeaders, sharedHeaderPromotion, globalHeaderArgs } = require("./sanitizer");
-const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, readaheadRampSeconds } = require("./mpv-options");
+const { isSafeUrl, launchHeaders, sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs,
+  ytdlSupported } = require("./sanitizer");
+const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, buildYtdlRawOptions,
+  readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
@@ -601,10 +603,11 @@ function planEntryStartSeconds(entry) {
   return Number.isFinite(start) && start > 0 ? start : 0;
 }
 
-function planEntryOptions(entry, cfg = null, promote = []) {
+function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null) {
   // One header truth: the same builder the probe and the thin launcher use.
-  // Promoted names are installed once as global flags and left out here.
-  const headers = launchHeaders(entry, { promote });
+  // Promoted names are installed once as global flags and left out here, unless
+  // this rung carries a different value (then it keeps its own per-file copy).
+  const headers = launchHeaders(entry, { promote, promotedValues });
   const startSeconds = planEntryStartSeconds(entry);
   // A ladder rung's loadfile happens before the HLS proxy playlist has a
   // duration, so an entry-level start is dropped. launchPlanned seeks over IPC
@@ -685,9 +688,24 @@ function planYtdlPath(cfg, deps = {}) {
   }
 }
 
+// A page-URL launch is resolved by mpv's ytdl_hook, so the caption options must
+// reach yt-dlp there too: mpv.conf carries a copy, but a CLI value replaces it
+// and keeps an older config from silently disabling write-subs.
+function planYtdlRawOptions(cfg, entry) {
+  const kind = String((entry && entry.kind) || "").toLowerCase();
+  const url = String((entry && entry.url) || "");
+  if (kind !== "page" && !ytdlSupported(url)) return "";
+  return buildYtdlRawOptions({
+    subtitleLangs: (cfg && cfg.subtitleLangs) || "",
+    extractorArgs: cfg && cfg.ytdlExtractorArgs,
+  });
+}
+
 function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, deps = {}) {
   const rampStart = readaheadRampSeconds(cfg);
   const scriptOpts = buildScriptOptsValue({ ladder: true, ytdlPath: planYtdlPath(cfg, deps) });
+  const slangs = String((cfg && cfg.subtitleLangs) || "").trim();
+  const ytdlRawOptions = planYtdlRawOptions(cfg, primary);
   return [
     "--force-window=immediate",
     // --no-terminal suppresses every mpv log line on Windows (mpv.exe writes
@@ -704,6 +722,8 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
     "--input-ipc-server=" + ipcPipe,
     "--sid=auto",
     "--sub-auto=fuzzy",
+    ...(slangs ? ["--slang=" + slangs] : []),
+    ...(ytdlRawOptions ? ["--ytdl-raw-options=" + ytdlRawOptions] : []),
     "--script-opts=" + scriptOpts,
     ...(rampStart ? ["--demuxer-readahead-secs=" + rampStart] : []),
     "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
@@ -723,9 +743,9 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
 // mpv's per-file option group (--{ ... --}), followed by the URL it applies to.
 // Passing the primary at spawn time is what makes --idle=no safe: without a
 // file, an idle=no player exits before the host can send its first command.
-function planPrimaryArgs(entry, cfg = null, promote = []) {
+function planPrimaryArgs(entry, cfg = null, promote = [], promotedValues = null) {
   if (!entry || !entry.url) return [];
-  const options = planEntryOptions(entry, cfg, promote);
+  const options = planEntryOptions(entry, cfg, promote, promotedValues);
   const flags = [];
   for (const [key, value] of Object.entries(options)) flags.push("--" + key + "=" + value);
   return ["--{", ...flags, "--}", entry.url];
@@ -752,7 +772,8 @@ async function loadPlanEntry(target, entry, mode, deps = {}) {
   let lastError = null;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      const reply = await ipcSend(["loadfile", entry.url, mode, -1, planEntryOptions(entry, deps.config, deps.promote)], target, 900);
+      const reply = await ipcSend(["loadfile", entry.url, mode, -1,
+        planEntryOptions(entry, deps.config, deps.promote, deps.promoteValues)], target, 900);
       // mpv answers a rejected option map with error "invalid parameter" and
       // then sits idle forever, so a non-success reply is a load failure.
       if (!reply || (reply.error && reply.error !== "success")) {
@@ -765,6 +786,32 @@ async function loadPlanEntry(target, entry, mode, deps = {}) {
     }
   }
   throw lastError || new Error("loadfile failed");
+}
+
+// sub-add must land after file-loaded: the primary's track list (and sid=auto)
+// only exists once the file is open, and an add issued during the load can be
+// ignored, which reads as "no subtitles". Bounded, best effort, never fatal.
+const PLAN_FILE_LOADED_TIMEOUT_MS = 2000;
+const PLAN_FILE_LOADED_POLL_MS = 50;
+
+async function waitForPlanFileLoaded(target, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  const waitMs = Number.isFinite(Number(deps.fileLoadedWaitMs))
+    ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS;
+  const pollMs = Math.max(10, Number(deps.fileLoadedPollMs) || PLAN_FILE_LOADED_POLL_MS);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      const reply = await ipcSend(["get_property", "file-loaded"], target, 500);
+      if (reply && reply.data === true) return true;
+      // An unknown property means this mpv cannot answer; do not stall the launch.
+      if (reply && reply.error && reply.error !== "success") return false;
+    } catch {
+      return false;
+    }
+    if (Date.now() >= deadline) return false;
+    await sleep(pollMs);
+  }
 }
 
 // Planned launches load a ladder over IPC, so --sub-file cannot be used. Fetch
@@ -795,6 +842,24 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
         } catch { /* a missing sub must not stop playback */ }
       }
     }
+    // "auto" only selects a track when nothing else is selected yet, and the
+    // track list can settle after the add; pick the preferred attached track
+    // explicitly when nothing was selected.
+    if (attached.length) {
+      try {
+        const current = await ipcSend(["get_property", "sid"], target, 500);
+        const sid = current && current.data;
+        if (sid === "no" || sid == null) {
+          const listing = await ipcSend(["get_property", "track-list"], target, 700);
+          const tracks = listing && Array.isArray(listing.data) ? listing.data : [];
+          const external = tracks.filter((track) => track && track.type === "sub" && track.external);
+          const wanted = String((preferred && preferred.language) || "").toLowerCase();
+          const best = external.find((track) => wanted && String(track.lang || "").toLowerCase() === wanted) ||
+            external[external.length - 1];
+          if (best && best.id !== undefined) await ipcSend(["set_property", "sid", best.id], target, 500);
+        }
+      } catch { /* an unselected track must not fail the launch */ }
+    }
     return attached;
   } catch {
     return [];
@@ -816,7 +881,11 @@ async function attachPlannedAudio(audioFiles, target, deps = {}) {
     try {
       await ipcSend(["audio-add", url, "select"], target, 900);
       attached.push(url);
-    } catch { /* a missing audio track must not stop playback */ }
+    } catch (error) {
+      // Report the reason (redacted, never the URL) into launch diagnostics: a
+      // silent failure here is exactly the "video with no sound" symptom.
+      if (typeof deps.onAudioError === "function") deps.onAudioError(error);
+    }
   }
   return attached;
 }
@@ -1057,10 +1126,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
-  // Shared headers across every rung can be installed globally once; rungs that
-  // differ in Referer/Origin/User-Agent keep their own per-file copy.
+  // Promotable headers become global CLI flags so every nested request the
+  // player makes itself (audio-add, sub-add, HLS child playlists) inherits them;
+  // a rung with a different value keeps its own per-file copy, which overrides
+  // the global flag for that rung only. Never duplicate the same header.
   const promotion = sharedHeaderPromotion([plan.primary, ...plan.fallbacks]);
-  const planDeps = { ...deps, promote: promotion };
+  const promoteValues = promotedHeaderValues(plan.primary, promotion);
+  const planDeps = { ...deps, promote: promotion, promoteValues };
   const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, planDeps);
   // A planned launch is the only player the user asked for: retire every
   // recorded player before spawning so two windows can never coexist.
@@ -1071,7 +1143,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }, deps);
   let child;
   try {
-    child = (deps.spawn || spawn)(mpvBin, [...args, ...planPrimaryArgs(plan.primary, cfg, promotion)], {
+    child = (deps.spawn || spawn)(mpvBin, [...args, ...planPrimaryArgs(plan.primary, cfg, promotion, promoteValues)], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: false,
       shell: false,
@@ -1202,7 +1274,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" +
         String(planEntryStartSeconds(plan.primary)));
     }
-    const attached = await attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps);
+    // A launch with nothing to attach must not wait on file-loaded at all.
+    const attached = Array.isArray(plan.subs) && plan.subs.length
+      ? await waitForPlanFileLoaded(ipcPipe, deps)
+        .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps))
+      : [];
     if (attached.length) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
     }
@@ -1238,7 +1314,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           ? Math.max(0, Number(deps.audioWaitMs)) : PLAN_AUDIO_WAIT_MS;
         await Promise.race([firstFrameSeen, sleepUnref(waitMs)]);
         const attached = await Promise.race([
-          attachPlannedAudio(plan.primary.audioFiles, ipcPipe, deps),
+          attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
+            ...deps,
+            onAudioError: (error) => {
+              const reason = redactMpvStderr(String((error && error.message) || error));
+              captureLogLine("audio-add failed: " + reason);
+              appendLaunchLog("[" + new Date().toISOString() + "] planned split audio failed: " + reason);
+            },
+          }),
           sleepUnref(waitMs).then(() => []),
         ]);
         if (attached.length) {

@@ -5,8 +5,8 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
 const { launchPlanned, planEntryOptions, planLaunchArgs, seekPlannedHlsStart } = require("../index");
+const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan } = require("../stream-plan");
-const { sharedHeaderPromotion } = require("../sanitizer");
 
 const LOOPBACK = { allowLoopback: true };
 
@@ -175,6 +175,80 @@ describe("launch port validation", () => {
     // No duplicate Referer: the promoted name is absent from the per-file list.
     const perFile = planEntryOptions(primary, null, promote)["http-header-fields"];
     assert.equal(perFile.split(",").some((field) => /^Referer:/i.test(field)), false);
+  });
+
+  it("promotes primary headers globally for audio-add sub-demuxers", () => {
+    const primary = entry("https://cdn.example.test/video.m3u8", {
+      headers: {
+        Referer: "https://page.example.test/",
+        Origin: "https://page.example.test",
+        "User-Agent": "Brave/158",
+        Cookie: "per-file-only",
+      },
+      audioFiles: [{ url: "https://cdn.example.test/audio/en.m3u8" }],
+    });
+    // A rung with no headers at all must not stop the promotion: the global
+    // flags are the only headers an audio-add sub-demuxer can inherit.
+    const bare = entry("https://cdn2.example.test/video.m3u8", { headers: {} });
+    const promote = sharedHeaderPromotion([primary, bare]);
+    assert.deepEqual(promote.sort(), ["origin", "referer", "user-agent"]);
+    const values = promotedHeaderValues(primary, promote);
+    const args = planLaunchArgs("pipe-1", [], primary, null, { promote, promoteValues: values });
+    assert.equal(args.includes("--referrer=https://page.example.test/"), true);
+    assert.equal(args.includes("--user-agent=Brave/158"), true);
+    assert.equal(args.includes("--http-header-fields=Origin: https://page.example.test"), true);
+    // Exactly one of each global flag, and no Cookie/Authorization promoted.
+    assert.equal(args.filter((arg) => arg.startsWith("--referrer=")).length, 1);
+    assert.equal(args.some((arg) => /cookie|authorization/i.test(arg)), false);
+    // The primary group no longer repeats the promoted headers (no duplicates
+    // on the wire) but keeps the non-promotable Cookie.
+    const perFile = planEntryOptions(primary, null, promote, values)["http-header-fields"];
+    assert.equal(perFile, "Cookie: per-file-only");
+    // A rung with a different Referer keeps its own per-file copy, which
+    // overrides the global flag for that file only.
+    const other = entry("https://cdn3.example.test/video.m3u8", {
+      headers: { Referer: "https://other.example.test/" },
+    });
+    const otherPromote = sharedHeaderPromotion([primary, other]);
+    assert.equal(otherPromote.includes("referer"), false);
+    const otherPerFile = planEntryOptions(other, null, otherPromote, promotedHeaderValues(primary, otherPromote));
+    assert.equal(otherPerFile["http-header-fields"], "Referer: https://other.example.test/");
+    assert.equal(otherPromote.includes("user-agent"), true);
+    // A header only a fallback carries is still promoted, but the global flags
+    // install the primary's values, so that rung keeps its own per-file copy
+    // instead of losing the header entirely.
+    const noRef = entry("https://cdn4.example.test/video.m3u8", {
+      headers: { "User-Agent": "Brave/158" },
+    });
+    const withRef = entry("https://cdn5.example.test/video.m3u8", {
+      headers: { Referer: "https://fallback.example.test/" },
+    });
+    const mixedPromote = sharedHeaderPromotion([noRef, withRef]);
+    assert.deepEqual(mixedPromote.slice().sort(), ["referer", "user-agent"]);
+    assert.equal(globalHeaderArgs(noRef, mixedPromote).some((arg) => arg.startsWith("--referrer=")), false);
+    const mixedValues = promotedHeaderValues(noRef, mixedPromote);
+    assert.equal(planEntryOptions(withRef, null, mixedPromote, mixedValues)["http-header-fields"],
+      "Referer: https://fallback.example.test/");
+  });
+
+  it("hands ytdl subtitle options to a page-URL launch", () => {
+    const page = entry("https://www.youtube.com/watch?v=abc123", { kind: "page" });
+    const cfg = { subtitleLangs: "en,en-US,en-GB" };
+    const args = planLaunchArgs("pipe-1", [], page, cfg);
+    assert.equal(args.includes("--sid=auto"), true);
+    assert.equal(args.includes("--sub-auto=fuzzy"), true);
+    assert.equal(args.includes("--slang=en,en-US,en-GB"), true);
+    const raw = args.find((arg) => arg.startsWith("--ytdl-raw-options="));
+    assert.ok(raw, "a page launch must pass ytdl-raw-options");
+    // Values with commas use mpv's %<len>% framing, so match the keys.
+    for (const part of ["write-subs=", "write-auto-subs=", "sub-langs=", "en.*", "skip=hls,dash"]) {
+      assert.equal(raw.includes(part), true, part + " missing from " + raw);
+    }
+    // Direct stream rungs are not resolved by yt-dlp and must not get the option.
+    const direct = planLaunchArgs("pipe-2", [], entry("https://cdn.example.test/a.mp4"), cfg);
+    assert.equal(direct.some((arg) => arg.startsWith("--ytdl-raw-options=")), false);
+    // Without a configured list, mpv.conf's edges are preserved: sid stays auto.
+    assert.equal(planLaunchArgs("pipe-3", [], page, {}).includes("--sid=auto"), true);
   });
 
   it("defers an HLS start timestamp to the post-load seek", () => {
@@ -511,7 +585,10 @@ describe("launchPlanned ladder", () => {
     const calls = [];
     const ipc = async (command) => {
       calls.push(command);
-      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+      if (command[0] === "get_property") {
+        return { error: "success", data: command[1] === "file-loaded" ? true : 0 };
+      }
+      return { error: "success", data: null };
     };
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
@@ -545,6 +622,49 @@ describe("launchPlanned ladder", () => {
     assert.deepEqual(calls.find((command) => command[0] === "script-message-to"),
       ["script-message-to", "smart_sub_manager", "set-sub-pref", "en"]);
     assert.equal(planLaunchArgs("pipe-1").includes("--sid=auto"), true);
+  });
+
+  it("waits for file-loaded before sub-add so the track can be selected", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    let loaded = false;
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "get_property") {
+        return { error: "success", data: command[1] === "file-loaded" ? loaded : 0 };
+      }
+      return { error: "success", data: null };
+    };
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      fileLoadedPollMs: 20,
+      fileLoadedWaitMs: 500,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/first.mp4"),
+        fallbacks: [],
+        reasons: [],
+        subs: [{ url: "https://cdn.example.test/en.vtt", language: "en", label: "English", headers: {} }],
+      }),
+      materializeSubtitles: async () => ["C:/tmp/web-en.srt"],
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "get_property" && command[1] === "file-loaded"));
+    // While mpv is still opening the file there is no track list to add to.
+    assert.equal(calls.some((command) => command[0] === "sub-add"), false);
+    loaded = true;
+    await until(() => calls.some((command) => command[0] === "sub-add"));
+    child.emit("exit", 0);
+    await pending;
+    const loadedAt = calls.findIndex((command) => command[0] === "get_property" && command[1] === "file-loaded");
+    assert.ok(calls.findIndex((command) => command[0] === "sub-add") > loadedAt);
   });
 
   it("lets only a page-URL rung use ytdl_hook", () => {
