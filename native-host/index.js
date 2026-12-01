@@ -10,7 +10,7 @@ const players = require("./players");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl, launchHeaders, sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs,
-  ytdlSupported } = require("./sanitizer");
+  joinHeaderFields, ytdlSupported } = require("./sanitizer");
 const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, buildYtdlRawOptions,
   readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
@@ -603,6 +603,19 @@ function planEntryStartSeconds(entry) {
   return Number.isFinite(start) && start > 0 ? start : 0;
 }
 
+// A per-file --http-header-fields list replaces the process-wide one installed
+// by planLaunchArgs for that file only (mpv 0.42: the file's requests carried
+// the per-file list, not the global one). The promoted Origin lives in that
+// global list so audio-add / sub-add sub-demuxers inherit it, so a rung that
+// still has fields of its own must repeat Origin here, or every request for
+// that file — nested HLS segments included — loses it. Referer and User-Agent
+// use --referrer / --user-agent and are unaffected by this list.
+function perFileHeaderFields(headers) {
+  const origin = headers.map.get("origin");
+  if (!origin || !headers.fields || !headers.promoted.includes("origin")) return headers.fields;
+  return joinHeaderFields([origin.name + ": " + origin.value, ...headers.lines]);
+}
+
 function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null) {
   // One header truth: the same builder the probe and the thin launcher use.
   // Promoted names are installed once as global flags and left out here, unless
@@ -626,7 +639,8 @@ function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null
   };
   const rampStart = readaheadRampSeconds(cfg);
   if (rampStart) options["demuxer-readahead-secs"] = rampStart;
-  if (headers.fields) options["http-header-fields"] = headers.fields;
+  const fields = perFileHeaderFields(headers);
+  if (fields) options["http-header-fields"] = fields;
   // Split audio is attached with audio-add after file-loaded. Passing
   // audio-files here as well makes mpv open the external HLS audio playlist a
   // second time and can fail the loadfile.
@@ -740,15 +754,19 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
   ];
 }
 
-// mpv's per-file option group (--{ ... --}), followed by the URL it applies to.
-// Passing the primary at spawn time is what makes --idle=no safe: without a
-// file, an idle=no player exits before the host can send its first command.
+// mpv applies a per-file option group (--{ ... --}) only to the files passed
+// inside it, so the primary URL must sit between the markers: with the URL after
+// --}, mpv discards every option in the group (mpv 0.42: --start=7 and
+// --force-media-title=GROUPED were ignored, and took effect once the URL moved
+// inside). Passing the primary at spawn time is what makes --idle=no safe:
+// without a file, an idle=no player exits before the host sends its first
+// command.
 function planPrimaryArgs(entry, cfg = null, promote = [], promotedValues = null) {
   if (!entry || !entry.url) return [];
   const options = planEntryOptions(entry, cfg, promote, promotedValues);
   const flags = [];
   for (const [key, value] of Object.entries(options)) flags.push("--" + key + "=" + value);
-  return ["--{", ...flags, "--}", entry.url];
+  return ["--{", entry.url, ...flags, "--}"];
 }
 
 async function waitForPlanIpc(target, deps = {}) {

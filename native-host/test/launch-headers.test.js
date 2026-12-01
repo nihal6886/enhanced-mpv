@@ -82,7 +82,17 @@ describe("one launch header model", () => {
     const promote = sharedHeaderPromotion([entry]);
     const options = planEntryOptions(entry, null, promote);
     const args = planLaunchArgs("pipe-1", [], entry, null, { promote });
-    const lines = launchHeaderLines(args, options);
+    // mpv applies the per-file --http-header-fields list in place of the global
+    // one for that file (verified on mpv 0.42: the file's requests carried only
+    // the per-file Origin), so a name present in both is a replacement, not a
+    // duplicate on the wire.
+    const perFile = splitHeaderList(options["http-header-fields"] || "");
+    const perFileNames = new Set(headerNames(perFile));
+    const lines = [
+      ...launchHeaderLines(args, null).filter((line) =>
+        !perFileNames.has(line.slice(0, line.indexOf(":")).trim().toLowerCase())),
+      ...perFile,
+    ];
     assert.deepEqual(duplicateNames(headerNames(lines)), []);
     // Browser-only metadata is never replayed.
     const joined = lines.join("|").toLowerCase();

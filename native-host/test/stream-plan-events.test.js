@@ -4,7 +4,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
-const { launchPlanned, planEntryOptions, planLaunchArgs, seekPlannedHlsStart } = require("../index");
+const { launchPlanned, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan } = require("../stream-plan");
 
@@ -153,7 +153,10 @@ describe("launch port validation", () => {
     // Shared rung headers are promoted once; the per-file list leaves them out.
     const promote = sharedHeaderPromotion([primary]);
     const options = planEntryOptions(primary, null, promote);
-    assert.equal(options["http-header-fields"].includes("Origin:"), false);
+    // Origin stays in the per-file list: mpv replaces the global list with the
+    // per-file one for that file, so dropping it here would strip Origin from
+    // every request of the primary, nested HLS segments included.
+    assert.equal(options["http-header-fields"].includes("Origin: https://page.example.test"), true);
     assert.equal(options["http-header-fields"].includes("Referer:"), false);
     assert.equal(options["http-header-fields"].includes("Cookie: must-stay-per-file-only"), true);
     // Split audio is attached with audio-add after file-loaded. Repeating it
@@ -203,7 +206,7 @@ describe("launch port validation", () => {
     // The primary group no longer repeats the promoted headers (no duplicates
     // on the wire) but keeps the non-promotable Cookie.
     const perFile = planEntryOptions(primary, null, promote, values)["http-header-fields"];
-    assert.equal(perFile, "Cookie: per-file-only");
+    assert.equal(perFile, "Origin: https://page.example.test,Cookie: per-file-only");
     // A rung with a different Referer keeps its own per-file copy, which
     // overrides the global flag for that file only.
     const other = entry("https://cdn3.example.test/video.m3u8", {
@@ -229,6 +232,37 @@ describe("launch port validation", () => {
     const mixedValues = promotedHeaderValues(noRef, mixedPromote);
     assert.equal(planEntryOptions(withRef, null, mixedPromote, mixedValues)["http-header-fields"],
       "Referer: https://fallback.example.test/");
+  });
+
+  it("passes the primary URL inside its per-file group and keeps Origin there", () => {
+    const primary = entry("https://hls.shegu.net/m3u8_proxy/8700/video.m3u8", {
+      kind: "hls-media",
+      headers: {
+        Referer: "https://page.example.test/",
+        Origin: "https://page.example.test",
+        "User-Agent": "Brave/158",
+        Cookie: "sid=1",
+      },
+    });
+    const promote = sharedHeaderPromotion([primary]);
+    const values = promotedHeaderValues(primary, promote);
+    const args = planPrimaryArgs(primary, null, promote, values);
+    // mpv only applies a --{ ... --} group to files inside it; a URL after --}
+    // silently disables every per-file option (ytdl, start, headers, title).
+    assert.equal(args[0], "--{");
+    assert.equal(args[1], primary.url);
+    assert.equal(args.at(-1), "--}");
+    assert.equal(args.indexOf(primary.url) < args.indexOf("--}"), true);
+    assert.equal(args.filter((arg) => arg === primary.url).length, 1);
+    // The per-file header list replaces the global one for this file, so the
+    // promoted Origin must be repeated next to the rung's own fields; that list
+    // then applies to the nested HLS segment requests as well.
+    const fields = args.find((arg) => arg.startsWith("--http-header-fields="));
+    assert.equal(fields, "--http-header-fields=Origin: https://page.example.test,Cookie: sid=1");
+    // The process-wide flag stays for audio-add / sub-add sub-demuxers.
+    const launch = planLaunchArgs("pipe-1", [], primary, null, { promote, promoteValues: values });
+    assert.equal(launch.includes("--http-header-fields=Origin: https://page.example.test"), true);
+    assert.equal(launch.includes("--referrer=https://page.example.test/"), true);
   });
 
   it("hands ytdl subtitle options to a page-URL launch", () => {
@@ -398,8 +432,11 @@ describe("launchPlanned ladder", () => {
 
     // The primary is passed on the command line inside a per-file option group,
     // so only the alternates are appended over IPC after the pipe answers.
-    assert.equal(spawnArgs.at(-1), "http://127.0.0.1:9000/first.mp4");
-    assert.ok(spawnArgs.includes("--{") && spawnArgs.includes("--}"));
+    const open = spawnArgs.indexOf("--{");
+    const close = spawnArgs.indexOf("--}");
+    assert.ok(open >= 0 && close > open, "the primary must sit inside a per-file group");
+    assert.equal(spawnArgs.slice(open + 1, close).includes("http://127.0.0.1:9000/first.mp4"), true);
+    assert.equal(spawnArgs.at(-1), "--}");
     const loads = calls.filter((command) => command[0] === "loadfile");
     assert.equal(loads.length, 1);
     assert.equal(loads[0][2], "append");
