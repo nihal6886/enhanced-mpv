@@ -106,6 +106,22 @@ function cleanStderrTail(value) {
     .filter(Boolean);
 }
 
+// Per-rung outcome for a failed launch: index/kind/status only. The ladder's
+// URLs never leave the host, so no signed link can leak through diagnostics.
+function cleanRungs(value) {
+  return (Array.isArray(value) ? value : []).slice(0, MAX_LADDER + 1).map((rung) => {
+    const status = Number(rung && rung.httpStatus);
+    return {
+      index: finite(rung && rung.index) ?? 0,
+      kind: cleanText(rung && rung.kind, 24),
+      played: rung && rung.played === true,
+      failed: rung && rung.failed === true,
+      httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+      reason: cleanText(rung && rung.reason, 60),
+    };
+  });
+}
+
 function cleanHeaders(headers, sanitizeHeaderValue) {
   const out = {};
   if (!headers || typeof headers !== "object") return out;
@@ -148,6 +164,7 @@ function sanitizeEvent(event, options = {}) {
     out.reason = cleanText(event.reason || "launch failed", 200);
     out.code = cleanText(event.code || "LAUNCH_FAILED", 40);
     out.stderrTail = cleanStderrTail(event.stderrTail);
+    if (Array.isArray(event.rungs)) out.rungs = cleanRungs(event.rungs);
   } else if (name === "ended") {
     out.code = finite(event.code);
     // Why the player is gone: a disconnect must never look like a clean eof.

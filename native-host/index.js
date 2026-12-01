@@ -1008,38 +1008,23 @@ function thinFallbackMessage(msg, validated, plan) {
   return null;
 }
 
-// A zero-frame plan must retry the exact manifest it chose, not the click's
-// page URL. Carry the primary entry's captured headers so launchThin builds
-// --http-header-fields (including Referer/Origin) and appends
-// allowed_extensions=ALL, the CLI invocation that plays disguised HLS ladders.
-function primaryFallbackMessage(msg, validated, plan) {
-  const primary = plan && plan.primary;
-  const rawUrl = primary && (primary.sourceUrl || primary.url);
-  if (!rawUrl || !isSafeUrl(rawUrl)) return thinFallbackMessage(msg, validated, plan);
-  const pageUrl = (validated && validated.intent && validated.intent.pageUrl) ||
-    (msg && msg.url) || "";
-  // The primary entry already owns the complete header map. Only a missing
-  // Referer is backfilled from the page URL, once, in the same map.
-  const headers = { ...((primary && primary.headers) || {}) };
-  const has = (name) => Object.keys(headers).some((key) => key.toLowerCase() === name);
-  if (!has("referer") && pageUrl) headers.Referer = pageUrl;
-  const fallback = { ...(msg || {}), action: "launch", url: rawUrl, pageUrl, headers };
-  // A legacy message may still carry the scalar trio; drop it so the thin
-  // launcher cannot emit a second copy of the same header.
-  delete fallback.referer;
-  delete fallback.referrer;
-  delete fallback.userAgent;
-  delete fallback.user_agent;
-  delete fallback.cookies;
-  return fallback;
-}
-
 // A planned player can still own a force-window=immediate window when the
-// no-frame fallback starts. Kill it and wait briefly for the process to exit
-// so a dark orphan window never sits beside the thin player (FebBox pid 13384).
-async function retirePlannedChild(child, exited, timeoutMs) {
+// launch fails. Kill the tree (taskkill /T /F on Windows) and wait briefly for
+// the process to exit so a dark orphan window never sits on screen.
+async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
   if (!child) return;
   try { child.kill(); } catch { /* already gone */ }
+  const alive = deps.isProcessAlive || isProcessAlive;
+  const pid = Number(child.pid);
+  const stillAlive = () => {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try { return alive(pid) === true; } catch { return false; }
+  };
+  // A bare child.kill() can leave a yt-dlp child (and the window it wrote to)
+  // behind on Windows; take the whole tree by pid while it is still alive.
+  if (stillAlive()) {
+    try { (deps.killPid || players.killPid)(pid, deps); } catch { /* already gone */ }
+  }
   const waitMs = Number.isFinite(Number(timeoutMs))
     ? Math.max(0, Number(timeoutMs)) : PLAN_RETIRE_TIMEOUT_MS;
   await Promise.race([exited || Promise.resolve(), sleepUnref(waitMs)]);
@@ -1214,12 +1199,43 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Bounded, redacted stderr lines travel with a failed/failover event so Copy
   // diagnostics can explain a dark window without exposing URLs or headers.
   const stderrTail = () => stderrLines.slice(-PLAN_STDERR_MAX_LINES);
+  // One row per ladder rung: which the player tried, which rendered a frame and
+  // what stopped it. No URL is kept here, so the summary that travels in the
+  // failed event cannot leak a signed link.
+  const rungs = [plan.primary, ...plan.fallbacks]
+    .filter((rung) => rung && rung.url)
+    .map((rung, index) => ({
+      index,
+      kind: String(rung.kind || "").slice(0, 24),
+      played: false,
+      failed: false,
+      httpStatus: null,
+      reason: "",
+    }));
+  let currentRung = 0;
+  const rungSummary = () => rungs.map((rung) => ({
+    index: rung.index,
+    kind: rung.kind,
+    played: rung.played,
+    failed: rung.failed,
+    httpStatus: rung.httpStatus,
+    reason: rung.reason.slice(0, 60),
+  }));
+  // stderr is the only place an HTTP status appears; attribute it to the rung
+  // that is loading right now so a 403 is never reported as "exited early".
+  const noteRungStatus = (line) => {
+    const match = /\bHTTP error (\d{3})\b/i.exec(line);
+    if (!match) return;
+    const rung = rungs[currentRung];
+    if (rung && rung.httpStatus === null) rung.httpStatus = Number(match[1]);
+  };
   // Windows mpv.exe writes its --msg-level terminal log to stdout while Unix
   // mpv writes it to stderr, so both pipes feed the same bounded, redacted tail.
   const captureLogLine = (line) => {
     if (!/error|failed|cannot|unable|forbidden|not found|403|401|404|timeout|invalid/i.test(line)) return;
     const clean = redactMpvStderr(line);
     if (!clean || stderrLines.includes(clean)) return;
+    noteRungStatus(clean);
     stderrLines.push(clean);
     if (stderrLines.length > PLAN_STDERR_MAX_LINES) stderrLines.shift();
   };
@@ -1229,6 +1245,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const emitFirstFrame = (ms) => {
     if (firstFrameMs !== null) return;
     firstFrameMs = Math.max(0, Number(ms) || Date.now() - startedAt);
+    const rung = rungs[currentRung];
+    if (rung) rung.played = true;
     lastProgressAt = Date.now();
     releaseFirstFrameWait();
     send("first-frame", { ms: firstFrameMs });
@@ -1238,6 +1256,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (failoverTargets.has(key)) return;
     failoverTargets.add(key);
     lastProgressAt = Date.now();
+    const fromIndex = Number.isFinite(Number(from)) ? Number(from) : currentRung;
+    const fromRung = rungs[fromIndex];
+    if (fromRung) {
+      fromRung.failed = true;
+      if (!fromRung.reason) fromRung.reason = String(reason || "error").slice(0, 60);
+    }
+    const toIndex = Number.isFinite(Number(to)) ? Number(to) : fromIndex + 1;
+    if (toIndex >= 0 && toIndex < rungs.length) currentRung = toIndex;
     send("failover", {
       from, to, reason: reason || "error", position: position || 0,
       ...(firstFrameMs === null ? { stderrTail: stderrTail() } : {}),
@@ -1396,53 +1422,48 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }
   if (stallTimer) clearTimeout(stallTimer);
   const stalledWithoutFrame = code === STALL;
-  if (stalledWithoutFrame) {
-    try { child.kill(); } catch { /* already gone */ }
-    code = null;
-  }
+  if (stalledWithoutFrame) code = null;
   clearInterval(poll);
   // A launch that never rendered a frame is a failure even when mpv exits 0
-  // (clean idle shutdown). Normalize null to the 0 that diagnostics report and
-  // retry the primary manifest through launchThin; report the real mpv error
-  // if that also fails.
+  // (clean idle shutdown). It is reported as one failure and nothing else: a
+  // second player pointed at the same rejected URL only produced a dark window
+  // and a false "ended" (measured: 403 -> failover, then started, then ended).
   if (firstFrameMs === null) firstFrameMs = 0;
   if (firstFrameMs === 0) {
-    // Retire the planned player (kill + bounded wait) before spawning the thin
-    // fallback so a dark force-window=immediate window never stays on screen
-    // beside the new one.
-    await retirePlannedChild(child, exited, deps.retireTimeoutMs);
+    // taskkill /T /F the whole tree (mpv plus a yt-dlp child) and wait for the
+    // window to actually go, so a dark force-window=immediate player is never
+    // left behind.
+    await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
+    const rung = rungs[currentRung];
+    if (rung && !rung.failed) {
+      rung.failed = true;
+      rung.reason = stalledWithoutFrame ? "no frame" : "exit " + String(code);
+    }
     const loadDetail = loadFailure
       ? " (load: " + redactMpvStderr(String(loadFailure.message || loadFailure)) + ")"
       : "";
     const reason = (stalledWithoutFrame
       ? "mpv produced no frame within " + stallMs + " ms"
       : "mpv exited before playback") + loadDetail + stderrDetail();
-    const fallbackMsg = primaryFallbackMessage(msg, validated, plan);
-    if (fallbackMsg) {
-      let fallback = null;
-      try {
-        fallback = await startThinFallback(fallbackMsg);
-      } catch (error) {
-        fallback = { ok: false, error: String((error && error.message) || error), code: "THIN_FALLBACK_FAILED" };
-      }
-      if (fallback && fallback.ok) {
-        send("started", { pid: fallback.pid });
-        appendLaunchLog("[" + new Date().toISOString() + "] planned ladder had no frame; primary-manifest fallback started pid=" + fallback.pid);
-        await finishThinFallback(fallback);
-        return { ...fallback, planned: true, firstFrameMs, reason, events, stderr: stderrDetail() };
-      }
-      send("failed", {
-        reason: reason + " (raw-manifest fallback: " + String((fallback && fallback.error) || "failed") + ")",
-        code: (fallback && fallback.code) || "PLAN_NO_FRAME",
-        stderrTail: stderrTail(),
-      });
-    } else {
-      send("failed", {
-        reason,
-        code: stalledWithoutFrame ? "PLAN_NO_FRAME" : "MPV_EXIT_" + code,
-        stderrTail: stderrTail(),
-      });
-    }
+    appendLaunchLog("[" + new Date().toISOString() + "] planned ladder failed: rungs=" +
+      rungs.map((item) => String(item.index) + ":" + (item.httpStatus || "-")).join(","));
+    send("failed", {
+      reason,
+      code: "PLAN_NO_FRAME",
+      stderrTail: stderrTail(),
+      rungs: rungSummary(),
+    });
+    return {
+      ok: false,
+      error: reason,
+      code: "PLAN_NO_FRAME",
+      pid: child.pid || null,
+      ipcPipe,
+      planned: true,
+      firstFrameMs,
+      events,
+      command: publicCommand(mpvBin, args),
+    };
   }
   // An ended event carries why the player is gone: the host quit it after an
   // idle ladder, mpv reported an error, or it reached end of file. A port that

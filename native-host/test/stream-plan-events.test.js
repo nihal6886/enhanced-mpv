@@ -50,6 +50,22 @@ describe("launch port validation", () => {
     assert.equal(sanitizeEvent({ event: "failover", from: 0, to: 1, reason: "http 403", position: 12.5, url: "https://x" }).url, undefined);
   });
 
+  it("carries bounded per-rung status on failed, never a URL", () => {
+    const event = sanitizeEvent({
+      event: "failed", reason: "no frame", code: "PLAN_NO_FRAME",
+      rungs: [
+        { index: 0, kind: "hls-media", failed: true, httpStatus: 403, reason: "http 403", url: "https://cdn.test/secret" },
+        { index: 1, kind: "hls-master", played: false, httpStatus: 0 },
+      ],
+    });
+    assert.deepEqual(event.rungs, [
+      { index: 0, kind: "hls-media", played: false, failed: true, httpStatus: 403, reason: "http 403" },
+      { index: 1, kind: "hls-master", played: false, failed: false, httpStatus: null, reason: "" },
+    ]);
+    assert.equal(JSON.stringify(event).includes("secret"), false);
+    assert.equal(sanitizeEvent({ event: "failed", reason: "x", code: "Y" }).rungs, undefined);
+  });
+
   it("allows loopback plan URLs only with an explicit flag", () => {
     const remote = { event: "planned", primary: { url: "https://cdn.example.test/a.mp4", kind: "mp4" }, fallbackCount: 0, reasons: [] };
     assert.equal(sanitizeEvent(remote).primary.url, "https://cdn.example.test/a.mp4");
@@ -505,10 +521,11 @@ describe("launchPlanned ladder", () => {
     await pending;
   });
 
-  it("retries through launchThin when the plan player never renders a frame", async () => {
+  it("fails honestly instead of relaunching a dead URL when no frame arrives", async () => {
     const child = new FakeChild();
     const emitted = [];
     const thinCalls = [];
+    const killed = [];
     const ipc = async (command) => ({
       error: "success",
       data: command[0] === "get_property" ? (command[1] === "idle-active" ? true : null) : null,
@@ -521,7 +538,8 @@ describe("launchPlanned ladder", () => {
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => child,
       sendIpc: ipc,
-      isProcessAlive: () => false,
+      isProcessAlive: (pid) => pid === child.pid,
+      killPid: (pid) => killed.push(pid),
       allowLoopback: true,
       pollMs: 1000,
       noFrameTimeoutMs: 40,
@@ -533,11 +551,13 @@ describe("launchPlanned ladder", () => {
     });
     assert.ok(Date.now() - startedAt < 5000, "the stall guard must not wait for the player to exit");
     assert.equal(child.killed, true);
-    assert.equal(thinCalls.length, 1);
-    assert.equal(emitted.filter((event) => event.event === "started").length, 2);
-    assert.equal(emitted[emitted.length - 1].event, "ended");
+    assert.deepEqual(killed, [child.pid], "the dark window is taken down by pid");
+    assert.equal(thinCalls.length, 0, "a zero-frame launch must not spawn a second player");
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PLAN_NO_FRAME");
     assert.equal(result.firstFrameMs, 0);
-    assert.equal(/no frame within 40 ms/.test(result.reason), true);
+    assert.equal(/no frame within 40 ms/.test(result.error), true);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failed"]);
   });
 
   it("forwards primary User-Agent and Referer as top-level mpv flags", async () => {
@@ -586,7 +606,9 @@ describe("launchPlanned ladder", () => {
     assert.equal(spawnArgs.some((a) => a.includes("not-a-real-secret")), true);
     child.emit("exit", 0);
     const result = await pending;
-    assert.equal(result.ok, true);
+    // No frame ever rendered: the launch is a failure, not a clean end.
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PLAN_NO_FRAME");
     assert.equal(result.command.includes("--user-agent=<redacted>"), true);
     assert.equal(result.command.includes("--referrer=<redacted>"), true);
     assert.equal(result.command.some((a) => a.includes("not-a-real-secret")), false);
@@ -999,10 +1021,10 @@ describe("launchPlanned ladder", () => {
     assert.equal(emitted.some((event) => event.event === "failed"), true);
   });
 
-  it("reports mpv stderr and retries the raw manifest when no frame arrives", async () => {
-    const master = "https://hls.shegu.net/m3u8_proxy/8700/master.m3u8";
+  it("reports redacted mpv stderr and the failing rung when no frame arrives", async () => {
+    const master = "https://hls.example.test/m3u8_proxy/8700/master.m3u8";
     const emitted = [];
-    let fallbackUrl = null;
+    let thinCalls = 0;
     const child = new FakeChild();
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
@@ -1010,7 +1032,8 @@ describe("launchPlanned ladder", () => {
       sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
       allowLoopback: true,
       pollMs: 1000,
-      launchThin: async (message) => { fallbackUrl = message.url; return { ok: false, error: "BAD_URL", code: "BAD_URL" }; },
+      retireTimeoutMs: 20,
+      launchThin: async () => { thinCalls += 1; return { ok: false, error: "BAD_URL", code: "BAD_URL" }; },
       buildPlan: async () => ({ primary: entry(master, { kind: "hls-master" }), fallbacks: [], reasons: [] }),
     };
     const pending = launchPlanned({
@@ -1018,18 +1041,25 @@ describe("launchPlanned ladder", () => {
       intent: { pageUrl: "https://page.example.test/watch", candidates: [{ url: master, kind: "hls-master" }] },
     }, (event) => emitted.push(event), deps);
     await until(() => emitted.some((event) => event.event === "started"));
+    child.stderr.emit("data", Buffer.from('[curl] HTTP error 403\n'));
     child.stderr.emit("data", Buffer.from('[ffmpeg] Failed to open URL: ' + master + '?KEY7=secret\n'));
-    child.stderr.emit("data", Buffer.from('[demux] hls.shegu.net/seg.ts?KEY7=secret forbidden\n'));
+    child.stderr.emit("data", Buffer.from('[demux] hls.example.test/seg.ts?KEY7=secret forbidden\n'));
     child.emit("exit", 1);
     await pending;
     const failed = emitted.find((event) => event.event === "failed");
     assert.ok(failed);
+    assert.equal(failed.code, "PLAN_NO_FRAME");
     assert.match(failed.reason, /Failed to open URL/);
     assert.doesNotMatch(failed.reason, /KEY7=secret/);
-    assert.equal(fallbackUrl, master);
+    // The rung carries the status that stopped it, never the signed URL.
+    assert.equal(failed.rungs[0].httpStatus, 403);
+    assert.equal(failed.rungs[0].failed, true);
+    assert.doesNotMatch(JSON.stringify(failed.rungs), /KEY7|m3u8_proxy/);
+    assert.equal(thinCalls, 0);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failed"]);
   });
 
-  it("retries the primary manifest through launchThin when zero frames end with code 0", async () => {
+  it("kills the tree and emits one failed event when every rung is dead", async () => {
     const primary = entry("http://127.0.0.1:9000/first.mp4", {
       headers: {
         Referer: "http://127.0.0.1:9000/page",
@@ -1038,58 +1068,46 @@ describe("launchPlanned ladder", () => {
         Cookie: "sid=1",
       },
     });
-    const child = new FakeChild();
+    const child = new FakeChild(5150);
     const emitted = [];
-    let fallbackMessage = null;
-    let playerAlive = true;
+    const killed = [];
+    let thinCalls = 0;
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => child,
       sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
       allowLoopback: true,
       pollMs: 1000,
-      fallbackPollMs: 20,
-      isProcessAlive: () => playerAlive,
-      launchThin: async (message) => {
-        fallbackMessage = message;
-        return { ok: true, pid: 606 };
-      },
+      retireTimeoutMs: 20,
+      isProcessAlive: (pid) => pid === child.pid,
+      killPid: (pid) => killed.push(pid),
+      launchThin: async () => { thinCalls += 1; return { ok: true, pid: 606 }; },
     };
     const pending = launchPlanned({
       allowLoopback: true,
       referer: "http://127.0.0.1:9000/page",
       userAgent: "PageUA/1",
-      ladder: [primary],
+      ladder: [primary, entry("http://127.0.0.1:9000/second.mp4")],
     }, (event) => emitted.push(event), deps);
     await until(() => emitted.some((event) => event.event === "started"));
-    // A clean idle exit (code 0) with no rendered frame must still retry.
+    child.stderr.emit("data", Buffer.from("[curl] HTTP error 403\n"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403"}\n'));
     child.emit("exit", 0);
-    await until(() => emitted.some((event) => event.event === "started" && event.pid === 606));
-    // The wrapper exit must not read as "ended" while the fallback mpv is
-    // still running: the host holds its port open until that pid disappears.
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    assert.equal(emitted.some((event) => event.event === "ended"), false);
-    playerAlive = false;
     const result = await pending;
 
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PLAN_NO_FRAME");
     assert.equal(result.firstFrameMs, 0);
-    // The planned player is retired before the thin fallback spawns, so its
-    // dark force-window=immediate window cannot linger beside the new player.
-    assert.equal(child.killed, true, "planned mpv must be killed before the thin fallback");
-    assert.ok(fallbackMessage);
-    assert.equal(fallbackMessage.url, primary.url);
-    assert.equal(fallbackMessage.action, "launch");
-    assert.equal(fallbackMessage.noReuse, true);
-    assert.equal(fallbackMessage.headers.Referer, "http://127.0.0.1:9000/page");
-    assert.equal(fallbackMessage.headers.Origin, "http://127.0.0.1:9000");
-    assert.equal(fallbackMessage.headers["User-Agent"], "Brave/158");
-    assert.equal(fallbackMessage.headers.Cookie, "sid=1");
-    assert.equal(fallbackMessage.referer, undefined);
-    assert.equal(fallbackMessage.userAgent, undefined);
-    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "started", "ended"]);
-    assert.equal(emitted[2].pid, 606);
-    assert.equal(emitted[3].code, null);
+    assert.equal(thinCalls, 0, "the dead URL must not be relaunched through launchThin");
+    assert.equal(child.killed, true);
+    assert.deepEqual(killed, [child.pid], "taskkill by pid takes the whole tree");
+    const failed = emitted.filter((event) => event.event === "failed");
+    assert.equal(failed.length, 1, "exactly one failed event");
+    assert.deepEqual(failed[0].rungs.map((rung) => [rung.index, rung.failed, rung.httpStatus]),
+      [[0, true, 403], [1, true, null]]);
+    assert.equal(emitted.some((event) => event.event === "ended"), false,
+      "a failed launch must not also report a clean end");
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failover", "failed"]);
   });
 
   it("waits through a failover before quitting an idle mpv", async () => {
