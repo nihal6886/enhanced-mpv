@@ -2771,6 +2771,7 @@ function launchStatusEvent(event, at) {
     out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => String(r).slice(0, 200));
   } else if (event.event === "started") {
     out.pid = Number.isFinite(Number(event.pid)) ? Number(event.pid) : null;
+    out.thin = event.thin === true;
   } else if (event.event === "first-frame") {
     out.ms = Math.max(0, Number(event.ms) || 0);
   } else if (event.event === "failover") {
@@ -2786,11 +2787,13 @@ function launchStatusEvent(event, at) {
     out.reason = String(event.reason || "launch failed").slice(0, 200);
     out.code = String(event.code || "LAUNCH_FAILED").slice(0, 40);
     out.stderrTail = diagnosticStderrTail(event.stderrTail);
+    out.thin = event.thin === true;
   } else if (event.event === "ended") {
     // A session that ends without a known exit code (thin fallback / port
     // disconnect) must stay null, not become 0 via Number(null).
     out.code = event.code === null || event.code === undefined ? null
       : (Number.isFinite(Number(event.code)) ? Number(event.code) : null);
+    out.thin = event.thin === true;
   }
   return out;
 }
@@ -2816,6 +2819,7 @@ function applyLaunchEvent(status, event, at) {
     };
   } else if (detail.event === "started") {
     if (next.state !== "failed") next.state = "starting";
+    if (detail.thin) next.thinFallback = true;
   } else if (detail.event === "first-frame") {
     if (next.state !== "failed") next.state = "playing";
     next.firstFrameMs = detail.ms;
@@ -2830,9 +2834,22 @@ function applyLaunchEvent(status, event, at) {
     next.state = "failed";
     next.error = detail.reason;
     next.code = detail.code;
+    if (detail.thin) next.thinFallback = true;
     if (detail.stderrTail.length) next.stderrTail = detail.stderrTail;
   } else if (detail.event === "ended") {
-    if (next.state !== "failed") next.state = "ended";
+    // A player that closes without ever rendering a frame did not play: it is
+    // a failure, not a clean end (the host's 403 ladder used to land here).
+    const played = Number(next.firstFrameMs) > 0;
+    if (next.state !== "failed") {
+      if (!played && next.state !== "ended") {
+        next.state = "failed";
+        if (!next.error) next.error = "the player closed without rendering a frame";
+        if (!next.code) next.code = "PLAN_NO_FRAME";
+      } else {
+        next.state = "ended";
+      }
+    }
+    if (detail.thin) next.thinFallback = true;
     next.exitCode = detail.code;
   }
   return next;

@@ -1049,7 +1049,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     await holdFallbackPlayer(fallback, deps);
     // No exit code is observable for a detached fallback player; the host
     // session ends while the player keeps running, so it is a quit, not an eof.
-    send("ended", { cause: "quit" });
+    send("ended", { cause: "quit", thin: true });
   };
 
   if (!validated.ok) {
@@ -1058,7 +1058,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (fallbackMsg) {
       const fallback = await startThinFallback(fallbackMsg);
       if (fallback.ok) {
-        send("started", { pid: fallback.pid });
+        send("started", { pid: fallback.pid, thin: true });
         await finishThinFallback(fallback);
         return { ...fallback, planned: false, events };
       }
@@ -1106,10 +1106,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
     const fallback = await startThinFallback(fallbackMsg);
     if (fallback.ok) {
-      send("started", { pid: fallback.pid });
+      send("started", { pid: fallback.pid, thin: true });
       await finishThinFallback(fallback);
     } else {
-      send("failed", { reason: fallback.error, code: fallback.code });
+      send("failed", { reason: fallback.error, code: fallback.code, thin: true });
     }
     return { ...fallback, planned: false, events };
   }

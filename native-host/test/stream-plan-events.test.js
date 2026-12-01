@@ -984,6 +984,10 @@ describe("launchPlanned ladder", () => {
     assert.equal(result.ok, true);
     assert.deepEqual(emitted.map((event) => event.event), ["started", "ended"]);
     assert.equal(emitted[0].pid, 555);
+    // A host retry is labelled so diagnostics do not read it as the planned
+    // player, and its end says so too.
+    assert.equal(emitted[0].thin, true);
+    assert.equal(emitted[1].thin, true);
     // A fallback owns a fresh player instead of attaching to player.json.
     assert.equal(fallbackMessage.noReuse, true);
   });

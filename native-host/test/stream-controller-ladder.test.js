@@ -49,5 +49,6 @@ test("ended events carry an explicit cause", () => {
   }
   assert.match(host, /send\("ended", \{ code: .*cause: endedCause/,
     "the planned player must report a cause with its exit code");
-  assert.match(host, /send\("ended", \{ cause: "quit" \}\)/, "a detached fallback is a quit");
+  assert.match(host, /send\("ended", \{ cause: "quit", thin: true \}\)/,
+    "a detached fallback is a quit, labelled as a thin retry");
 });
