@@ -1077,6 +1077,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const prepared = prepareCache.preparedResults(validated.intent, validated.prefs, deps.prepareOptions || {});
     if (prepared.length) planSource = "prepare";
     plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, {
+      // config.pageRung only turns the last rung off; the planner defaults on.
+      pageRung: cfg.pageRung !== false,
       ...(deps.planOptions || {}),
       prepared,
     });

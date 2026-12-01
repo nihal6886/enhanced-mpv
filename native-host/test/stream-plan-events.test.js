@@ -435,6 +435,52 @@ describe("launch port validation", () => {
     assert.equal(plan.fallbacks[0].url, master);
     assert.equal(plan.fallbacks[0].kind, "hls-master");
   });
+
+  it("keeps the page as the last rung behind a variant and its master", async () => {
+    const master = "https://hls.example.test/m3u8_proxy/8700/master.m3u8";
+    const variant = "https://hls.example.test/m3u8_proxy/8700/video_720.m3u8";
+    const pageUrl = "https://youtu.be/abc123";
+    const playlist = Buffer.from("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4,\nseg.ts\n");
+    const masterBody = Buffer.from("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n" +
+      "video_720.m3u8\n");
+    const headers = { Referer: "https://page.example.test/watch" };
+    const options = {
+      probe: async (candidate) => ({
+        ok: true,
+        candidate,
+        kind: "hls-master",
+        effectiveUrl: master,
+        headers,
+        parsed: {
+          kind: "hls-master",
+          variants: [{ url: variant, height: 720, bandwidth: 2000000 }],
+          groups: {},
+        },
+        completedAt: Date.now(),
+        elapsedMs: 1,
+      }),
+      fetch: async (url) => ({
+        status: 200,
+        url,
+        headers: { get: () => "application/vnd.apple.mpegurl" },
+        arrayBuffer: async () => (url === master ? masterBody : playlist),
+      }),
+    };
+    const intent = {
+      pageUrl,
+      candidates: [{ url: master, kind: "hls-master", headers }],
+      nowPlaying: { height: 720 },
+    };
+    const plan = await buildPlan(intent, { maxHeight: 1080 }, options);
+    assert.deepEqual(plan.fallbacks.map((rung) => rung.kind), ["hls-master", "page"]);
+    assert.equal(plan.fallbacks[1].url, pageUrl);
+    // The page rung inherits the captured request headers for its own requests.
+    assert.equal(plan.fallbacks[1].headers.Referer, headers.Referer);
+
+    // pageRung=false restores a manifest-only ladder.
+    const off = await buildPlan(intent, { maxHeight: 1080 }, { ...options, pageRung: false });
+    assert.deepEqual(off.fallbacks.map((rung) => rung.kind), ["hls-master"]);
+  });
 });
 
 describe("launchPlanned ladder", () => {

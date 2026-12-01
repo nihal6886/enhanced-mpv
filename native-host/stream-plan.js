@@ -638,6 +638,29 @@ function fallbackManifestResult(intent) {
   };
 }
 
+// A page rung behind every capturable ladder: a signed manifest can be dead by
+// the time mpv opens it, and only the page itself can mint a new signature. It
+// is always the last rung, never the primary, and yt-dlp-unsupported hosts
+// (FebBox-style shares) never get one. pageRung=false is the user's opt-out.
+function pushPageRung(entries, intent, primary) {
+  const pageUrl = String(intent.pageUrl || "");
+  if (!pageUrl || !ytdlSupported(pageUrl) || !isSafeUrl(pageUrl)) return;
+  if (entries.length >= MAX_LADDER_RUNGS) return;
+  if (entries.some((entry) => entry.url === pageUrl)) return;
+  entries.push({
+    url: pageUrl,
+    sourceUrl: pageUrl,
+    kind: "page",
+    // yt-dlp resolves the page, but the CDN requests it makes still want the
+    // page's Referer/Origin/UA, so the primary's captured map is inherited.
+    headers: primary.headers,
+    start: primary.start,
+    subs: [],
+    audioFiles: [],
+    effectiveUrl: pageUrl,
+  });
+}
+
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // Prepared results (fresh prepare-cache entries) replace the probe race; they
   // are not a separate plan. Everything below builds the ladder identically.
@@ -722,21 +745,11 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
         effectiveUrl: rawUrl,
       });
     }
-    const pageUrl = String(intent.pageUrl || "");
-    if (entries.length < MAX_LADDER_RUNGS && pageUrl && ytdlSupported(pageUrl) && isSafeUrl(pageUrl) &&
-        !entries.some((entry) => entry.url === pageUrl)) {
-      entries.push({
-        url: pageUrl,
-        sourceUrl: pageUrl,
-        kind: "page",
-        headers: {},
-        start: primary.start,
-        subs: [],
-        audioFiles: [],
-        effectiveUrl: pageUrl,
-      });
-    }
+    pushPageRung(entries, intent, primary);
   }
+  // The same last rung for a variant+master capture: the master shares the
+  // variant's signature, so one dead token exhausts both manifests.
+  if (options.pageRung !== false) pushPageRung(entries, intent, primary);
   return {
     primary: entries[0],
     fallbacks: entries.slice(1),
