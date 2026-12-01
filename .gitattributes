@@ -1,0 +1,6 @@
+# These files are compared byte-for-byte by scripts/build-tokens.js --check and
+# sliced on "\n" by the loading-screen tests, so they must stay LF on every OS.
+*.lua text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.iss text eol=lf
