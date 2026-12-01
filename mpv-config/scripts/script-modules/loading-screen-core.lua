@@ -77,10 +77,15 @@ function M.progress(shown, target, dt)
     return math.min(target, shown + math.max(0, dt) * 40)
 end
 
+-- Cubic ease-out: the reference odometer columns and the reveal fade use it.
+function M.ease_out_cubic(t)
+    local x = clamp01(t or 0)
+    return 1 - (1 - x) ^ 3
+end
+
 -- CSS ease-out used by the reference odometer columns (0.5 s tens, 0.25 s ones).
 function M.digit_offset(frac)
-    local t = clamp01(frac)
-    return 1 - (1 - t) ^ 3
+    return M.ease_out_cubic(frac)
 end
 
 -- Reference trail spawn rotation is a random integer in [10, 19] with a random
@@ -165,6 +170,50 @@ end
 function M.column_split(pos)
     local base = math.floor(pos)
     return base % 10, (base + 1) % 10, pos - base
+end
+
+-- Display pacing. display-fps is nil/0 before the window exists and on some
+-- VOs, and can be NaN; the loader paces its timer to the real refresh rate
+-- but never outside 60..144 Hz so a 240 Hz panel does not flood overlay-add.
+M.MIN_FPS, M.MAX_FPS, M.FALLBACK_FPS = 60, 144, 60
+function M.refresh_rate(raw, max_fps)
+    local fps = tonumber(raw)
+    if not fps or fps ~= fps or fps <= 0 or fps == math.huge then return M.FALLBACK_FPS end
+    local ceiling = clamp(tonumber(max_fps) or M.MAX_FPS, M.MIN_FPS, M.MAX_FPS)
+    return clamp(fps, M.MIN_FPS, ceiling)
+end
+
+-- Wall-clock frame delta: never negative, never larger than max_dt, so a
+-- stalled tick cannot launch a spring or skip an odometer roll.
+function M.frame_dt(now, last, max_dt)
+    return clamp((now or 0) - (last or 0), 0, max_dt or 0.05)
+end
+
+-- Half-up rounding to a whole pixel.
+function M.round(value)
+    return math.floor(value + 0.5)
+end
+
+-- Pixel snap with hysteresis. Plain rounding flips +-1 px whenever a value
+-- hovers near a .5 boundary; here the emitted pixel only changes once the
+-- value is more than `band` beyond the boundary, so a nearly-still badge
+-- stays on one pixel instead of shimmering.
+function M.snap(value, last, band)
+    local px = M.round(value)
+    if last ~= nil and px ~= last and math.abs(value - last) < 0.5 + (band or 0) then
+        return last
+    end
+    return px
+end
+
+-- Deadband settle for a spring. Inside both bands the spring is pinned to its
+-- target with zero velocity, so it stops exactly and never creeps or rings
+-- by a sub-pixel amount. Returns position, velocity, settled.
+function M.settle(position, velocity, target, pos_band, vel_band)
+    if math.abs(position - target) <= pos_band and math.abs(velocity) <= vel_band then
+        return target, 0, true
+    end
+    return position, velocity, false
 end
 
 return M
