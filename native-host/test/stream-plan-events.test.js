@@ -59,11 +59,16 @@ describe("launch port validation", () => {
       ],
     });
     assert.deepEqual(event.rungs, [
-      { index: 0, kind: "hls-media", played: false, failed: true, httpStatus: 403, reason: "http 403" },
-      { index: 1, kind: "hls-master", played: false, failed: false, httpStatus: null, reason: "" },
+      { index: 0, kind: "hls-media", played: false, failed: true, httpStatus: 403, phase: "", reason: "http 403" },
+      { index: 1, kind: "hls-master", played: false, failed: false, httpStatus: null, phase: "", reason: "" },
     ]);
     assert.equal(JSON.stringify(event).includes("secret"), false);
     assert.equal(sanitizeEvent({ event: "failed", reason: "x", code: "Y" }).rungs, undefined);
+  });
+
+  it("forwards a bounded launch id and drops a malformed one", () => {
+    assert.equal(sanitizeEvent({ event: "started", pid: 5, launchId: "planned-42-1" }).launchId, "planned-42-1");
+    assert.equal(sanitizeEvent({ event: "started", pid: 5, launchId: "bad id!" }).launchId, undefined);
   });
 
   it("allows loopback plan URLs only with an explicit flag", () => {
@@ -1107,6 +1112,38 @@ describe("launchPlanned ladder", () => {
     assert.doesNotMatch(JSON.stringify(failed.rungs), /KEY7|m3u8_proxy/);
     assert.equal(thinCalls, 0);
     assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failed"]);
+  });
+
+  it("keeps option-reset noise out of stderrTail and records the failing phase", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const pending = launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+    }, (event) => emitted.push(event), {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      allowLoopback: true,
+      pollMs: 1000,
+      retireTimeoutMs: 20,
+      isProcessAlive: () => false,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+    });
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stdout.emit("data", Buffer.from(
+      "[modernz] keeponpause value 'yes' is invalid. Resetting to 'no'.\n"));
+    child.stdout.emit("data", Buffer.from("[ffmpeg] https: HTTP error 403\n"));
+    child.stdout.emit("data", Buffer.from("[ffmpeg] Failed to open segment 3 of playlist 0\n"));
+    child.emit("exit", 1);
+    await pending;
+    const failed = emitted.find((event) => event.event === "failed");
+    assert.ok(failed);
+    assert.equal(failed.stderrTail.some((line) => /keeponpause/.test(line)), false,
+      "an option reset is not a launch error");
+    assert.equal(failed.stderrTail.some((line) => /HTTP error 403/.test(line)), true);
+    assert.equal(failed.rungs[0].httpStatus, 403);
+    assert.equal(failed.rungs[0].phase, "segment");
   });
 
   it("kills the tree and emits one failed event when every rung is dead", async () => {

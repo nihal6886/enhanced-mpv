@@ -562,6 +562,24 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(played.code, null);
   });
 
+  it("ignores late events from a superseded launch id", () => {
+    const h = createBackgroundHarness();
+    let status = h.bg.applyLaunchEvent(null, {
+      event: "planned", launchId: "planned-1-1", primary: null, fallbackCount: 0, reasons: [],
+    }, 1000);
+    assert.equal(status.launchId, "planned-1-1");
+
+    status = h.bg.applyLaunchEvent(status, { event: "started", launchId: "planned-2-1", pid: 222 }, 2000);
+    status = h.bg.applyLaunchEvent(status, { event: "first-frame", launchId: "planned-2-1", ms: 900 }, 2500);
+    status = h.bg.applyLaunchEvent(status, { event: "ended", launchId: "planned-2-1", code: 0 }, 3000);
+    assert.equal(status.state, "planned");
+    assert.equal(status.events.length, 1, "superseded events are dropped");
+
+    status = h.bg.applyLaunchEvent(status, { event: "started", launchId: "planned-1-1", pid: 111 }, 4000);
+    assert.equal(status.state, "starting");
+    assert.equal(status.events.length, 2);
+  });
+
   it("moves launch status through planned, started, first-frame, failover, quality and ended", () => {
     const h = createBackgroundHarness();
     let status = h.bg.applyLaunchEvent(null, {
