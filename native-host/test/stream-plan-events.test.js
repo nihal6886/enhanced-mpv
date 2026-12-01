@@ -128,7 +128,9 @@ describe("launch port validation", () => {
     assert.equal("http-header-fields" in planEntryOptions({ url: "https://cdn.example.test/a.mp4", headers: {} }), false);
     const args = planLaunchArgs("pipe-1");
     assert.equal(args.includes("--force-window=immediate"), true);
-    assert.equal(args.includes("--idle=no"), true, "a planned player must exit with its session");
+    // A rejected rung must not end the playlist, and the host quits the
+    // finished session itself, so idle stays on for planned launches.
+    assert.equal(args.includes("--idle=yes"), true, "a planned player must survive a rejected rung");
     // The script-opts value also carries ytdl_hook-ytdl_path when a yt-dlp
     // build exists on this machine, so match the prefix rather than the whole arg.
     assert.equal(args.some((arg) => arg.startsWith("--script-opts=stream-controller-ladder=1")), true);
@@ -455,59 +457,23 @@ describe("launchPlanned ladder", () => {
     assert.equal(emitted[3].ms, 850);
     assert.equal(emitted[4].code, 0);
 
-    // The primary is passed on the command line inside a per-file option group,
-    // so only the alternates are appended over IPC after the pipe answers.
-    const open = spawnArgs.indexOf("--{");
-    const close = spawnArgs.indexOf("--}");
-    assert.ok(open >= 0 && close > open, "the primary must sit inside a per-file group");
-    assert.equal(spawnArgs.slice(open + 1, close).includes("http://127.0.0.1:9000/first.mp4"), true);
-    assert.equal(spawnArgs.at(-1), "--}");
-    const loads = calls.filter((command) => command[0] === "loadfile");
-    assert.equal(loads.length, 1);
-    assert.equal(loads[0][2], "append");
-    assert.equal(loads[0][1], "http://127.0.0.1:9000/second.mp4");
-    assert.equal(loads[0][4].start, "+4");
-    assert.equal(calls.some((command) => command[0] === "set_property" && command[1] === "idle"), false);
+    // Every rung is on the command line in its own per-file group: a primary
+    // rejected at open (403) exits an idle=no player before the host can
+    // append anything, so mpv must already own the next entry to advance.
+    const groups = [];
+    for (let i = 0; i < spawnArgs.length; i += 1) {
+      if (spawnArgs[i] === "--{") groups.push(spawnArgs.slice(i + 1, spawnArgs.indexOf("--}", i)));
+    }
+    assert.equal(groups.length, 2, "one group per ladder rung");
+    assert.equal(groups[0][0], "http://127.0.0.1:9000/first.mp4");
+    assert.equal(groups[1][0], "http://127.0.0.1:9000/second.mp4");
+    assert.equal(groups[1].includes("--start=+4"), true);
+    // A rejected rung must not end the playlist, and the host must quit the
+    // finished session itself so the failed rung's exit code is not reported.
+    assert.equal(spawnArgs.includes("--idle=yes"), true);
+    assert.equal(calls.filter((command) => command[0] === "loadfile").length, 0);
     assert.equal(result.ok, true);
     assert.equal(result.events.length, 5);
-  });
-
-  it("treats a rejected loadfile as a load failure instead of idling", async () => {
-    const child = new FakeChild();
-    const emitted = [];
-    const thinCalls = [];
-    const ipc = async (command) => (command[0] === "loadfile"
-      ? { error: "invalid parameter" }
-      : { error: "success", data: null });
-    const result = await launchPlanned({
-      allowLoopback: true,
-      // The primary plays from the command line, so the IPC loadfile under test
-      // is the first alternate rung.
-      ladder: [
-        entry("http://127.0.0.1:9000/first.mp4"),
-        entry("http://127.0.0.1:9000/second.mp4"),
-      ],
-      noReuse: true,
-    }, (event) => emitted.push(event), {
-      findMpv: () => "C:/mpv/mpv.exe",
-      spawn: () => child,
-      sendIpc: ipc,
-      isProcessAlive: () => false,
-      allowLoopback: true,
-      pollMs: 1000,
-      launchThin: async (message) => {
-        thinCalls.push(message);
-        return { ok: true, pid: 9999, code: "OK" };
-      },
-    });
-    const names = emitted.map((event) => event.event);
-    assert.equal(names.includes("failed"), true, "a rejected loadfile must be reported");
-    const failure = emitted.find((event) => event.event === "failed");
-    assert.equal(failure.code, "PLAN_LOAD_FAILED");
-    assert.equal(/loadfile rejected: invalid parameter/.test(failure.reason), true);
-    assert.equal(thinCalls.length, 1);
-    assert.equal(child.killed, true);
-    assert.equal(result.firstFrameMs, 0);
   });
 
   it("retries through launchThin when the plan player never renders a frame", async () => {
@@ -586,7 +552,7 @@ describe("launchPlanned ladder", () => {
     await until(() => spawnArgs.length > 0);
     assert.equal(spawnArgs.includes("--user-agent=Brave/158"), true);
     assert.equal(spawnArgs.includes("--referrer=http://127.0.0.1:9000/"), true);
-    assert.equal(spawnArgs.includes("--idle=no"), true);
+    assert.equal(spawnArgs.includes("--idle=yes"), true);
     // The cookie must reach mpv (it is a per-file header), but never the log.
     assert.equal(spawnArgs.some((a) => a.includes("not-a-real-secret")), true);
     child.emit("exit", 0);

@@ -729,10 +729,13 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
     "--terminal=yes",
     "--no-msg-color",
     "--term-status-msg=",
-    // The primary file is passed on the command line, so mpv has something to
-    // play before the first IPC command; idle=no then guarantees a finished or
-    // failed session cannot leave a force-window sitting on screen.
-    "--idle=no",
+    // The whole ladder is passed on the command line (see the spawn below), so
+    // mpv has a file before the first IPC command and a next entry if the
+    // primary is rejected. idle=yes keeps a rejected rung from ending the whole
+    // playlist: with idle=no a 403 primary exits mpv in ~100 ms and fails the
+    // launch. A finished session is quit by the host poll, which reports
+    // code 0 / cause quit instead of the failed rung's exit code.
+    "--idle=yes",
     "--input-ipc-server=" + ipcPipe,
     "--sid=auto",
     "--sub-auto=fuzzy",
@@ -769,9 +772,8 @@ const PRIMARY_GROUP_OPTIONS = new Set(["start", "ytdl", "force-media-title", "ht
 // inside it, so the primary URL must sit between the markers: with the URL after
 // --}, mpv discards every option in the group (mpv 0.42: --start=7 and
 // --force-media-title=GROUPED were ignored, and took effect once the URL moved
-// inside). Passing the primary at spawn time is what makes --idle=no safe:
-// without a file, an idle=no player exits before the host sends its first
-// command.
+// inside). Passing the rungs at spawn time is also what keeps a rejected entry
+// from ending the session: the next one is already in the playlist.
 function planPrimaryArgs(entry, cfg = null, promote = [], promotedValues = null) {
   if (!entry || !entry.url) return [];
   const options = planEntryOptions(entry, cfg, promote, promotedValues);
@@ -797,27 +799,6 @@ async function waitForPlanIpc(target, deps = {}) {
     }
   }
   throw lastError || new Error("mpv IPC did not become ready");
-}
-
-async function loadPlanEntry(target, entry, mode, deps = {}) {
-  const ipcSend = deps.sendIpc || sendIpc;
-  let lastError = null;
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      const reply = await ipcSend(["loadfile", entry.url, mode, -1,
-        planEntryOptions(entry, deps.config, deps.promote, deps.promoteValues)], target, 900);
-      // mpv answers a rejected option map with error "invalid parameter" and
-      // then sits idle forever, so a non-success reply is a load failure.
-      if (!reply || (reply.error && reply.error !== "success")) {
-        throw new Error("loadfile rejected: " + String((reply && reply.error) || "no reply"));
-      }
-      return reply;
-    } catch (error) {
-      lastError = error;
-      await sleep(120);
-    }
-  }
-  throw lastError || new Error("loadfile failed");
 }
 
 // sub-add must land after file-loaded: the primary's track list (and sid=auto)
@@ -1166,6 +1147,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const promoteValues = promotedHeaderValues(plan.primary, promotion);
   const planDeps = { ...deps, promote: promotion, promoteValues };
   const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, planDeps);
+  // The whole ladder is on the command line, each rung in its own per-file
+  // group. Alternates appended over IPC lose the race: a rejected primary
+  // (403) exits an idle=no player in ~100 ms, before the pipe exists, so mpv
+  // must already own the next entry to advance (measured: 1.7 s to a frame on
+  // entry 2 versus a dead player with the IPC append).
+  const ladderArgs = [plan.primary, ...plan.fallbacks]
+    .filter((rung) => rung && rung.url)
+    .flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
   // A planned launch is the only player the user asked for: retire every
   // recorded player before spawning so two windows can never coexist.
   await players.withLock(registryFile, async () => {
@@ -1175,7 +1164,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }, deps);
   let child;
   try {
-    child = (deps.spawn || spawn)(mpvBin, [...args, ...planPrimaryArgs(plan.primary, cfg, promotion, promoteValues)], {
+    child = (deps.spawn || spawn)(mpvBin, [...args, ...ladderArgs], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: false,
       shell: false,
@@ -1295,10 +1284,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   try {
     await waitForPlanIpc(ipcPipe, deps);
-    // The primary already plays from the command line; only the alternates are
-    // appended over IPC, so a slow first load cannot race a second replace.
-    const loadDeps = { ...planDeps, config: cfg };
-    for (const entry of plan.fallbacks) await loadPlanEntry(ipcPipe, entry, "append", loadDeps);
     // HLS start is applied here, after the manifest duration is known, instead
     // of in the loadfile options (see planEntryOptions).
     const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);
