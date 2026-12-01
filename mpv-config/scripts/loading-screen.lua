@@ -1,8 +1,9 @@
 -- Cold-launch loader. Geometry is built once; ticks update transforms and text only.
+-- Bitmap stickers are re-sent to mpv only when an overlay id's integer state changes.
 local mp = require("mp")
 local msg = require("mp.msg")
 local options = require("mp.options")
-local opts = { max_visible = 20, end_file_grace = 1.5, reveal = 0.45, creep = true }
+local opts = { max_visible = 20, end_file_grace = 1.5, reveal = 0.45, creep = true, max_fps = 144 }
 options.read_options(opts, "loading_screen")
 
 local function add_module_path(pattern)
@@ -51,10 +52,15 @@ for i, asset in ipairs(STICKER_ASSETS) do
         msg.warn("missing sticker asset: " .. asset.file .. " (re-run scripts/install.ps1)")
     end
 end
-local overlay_cache = {}
+-- Last state sent to mpv per sticker overlay id (11..22): { x, y, asset, visible }.
+local overlay_state = {}
+local sticker_warned = false
 
+-- The canvas sits above the z=1000 OSC. z is a property of the overlay object,
+-- so it is set once here; update() never clears or re-uploads the bitmap overlays.
 local overlay = mp.create_osd_overlay("ass-events")
 pcall(function() overlay.z = 2000 end)
+local last_overlay_data, last_res_x, last_res_y
 local timer, started, minimum_visible_until, max_visible_deadline
 local arm_cold
 local start_file_seen = false
@@ -66,6 +72,8 @@ local target_progress, shown_progress = 0, 0
 local last_time, fade_started = 0, nil
 local stickers = {}
 local draw_buffer = {}
+local live_buffer, active_buffer = {}, {}
+local ticking = false
 local mouse_x, mouse_y, last_mouse_time = 0, 0, 0
 local previous_mouse_x, previous_mouse_y = 0, 0
 local mouse_blend = 0
@@ -77,7 +85,18 @@ local last_spawn_x, last_spawn_y = 0, 0
 local img_position, z_index, intro_spawned = 0, 1, 0
 local TRAIL_LERP = 0.1
 local TRAIL_THRESHOLD = 80
-local TRAIL_CADENCE = 1 / 60
+-- The reference motion is tuned at 60 Hz; per-frame constants are normalised
+-- against REFERENCE_FPS so the result is identical at any refresh rate.
+local REFERENCE_FPS = 60
+-- The timer follows the display (display-fps, clamped 60..144 Hz).
+local tick_interval = 1 / REFERENCE_FPS
+-- Readiness probing reads ~10 properties; 30 Hz is plenty at 144 Hz ticks.
+local READY_POLL = 1 / 30
+local last_ready_poll = 0
+-- Sub-pixel deadband: a settled badge or digit is pinned, and an emitted pixel
+-- only changes once the value is more than SETTLE_PX past the rounding edge.
+local SETTLE_PX = 0.35
+local SETTLE_VEL = SETTLE_PX * REFERENCE_FPS
 -- The 80 px reference spacing is calibrated for a 760 px viewport; scale it
 -- with the window so a small window is not empty and 4K is not overpacked.
 local TRAIL_REF_HEIGHT = 760
@@ -98,7 +117,8 @@ local ENTER_JITTER = { 1.00, 0.94, 1.06, 0.97, 1.04, 0.92, 1.08, 0.96, 1.03, 0.9
 -- it (older badges sit lower in the stack) instead of popping out of existence.
 local RETIRE_OMEGA, RETIRE_NEAR, RETIRE_MAX = 13, 10, 0.6
 -- Reveal: badges are flung outward from the screen centre, newest first.
-local EXIT_OMEGA, EXIT_STAGGER = 10, 0.008
+-- 14 rad/s clears even a centre-stacked badge well inside REVEAL_TOTAL.
+local EXIT_OMEGA, EXIT_STAGGER = 14, 0.008
 -- The canvas eases in over INTRO_FADE (no black-to-white flash) and badges
 -- start once it is mostly opaque.
 local INTRO_FADE, INTRO_DELAY = 0.16, 0.10
@@ -106,9 +126,9 @@ local INTRO_FADE, INTRO_DELAY = 0.16, 0.10
 local BLEND_UP, BLEND_DOWN = 0.07, 0.5
 -- Odometer ones column: a crisp ~0.25 s roll per digit with a tiny settle. The
 -- tens column is derived from it (CORE.tens_position) so both roll together.
-local ODO_ONES = { omega = 22, zeta = 0.8 }
+local ODO_ONES = { omega = 22, zeta = 0.9 }
 local PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX = 14, 600
-for i = 1, 12 do stickers[i] = {x=0,y=0,vx=0,vy=0,angle=0,asset=i} end
+for i = 1, 12 do stickers[i] = { x = 0, y = 0, vx = 0, vy = 0, angle = 0, asset = i } end
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 local function rgb_to_ass(hex)
@@ -154,59 +174,57 @@ local fallback_traced = false
 local end_file_timer
 
 -- Sticker overlays: exact pre-rendered BGRA bitmaps, ids 11..22.
--- Sticker 1 is leading and gets id 22 (top); sticker 12 gets id 11 (bottom).
--- An unused id is parked far off-screen instead of removed: overlay-remove
--- followed by a later overlay-add blinks the sticker off for one rendered
--- frame, which is the cold-start flicker. overlay-add with an existing id
--- updates the bitmap in place.
-local OFFSCREEN = -100000
--- Each overlay-add re-reads the badge .bgra and rebuilds its overlay bitmap, so
--- repainting all 12 on every 60 FPS tick is a full texture re-upload per frame
--- (frame-to-frame flicker under vo=gpu-next). The canvas keeps 60 FPS; badges
--- repaint at most STICKER_CADENCE apart and only when their STICKER_GRID pixel
--- position really moved.
-local STICKER_CADENCE = 1 / 30
-local STICKER_GRID = 2
-local next_sticker_at, last_sticker_count = 0, -1
-local function snap_sticker(value)
-    return math.floor(value / STICKER_GRID + 0.5) * STICKER_GRID
-end
-local function hide_sticker(id)
-    local cached = overlay_cache[id]
-    if not cached or cached.hidden then return end
-    local asset = STICKER_ASSETS[cached.asset]
-    local path = sticker_paths[cached.asset]
-    if not asset or not path then return end
-    mp.command_native({
-        name = "overlay-add", id = id, x = OFFSCREEN, y = OFFSCREEN,
-        file = path, offset = 0, fmt = "bgra",
+-- Sticker rank 1 (newest) gets id 22 (top); rank 12 gets id 11 (bottom).
+-- Every overlay-add re-reads the file and re-uploads the texture under
+-- vo=gpu-next, so a command is sent only when an id's integer x, y, asset or
+-- visibility actually changed. A free id is removed once, on the visible ->
+-- hidden transition, never parked off-screen and never re-added unchanged.
+local function overlay_put(id, asset_index, x, y)
+    local state = overlay_state[id]
+    if state and state.visible and state.x == x and state.y == y and state.asset == asset_index then
+        return
+    end
+    local asset = STICKER_ASSETS[asset_index]
+    local _, err = mp.command_native({
+        name = "overlay-add", id = id, x = x, y = y,
+        file = sticker_paths[asset_index], offset = 0, fmt = "bgra",
         w = asset.w, h = asset.h, stride = asset.stride,
     })
-    cached.x, cached.y, cached.hidden = OFFSCREEN, OFFSCREEN, true
+    if err and not sticker_warned then
+        sticker_warned = true
+        msg.warn("enhanced-mpv-loading: overlay-add failed: " .. tostring(err))
+    end
+    if not state then
+        state = {}
+        overlay_state[id] = state
+    end
+    state.x, state.y, state.asset, state.visible = x, y, asset_index, true
 end
+local function overlay_hide(id)
+    local state = overlay_state[id]
+    if not state or not state.visible then return end
+    mp.command_native({ name = "overlay-remove", id = id })
+    state.visible = false
+end
+-- Update order matters. Adds run bottom id first: when the ring shifts (a
+-- spawn or a retirement) id k takes the content id k+1 held, so the sticker is
+-- briefly drawn twice at the same spot, which is invisible. Top-first would
+-- blank one sticker for a rendered frame. Frees run last for the same reason.
 local function render_sticker_overlays(badges, count)
-    for i = 1, count do
-        local id = 10 + (13 - i)
-        local badge = badges[i]
-        local cached = overlay_cache[id]
-        if badge and sticker_paths[badge.asset] then
-            local asset = STICKER_ASSETS[badge.asset]
-            local x = snap_sticker(badge.x - asset.w / 2)
-            local y = snap_sticker(badge.y - asset.h / 2)
-            if not cached or cached.x ~= x or cached.y ~= y or cached.asset ~= badge.asset then
-                mp.command_native({
-                    name = "overlay-add", id = id, x = x, y = y,
-                    file = sticker_paths[badge.asset], offset = 0, fmt = "bgra",
-                    w = asset.w, h = asset.h, stride = asset.stride,
-                })
-                overlay_cache[id] = { x = x, y = y, asset = badge.asset }
-            end
-        elseif cached then
-            hide_sticker(id)
+    for id = 23 - count, 22 do
+        local badge = badges[23 - id]
+        local asset = badge and STICKER_ASSETS[badge.asset]
+        if asset and sticker_paths[badge.asset] then
+            local x = CORE.snap(badge.x - asset.w / 2, badge.sx, SETTLE_PX)
+            local y = CORE.snap(badge.y - asset.h / 2, badge.sy, SETTLE_PX)
+            badge.sx, badge.sy = x, y
+            overlay_put(id, badge.asset, x, y)
+        else
+            overlay_hide(id)
         end
     end
     for id = 11, 22 - count do
-        hide_sticker(id)
+        overlay_hide(id)
     end
 end
 
@@ -285,10 +303,12 @@ local function frame_arrived()
 end
 local function remove_overlay()
     if timer then timer:kill(); timer = nil end
+    ticking = false
     for id = 11, 22 do
         mp.command_native({ name = "overlay-remove", id = id })
     end
-    for k in pairs(overlay_cache) do overlay_cache[k] = nil end
+    for k in pairs(overlay_state) do overlay_state[k] = nil end
+    last_overlay_data, last_res_x, last_res_y = nil, nil, nil
     overlay.data = ""
     overlay:remove()
     visible = false
@@ -306,7 +326,6 @@ local function cleanup()
     last_spawn_x, last_spawn_y = 0, 0
     img_position, z_index, intro_spawned = 0, 1, 0
     mouse_blend = 0
-    next_sticker_at, last_sticker_count = 0, -1
 end
 local function on_end_file(event)
     -- Replacing a paused prewarm item or a fast 403/404 emits end-file during a
@@ -357,6 +376,7 @@ local function spawn_sticker(born, from_x, from_y, to_x, to_y, vx, vy)
     local travel = math.sqrt((to_x - from_x) ^ 2 + (to_y - from_y) ^ 2)
     b.zeta = math.min(1, ENTER_ZETA + (1 - ENTER_ZETA) * travel / ENTER_ZETA_SPAN)
     b.born, b.active, b.spawn_order = born, true, z_index
+    b.sx, b.sy = nil, nil
     b.exit_at, b.exit_x, b.exit_y = nil, nil, nil
     b.angle = CORE.trail_rotation(b.asset)
     return b
@@ -390,15 +410,15 @@ local function begin_reveal(live, cx, cy, w, h)
         end
     end
 end
--- ASS alpha: 0 is opaque. The canvas eases in at arm time and eases out during
--- the reveal; canvas, digits share the same byte (badges are bitmaps).
+-- ASS alpha: 0 is opaque. The canvas eases in (0.16 s, quadratic) at arm time and
+-- fades out with a cubic ease-out during the reveal; canvas, digits share the same byte (badges are bitmaps).
 local function canvas_alpha(now)
     local opacity = 1
     if started then
         opacity = CORE.ease_out((now - started) / INTRO_FADE)
     end
     if fade_started then
-        opacity = opacity * (1 - CORE.ease_out((now - fade_started) / REVEAL_FADE))
+        opacity = opacity * (1 - CORE.ease_out_cubic((now - fade_started) / REVEAL_FADE))
     end
     return math.floor((1 - opacity) * 255 + 0.5)
 end
@@ -424,9 +444,9 @@ local function digit_column(out, pos, x, y, scale, alpha_hex)
     }
     for _, strip in ipairs(strips) do
         local color, band = strip[1], strip[2]
-        digit_event(out, math.floor(x), math.floor(y - frac * h), curr, color, band, h, alpha_hex)
+        digit_event(out, CORE.round(x), CORE.round(y - frac * h), curr, color, band, h, alpha_hex)
         if frac > 0.005 then
-            digit_event(out, math.floor(x), math.floor(y + (1 - frac) * h), next_d, color, band, h, alpha_hex)
+            digit_event(out, CORE.round(x), CORE.round(y + (1 - frac) * h), next_d, color, band, h, alpha_hex)
         end
     end
 end
@@ -440,26 +460,129 @@ local function draw_digit(out, scale, alpha_hex)
         digit_column(out, cols[place + 1].pos, x, base_y, scale, alpha_hex)
     end
 end
+-- Pace the timer to the real display refresh (display-fps, clamped 60..144 Hz,
+-- 60 Hz when unknown). Writing timeout only changes the next period, so a
+-- monitor change never restarts the timer or the animation.
+local function apply_refresh_rate()
+    local fps = CORE.refresh_rate(mp.get_property_number("display-fps"), opts.max_fps)
+    tick_interval = 1 / fps
+    if ticking and timer then timer.timeout = tick_interval end
+end
+-- Steps every badge one frame and returns the live, ordered list in
+-- active_buffer. Kept out of tick() to stay under LuaJIT's 60-upvalue limit.
+local function step_badges(now, dt, w, h, cx, cy, count, idle)
+    -- Badge physics, newest first (so the head is stepped before the badges
+    -- that retire into it). Each badge is always in exactly one phase:
+    --   enter  : underdamped spring toward its pointer-path point
+    --   retire : critically damped pull into the head, removed once hidden
+    --   exit   : radial fling off-screen during the reveal
+    local live = live_buffer
+    for i = #live, 1, -1 do live[i] = nil end
+    for i = 1, count do
+        if stickers[i].active then live[#live + 1] = stickers[i] end
+    end
+    table.sort(live, function(a, b) return a.spawn_order > b.spawn_order end)
+    if fade_started then begin_reveal(live, cx, cy, w, h) end
+    local head
+    for _, b in ipairs(live) do
+        if now - b.born < TRAIL_LIFETIME then head = b; break end
+    end
+    local active = active_buffer
+    for i = #active, 1, -1 do active[i] = nil end
+    for _, b in ipairs(live) do
+        local age = now - b.born
+        local phase = "enter"
+        if b.exit_at and now >= b.exit_at then
+            phase = "exit"
+        elseif age >= TRAIL_LIFETIME then
+            phase = "retire"
+        end
+        local gx, gy, omega, zeta
+        if phase == "exit" then
+            gx, gy, omega, zeta = b.exit_x, b.exit_y, EXIT_OMEGA, 1
+        elseif phase == "retire" then
+            gx, gy = head and head.x or cache_x, head and head.y or cache_y
+            omega, zeta = RETIRE_OMEGA, 1
+        else
+            gx, gy = b.to_x, b.to_y
+            omega, zeta = ENTER_OMEGA * (ENTER_JITTER[b.asset] or 1), b.zeta or ENTER_ZETA
+        end
+        b.x, b.vx = CORE.spring_step(b.x, b.vx, gx, dt, omega, zeta)
+        b.y, b.vy = CORE.spring_step(b.y, b.vy, gy, dt, omega, zeta)
+        if phase == "enter" then
+            -- The enter target is fixed, so a spring inside the deadband is
+            -- pinned: a stationary badge sits on one pixel instead of ringing.
+            b.x, b.vx = CORE.settle(b.x, b.vx, gx, SETTLE_PX, SETTLE_VEL)
+            b.y, b.vy = CORE.settle(b.y, b.vy, gy, SETTLE_PX, SETTLE_VEL)
+        end
+        local done = false
+        if phase == "retire" then
+            local ddx, ddy = b.x - gx, b.y - gy
+            done = ddx * ddx + ddy * ddy < RETIRE_NEAR * RETIRE_NEAR
+                or age > TRAIL_LIFETIME + RETIRE_MAX
+        elseif phase == "exit" then
+            local asset = STICKER_ASSETS[b.asset]
+            local margin = asset and math.max(asset.w, asset.h) * 0.5 or 105
+            done = b.x < -margin or b.x > w + margin or b.y < -margin or b.y > h + margin
+        end
+        if done then b.active = false else active[#active + 1] = b end
+    end
+    if idle and intro_spawned >= count and #active == 0 and z_index ~= 1 then z_index = 1 end
+    return active
+end
+
+-- Counter milestones, creep, chase and the odometer springs for one frame.
+local function update_counter(now, dt, scale)
+    -- Real milestones only. Between them the goal creeps asymptotically toward
+    -- (never reaching) the next one so a slow link reads as slow, not frozen.
+    if file_loaded then set_progress(32) end
+    if tracks_ready then set_progress(55) end
+    local cache = mp.get_property_number("demuxer-cache-duration", 0) or 0
+    if file_loaded and cache >= 2 then set_progress(78) end
+    if current_frame_ready then
+        -- First frame: sprint the counter to 99 while the reveal plays.
+        shown_progress = CORE.progress_ease(shown_progress, 99, dt, PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX)
+    else
+        local goal = target_progress
+        if CREEP then goal = CORE.creep(target_progress, now - target_changed_at) end
+        shown_progress = CORE.progress_ease(shown_progress, goal, dt)
+    end
+    shown_progress = clamp(shown_progress, 0, 99)
+    local ones_target = CORE.odometer_target(shown_progress)
+    cols[1].pos, cols[1].vel = CORE.spring_step(
+        cols[1].pos, cols[1].vel, ones_target, dt, ODO_ONES.omega, ODO_ONES.zeta)
+    -- The deadband is 0.35 px expressed in digit units, so the glyph locks onto
+    -- its slot exactly instead of leaving a fractional roll behind.
+    local digit_px = math.max(1, math.floor(165 * scale))
+    cols[1].pos, cols[1].vel = CORE.settle(
+        cols[1].pos, cols[1].vel, ones_target, SETTLE_PX / digit_px, SETTLE_VEL / digit_px)
+    cols[2].pos = CORE.tens_position(cols[1].pos)
+end
+
 local function tick(now)
     if not visible then return end
     if not started then return end
-    frame_arrived()
+    if now - last_ready_poll >= READY_POLL then
+        last_ready_poll = now
+        frame_arrived()
+    end
     if not fade_started and max_visible_deadline and now >= max_visible_deadline then
         trace("ceiling " .. MAX_VISIBLE_SECONDS .. "s reached without a ready frame")
         fade_started = now
     end
-    local dt = clamp(now - last_time, 0, 0.05)
+    local dt = CORE.frame_dt(now, last_time, 0.05)
     last_time = now
     if current_frame_ready and not fade_started and now >= (minimum_visible_until or 0) then
         set_progress(99)
         fade_started = now
     end
-    -- The reference trail is a 12-sticker, 60 FPS effect. Reducing the count
-    -- or cadence under load collapses the stickers onto one coordinate, so the
-    -- timer stays at TRAIL_CADENCE and every sticker stays in the chain.
+    -- The reference trail is a 12-sticker effect tuned at 60 Hz. Reducing the
+    -- count under load collapses the stickers onto one coordinate, so every
+    -- sticker stays in the chain; dt-normalised motion keeps it rate-independent.
     if fade_started and now - fade_started >= REVEAL_TOTAL then cleanup(); return end
 
-    local w, h = dimensions()
+    -- width/height are pushed by the osd-dimensions observer.
+    local w, h = width, height
     local cx, cy, scale = center_and_scale()
     local count = #stickers
     -- Poll the real pointer every frame. mpv reports hover=false when the
@@ -491,9 +614,9 @@ local function tick(now)
     ty = ty + (mouse_y - ty) * mouse_blend
 
     -- cacheMousePos: exactly 0.1 of the remaining distance per 60 Hz frame,
-    -- normalized by dt so a dropped frame does not slow the follower.
+    -- normalized by dt so neither a dropped frame nor a 144 Hz tick changes the follow speed.
     local old_cache_x, old_cache_y = cache_x, cache_y
-    local factor = CORE.lerp_factor(TRAIL_LERP, dt, 1 / TRAIL_CADENCE)
+    local factor = CORE.lerp_factor(TRAIL_LERP, dt, REFERENCE_FPS)
     cache_x = cache_x + (tx - cache_x) * factor
     cache_y = cache_y + (ty - cache_y) * factor
     -- Head velocity: new badges are born carrying a share of it.
@@ -525,80 +648,15 @@ local function tick(now)
             for k = 1, steps do
                 local ratio = k / steps
                 local px, py = origin_x + dx * ratio, origin_y + dy * ratio
-                spawn_sticker(now - (steps - k) / 60, cache_x, cache_y, px, py, birth_vx, birth_vy)
+                spawn_sticker(now - (steps - k) / REFERENCE_FPS, cache_x, cache_y, px, py, birth_vx, birth_vy)
                 last_spawn_x, last_spawn_y = px, py
             end
         end
     end
 
-    -- Badge physics, newest first (so the head is stepped before the badges
-    -- that retire into it). Each badge is always in exactly one phase:
-    --   enter  : underdamped spring toward its pointer-path point
-    --   retire : critically damped pull into the head, removed once hidden
-    --   exit   : radial fling off-screen during the reveal
-    local live = {}
-    for i = 1, count do
-        if stickers[i].active then live[#live + 1] = stickers[i] end
-    end
-    table.sort(live, function(a, b) return a.spawn_order > b.spawn_order end)
-    if fade_started then begin_reveal(live, cx, cy, w, h) end
-    local head
-    for _, b in ipairs(live) do
-        if now - b.born < TRAIL_LIFETIME then head = b; break end
-    end
-    local active = {}
-    for _, b in ipairs(live) do
-        local age = now - b.born
-        local phase = "enter"
-        if b.exit_at and now >= b.exit_at then
-            phase = "exit"
-        elseif age >= TRAIL_LIFETIME then
-            phase = "retire"
-        end
-        local gx, gy, omega, zeta
-        if phase == "exit" then
-            gx, gy, omega, zeta = b.exit_x, b.exit_y, EXIT_OMEGA, 1
-        elseif phase == "retire" then
-            gx, gy = head and head.x or cache_x, head and head.y or cache_y
-            omega, zeta = RETIRE_OMEGA, 1
-        else
-            gx, gy = b.to_x, b.to_y
-            omega, zeta = ENTER_OMEGA * (ENTER_JITTER[b.asset] or 1), b.zeta or ENTER_ZETA
-        end
-        b.x, b.vx = CORE.spring_step(b.x, b.vx, gx, dt, omega, zeta)
-        b.y, b.vy = CORE.spring_step(b.y, b.vy, gy, dt, omega, zeta)
-        local done = false
-        if phase == "retire" then
-            local ddx, ddy = b.x - gx, b.y - gy
-            done = ddx * ddx + ddy * ddy < RETIRE_NEAR * RETIRE_NEAR
-                or age > TRAIL_LIFETIME + RETIRE_MAX
-        elseif phase == "exit" then
-            local asset = STICKER_ASSETS[b.asset]
-            local margin = asset and math.max(asset.w, asset.h) * 0.5 or 105
-            done = b.x < -margin or b.x > w + margin or b.y < -margin or b.y > h + margin
-        end
-        if done then b.active = false else active[#active + 1] = b end
-    end
-    if idle and intro_spawned >= count and #active == 0 and z_index ~= 1 then z_index = 1 end
+    local active = step_badges(now, dt, w, h, cx, cy, count, idle)
 
-    -- Real milestones only. Between them the goal creeps asymptotically toward
-    -- (never reaching) the next one so a slow link reads as slow, not frozen.
-    if file_loaded then set_progress(32) end
-    if tracks_ready then set_progress(55) end
-    local cache = mp.get_property_number("demuxer-cache-duration", 0) or 0
-    if file_loaded and cache >= 2 then set_progress(78) end
-    if current_frame_ready then
-        -- First frame: sprint the counter to 99 while the reveal plays.
-        shown_progress = CORE.progress_ease(shown_progress, 99, dt, PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX)
-    else
-        local goal = target_progress
-        if CREEP then goal = CORE.creep(target_progress, now - target_changed_at) end
-        shown_progress = CORE.progress_ease(shown_progress, goal, dt)
-    end
-    shown_progress = clamp(shown_progress, 0, 99)
-    cols[1].pos, cols[1].vel = CORE.spring_step(
-        cols[1].pos, cols[1].vel, CORE.odometer_target(shown_progress), dt, ODO_ONES.omega, ODO_ONES.zeta)
-    cols[2].pos = CORE.tens_position(cols[1].pos)
+    update_counter(now, dt, scale)
 
     local alpha = canvas_alpha(now)
     local alpha_hex = string.format("%02X", alpha)
@@ -610,17 +668,16 @@ local function tick(now)
     out[#out + 1] = "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H" .. back ..
         "&\\alpha&H" .. alpha_hex .. "&\\p1}m 0 0 l " .. w .. " 0 l " .. w .. " " .. h ..
         " l 0 " .. h .. " l 0 0{\\p0}"
-    -- The newest active badge is first, so it keeps overlay id 22 on top. A
-    -- count change repaints at once (a freed id must be parked this frame);
-    -- otherwise the badges wait for the next sticker cadence.
-    if now >= next_sticker_at or #active ~= last_sticker_count then
-        render_sticker_overlays(active, #active)
-        next_sticker_at, last_sticker_count = now + STICKER_CADENCE, #active
-    end
+    -- The newest active badge is first, so it keeps overlay id 22 on top.
+    render_sticker_overlays(active, #active)
     draw_digit(out, scale, alpha_hex)
-    overlay.res_x, overlay.res_y, overlay.data = w, h, table.concat(out, "\n")
-    pcall(function() overlay.z = 2000 end)
-    overlay:update()
+    -- Skip the update when nothing changed (settled digits, opaque canvas).
+    local data = table.concat(out, "\n")
+    if data ~= last_overlay_data or w ~= last_res_x or h ~= last_res_y then
+        last_overlay_data, last_res_x, last_res_y = data, w, h
+        overlay.res_x, overlay.res_y, overlay.data = w, h, data
+        overlay:update()
+    end
 end
 
 local function reset_trail(cx, cy)
@@ -628,14 +685,12 @@ local function reset_trail(cx, cy)
     last_spawn_x, last_spawn_y = cx, cy
     img_position, z_index, intro_spawned = 0, 1, 0
     mouse_blend = 0
-    -- A fresh arm must paint every badge on its first tick, not up to one
-    -- sticker cadence later.
-    next_sticker_at, last_sticker_count = 0, -1
     for i = 1, 12 do
         local b = stickers[i]
         b.x, b.y, b.vx, b.vy = cx, cy, 0, 0
         b.to_x, b.to_y = cx, cy
         b.born, b.active, b.spawn_order = 0, false, 0
+        b.sx, b.sy = nil, nil
         b.exit_at, b.exit_x, b.exit_y = nil, nil, nil
         b.angle = CORE.trail_rotation(i)
     end
@@ -675,9 +730,13 @@ arm_cold = function(restart)
     local function first_tick()
         if not visible then return end
         started, last_time = mp.get_time(), mp.get_time()
+        last_ready_poll = 0
         max_visible_deadline = started + MAX_VISIBLE_SECONDS
         trace("overlay visible")
-        timer = mp.add_periodic_timer(TRAIL_CADENCE, function() tick(mp.get_time()) end)
+        apply_refresh_rate()
+        trace(string.format("tick %.1f Hz", 1 / tick_interval))
+        timer = mp.add_periodic_timer(tick_interval, function() tick(mp.get_time()) end)
+        ticking = true
         tick(started)
     end
     timer = mp.add_timeout(0.001, first_tick)
@@ -730,6 +789,15 @@ end)
 mp.observe_property("demuxer-cache-duration", "number", function(_, value)
     if (tonumber(value) or 0) >= 1.0 then frame_arrived() end
 end)
+-- The window can resize or move to another monitor mid-load. Neither touches
+-- the sticker overlays: positions are recomputed from the new size on the next
+-- tick, and unchanged integer state is never re-sent.
+mp.observe_property("osd-dimensions", "native", function(_, value)
+    if type(value) ~= "table" then return end
+    local w, h = tonumber(value.w), tonumber(value.h)
+    if w and h and w > 0 and h > 0 then width, height = CORE.round(w), CORE.round(h) end
+end)
+mp.observe_property("display-fps", "number", function() apply_refresh_rate() end)
 mp.register_event("end-file", on_end_file)
 mp.register_event("shutdown", cleanup)
 

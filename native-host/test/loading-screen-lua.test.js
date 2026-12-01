@@ -33,13 +33,16 @@ test("loading-screen paints the warm off-white canvas with non-FF alpha while ar
     "alpha is 0 (opaque) once the intro fade has finished and no reveal is running");
   assert.match(source, /CORE\.ease_out\(\(now - started\) \/ INTRO_FADE\)/,
     "canvas eases in instead of flashing from black to off-white");
-  assert.match(source, /CORE\.ease_out\(\(now - fade_started\) \/ REVEAL_FADE\)/,
-    "canvas eases out over the reveal");
+  assert.match(source, /CORE\.ease_out_cubic\(\(now - fade_started\) \/ REVEAL_FADE\)/,
+    "canvas fades out with a cubic ease-out over the reveal");
+  assert.match(source, /local INTRO_FADE, INTRO_DELAY = 0\.16, 0\.10/, "0.16 s intro fade-in");
   // Every painted layer (canvas, stickers, digits) must use the same alpha byte.
   assert.ok((source.match(/alpha_hex/g) || []).length >= 3,
     "canvas, stickers and digits must share alpha_hex");
   const z = Number((source.match(/overlay\.z = (\d+)/) || [])[1]);
-  assert.ok(Number.isFinite(z) && z >= 1000, "loading overlay must render above the z=1000 OSC");
+  assert.equal(z, 2000, "loading overlay must render above the z=1000 OSC");
+  assert.equal((source.match(/overlay\.z = /g) || []).length, 1,
+    "z is set once at creation, not rewritten on every tick");
 });
 
 test("loading-screen keeps the reference layout: clean minimal canvas and 2-digit odometer", () => {
@@ -58,7 +61,8 @@ test("loading-screen keeps the reference layout: clean minimal canvas and 2-digi
   assert.doesNotMatch(source, /REFERENCE_POP/, "retire stagger is gone: the tail now retires into the head");
   assert.match(source, /local TRAIL_LERP = 0\.1/);
   assert.match(source, /local TRAIL_THRESHOLD = 80/);
-  assert.match(source, /local TRAIL_CADENCE = 1 \/ 60/);
+  assert.match(source, /local REFERENCE_FPS = 60/);
+  assert.doesNotMatch(source, /TRAIL_CADENCE/, "the fixed 60 Hz cadence is replaced by display pacing");
   assert.match(source, /local count = #stickers/, "all 12 stickers stay in the trail");
   assert.match(source, /local mouse = mp\.get_property_native\("mouse-pos"\)/,
     "the real cursor is polled every frame, not only at high tier");
@@ -109,11 +113,107 @@ test("sticker assets: 12 pre-rendered BGRA overlays", () => {
 
 test("stickers render via overlay-add in DOM stacking order", () => {
   assert.match(source, /name = "overlay-add"/);
-  assert.match(source, /id = 10 \+ \(13 - i\)/); // sticker 1 -> id 22 on top
+  assert.match(source, /for id = 23 - count, 22 do/, "adds run bottom id first, newest (rank 1) lands on id 22");
+  assert.match(source, /local badge = badges\[23 - id\]/, "rank 1 -> id 22 (top), rank 12 -> id 11");
   assert.match(source, /fmt = "bgra"/);
   assert.match(source, /offset = 0/);
-  assert.match(source, /for id = 11, 22 do/); // removed in remove_overlay
-  assert.match(source, /name = "overlay-remove"/);
+  assert.match(source, /for id = 11, 22 do[\s\S]*name = "overlay-remove"/, "full teardown removes ids 11..22");
+  assert.match(source, /for id = 11, 22 - count do\s*\n\s*overlay_hide\(id\)/, "frees run after every add");
+  const adds = source.indexOf("for id = 23 - count, 22 do");
+  const frees = source.indexOf("for id = 11, 22 - count do");
+  assert.ok(adds > 0 && frees > adds, "free ids are released after the adds, never before");
+});
+
+test("overlay-add is dirty-state cached per id: only integer x/y/asset/visibility changes are sent", () => {
+  assert.match(source, /local overlay_state = \{\}/);
+  assert.doesNotMatch(source, /overlay_cache/, "the old per-id cache is replaced");
+  assert.match(source, /state and state\.visible and state\.x == x and state\.y == y and state\.asset == asset_index/,
+    "an identical (x, y, asset, visible) state must return before any command is issued");
+  assert.match(source, /state\.x, state\.y, state\.asset, state\.visible = x, y, asset_index, true/);
+  // Exactly one overlay-add call site, and it sits behind that early return.
+  assert.equal((source.match(/name = "overlay-add"/g) || []).length, 1, "single overlay-add call site");
+  const put = source.slice(source.indexOf("local function overlay_put"), source.indexOf("local function overlay_hide"));
+  assert.ok(put.indexOf("return\n    end") < put.indexOf('name = "overlay-add"'), "dirty check precedes overlay-add");
+  // Hiding is a one-time remove on the visible -> hidden edge; nothing is parked off-screen.
+  assert.doesNotMatch(source, /OFFSCREEN|hide_sticker|-100000/, "no parked off-screen overlay-add");
+  const hide = source.slice(source.indexOf("local function overlay_hide"), source.indexOf("local function render_sticker_overlays"));
+  assert.match(hide, /if not state or not state\.visible then return end/);
+  assert.match(hide, /name = "overlay-remove"/);
+  assert.match(hide, /state\.visible = false/);
+  // Hysteresis: the emitted pixel comes from CORE.snap and is remembered on the badge.
+  assert.match(source, /local x = CORE\.snap\(badge\.x - asset\.w \/ 2, badge\.sx, SETTLE_PX\)/);
+  assert.match(source, /local y = CORE\.snap\(badge\.y - asset\.h \/ 2, badge\.sy, SETTLE_PX\)/);
+  assert.match(source, /badge\.sx, badge\.sy = x, y/);
+});
+
+test("start-file / file-loaded / osd-dimensions never clear or re-upload live overlays", () => {
+  const armStart = source.indexOf("arm_cold = function(restart)");
+  const armEnd = source.indexOf("local function first_tick()");
+  const restartBranch = source.slice(armStart, source.indexOf("    cleanup()\n    cold_armed, visible = true, true", armStart));
+  assert.ok(armEnd > armStart && restartBranch.length > 0);
+  assert.match(restartBranch, /if visible and restart then/);
+  assert.doesNotMatch(restartBranch, /overlay-remove|remove_overlay|cleanup\(|overlay:remove|overlay-add/,
+    "a start-file restart while visible must keep the sticker overlays untouched");
+  const fileLoaded = source.slice(source.indexOf('mp.register_event("file-loaded"'), source.indexOf('mp.observe_property("track-list"'));
+  assert.doesNotMatch(fileLoaded, /overlay|remove/);
+  const dims = source.slice(source.indexOf('mp.observe_property("osd-dimensions"'), source.indexOf('mp.observe_property("display-fps"'));
+  assert.match(dims, /width, height = CORE\.round\(w\), CORE\.round\(h\)/);
+  assert.doesNotMatch(dims, /overlay|remove|update/, "a resize only updates the size; the next tick recomputes positions");
+  // The canvas is only re-sent when its content or size changed.
+  assert.match(source, /if data ~= last_overlay_data or w ~= last_res_x or h ~= last_res_y then/);
+  assert.match(source, /last_overlay_data, last_res_x, last_res_y = nil, nil, nil/, "state resets with overlay:remove()");
+});
+
+test("timer is paced to display-fps (60..144 Hz) with measured wall-clock dt", () => {
+  const core = fs.readFileSync(
+    path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
+  assert.match(source, /mp\.get_property_number\("display-fps"\)/);
+  assert.match(source, /CORE\.refresh_rate\(mp\.get_property_number\("display-fps"\), opts\.max_fps\)/);
+  assert.match(source, /local function apply_refresh_rate\(\)/);
+  assert.match(source, /tick_interval = 1 \/ fps/);
+  assert.match(source, /if ticking and timer then timer\.timeout = tick_interval end/,
+    "a monitor change retunes the running timer without restarting it");
+  assert.match(source, /mp\.add_periodic_timer\(tick_interval, function\(\) tick\(mp\.get_time\(\)\) end\)/);
+  assert.match(source, /mp\.observe_property\("display-fps", "number"/);
+  assert.match(source, /local dt = CORE\.frame_dt\(now, last_time, 0\.05\)/, "measured dt, clamped to 50 ms");
+  assert.match(source, /CORE\.lerp_factor\(TRAIL_LERP, dt, REFERENCE_FPS\)/, "follower is rate-independent");
+  assert.match(source, /spawn_sticker\(now - \(steps - k\) \/ REFERENCE_FPS, /);
+  assert.match(source, /local READY_POLL = 1 \/ 30/, "readiness probing does not run at display rate");
+  assert.match(source, /is_frame_truly_ready\(\)/, "readiness contract is preserved");
+  assert.match(source, /local MAX_VISIBLE_SECONDS = clamp\(tonumber\(opts\.max_visible\) or 20, 2, 300\)/);
+  assert.match(core, /M\.MIN_FPS, M\.MAX_FPS, M\.FALLBACK_FPS = 60, 144, 60/);
+  assert.match(core, /function M\.refresh_rate\(raw, max_fps\)/);
+  assert.match(core, /fps ~= fps/, "NaN display-fps falls back to 60 Hz");
+  assert.match(core, /function M\.frame_dt\(now, last, max_dt\)/);
+});
+
+test("sub-pixel hysteresis: round half-up, 0.35 px deadband, settled springs are pinned", () => {
+  const core = fs.readFileSync(
+    path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
+  assert.match(core, /function M\.round\(value\)\s*\n\s*return math\.floor\(value \+ 0\.5\)/);
+  assert.match(core, /function M\.snap\(value, last, band\)/);
+  assert.match(core, /math\.abs\(value - last\) < 0\.5 \+ \(band or 0\)/);
+  assert.match(core, /function M\.settle\(position, velocity, target, pos_band, vel_band\)/);
+  assert.match(core, /return target, 0, true/);
+  assert.match(source, /local SETTLE_PX = 0\.35/);
+  assert.match(source, /local SETTLE_VEL = SETTLE_PX \* REFERENCE_FPS/);
+  assert.match(source, /b\.x, b\.vx = CORE\.settle\(b\.x, b\.vx, gx, SETTLE_PX, SETTLE_VEL\)/);
+  assert.match(source, /b\.y, b\.vy = CORE\.settle\(b\.y, b\.vy, gy, SETTLE_PX, SETTLE_VEL\)/);
+  const enter = source.slice(source.indexOf('if phase == "enter" then\n            -- The enter target is fixed'));
+  assert.ok(enter.indexOf("CORE.settle(b.x") < enter.indexOf('if phase == "retire" then'),
+    "only the fixed-target enter phase is pinned; retire and exit chase moving targets");
+  assert.match(source, /SETTLE_PX \/ digit_px, SETTLE_VEL \/ digit_px/, "odometer deadband is 0.35 px in digit units");
+  assert.match(source, /CORE\.round\(y - frac \* h\)/, "digit rows round half-up instead of flooring");
+  assert.match(source, /local ODO_ONES = \{ omega = 22, zeta = 0\.9 \}/);
+});
+
+test("tick stays split so it fits LuaJIT's 60-upvalue limit", () => {
+  assert.match(source, /local function step_badges\(now, dt, w, h, cx, cy, count, idle\)/);
+  assert.match(source, /local function update_counter\(now, dt, scale\)/);
+  assert.match(source, /local active = step_badges\(now, dt, w, h, cx, cy, count, idle\)/);
+  assert.match(source, /update_counter\(now, dt, scale\)/);
+  assert.ok(source.indexOf("local function step_badges") < source.indexOf("local function tick(now)"));
+  assert.ok(source.indexOf("local function update_counter") < source.indexOf("local function tick(now)"));
 });
 
 test("loader trail physics: fixed-origin walk, velocity-born badges, spring phases", () => {
@@ -123,7 +223,7 @@ test("loader trail physics: fixed-origin walk, velocity-born badges, spring phas
   assert.match(source, /local TRAIL_THRESHOLD = 80/);
   assert.match(source, /local TRAIL_REF_HEIGHT = 760/);
   assert.match(source, /local TRAIL_MAX_PER_TICK = 4/);
-  assert.match(source, /CORE\.lerp_factor\(TRAIL_LERP, dt, 1 \/ TRAIL_CADENCE\)/);
+  assert.match(source, /CORE\.lerp_factor\(TRAIL_LERP, dt, REFERENCE_FPS\)/);
   assert.match(source, /local spacing = TRAIL_THRESHOLD \* clamp\(math\.min\(w, h\) \/ TRAIL_REF_HEIGHT, 0\.75, 1\.5\)/);
   assert.match(source, /local function spawn_sticker\(born, from_x, from_y, to_x, to_y, vx, vy\)/);
   // Regression: stepping from the UPDATED last_spawn while scaling dx compounded
@@ -132,7 +232,7 @@ test("loader trail physics: fixed-origin walk, velocity-born badges, spring phas
   assert.match(source, /local px, py = origin_x \+ dx \* ratio, origin_y \+ dy \* ratio/);
   assert.doesNotMatch(source, /last_spawn_x \+ dx \* ratio/, "compounding spawn walk must not return");
   assert.match(source, /local steps = math\.min\(TRAIL_MAX_PER_TICK, math\.floor\(distance \/ spacing\)\)/);
-  assert.match(source, /spawn_sticker\(now - \(steps - k\) \/ 60, cache_x, cache_y, px, py, birth_vx, birth_vy\)/);
+  assert.match(source, /spawn_sticker\(now - \(steps - k\) \/ REFERENCE_FPS, cache_x, cache_y, px, py, birth_vx, birth_vy\)/);
   // Badge x/y are CENTRES; render_sticker_overlays subtracts half the bitmap once.
   // (Subtracting half at spawn as well offset every badge half a sticker up-left.)
   assert.match(source, /b\.x, b\.y = from_x, from_y/);
@@ -177,6 +277,7 @@ test("expired badges retire into the head; reveal flings them off-screen", () =>
   assert.match(source, /if not fade_started then\s*\n\s*if intro_spawned < count/,
     "no new badges may pop in while the reveal is running");
   assert.match(source, /local REVEAL_TOTAL = clamp\(tonumber\(opts\.reveal\) or 0\.45, 0\.15, 2\)/);
+  assert.match(source, /local EXIT_OMEGA, EXIT_STAGGER = 14, 0\.008/, "peel clears every badge inside REVEAL_TOTAL");
 });
 
 test("counter creeps between real milestones and sprints on the first frame", () => {
