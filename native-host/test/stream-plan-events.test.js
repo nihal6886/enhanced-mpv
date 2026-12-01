@@ -476,6 +476,35 @@ describe("launchPlanned ladder", () => {
     assert.equal(result.events.length, 5);
   });
 
+  it("emits started before any blocking HLS seek or IPC wait", async () => {
+    const child = new FakeChild(9182);
+    const emitted = [];
+    const ipcCalls = [];
+    const startedAt = Date.now();
+    const pending = launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/live.m3u8", { kind: "hls-media", start: 30 })],
+    }, (event) => emitted.push(event), {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      // Never answers: an mpv that is alive but not talking must not hold the
+      // launch report, the HLS duration poll or the subtitle attach.
+      sendIpc: (command) => { ipcCalls.push(command); return new Promise(() => {}); },
+      allowLoopback: true,
+      pollMs: 1000,
+      noFrameTimeoutMs: 20,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "no page URL", code: "BAD_URL" }),
+    });
+    await until(() => emitted.some((event) => event.event === "started"));
+    assert.ok(Date.now() - startedAt < 50, "started must not wait on the seek or the IPC probe");
+    assert.equal(emitted.find((event) => event.event === "started").pid, 9182);
+    assert.equal(ipcCalls.some((command) => command[0] === "get_property" && command[1] === "duration"),
+      false, "no seek may be attempted before started");
+    child.emit("exit", 0);
+    await pending;
+  });
+
   it("retries through launchThin when the plan player never renders a frame", async () => {
     const child = new FakeChild();
     const emitted = [];
