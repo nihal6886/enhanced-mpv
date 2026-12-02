@@ -399,11 +399,17 @@ async function launchThin(msg, deps = {}) {
 
   // Sidecar subtitles are materialized before the launch so a fresh player can
   // carry --sub-file and a reused one can sub-add them after loadfile.
+  // A warm YouTube cache hit carries the caption tracks captured with the
+  // prewarmed media URL, so the fast direct-URL launch keeps automatic
+  // English subtitles without making mpv re-run yt-dlp.
+  const pendingSubtitles = Array.isArray(msg.subtitles) && msg.subtitles.length
+    ? msg.subtitles
+    : (Array.isArray(resolved.subtitles) ? resolved.subtitles : []);
   let subtitleFiles = [];
-  if (Array.isArray(msg.subtitles) && msg.subtitles.length) {
+  if (pendingSubtitles.length) {
     try {
       subtitleFiles = await (deps.materializeSubtitles || materializeSubtitles)({
-        subtitles: msg.subtitles,
+        subtitles: pendingSubtitles,
         headers: msg.headers,
       }) || [];
     } catch {

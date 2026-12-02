@@ -584,7 +584,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(h.fetchCalls.length, 0);
   });
 
-  it("does not probe a signed manifest that already carries the browser headers", async () => {
+  it("does not probe a signed manifest with a real webRequest capture", async () => {
     const h = createBackgroundHarness({
       fetchImpl: () => { throw new Error("a signed manifest must not be probed"); },
     });
@@ -595,7 +595,10 @@ describe("Card S4b: launchPlan message and host event status", () => {
       candidates: [{
         url: "https://hls.shegu.net/m3u8_proxy/video/1/video.m3u8?KEY2=1796111259&KEY0=2&sign=abc",
         kind: "hls-video-only",
+        // accept proves a real request; the Origin/Referer/UA trio is also what
+        // backfillStreamHeaders synthesizes, so it alone is not evidence.
         headers: {
+          accept: "*/*",
           Referer: "https://www.febbox.com/share/abc",
           Origin: "https://www.febbox.com",
           "User-Agent": "Mozilla/5.0 Brave/158",

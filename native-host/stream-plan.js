@@ -70,8 +70,22 @@ function hasCapturedBrowserHeaders(candidate) {
   return names.has("origin") && names.has("referer") && names.has("user-agent");
 }
 
+// Origin/Referer/User-Agent are exactly what backfillStreamHeaders synthesizes
+// when a capture carried no webRequest headers, so those three alone cannot
+// prove the browser ever requested the manifest. Requiring at least one real
+// captured header keeps a never-answered, backfilled candidate from being
+// promoted blind: that is the shape that reached mpv and came back 403.
+const BACKFILLED_ONLY_HEADERS = new Set(["origin", "referer", "user-agent"]);
+
+function hasRealCapturedHeaders(candidate) {
+  const raw = candidate && candidate.headers;
+  if (!raw || typeof raw !== "object") return false;
+  return Object.keys(raw).some((name) => !BACKFILLED_ONLY_HEADERS.has(String(name).toLowerCase()));
+}
+
 function isSignedManifestCandidate(candidate) {
-  return Boolean(candidate && isSignedManifestUrl(candidate.url) && hasCapturedBrowserHeaders(candidate));
+  return Boolean(candidate && isSignedManifestUrl(candidate.url) &&
+    hasCapturedBrowserHeaders(candidate) && hasRealCapturedHeaders(candidate));
 }
 
 const FRAGMENT_EXT_RE = /\.(?:ts|m4s|cmfv|cmfa|cmft)$/i;

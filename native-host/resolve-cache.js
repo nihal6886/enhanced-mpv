@@ -284,6 +284,57 @@ function sanitizeHeaderMap(raw) {
   return out;
 }
 
+// A prewarmed -J dump already carries the caption tracks. Keeping their URLs in
+// the cache lets a warm click play the pre-resolved media URL again without
+// losing automatic subtitles: 8057eb7 handed mpv the watch page on every warm
+// hit so ytdl_hook could find captions, which cost a full extraction per click.
+const SUBTITLE_LANG_RANK = (language) => {
+  const lang = String(language || "").toLowerCase();
+  if (lang === "en") return 0;
+  if (lang === "en-us") return 1;
+  if (lang === "en-gb") return 2;
+  return 3;
+};
+
+function sanitizeSubtitleTracks(raw) {
+  const out = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || !isSafeUrl(item.url)) continue;
+    out.push({
+      url: item.url,
+      language: String(item.language || "").slice(0, 20),
+      name: sanitizeTitle(item.name || "").slice(0, 80),
+    });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+// English only, matching the shipped sub-langs=en.*; one rendition per language
+// (yt-dlp lists every format for the same language), vtt/srt only.
+function pickCaptionTracks(info) {
+  const out = [];
+  const seen = new Set();
+  for (const pool of [info && info.subtitles, info && info.automatic_captions]) {
+    if (!pool || typeof pool !== "object") continue;
+    for (const [language, entries] of Object.entries(pool)) {
+      const lang = String(language || "").toLowerCase();
+      if (lang && lang !== "en" && !/^en[-_]/.test(lang)) continue;
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || !isSafeUrl(entry.url)) continue;
+        const ext = String(entry.ext || "").toLowerCase();
+        if (ext && ext !== "vtt" && ext !== "srt") continue;
+        if (seen.has(lang)) break;
+        seen.add(lang);
+        out.push({ url: entry.url, language: String(language || ""), name: sanitizeTitle(entry.name || "").slice(0, 80) });
+        break;
+      }
+    }
+  }
+  return out.sort((a, b) => SUBTITLE_LANG_RANK(a.language) - SUBTITLE_LANG_RANK(b.language)).slice(0, 4);
+}
+
 function parseYtDlpOutput(stdout, pageUrl, options = {}) {
   const text = String(stdout || "").trim();
   if (!text) return null;
@@ -310,6 +361,7 @@ function parseYtDlpOutput(stdout, pageUrl, options = {}) {
           audioHeaders: sanitizeHeaderMap(chosen[0].headers || info.http_headers),
           title: sanitizeTitle(info.title || "").trim(),
           duration: Number.isFinite(Number(info.duration)) ? Number(info.duration) : 0,
+          subtitles: pickCaptionTracks(info),
         };
       }
       if (options.requireAudioLanguageMatch) {
@@ -332,6 +384,7 @@ function parseYtDlpOutput(stdout, pageUrl, options = {}) {
         audioHeaders: sanitizeHeaderMap((audioFmt && audioFmt.http_headers) || info.http_headers),
         title: sanitizeTitle(info.title || "").trim(),
         duration: Number.isFinite(Number(info.duration)) ? Number(info.duration) : 0,
+        subtitles: pickCaptionTracks(info),
       };
     }
 
@@ -346,6 +399,7 @@ function parseYtDlpOutput(stdout, pageUrl, options = {}) {
       audioHeaders: {},
       title: sanitizeTitle(info.title || "").trim(),
       duration: Number.isFinite(Number(info.duration)) ? Number(info.duration) : 0,
+      subtitles: pickCaptionTracks(info),
     };
   }
 
@@ -361,6 +415,7 @@ function parseYtDlpOutput(stdout, pageUrl, options = {}) {
     audioHeaders: {},
     title: "",
     duration: 0,
+    subtitles: [],
   };
 }
 
@@ -610,6 +665,7 @@ function writeEntry(videoId, data, options = {}) {
     audioUrl: data.audioUrl || null,
     headers: sanitizeHeaderMap(data.headers),
     audioHeaders: sanitizeHeaderMap(data.audioHeaders),
+    subtitles: sanitizeSubtitleTracks(data.subtitles),
     title: sanitizeTitle(data.title || ""),
     duration: Number.isFinite(Number(data.duration)) ? Number(data.duration) : 0,
     createdAt: Number(data.createdAt) || now,
@@ -1051,10 +1107,30 @@ async function resolveLaunchSource(msg, options = {}) {
   }
 
   if (entry) {
+    const cachedSubtitles = sanitizeSubtitleTracks(entry.subtitles);
+    if (cachedSubtitles.length) {
+      // Fast path: the prewarmed direct media URL plus the caption tracks that
+      // same dump captured. No yt-dlp at click time, and English subtitles stay
+      // automatic because the host materializes these URLs as sidecar files.
+      return {
+        videoId,
+        playUrl: entry.videoUrl,
+        audioUrl: entry.audioUrl || null,
+        headersPayload: entry.headers ? { headers: entry.headers } : {},
+        subtitles: cachedSubtitles,
+        title: (msg && msg.title) || entry.title || "",
+        duration: Number(msg && msg.duration) || Number(entry.duration) || 0,
+        useYtdl: false,
+        cacheHit: true,
+        inFlightWaited,
+      };
+    }
     // A cached entry holds a direct googlevideo.com media URL, which carries no
     // captionTracks. Launching it with --ytdl=no is why a prewarmed YouTube
     // click opened with zero subtitle tracks. Hand yt-dlp the watch page
     // instead so the caption-capable clients resolve subtitles with the media.
+    // Only entries without cached caption URLs (written before this field
+    // existed) pay that extraction.
     return {
       videoId,
       playUrl: pageUrl,

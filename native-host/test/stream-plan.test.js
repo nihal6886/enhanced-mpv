@@ -6,6 +6,7 @@ const {
   parseAttributeList, parseHls, mp4Boxes, initOnlyBody, classifyBody,
   probeCandidate, probeRace, pickVariant, previewGate, buildPlan,
   isInitSegmentUrl, isManifestUrl, isSignedManifestUrl, isSegmentUrl, headersForUrl, headerMap, drmInHls, drmInDash,
+  isSignedManifestCandidate,
 } = require("../stream-plan");
 
 // ---------- fixtures ----------
@@ -566,7 +567,10 @@ test("a split audio playlist never becomes a video rung", async () => {
 test("a signed manifest with captured browser headers skips the probe and keeps its audio", async () => {
   const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k.h265.m3u8?KEY2=1796111259&KEY0=2&KEY7=web_player&KEY8=1127680&sign=abc";
   const audioUrl = "https://hls.shegu.net/m3u8_proxy/video/1/audio_128.m3u8?KEY2=1796111259&sign=def";
+  // A real webRequest capture, not the synthesized Origin/Referer/UA trio: the
+  // blind promotion above only applies to a capture that proves a request.
   const browserHeaders = {
+    accept: "*/*",
     Referer: "https://www.febbox.com/share/abc",
     Origin: "https://www.febbox.com",
     "User-Agent": "Mozilla/5.0 Brave/158",
@@ -621,4 +625,13 @@ test("signed manifest detection needs an m3u8 path and a token parameter", () =>
   assert.equal(isSignedManifestUrl("https://cdn.test/video.m3u8?token=abc"), true);
   assert.equal(isSignedManifestUrl("https://cdn.test/video.m3u8?quality=720"), false);
   assert.equal(isSignedManifestUrl("https://cdn.test/video.mp4?sign=abc"), false);
+});
+
+test("a backfilled signed manifest is not promoted blind over a real capture", () => {
+  const url = "https://hls.shegu.net/m3u8_proxy/1/video.m3u8?KEY2=1796219594&sign=abc";
+  // backfillStreamHeaders synthesizes exactly these three when a scan had none.
+  const backfilled = { origin: "https://www.febbox.com", referer: "https://www.febbox.com/", "user-agent": "UA" };
+  assert.equal(isSignedManifestCandidate({ url, headers: backfilled }), false);
+  assert.equal(isSignedManifestCandidate({ url, headers: { ...backfilled, accept: "*/*" } }), true);
+  assert.equal(isSignedManifestCandidate({ url: "https://cdn.test/video.m3u8?sign=abc", headers: backfilled }), false);
 });

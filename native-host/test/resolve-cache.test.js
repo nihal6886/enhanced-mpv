@@ -173,6 +173,42 @@ describe("resolve-cache pure helpers", () => {
   });
 });
 
+describe("YouTube warm cache keeps the fast direct URL and its captions", () => {
+  it("captures English caption tracks from the prewarm JSON dump", () => {
+    const dump = JSON.stringify({
+      id: "jNQXAC9IVRw",
+      title: "T",
+      duration: 10,
+      requested_formats: [
+        { url: "https://a.googlevideo.com/v?expire=2000000000", vcodec: "avc1", acodec: "none" },
+        { url: "https://a.googlevideo.com/a?expire=2000000000", vcodec: "none", acodec: "mp4a" },
+      ],
+      automatic_captions: {
+        en: [{ ext: "vtt", url: "https://www.youtube.com/api/timedtext?lang=en" }],
+        de: [{ ext: "vtt", url: "https://www.youtube.com/api/timedtext?lang=de" }],
+      },
+    });
+    const parsed = parseYtDlpOutput(dump, "https://www.youtube.com/watch?v=jNQXAC9IVRw");
+    assert.equal(parsed.subtitles.length, 1);
+    assert.equal(parsed.subtitles[0].language, "en");
+    assert.equal(parsed.subtitles[0].url, "https://www.youtube.com/api/timedtext?lang=en");
+  });
+
+  it("replays the cached media URL and its captions instead of re-extracting the page", async () => {
+    const cacheDir = makeTempDir();
+    writeEntry("jNQXAC9IVRw", {
+      videoUrl: "https://a.googlevideo.com/v?expire=2000000000",
+      subtitles: [{ url: "https://www.youtube.com/api/timedtext?lang=en", language: "en" }],
+    }, { cacheDir });
+
+    const hit = await resolveLaunchSource({ url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" }, { cacheDir });
+    assert.equal(hit.cacheHit, true);
+    assert.equal(hit.useYtdl, false);
+    assert.equal(hit.playUrl, "https://a.googlevideo.com/v?expire=2000000000");
+    assert.equal(hit.subtitles.length, 1);
+  });
+});
+
 describe("resolve-cache disk persistence, locking, and launch resolution", () => {
   let cacheDir;
 

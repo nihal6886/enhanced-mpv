@@ -534,6 +534,10 @@ function viewState(tabId, pageUrl) {
 
 const MAX_DIAGNOSTICS_CHARS = 48 * 1024;
 const EXPIRY_QUERY_PARAM_RE = /^(?:exp|expire|expires|expiry|expiration)$/i;
+// FebBox/hls.shegu.net sign the proxy manifest with KEY2=<epoch seconds>, while
+// KEY7/KEY8 stay non-numeric version ids, so only a 10-digit KEY* value is an
+// expiry. Before this, every one of those URLs reported expiryTimestamps: [].
+const EPOCH_KEY_QUERY_PARAM_RE = /^key\d+$/i;
 
 function diagnosticPathShape(pathname) {
   const parts = String(pathname || "").split("/").filter(Boolean);
@@ -551,8 +555,10 @@ function diagnosticUrlParts(value) {
   const queryParameterNames = [...new Set([...parsed.searchParams.keys()].map((name) => String(name).slice(0, 60)))].sort().slice(0, 30);
   const expiryTimestamps = [];
   for (const name of queryParameterNames) {
-    if (!EXPIRY_QUERY_PARAM_RE.test(name)) continue;
-    const seconds = Number(parsed.searchParams.get(name));
+    const raw = String(parsed.searchParams.get(name) || "").trim();
+    const epochKey = EPOCH_KEY_QUERY_PARAM_RE.test(name) && /^\d{10}$/.test(raw);
+    if (!epochKey && !EXPIRY_QUERY_PARAM_RE.test(name)) continue;
+    const seconds = Number(raw);
     if (!Number.isFinite(seconds) || seconds <= 0) continue;
     expiryTimestamps.push(seconds < 1e11 ? Math.round(seconds * 1000) : Math.round(seconds));
   }
@@ -1492,6 +1498,33 @@ function isJunkVideo(url, details) {
   return false;
 }
 
+// BackfillStreamHeaders synthesizes exactly Origin/Referer/User-Agent when a
+// capture (MAIN-world hook, restored session) had none, so those three alone do
+// not prove the browser made a request. Anything beyond them, or an observed
+// 2xx/3xx response, does.
+const BACKFILLED_ONLY_HEADERS = new Set(["origin", "referer", "user-agent"]);
+
+function realHeaderCount(headers) {
+  if (!headers || typeof headers !== "object") return 0;
+  return Object.keys(headers).filter((name) => !BACKFILLED_ONLY_HEADERS.has(String(name).toLowerCase())).length;
+}
+
+// The richer header set wins; the other map only fills keys it is missing, so
+// neither a fresh capture nor the browser's own values are ever replaced by
+// synthesized defaults.
+function mergeCapturedHeaders(previous, incoming) {
+  const prev = previous && typeof previous === "object" ? previous : null;
+  const next = incoming && typeof incoming === "object" ? incoming : null;
+  if (!prev) return next || {};
+  if (!next) return prev;
+  const [base, extra] = realHeaderCount(next) >= realHeaderCount(prev) ? [next, prev] : [prev, next];
+  const merged = { ...base };
+  for (const [name, value] of Object.entries(extra)) {
+    if (!(name in merged) && typeof value === "string" && value) merged[name] = value;
+  }
+  return merged;
+}
+
 function upsert(list, item, keyFn) {
   const key = keyFn(item);
   const idx = list.findIndex((x) => keyFn(x) === key);
@@ -1499,7 +1532,17 @@ function upsert(list, item, keyFn) {
     // Keep a candidate's identity stable as repeated frame scans refresh its
     // URL metadata. A changing id defeats the prewarm debounce and restarts
     // the paused standby load on every scan.
-    list[idx] = { ...list[idx], ...item, id: list[idx].id || item.id };
+    const previous = list[idx];
+    const merged = { ...previous, ...item, id: previous.id || item.id };
+    // A later MAIN-world/restored scan re-adds the same URL with only the
+    // backfilled trio and no response; plain spreading let it erase the real
+    // webRequest capture (13 headers, status 200) that proves the URL works.
+    merged.headers = mergeCapturedHeaders(previous.headers, item.headers);
+    if (!item.response && previous.response) merged.response = previous.response;
+    if (item.verified !== true && previous.verified === true) merged.verified = true;
+    if (!item.audioUrl && previous.audioUrl) merged.audioUrl = previous.audioUrl;
+    if (!item.audioHeaders && previous.audioHeaders) merged.audioHeaders = previous.audioHeaders;
+    list[idx] = merged;
     return;
   }
   if (list.length >= MAX_STREAMS_PER_TAB) {
@@ -2587,8 +2630,19 @@ function hasCapturedBrowserHeaders(candidate) {
   return names.has("origin") && names.has("referer") && names.has("user-agent");
 }
 
+function observedResponseStatus(candidate) {
+  const raw = candidate && (candidate.status !== undefined && candidate.status !== null
+    ? candidate.status
+    : candidate.response && candidate.response.status);
+  const status = Number(raw);
+  return Number.isFinite(status) && status >= 200 && status < 400;
+}
+
 function skipPreLaunchProbe(candidate) {
-  return Boolean(candidate && isSignedStreamUrl(candidate.url) && hasCapturedBrowserHeaders(candidate));
+  if (!candidate || !isSignedStreamUrl(candidate.url) || !hasCapturedBrowserHeaders(candidate)) return false;
+  // Never promote a backfilled, never-answered candidate blind: that is how a
+  // stale sign got handed to mpv and came back 403 in about two seconds.
+  return realHeaderCount(candidate.headers) > 0 || observedResponseStatus(candidate);
 }
 
 function freshnessHeaders(candidate) {

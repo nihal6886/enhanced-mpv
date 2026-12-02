@@ -381,6 +381,46 @@ describe("YouTube launch keeps the ytdl page URL for automatic subtitles", () =>
   });
 });
 
+describe("extension capture: a backfilled re-scan never hides the real webRequest capture", () => {
+  const SIGNED = "https://hls.shegu.net/m3u8_proxy/video/40123557/dv1942975/video_4k_hdr.m3u8?KEY2=1796219594&KEY7=web_player&KEY8=1127680&sign=0w8VjryKk";
+  const REAL_HEADERS = {
+    accept: "*/*",
+    "accept-language": "en-US,en;q=0.9",
+    origin: "https://www.febbox.com",
+    referer: "https://www.febbox.com/",
+    "sec-ch-ua": "\"Chromium\";v=\"158\"",
+    "sec-fetch-site": "cross-site",
+    "user-agent": "UA",
+  };
+  // Exactly what backfillStreamHeaders synthesizes when a scan carried none.
+  const BACKFILLED = { origin: "https://www.febbox.com", referer: "https://www.febbox.com/", "user-agent": "UA" };
+
+  it("keeps the real headers and the 200 when a backfilled scan merges into the candidate", () => {
+    const tabId = 4711;
+    bg.addVideo(tabId, SIGNED, { headers: REAL_HEADERS, response: { status: 200, contentType: "application/vnd.apple.mpegurl" } });
+    bg.addVideo(tabId, SIGNED, { headers: BACKFILLED });
+    const item = bg.getState(tabId).videos.find((v) => v.url === SIGNED);
+    assert.ok(item, "candidate must still exist");
+    assert.equal(item.headers.accept, "*/*");
+    assert.equal(item.headers["sec-ch-ua"], "\"Chromium\";v=\"158\"");
+    assert.equal(Object.keys(item.headers).length, Object.keys(REAL_HEADERS).length);
+    assert.equal(item.response.status, 200);
+  });
+
+  it("does not skip the probe for a backfilled, never-answered signed manifest", () => {
+    assert.equal(bg.skipPreLaunchProbe({ url: SIGNED, headers: BACKFILLED }), false);
+    assert.equal(bg.skipPreLaunchProbe({ url: SIGNED, headers: REAL_HEADERS }), true);
+    assert.equal(bg.skipPreLaunchProbe({ url: SIGNED, headers: BACKFILLED, response: { status: 200 } }), true);
+  });
+
+  it("reads FebBox KEY2 as an epoch expiry and ignores KEY7/KEY8 version ids", () => {
+    const parts = bg.diagnosticUrlParts(SIGNED);
+    // A vm sandbox returns its own Array, so compare the values, not the realm.
+    assert.equal(parts.expiryTimestamps.length, 1);
+    assert.equal(Number(parts.expiryTimestamps[0]), 1796219594000);
+  });
+});
+
 describe("extension stream scoring: fMP4 initialization segments", () => {
   const page = { duration: 100, videoWidth: 1920, videoHeight: 1080, frameId: 7 };
   const INIT = "https://cdn.test/video_4k_hdr_init.mp4?KEY7=abc123";
