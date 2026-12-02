@@ -45,13 +45,13 @@ function generatedRoot(tokens) {
     "--sky": "var(--empv-info)", "--amber": "var(--empv-warning)", "--rose": "var(--empv-danger)",
     "--green": "var(--empv-accent)", "--cyan": "var(--empv-info)",
     "--danger": "var(--empv-danger)", "--border": "var(--empv-border)",
-    "--border-hairline": "rgba(255,255,255,.08)", "--border-subtle": "rgba(255,255,255,.045)",
-    "--border-bright": "rgba(255,255,255,.16)", "--border-focus": "rgba(255,255,255,.24)",
-    "--emerald-soft": "rgba(52,211,153,.12)", "--emerald-border": "rgba(52,211,153,.36)",
-    "--emerald-glow": "rgba(52,211,153,.28)", "--sky-soft": "rgba(56,189,248,.1)",
-    "--sky-border": "rgba(56,189,248,.28)", "--amber-soft": "rgba(251,191,36,.12)",
-    "--amber-border": "rgba(251,191,36,.32)", "--rose-soft": "rgba(251,113,133,.12)",
-    "--rose-border": "rgba(251,113,133,.36)", "--term-black": "var(--empv-canvas)",
+    "--border-hairline": "var(--empv-border)", "--border-subtle": "rgba(20,21,20,.06)",
+    "--border-bright": "rgba(20,21,20,.24)", "--border-focus": "var(--empv-outline)",
+    "--emerald-soft": "rgba(5,150,105,.10)", "--emerald-border": "rgba(5,150,105,.32)",
+    "--emerald-glow": "rgba(5,150,105,.18)", "--sky-soft": "rgba(3,105,161,.09)",
+    "--sky-border": "rgba(3,105,161,.28)", "--amber-soft": "rgba(180,83,9,.10)",
+    "--amber-border": "rgba(180,83,9,.30)", "--rose-soft": "#FEE2E2",
+    "--rose-border": "rgba(153,27,27,.32)", "--term-black": "var(--empv-canvas)",
     "--term-elevated": "var(--empv-surface-elevated)", "--term-hover": "var(--empv-surface-hover)",
     "--titlebar-bg": "var(--empv-surface-elevated)", "--titlebar-border": "var(--empv-border)",
     "--text": "var(--empv-text)", "--btn": "var(--empv-surface-hover)", "--btn-fg": "var(--empv-text)",
@@ -66,7 +66,7 @@ function generatedRoot(tokens) {
     "--empv-stroke-thin": tokens.strokeWidth.thin + "px", "--empv-stroke-icon": tokens.strokeWidth.icon + "px",
     "--empv-stroke-strong": tokens.strokeWidth.strong + "px",
   };
-  return ":root {\n  color-scheme: dark;\n" + Object.entries(aliases)
+  return ":root {\n  color-scheme: light;\n" + Object.entries(aliases)
     .map(([name, value]) => "  " + name + ": " + value + ";")
     .join("\n") + "\n  font-family: var(--ui-font);\n}";
 }
