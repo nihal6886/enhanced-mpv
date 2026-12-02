@@ -20,24 +20,33 @@
 #define GeckoId "enhanced-mpv@enhanced-mpv.local"
 
 ; EMPV GENERATED TOKENS BEGIN
-#define EmpvCanvas "$06080B"
-#define EmpvSurface "$0D1016"
-#define EmpvSurfaceElevated "$141922"
-#define EmpvSurfaceCard "$12161E"
-#define EmpvSurfaceRow "$0B0E14"
-#define EmpvSurfaceHover "$1C222E"
-#define EmpvText "$F5F7FA"
-#define EmpvTextSecondary "$CBD5E1"
-#define EmpvMuted "$8492A6"
-#define EmpvDim "$5A6577"
-#define EmpvAccent "$34D399"
-#define EmpvAccentBright "$6EE7B7"
-#define EmpvAccentVivid "$10B981"
-#define EmpvInfo "$38BDF8"
-#define EmpvWarning "$FBBF24"
-#define EmpvDanger "$FB7185"
-#define EmpvBorder "$30363D"
-#define EmpvOutline "$484F58"
+#define EmpvCanvas "$EFF3F3"
+#define EmpvBgCanvas "$EFF3F3"
+#define EmpvBgCard "$FFFFFF"
+#define EmpvInkPrimary "$141514"
+#define EmpvSurface "$FFFFFF"
+#define EmpvSurfaceElevated "$FFFFFF"
+#define EmpvSurfaceCard "$FFFFFF"
+#define EmpvSurfaceRow "$E3E7E6"
+#define EmpvSurfaceHover "$E3E7E6"
+#define EmpvText "$141514"
+#define EmpvTextSecondary "$555956"
+#define EmpvMuted "$8E928F"
+#define EmpvDim "$AFB2AF"
+#define EmpvAccent "$141514"
+#define EmpvAccentBright "$2E302E"
+#define EmpvAccentVivid "$B6E548"
+#define EmpvInfo "$56CBEF"
+#define EmpvWarning "$F6D649"
+#define EmpvDanger "$EB4C42"
+#define EmpvStickerLime "$B6E548"
+#define EmpvStickerCyan "$56CBEF"
+#define EmpvStickerCoral "$EB4C42"
+#define EmpvStickerYellow "$F6D649"
+#define EmpvStickerPink "$F478B8"
+#define EmpvStickerCream "$F5EEDB"
+#define EmpvBorder "$CDD2D0"
+#define EmpvOutline "$141514"
 #define EmpvRadiusWindow 16
 #define EmpvRadiusPanel 12
 ; EMPV GENERATED TOKENS END
@@ -1021,6 +1030,12 @@ end;
 
 procedure InitializeWizard;
 begin
+  WizardForm.Color := $00F3F3EF;
+  WizardForm.MainPanel.Color := $00FFFFFF;
+  WizardForm.WelcomeLabel1.Font.Color := $00141514;
+  WizardForm.WelcomeLabel2.Font.Color := $00565955;
+  WizardForm.PageNameLabel.Font.Color := $00141514;
+  WizardForm.PageDescriptionLabel.Font.Color := $00565955;
   WizardForm.WelcomeLabel2.Caption := 'Enhanced MPV is ready to install. Choose the browsers to connect, then finish setup to install the native player and extension.';
 
   ProgressPage := CreateOutputProgressPage('Preparing dependencies',

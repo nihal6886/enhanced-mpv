@@ -150,6 +150,7 @@ describe("resolve-cache pure helpers", () => {
       playUrl: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
       useYtdl: true,
       ytdlExtractorArgs: DEFAULT_YTDL_EXTRACTOR_ARGS,
+      cacheDir: path.join(os.tmpdir(), "enhanced-mpv-test-isolated-cache"),
       startTime: 10,
       ipcPipe: "\\\\.\\pipe\\enhanced-mpv-1000",
     });

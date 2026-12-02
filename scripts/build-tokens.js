@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { buildStickerSprites } = require("./build-sticker-sprites");
 
 const ROOT = path.resolve(__dirname, "..");
 const TOKENS_PATH = path.join(ROOT, "shared", "tokens.json");
@@ -16,6 +17,9 @@ function generatedRoot(tokens) {
   const c = tokens.colors;
   const aliases = {
     "--empv-canvas": c.canvas,
+    "--empv-bg-canvas": c.bgCanvas,
+    "--empv-bg-card": c.bgCard,
+    "--empv-ink-primary": c.inkPrimary,
     "--empv-surface": c.surface,
     "--empv-surface-elevated": c.surfaceElevated,
     "--empv-surface-card": c.surfaceCard,
@@ -31,6 +35,12 @@ function generatedRoot(tokens) {
     "--empv-info": c.info,
     "--empv-warning": c.warning,
     "--empv-danger": c.danger,
+    "--empv-sticker-lime": c.stickerLime,
+    "--empv-sticker-cyan": c.stickerCyan,
+    "--empv-sticker-coral": c.stickerCoral,
+    "--empv-sticker-yellow": c.stickerYellow,
+    "--empv-sticker-pink": c.stickerPink,
+    "--empv-sticker-cream": c.stickerCream,
     "--empv-border": c.border,
     "--empv-outline": c.outline,
     "--bg-canvas": "var(--empv-canvas)", "--bg": "var(--empv-canvas)",
@@ -45,13 +55,13 @@ function generatedRoot(tokens) {
     "--sky": "var(--empv-info)", "--amber": "var(--empv-warning)", "--rose": "var(--empv-danger)",
     "--green": "var(--empv-accent)", "--cyan": "var(--empv-info)",
     "--danger": "var(--empv-danger)", "--border": "var(--empv-border)",
-    "--border-hairline": "rgba(255,255,255,.08)", "--border-subtle": "rgba(255,255,255,.045)",
-    "--border-bright": "rgba(255,255,255,.16)", "--border-focus": "rgba(255,255,255,.24)",
-    "--emerald-soft": "rgba(52,211,153,.12)", "--emerald-border": "rgba(52,211,153,.36)",
-    "--emerald-glow": "rgba(52,211,153,.28)", "--sky-soft": "rgba(56,189,248,.1)",
-    "--sky-border": "rgba(56,189,248,.28)", "--amber-soft": "rgba(251,191,36,.12)",
-    "--amber-border": "rgba(251,191,36,.32)", "--rose-soft": "rgba(251,113,133,.12)",
-    "--rose-border": "rgba(251,113,133,.36)", "--term-black": "var(--empv-canvas)",
+    "--border-hairline": "var(--empv-border)", "--border-subtle": "rgba(20,21,20,.06)",
+    "--border-bright": "rgba(20,21,20,.24)", "--border-focus": "var(--empv-outline)",
+    "--emerald-soft": "rgba(182,229,72,.20)", "--emerald-border": "rgba(20,21,20,.32)",
+    "--emerald-glow": "rgba(182,229,72,.30)", "--sky-soft": "rgba(86,203,239,.20)",
+    "--sky-border": "rgba(20,21,20,.28)", "--amber-soft": "rgba(246,214,73,.22)",
+    "--amber-border": "rgba(20,21,20,.30)", "--rose-soft": "rgba(235,76,66,.16)",
+    "--rose-border": "rgba(235,76,66,.40)", "--term-black": "var(--empv-canvas)",
     "--term-elevated": "var(--empv-surface-elevated)", "--term-hover": "var(--empv-surface-hover)",
     "--titlebar-bg": "var(--empv-surface-elevated)", "--titlebar-border": "var(--empv-border)",
     "--text": "var(--empv-text)", "--btn": "var(--empv-surface-hover)", "--btn-fg": "var(--empv-text)",
@@ -66,7 +76,7 @@ function generatedRoot(tokens) {
     "--empv-stroke-thin": tokens.strokeWidth.thin + "px", "--empv-stroke-icon": tokens.strokeWidth.icon + "px",
     "--empv-stroke-strong": tokens.strokeWidth.strong + "px",
   };
-  return ":root {\n  color-scheme: dark;\n" + Object.entries(aliases)
+  return ":root {\n  color-scheme: light;\n" + Object.entries(aliases)
     .map(([name, value]) => "  " + name + ": " + value + ";")
     .join("\n") + "\n  font-family: var(--ui-font);\n}";
 }
@@ -131,6 +141,7 @@ function buildTokens(check = false) {
       fs.writeFileSync(file, content, "utf8");
     }
   }
+  if (!check) buildStickerSprites();
   if (check && stale.length) throw new Error("Generated token files are stale: " + stale.join(", "));
   return outputs.map(([relative]) => relative);
 }
