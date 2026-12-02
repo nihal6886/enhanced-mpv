@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { buildStickerSprites } = require("./build-sticker-sprites");
 
 const ROOT = path.resolve(__dirname, "..");
 const TOKENS_PATH = path.join(ROOT, "shared", "tokens.json");
@@ -140,6 +141,7 @@ function buildTokens(check = false) {
       fs.writeFileSync(file, content, "utf8");
     }
   }
+  if (!check) buildStickerSprites();
   if (check && stale.length) throw new Error("Generated token files are stale: " + stale.join(", "));
   return outputs.map(([relative]) => relative);
 }

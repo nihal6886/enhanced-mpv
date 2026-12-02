@@ -7,8 +7,8 @@
 
   Native mpv owns the window directly; this script applies the custom icon and
   reinforces the Enhanced MPV title on startup and when the media title changes.
-  On Windows 11, applies DWM dark titlebar (#0D1117) and thin neon-green (#4ADE80)
-  window border accent via DwmSetWindowAttribute.
+  On Windows 11, applies DWM alabaster paper titlebar (#EFF3F3) with ink text
+  (#141514) and thin 1px ink border (#141514) via DwmSetWindowAttribute.
 
   Windows only. On macOS / Linux, or on any Lua build without LuaJIT FFI, the
   script returns immediately and has zero effect. Every native call is wrapped in
@@ -38,13 +38,15 @@ local SWP_NOSIZE = 0x0001
 local SWP_NOMOVE = 0x0002
 local SWP_SHOWWINDOW = 0x0040
 
--- DWM Window Attributes for Windows 11 dark titlebar + neon border
--- DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (for dark titlebar background)
--- DWMWA_CAPTION_COLOR = 35 (titlebar background color)
--- DWMWA_BORDER_COLOR = 34 (window border color)
+-- DWM Window Attributes for Windows 11 alabaster paper titlebar + ink border
+-- DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (0 = light mode caption glyphs)
+-- DWMWA_BORDER_COLOR = 34 (1px window border color, COLORREF 0x00BBGGRR)
+-- DWMWA_CAPTION_COLOR = 35 (titlebar background color, COLORREF 0x00BBGGRR)
+-- DWMWA_TEXT_COLOR = 36 (titlebar text color, COLORREF 0x00BBGGRR)
 local DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-local DWMWA_CAPTION_COLOR = 35
 local DWMWA_BORDER_COLOR = 34
+local DWMWA_CAPTION_COLOR = 35
+local DWMWA_TEXT_COLOR = 36
 
 local declared = pcall(function()
   ffi.cdef([[
@@ -221,22 +223,27 @@ local function apply_icon(hwnd, path)
   end
 end
 
--- Apply DWM dark titlebar (#0D1117) and neon-green border (#4ADE80) on Windows 11
+-- Apply DWM alabaster paper titlebar (#EFF3F3) and ink border/text (#141514)
 local function apply_dwm_theme(hwnd)
   if dwm_applied or not loaded_dwmapi then return end
   local h = ffi.cast("void*", hwnd)
-  -- Dark mode for titlebar (Windows 10 1809+ / Windows 11)
-  local dark = ffi.new("int[1]", 1)
+  -- Light mode for titlebar glyphs (Windows 10 1809+ / Windows 11)
+  local dark = ffi.new("int[1]", 0)
   pcall(function()
     dwmapi.DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, dark, 4)
   end)
-  -- Titlebar background color: #0D1117 (dark studio) -> 0x17110D in ABGR
-  local caption_color = ffi.new("unsigned int[1]", 0x17110D)
+  -- Titlebar background color: #EFF3F3 (alabaster paper) -> 0x00F3F3EF in COLORREF
+  local caption_color = ffi.new("unsigned int[1]", 0x00F3F3EF)
   pcall(function()
     dwmapi.DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, caption_color, 4)
   end)
-  -- Window border color: #4ADE80 (neon green) -> 0x80DE4A in ABGR
-  local border_color = ffi.new("unsigned int[1]", 0x80DE4A)
+  -- Titlebar text color: #141514 (ink) -> 0x00141514 in COLORREF
+  local text_color = ffi.new("unsigned int[1]", 0x00141514)
+  pcall(function()
+    dwmapi.DwmSetWindowAttribute(h, DWMWA_TEXT_COLOR, text_color, 4)
+  end)
+  -- 1px window border color: #141514 (ink) -> 0x00141514 in COLORREF
+  local border_color = ffi.new("unsigned int[1]", 0x00141514)
   pcall(function()
     dwmapi.DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, border_color, 4)
   end)

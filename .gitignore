@@ -14,6 +14,8 @@ last-launch.log
 .enhanced-mpv-local/
 browser-extension/icons/*.png
 !browser-extension/icons/.gitkeep
+!browser-extension/icons/stickers/
+!browser-extension/icons/stickers/*.png
 # Private extension key (never commit)
 extension-key.pem
 scripts/extension-key.pem

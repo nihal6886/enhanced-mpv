@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
+const { buildStickerSprites } = require("./build-sticker-sprites");
 
 function crc32(buf) {
   let c = ~0 >>> 0;
@@ -206,6 +207,9 @@ function main() {
   const small = makeBmp(499, 314, drawWizardSmall);
   fs.writeFileSync(path.join(assetsDir, "wizard-small.bmp"), small);
   console.log("Generated wizard-small.bmp (499x314)");
+
+  const sprites = buildStickerSprites();
+  console.log("Generated " + sprites.length + " sticker sprites");
 }
 
 // The icon PNGs are generated at install time and gitignored, so a clean CI

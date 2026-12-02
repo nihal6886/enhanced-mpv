@@ -904,22 +904,25 @@ bindList($("subs"));
       }
     });
 
-    // Easter egg: clicking the EM header badge cycles pop-art stickers
+    // Easter egg: clicking the EM header badge cycles real decoded pop-art stickers
     const emBadge = document.getElementById("emBadge");
     const stickerPop = document.getElementById("stickerPop");
     if (emBadge && stickerPop) {
       const stickers = [
-        { text: "Perfect", variant: "perfect" },
-        { text: "OMG!", variant: "omg" },
-        { text: "Yummy", variant: "yummy" },
-        { text: "🎧", variant: "phones" },
+        { src: "icons/stickers/sticker-04.png", alt: "Perfect" },
+        { src: "icons/stickers/sticker-06.png", alt: "OMG" },
+        { src: "icons/stickers/sticker-09.png", alt: "Yummy" },
+        { src: "icons/stickers/sticker-05.png", alt: "Headphones" },
+        { src: "icons/stickers/sticker-08.png", alt: "Penguin" },
+        { src: "icons/stickers/sticker-07.png", alt: "COOL" },
+        { src: "icons/stickers/sticker-10.png", alt: "MONEY" },
       ];
       let stickerIdx = -1;
       emBadge.addEventListener("click", function cycleSticker() {
         stickerIdx = (stickerIdx + 1) % stickers.length;
         const item = stickers[stickerIdx];
-        stickerPop.textContent = item.text;
-        stickerPop.dataset.variant = item.variant;
+        stickerPop.src = item.src;
+        stickerPop.alt = item.alt;
         stickerPop.hidden = false;
         stickerPop.style.animation = "none";
         void stickerPop.offsetWidth;
