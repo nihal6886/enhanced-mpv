@@ -112,6 +112,22 @@ function headerValue(headers, name) {
   return String(headers[String(name).toLowerCase()] || "");
 }
 
+// candidate.headers is the outgoing browser REQUEST map. onHeadersReceived
+// captures the other direction; those response names must never be merged into
+// a candidate (or kept from a session written by an older build), where they
+// would later look like request headers and be replayed by mpv.
+const RESPONSE_ONLY_HEADER_RE = /^(?:cf-(?:ray|cache-status|request-id)|content-(?:type|length|encoding|range|disposition)|access-control-(?:allow|expose|max-age)[\w-]*|edge-debug[\w-]*|server|date|age|etag|last-modified|vary|alt-svc|via|x-cache|set-cookie)$/i;
+
+function requestHeaderMap(headers) {
+  const out = {};
+  for (const [name, value] of Object.entries(headers && typeof headers === "object" ? headers : {})) {
+    if (typeof value !== "string") continue;
+    if (RESPONSE_ONLY_HEADER_RE.test(String(name))) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
 function parseHttpUrl(value) {
   try {
     const parsed = new URL(String(value || ""));
@@ -599,7 +615,10 @@ function diagnosticCandidate(candidate) {
     frameId: Number.isInteger(candidate && candidate.frameId) ? candidate.frameId : null,
     status: Number.isFinite(Number(response.status)) ? Number(response.status) : null,
     contentType: String(response.contentType || headerValue(response.headers, "content-type") || "").slice(0, 160),
-    headerNames: diagnosticHeaderNames(candidate && candidate.headers, candidate && candidate.request && candidate.request.headers, response.headers),
+    // Request names and response names stay separate so Copy diagnostics can
+    // never make a cf-ray/edge-debug response look like a candidate header.
+    headerNames: diagnosticHeaderNames(candidate && candidate.headers, candidate && candidate.request && candidate.request.headers),
+    responseHeaderNames: diagnosticHeaderNames(response.headers),
     ...url,
   };
 }
@@ -856,7 +875,7 @@ function addAudioStream(tabId, url, extra) {
   if (!url || tabId == null || tabId < 0) return;
   const state = getState(tabId);
   if (isJunkVideo(url, extra)) return;
-  const headers = (extra && extra.headers) || state.requestHeaders.get(url) || {};
+  const headers = requestHeaderMap((extra && extra.headers) || state.requestHeaders.get(url) || {});
   const frameId = (extra && extra.frameId) || null;
   upsert(state.audioStreams, {
     url,
@@ -1513,8 +1532,8 @@ function realHeaderCount(headers) {
 // neither a fresh capture nor the browser's own values are ever replaced by
 // synthesized defaults.
 function mergeCapturedHeaders(previous, incoming) {
-  const prev = previous && typeof previous === "object" ? previous : null;
-  const next = incoming && typeof incoming === "object" ? incoming : null;
+  const prev = previous && typeof previous === "object" ? requestHeaderMap(previous) : null;
+  const next = incoming && typeof incoming === "object" ? requestHeaderMap(incoming) : null;
   if (!prev) return next || {};
   if (!next) return prev;
   const [base, extra] = realHeaderCount(next) >= realHeaderCount(prev) ? [next, prev] : [prev, next];
@@ -1590,11 +1609,11 @@ function addVideo(tabId, url, extra) {
   const state = getState(tabId);
   const requestHeaders = state.requestHeaders.get(url) || {};
   const merged = { ...requestHeaders, ...(extra?.headers || {}) };
-  const headers = backfillStreamHeaders(
+  const headers = requestHeaderMap(backfillStreamHeaders(
     merged, url,
     (extra && (extra.frameUrl || extra.documentUrl)) || "",
     (state.page && state.page.url) || "",
-  );
+  ));
   const frameId = extra?.frameId || null;
   schedulePrepareHint(tabId);
 
@@ -1947,7 +1966,7 @@ chrome.webRequest.onHeadersReceived.addListener(
                 verified: true,
                 relayReady: true,
                 manifestInfo: result.manifestInfo,
-                headers: { ...state.videos[videoIdx].headers, ...result.headers },
+                headers: requestHeaderMap({ ...state.videos[videoIdx].headers, ...result.headers }),
               };
               state.videos.sort((a, b) => b.score - a.score);
               persist(details.tabId);
@@ -2800,11 +2819,11 @@ function buildLaunchPlanMessage(payload) {
     // pass them through after cleaning, do not re-map them as logical keys.
     // MAIN-world captures may arrive with no headers at all, so backfill the
     // three always-safe request headers from the candidate frame / page URL.
-    const rawHeaders = backfillStreamHeaders(
+    const rawHeaders = requestHeaderMap(backfillStreamHeaders(
       candidate.headers, href,
       typeof candidate.frameUrl === "string" ? candidate.frameUrl : "",
       typeof source.pageUrl === "string" ? source.pageUrl : "",
-    );
+    ));
     const headers = {};
     for (const [name, value] of Object.entries(rawHeaders)) {
       const key = String(name).slice(0, 80);

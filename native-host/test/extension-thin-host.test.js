@@ -400,7 +400,8 @@ describe("Card S1b: copied diagnostics redaction", () => {
     assert.equal(candidate.pathShape, "/*/*.m3u8");
     assert.equal(JSON.stringify(candidate.queryParameterNames), JSON.stringify(["expire", "sig", "token"]));
     assert.equal(JSON.stringify(candidate.expiryTimestamps), JSON.stringify([1800000000000]));
-    assert.equal(JSON.stringify(candidate.headerNames), JSON.stringify(["authorization", "content-type", "cookie", "referer", "set-cookie", "x-trace"]));
+    assert.equal(JSON.stringify(candidate.headerNames), JSON.stringify(["authorization", "cookie", "referer", "x-trace"]));
+    assert.equal(JSON.stringify(candidate.responseHeaderNames), JSON.stringify(["content-type", "set-cookie"]));
     assert.equal(candidate.status, 206);
     assert.equal(candidate.contentType, "application/vnd.apple.mpegurl");
     assert.ok(text.length < 50 * 1024);

@@ -62,6 +62,32 @@ function headerMap(headers) {
   return out;
 }
 
+// Fill a generated entry from the winning candidate without letting a stale or
+// partial entry map hide the request headers mpv needs. Own values win; the
+// fallback only supplies names the entry is missing (case-insensitively).
+function mergeRequestHeaders(own, inherited) {
+  const out = headerMap(inherited);
+  for (const [name, value] of Object.entries(headerMap(own))) {
+    for (const key of Object.keys(out)) {
+      if (key.toLowerCase() === name.toLowerCase()) delete out[key];
+    }
+    out[name] = value;
+  }
+  return out;
+}
+
+// A caller may hand synthesizeMaster an entry that lost its header map (for
+// example a warm prepare result). Recover the map from the captured candidate
+// that produced the playlist, never from an unrelated candidate.
+function headerFallbackForEntry(entry, intent) {
+  const wanted = new Set([entry && entry.url, entry && entry.sourceUrl, entry && entry.effectiveUrl]
+    .filter((value) => typeof value === "string" && value));
+  if (!wanted.size) return {};
+  const candidates = intent && Array.isArray(intent.candidates) ? intent.candidates : [];
+  const match = candidates.find((candidate) => candidate && wanted.has(candidate.url));
+  return (match && match.headers) || {};
+}
+
 function urlPath(value) {
   let path = String(value || "").split(/[?#]/)[0];
   try {
@@ -766,6 +792,14 @@ async function planEntry(result, intent, prefs, options) {
   // and cold clicks on the same entry shape and ladder.
   if (result.prepared === true) {
     const preparedTime = Number(intent.currentTime);
+    // The prepare cache deliberately stores no header values, so a warm result
+    // may arrive with result.headers empty. Fall back to the candidate that was
+    // just captured; otherwise the synthesized primary would lose the trio
+    // globalHeaderArgs promotes onto mpv's CLI.
+    const preparedHeaders = mergeRequestHeaders(
+      result.headers,
+      result.candidate && result.candidate.headers,
+    );
     // The prepare worker may have already written the synthesized master into
     // os.tmpdir(). Use that file instead of re-fetching or re-writing it; the
     // verified raw playlist is added as the first fallback by buildPlan.
@@ -777,7 +811,7 @@ async function planEntry(result, intent, prefs, options) {
         localPath: preparedSynthesized,
         sourceUrl: result.candidate.url,
         kind: "hls-synthesized",
-        headers: result.headers || {},
+        headers: preparedHeaders,
         start: result.live || !(preparedTime > 0) ? null : preparedTime,
         subs: [],
         audioFiles: [],
@@ -793,9 +827,9 @@ async function planEntry(result, intent, prefs, options) {
       url: result.candidate.url,
       sourceUrl: result.candidate.url,
       kind: result.kind || "stream",
-      headers: result.headers || {},
+      headers: preparedHeaders,
       start: result.live || !(preparedTime > 0) ? null : preparedTime,
-      subs: intentSubs(intent, result.candidate.url, result.headers || {}),
+      subs: intentSubs(intent, result.candidate.url, preparedHeaders),
       audioFiles: preparedAudio ? [preparedAudio] : [],
       effectiveUrl: result.effectiveUrl || result.candidate.url,
       hlsBitrate: result.hlsBitrate || 0,
@@ -1075,15 +1109,18 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   const ttlMs = Number.isFinite(Number(options.synthesizedMasterTtlMs))
     ? Number(options.synthesizedMasterTtlMs) : SYNTHESIZED_MASTER_TTL_MS;
   scheduleSynthesizedMasterCleanup(localPath, ttlMs);
+  // The winning video candidate is the authority for the request headers that
+  // authenticate its own playlist. Copy them onto the generated master even if
+  // the entry that reached synthesis carried none, so index.js can promote
+  // Referer/Origin/User-Agent for the master's video, audio and segments.
+  const fallbackHeaders = options.headers || headerFallbackForEntry(entry, intent);
   return {
     url: localPath,
     localPath,
     kind: "hls-synthesized",
     sourceUrl: entry.sourceUrl || entry.url,
     effectiveUrl: entry.url,
-    // Nested playlists still want the captured Referer/Origin/UA; index.js
-    // promotes these process-wide, so the master's children inherit them.
-    headers: entry.headers || {},
+    headers: mergeRequestHeaders(entry.headers, fallbackHeaders),
     start: entry.start || null,
     audioFiles: [],
     subs: [],
@@ -1302,6 +1339,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     const synthesized = synthesizeMaster(entries[0], intent, {
       ...options,
       manifestText: winner && winner.manifestText,
+      headers: winner && winner.candidate && winner.candidate.headers,
     });
     if (synthesized) {
       entries.unshift(synthesized);
