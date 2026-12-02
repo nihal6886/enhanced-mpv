@@ -81,7 +81,6 @@
       font-family: var(--term-font);
       font-size: 10px;
       font-weight: 800;
-      transform: rotate(-2deg);
     }
 
     .terminal-body {
@@ -123,12 +122,10 @@
       border: 1.5px solid #141514;
       border-radius: 4px;
       padding: 2px 8px;
-      transform: rotate(1.5deg);
     }
 
     .header-meta .path-pill {
       background: #F6D649;
-      transform: rotate(-1.5deg);
     }
 
     h1 {
@@ -190,20 +187,19 @@
       border: 1.5px solid #141514;
       background: #B6E548;
       color: #141514;
-      transform: rotate(-1.5deg);
     }
 
-    .status-stamp {
+    .status-stamp-img {
       margin-left: auto;
-      padding: 1px 6px;
-      border-radius: 4px;
-      border: 1.5px solid #141514;
-      background: #F5EEDB;
-      color: #141514;
-      font-family: var(--term-font);
-      font-size: 9.5px;
-      font-weight: 800;
-      transform: rotate(1.5deg);
+      height: 24px;
+      width: auto;
+      background: transparent;
+      transform: rotate(3deg);
+      transition: transform 160ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    .status-stamp-img:hover {
+      transform: scale(1.12) rotate(-2deg);
     }
 
     #status {
@@ -227,6 +223,7 @@
       display: flex;
       flex-direction: column;
       gap: 5px;
+      margin: 0;
       padding: 10px 12px;
       background: #EFF3F3;
       border: 1.5px solid #141514;
@@ -278,7 +275,9 @@
       justify-content: space-between;
       flex-direction: row-reverse;
       gap: 12px;
-      padding: 9px 12px;
+      min-height: 42px;
+      margin: 0;
+      padding: 10px 12px;
       background: #FFFFFF;
       border: 1.5px solid #141514;
       border-radius: 6px;
@@ -296,25 +295,27 @@
     input[type="checkbox"] {
       appearance: none;
       -webkit-appearance: none;
+      box-sizing: border-box;
       position: relative;
-      flex: 0 0 auto;
-      width: 32px;
-      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      flex: 0 0 40px;
+      width: 40px;
+      height: 22px;
+      padding: 2px;
       margin: 0;
       border-radius: 999px;
       background: #CDD2D0;
-      border: 1px solid #141514;
+      border: 1.5px solid #141514;
       cursor: pointer;
       transition: background-color 140ms ease, border-color 140ms ease;
     }
 
     input[type="checkbox"]::before {
       content: "";
-      position: absolute;
-      top: 1.5px;
-      left: 1.5px;
-      width: 13px;
-      height: 13px;
+      display: block;
+      width: 15px;
+      height: 15px;
       border-radius: 50%;
       background: #FFFFFF;
       transition: transform 140ms ease, background-color 140ms ease;
@@ -326,7 +327,7 @@
     }
 
     input[type="checkbox"]:checked::before {
-      transform: translateX(14px);
+      transform: translateX(18px);
       background: #141514;
     }
 
@@ -381,7 +382,7 @@
       color: #141514;
       border-color: #141514;
       box-shadow: 2px 2px 0 #141514;
-      transform: translate(-1px, -1px) rotate(-0.6deg);
+      transform: translate(-1px, -1px);
     }
 
     #doctorOut.card {
@@ -443,7 +444,7 @@
         <div class="status-bar">
           <span class="status-prompt" aria-hidden="true">status</span>
           <p id="status" class="status muted"></p>
-          <span class="status-stamp" aria-hidden="true">Perfect</span>
+          <img class="status-stamp-img" src="icons/stickers/sticker-04.png" alt="" aria-hidden="true" />
         </div>
       </header>
 

@@ -140,7 +140,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 6px 12px;
+      padding: 5px 12px;
       background: #EFF3F3;
       border-bottom: 1.5px solid #141514;
     }
@@ -169,47 +169,33 @@
       font-size: 9px;
       font-weight: 800;
       letter-spacing: 0.04em;
-      transform: rotate(-2deg);
       cursor: pointer;
       user-select: none;
       transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
     }
 
     .folder-glyph:hover {
-      transform: rotate(2deg) scale(1.06);
+      transform: scale(1.04);
     }
 
-    .sticker-pop {
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-      padding: 1px 6px;
-      border-radius: 4px;
-      border: 1.5px solid #141514;
-      box-shadow: 1.5px 1.5px 0 #141514;
-      font-family: var(--term-font);
-      font-size: 9px;
-      font-weight: 800;
-      letter-spacing: 0.03em;
-      text-transform: none;
-      color: #141514;
-      background: #56CBEF;
-      transform: rotate(2deg);
+    .sticker-sprite-pop {
+      display: inline-block;
+      height: 22px;
+      width: auto;
+      vertical-align: middle;
+      background: transparent;
+      transform: rotate(4deg);
       animation: stickerPop 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
     }
 
-    .sticker-pop[hidden] {
+    .sticker-sprite-pop[hidden] {
       display: none;
     }
 
-    .sticker-pop[data-variant="omg"] { background: #F6D649; transform: rotate(-2deg); }
-    .sticker-pop[data-variant="yummy"] { background: #F5EEDB; transform: rotate(1.5deg); }
-    .sticker-pop[data-variant="phones"] { background: #F478B8; transform: rotate(-1.5deg); }
-
     @keyframes stickerPop {
-      0% { transform: scale(0.5) rotate(-8deg); opacity: 0; }
-      70% { transform: scale(1.12) rotate(3deg); opacity: 1; }
-      100% { transform: scale(1) rotate(2deg); opacity: 1; }
+      0% { transform: scale(0.45) rotate(-10deg); opacity: 0; }
+      70% { transform: scale(1.14) rotate(6deg); opacity: 1; }
+      100% { transform: scale(1) rotate(4deg); opacity: 1; }
     }
 
     .tty-dims {
@@ -225,7 +211,7 @@
     }
 
     .terminal-body {
-      padding: 8px 12px 9px;
+      padding: 10px;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -237,10 +223,10 @@
       border: 1.5px solid #141514;
       border-radius: 6px;
       box-shadow: 2px 2px 0 #141514;
-      padding: 8px 10px;
+      padding: 6px 10px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 2px;
     }
 
     .header-top {
@@ -267,8 +253,9 @@
     .login-banner {
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
-      font-size: 9.5px;
+      font-size: 9px;
       font-weight: 600;
+      line-height: 1.15;
       color: #555956;
       text-transform: uppercase;
       letter-spacing: 0.05em;
@@ -289,13 +276,13 @@
       font-weight: 800;
       letter-spacing: 0.04em;
       text-transform: uppercase;
-      transform: rotate(-1.5deg);
     }
 
     .eyebrow {
       font-family: var(--term-font);
-      font-size: 9.5px;
+      font-size: 9px;
       font-weight: 600;
+      line-height: 1.15;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: #555956;
@@ -316,7 +303,6 @@
       font-variant-numeric: tabular-nums;
       font-size: 10.5px;
       font-weight: 800;
-      transform: rotate(1.5deg);
     }
 
     .terminal-body:has(#videos input) #count.badge {
@@ -333,8 +319,9 @@
 
     .title-row h1 {
       margin: 0;
-      font-size: 14px;
+      font-size: 13px;
       font-weight: 700;
+      line-height: 1.2;
       letter-spacing: -0.01em;
       color: #141514;
     }
@@ -364,8 +351,9 @@
 
     #pageTitle {
       margin: 0;
-      font-size: 12px;
+      font-size: 11px;
       font-weight: 600;
+      line-height: 1.25;
       color: #141514;
       white-space: nowrap;
       overflow: hidden;
@@ -379,21 +367,22 @@
 
     /* Stream & Subtitle Cards */
     .card {
+      margin: 0;
       background: #FFFFFF;
       border: 1.5px solid #141514;
       border-radius: 6px;
       box-shadow: 2px 2px 0 #141514;
-      padding: 8px 10px;
+      padding: 6px 10px;
       display: flex;
       flex-direction: column;
-      gap: 5px;
+      gap: 3px;
     }
 
     .card strong {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
       text-transform: uppercase;
       letter-spacing: 0.05em;
@@ -411,13 +400,11 @@
       border: 1.5px solid #141514;
       border-radius: 4px;
       background: #56CBEF;
-      transform: rotate(-1.5deg);
     }
 
     .card + .card strong::after {
       content: "VTT · SRT · ASS";
       background: #F6D649;
-      transform: rotate(1.5deg);
     }
 
     #videos.list,
@@ -425,7 +412,7 @@
       display: flex;
       flex-direction: column;
       gap: 4px;
-      max-height: 78px;
+      max-height: 76px;
       overflow-y: auto;
       scrollbar-width: thin;
       scrollbar-color: #AFB2AF transparent;
@@ -439,8 +426,8 @@
       align-items: center;
       justify-content: space-between;
       gap: 6px;
-      padding: 6px 8px;
-      max-height: 52px;
+      padding: 3px 8px;
+      max-height: 44px;
       background: #EFF3F3;
       border: 1px dashed #8E928F;
       border-radius: 4px;
@@ -450,23 +437,23 @@
 
     #videos.list.muted::after,
     #subs.list.muted::after {
-      content: "Ready when you hit Play";
+      content: "";
       flex: 0 0 auto;
-      padding: 1px 5px;
-      border-radius: 3px;
-      border: 1px solid #141514;
-      background: #F5EEDB;
-      color: #141514;
-      font-family: var(--term-font);
-      font-size: 8.5px;
-      font-weight: 700;
-      transform: rotate(-1.5deg);
+      width: 18px;
+      height: 18px;
+      background: url("icons/stickers/sticker-05.png") center / contain no-repeat;
+      transform: rotate(-4deg);
+      transition: transform 160ms cubic-bezier(0.34, 1.56, 0.64, 1);
     }
 
     #subs.list.muted::after {
-      content: "Yummy";
-      background: #F478B8;
-      transform: rotate(1.5deg);
+      background-image: url("icons/stickers/sticker-09.png");
+      transform: rotate(4deg);
+    }
+
+    #videos.list.muted:hover::after,
+    #subs.list.muted:hover::after {
+      transform: scale(1.12) rotate(0deg);
     }
 
     #videos.list > label,
@@ -475,8 +462,9 @@
     #subs.list > div {
       display: flex;
       align-items: center;
-      gap: 7px;
-      padding: 5px 7px;
+      gap: 10px;
+      padding: 8px 10px;
+      margin: 0;
       border: 1px solid #CDD2D0;
       border-radius: 4px;
       background: #FFFFFF;
@@ -505,12 +493,16 @@
     input[type="radio"] {
       appearance: none;
       -webkit-appearance: none;
-      flex: 0 0 auto;
-      width: 13px;
-      height: 13px;
+      width: 16px;
+      height: 16px;
+      min-width: 16px;
+      min-height: 16px;
+      flex: 0 0 16px;
+      aspect-ratio: 1 / 1;
+      padding: 0;
       margin: 0;
       border-radius: 50%;
-      border: 1px solid #141514;
+      border: 1.5px solid #141514;
       background: #FFFFFF;
       position: relative;
       cursor: pointer;
@@ -519,19 +511,23 @@
     input[type="radio"]:checked::after {
       content: "";
       position: absolute;
-      inset: 2.5px;
+      top: 50%;
+      left: 50%;
+      width: 8px;
+      height: 8px;
+      transform: translate(-50%, -50%);
       border-radius: 50%;
       background: #141514;
     }
 
     #videos.list > .stream-row,
     #subs.list > .stream-row {
-      justify-content: space-between;
+      justify-content: flex-start;
     }
 
     #videos.list .stream-text,
     #subs.list .stream-text {
-      flex: 1 1 auto;
+      flex: 1 1 0%;
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -548,6 +544,10 @@
 
     #videos.list .quality,
     #subs.list .quality {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 10px;
@@ -596,15 +596,20 @@
     }
 
     .copy-url {
-      flex: 0 0 auto;
-      padding: 2px 6px;
+      width: 26px;
+      height: 26px;
+      flex: 0 0 26px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
       font-family: var(--term-font);
       font-size: 9.5px;
       font-weight: 600;
       background: #FFFFFF;
       color: #141514;
       border: 1px solid #CDD2D0;
-      border-radius: 3px;
+      border-radius: 4px;
       cursor: pointer;
     }
 
@@ -621,6 +626,7 @@
 
     /* Error Box */
     #errorBox.error {
+      margin: 0;
       background: #EB4C42;
       border: 1.5px solid #141514;
       border-radius: 6px;
@@ -764,21 +770,16 @@
       color: #141514;
     }
 
-    .perfect-stamp {
+    .perfect-stamp-img {
       margin-left: auto;
-      padding: 1px 6px;
-      border-radius: 4px;
-      border: 1.5px solid #141514;
-      background: #56CBEF;
-      color: #141514;
-      font-family: var(--term-font);
-      font-size: 9px;
-      font-weight: 800;
-      transform: rotate(-2deg);
+      height: 22px;
+      width: auto;
+      background: transparent;
+      transform: rotate(-3deg);
       animation: stickerPop 280ms cubic-bezier(0.34, 1.56, 0.64, 1);
     }
 
-    .perfect-stamp[hidden] {
+    .perfect-stamp-img[hidden] {
       display: none;
     }
 
@@ -810,8 +811,10 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 5px 10px;
+      gap: 12px;
+      padding: 10px 12px;
+      min-height: 42px;
+      margin: 0;
       font-size: 11.5px;
       font-weight: 500;
       color: #141514;
@@ -819,7 +822,7 @@
     }
 
     .intercept-row + .intercept-row {
-      border-top: 1px solid #141514;
+      border-top: 1px solid #CDD2D0;
     }
 
     .intercept-row:hover {
@@ -829,25 +832,27 @@
     input[type="checkbox"] {
       appearance: none;
       -webkit-appearance: none;
+      box-sizing: border-box;
       position: relative;
-      flex: 0 0 auto;
-      width: 30px;
-      height: 17px;
+      display: inline-flex;
+      align-items: center;
+      flex: 0 0 40px;
+      width: 40px;
+      height: 22px;
+      padding: 2px;
       margin: 0;
       border-radius: 999px;
       background: #CDD2D0;
-      border: 1px solid #141514;
+      border: 1.5px solid #141514;
       cursor: pointer;
       transition: background-color 140ms ease, border-color 140ms ease;
     }
 
     input[type="checkbox"]::before {
       content: "";
-      position: absolute;
-      top: 1.5px;
-      left: 1.5px;
-      width: 12px;
-      height: 12px;
+      display: block;
+      width: 15px;
+      height: 15px;
       border-radius: 50%;
       background: #FFFFFF;
       transition: transform 140ms ease, background-color 140ms ease;
@@ -859,7 +864,7 @@
     }
 
     input[type="checkbox"]:checked::before {
-      transform: translateX(13px);
+      transform: translateX(18px);
       background: #141514;
     }
 
@@ -878,12 +883,12 @@
     .secondary-actions {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 8px;
+      gap: 5px;
     }
 
     .primary-actions button.primary {
       grid-column: 1 / -1;
-      height: 32px;
+      height: 29px;
       font-size: 12px;
     }
 
@@ -893,7 +898,7 @@
     }
 
     button {
-      height: 27px;
+      height: 24px;
       padding: 0 10px;
       border-radius: 5px;
       border: 1.5px solid #141514;
@@ -938,7 +943,7 @@
       color: #141514;
       border-color: #141514;
       box-shadow: 2px 2px 0 #141514;
-      transform: translate(-1px, -1px) rotate(-0.6deg);
+      transform: translate(-1px, -1px);
     }
 
     #fallback,
@@ -958,12 +963,12 @@
 
     .link-footer {
       justify-content: space-between;
-      padding-top: 1px;
+      padding-top: 0;
     }
 
     #linkExtension {
       flex: 0 0 auto;
-      height: 25px;
+      height: 24px;
       padding: 0 9px;
     }
 
@@ -980,7 +985,7 @@
       font-size: 10px;
       font-weight: 800;
       color: #141514;
-      padding: 2px 8px;
+      padding: 1px 8px;
       border-radius: 4px;
       background: #F5EEDB;
       border: 1.5px solid #141514;
@@ -990,7 +995,6 @@
       background: #B6E548;
       color: #141514;
       border-color: #141514;
-      transform: rotate(-1deg);
     }
 
     #linkStatus.muted {
@@ -1018,11 +1022,12 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding-top: 5px;
+      padding-top: 3px;
       border-top: 1px solid #141514;
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 9.5px;
+      line-height: 1.2;
       color: #555956;
     }
 
@@ -1042,7 +1047,7 @@
       <div class="window-title">
         <span id="emBadge" class="folder-glyph" title="Click for sticker!" aria-hidden="true">EM</span>
         <span id="platformStatus">Enhanced MPV</span>
-        <span id="stickerPop" class="sticker-pop" hidden aria-hidden="true">Perfect</span>
+        <img id="stickerPop" class="sticker-sprite-pop" src="icons/stickers/sticker-04.png" alt="" hidden aria-hidden="true" />
       </div>
       <span class="tty-dims" aria-hidden="true">⌘⏎</span>
     </div>
@@ -1106,7 +1111,7 @@
         <div class="launch-status-line">
           <span class="launch-status-dot" aria-hidden="true"></span>
           <span id="launchStatusText" class="launch-status-text"></span>
-          <span id="perfectStamp" class="perfect-stamp" hidden aria-hidden="true">Perfect</span>
+          <img id="perfectStamp" class="perfect-stamp-img" src="icons/stickers/sticker-04.png" alt="Perfect" hidden aria-hidden="true" />
         </div>
         <div class="telemetry-strip">
           <span>plan <b id="telPlan">–</b></span>
