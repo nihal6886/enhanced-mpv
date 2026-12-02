@@ -202,10 +202,21 @@ describe("launchThin player registry", () => {
     assert.equal(players.readRegistry(registryFile).launches.length, 2);
   });
 
-  it("retires the old live player before spawning the replacement", async () => {
+  it("retires the old live player before spawning the replacement", async (t) => {
     writeLivePlayer();
     const killed = [];
     let alive = true;
+    // The host kills the tree with taskkill /F /T on Windows and signals the pid
+    // with SIGKILL elsewhere, so the test records whichever path this OS takes.
+    const realKill = process.kill;
+    t.mock.method(process, "kill", (pid, signal) => {
+      if (String(pid) === "4321") {
+        killed.push(String(pid));
+        alive = false;
+        return true;
+      }
+      return realKill.call(process, pid, signal);
+    });
     const deps = baseDeps(registryFile, {
       isProcessAlive: () => alive,
       spawnSync: (cmd, args) => { killed.push(args[args.length - 1]); return { status: 0 }; },
@@ -216,8 +227,7 @@ describe("launchThin player registry", () => {
     const res = await launchThin({ action: "launch", mode: "play", url: PAGE_URL, noReuse: true }, deps);
 
     assert.equal(res.ok, true);
-    // taskkill /F /T on Windows or SIGKILL elsewhere targets the recorded pid.
-    assert.equal(killed.length, 1);
+    assert.equal(killed.length, 1, "the recorded pid is terminated exactly once");
     assert.equal(killed[0], "4321");
     assert.equal(players.readRegistry(registryFile).launches.length, 1);
     assert.equal(players.readRegistry(registryFile).launches[0].pid, 5551);
