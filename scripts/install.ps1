@@ -751,7 +751,7 @@ if ($Uninstall) {
   exit 0
 }
 
-New-Item -ItemType Directory -Force -Path $MpvDir, (Join-Path $MpvDir "scripts"), (Join-Path $MpvDir "script-opts"), $UserCfg, $BackupDir | Out-Null
+New-Item -ItemType Directory -Force -Path $MpvDir, (Join-Path $MpvDir "scripts"), (Join-Path $MpvDir "scripts\script-modules"), (Join-Path $MpvDir "script-opts"), (Join-Path $MpvDir "shaders"), $UserCfg, $BackupDir | Out-Null
 
 # Release file locks before any config copy or binary stamping.
 Stop-InstalledAppProcesses

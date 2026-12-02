@@ -26,6 +26,46 @@ local ladder_mode = os.getenv("ENHANCED_MPV_LADDER") == "1" or
 
 local advance_candidate, build_header_fields, get_stream_type
 
+local function expand_script_modules_path()
+  local expanded = nil
+  local ok_expand, value = pcall(mp.command_native, {
+    "expand-path", "~~/scripts/script-modules/?.lua",
+  })
+  if ok_expand and type(value) == "string" and value ~= "" then
+    expanded = value
+  end
+  if not expanded then
+    local ok_dir, dir = pcall(mp.command_native, { "expand-path", "~~/scripts" })
+    if ok_dir and type(dir) == "string" and dir ~= "" then
+      expanded = dir .. "/script-modules/?.lua"
+    end
+  end
+  if expanded and not package.path:find(expanded, 1, true) then
+    package.path = package.path .. ";" .. expanded
+  end
+  return expanded
+end
+
+local function load_sticker_toast()
+  local ok, mod = pcall(require, "sticker-toast")
+  if ok and mod then return mod end
+  if not expand_script_modules_path() then return nil end
+  local ok_req, required = pcall(require, "sticker-toast")
+  if ok_req and required then return required end
+  return nil
+end
+
+local sticker_toast = load_sticker_toast()
+if sticker_toast then
+  sticker_toast.register_listener()
+end
+
+local function notify_toast(kind, text, seconds)
+  if sticker_toast then
+    sticker_toast.show(kind, text, seconds or 2.2)
+  end
+end
+
 -- Pipeline stages from daemon
 local PipelineStage = {
   IDLE = "IDLE",
@@ -228,6 +268,7 @@ advance_candidate = function()
   if #state.candidates <= 1 then
     msg.warn("stream-controller: no fallback candidates available")
     update_loading_screen("NO FALLBACK STREAMS")
+    notify_toast("error", "No fallback streams available", 2.5)
     send_state_update("failover_exhausted", {})
     return false
   end
@@ -244,11 +285,13 @@ advance_candidate = function()
   if not next_idx then
     msg.warn("stream-controller: all candidates failed")
     update_loading_screen("NO WORKING STREAMS")
+    notify_toast("error", "All stream candidates failed", 3)
     send_state_update("failover_exhausted", {})
     return false
   end
 
   msg.info("stream-controller: failover to candidate " .. next_idx .. "/" .. #state.candidates)
+  notify_toast("warning", "Failover: stream " .. next_idx .. "/" .. #state.candidates, 2)
   return switch_to_candidate(next_idx, true)
 end
 
@@ -596,22 +639,11 @@ if ladder_mode then
   local function load_core()
     local ok, mod = pcall(require, "stream-controller-core")
     if ok and mod then return mod end
-    local expanded = nil
-    local ok_expand, value = pcall(mp.command_native, { "expand-path", "~~/scripts/script-modules/?.lua" })
-    if ok_expand and type(value) == "string" and value ~= "" then expanded = value end
-    if not expanded then
-      local ok_dir, dir = pcall(mp.command_native, { "expand-path", "~~/scripts" })
-      if ok_dir and type(dir) == "string" and dir ~= "" then
-        expanded = dir .. "/script-modules/?.lua"
-      end
-    end
-    if not expanded then return nil end
-    package.path = package.path .. ";" .. expanded
+    if not expand_script_modules_path() then return nil end
     local ok_req, required = pcall(require, "stream-controller-core")
     if ok_req and required then return required end
     return nil
   end
-
   local core_module = load_core()
   if not core_module then
     msg.error("stream-controller: script-modules/stream-controller-core.lua missing; ladder events disabled")
