@@ -4,6 +4,7 @@ const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 const { isSafeUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
+const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 
 const PROBE_TIMEOUT_MS = 1500;
 // Verified-Primary Contract: one request may never block a launch longer than
@@ -765,6 +766,25 @@ async function planEntry(result, intent, prefs, options) {
   // and cold clicks on the same entry shape and ladder.
   if (result.prepared === true) {
     const preparedTime = Number(intent.currentTime);
+    // The prepare worker may have already written the synthesized master into
+    // os.tmpdir(). Use that file instead of re-fetching or re-writing it; the
+    // verified raw playlist is added as the first fallback by buildPlan.
+    const preparedSynthesized = options.verifiedPrimary !== false && result.synthesizedLocalPath
+      ? safeSynthesizedMasterPath(result.synthesizedLocalPath) : "";
+    if (preparedSynthesized) {
+      return {
+        url: preparedSynthesized,
+        localPath: preparedSynthesized,
+        sourceUrl: result.candidate.url,
+        kind: "hls-synthesized",
+        headers: result.headers || {},
+        start: result.live || !(preparedTime > 0) ? null : preparedTime,
+        subs: [],
+        audioFiles: [],
+        effectiveUrl: result.effectiveUrl || result.candidate.url,
+        hlsBitrate: result.hlsBitrate || 0,
+      };
+    }
     // A warm result has no parsed manifest, so the split audio sibling comes
     // from the captured candidates. Dropping it made a cache-warm FebBox launch
     // play video with no sound while the cold click had audio.
@@ -962,6 +982,31 @@ function scheduleSynthesizedMasterCleanup(localPath, ttlMs) {
     try { fs.unlinkSync(localPath); } catch { /* already gone */ }
   }, ttl);
   if (typeof timer.unref === "function") timer.unref();
+}
+
+// The prepare worker writes a master and exits before its own TTL timer can
+// fire (the timer is unref'd so it never delays the worker). Sweep files older
+// than the TTL when a worker or host starts, so a hover that is never clicked
+// cannot leave signed playlists in the OS temp dir forever.
+function sweepSynthesizedMasters(options = {}) {
+  const dir = options.dir || os.tmpdir();
+  const ttl = Number(options.synthesizedMasterTtlMs);
+  const ttlMs = Number.isFinite(ttl) && ttl > 0 ? ttl : SYNTHESIZED_MASTER_TTL_MS;
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return 0; }
+  let removed = 0;
+  for (const name of names) {
+    if (!/^enhanced-mpv-[A-Za-z0-9_-]+\.m3u8$/.test(name)) continue;
+    const localPath = safeSynthesizedMasterPath(path.join(dir, name));
+    if (!localPath) continue;
+    try {
+      if (now - fs.statSync(localPath).mtimeMs < ttlMs) continue;
+      fs.unlinkSync(localPath);
+      removed += 1;
+    } catch { /* already gone */ }
+  }
+  return removed;
 }
 
 // No real master playlist exists, but the capture carries a video media
@@ -1167,28 +1212,47 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // with the probe result). Keep that raw manifest as a rung behind the variant:
   // mpv's own demuxer can often play it when the direct variant fails.
   const primary = entries[0];
-  const splitAudio = splitAudioFor(winner, intent, race.results);
-  if (splitAudio && !(primary.audioFiles || []).some((audio) => audio && audio.url === splitAudio.url)) {
-    primary.audioFiles = [...(primary.audioFiles || []), splitAudio];
-  }
-  // The capture can also carry the paired audio directly on the video
-  // candidate (audioUrl), without the audio playlist ever appearing as its own
-  // candidate. Use it rather than planning a silent video.
-  if (!(primary.audioFiles || []).length) {
-    const pairedAudio = winner && winner.candidate && winner.candidate.audioUrl;
-    if (pairedAudio && isSafeUrl(pairedAudio)) {
-      const audioHeaders = winner.candidate.audioHeaders &&
-        Object.keys(winner.candidate.audioHeaders).length
-        ? winner.candidate.audioHeaders : winner.candidate.headers;
-      primary.audioFiles = [{
-        url: pairedAudio,
-        language: "",
-        name: "",
-        headers: headerMap(audioHeaders),
-      }];
+  // A synthesized master already embeds the split audio; attaching it again
+  // over IPC would open the same playlist twice and select a duplicate track.
+  if (primary.kind !== "hls-synthesized") {
+    const splitAudio = splitAudioFor(winner, intent, race.results);
+    if (splitAudio && !(primary.audioFiles || []).some((audio) => audio && audio.url === splitAudio.url)) {
+      primary.audioFiles = [...(primary.audioFiles || []), splitAudio];
+    }
+    // The capture can also carry the paired audio directly on the video
+    // candidate (audioUrl), without the audio playlist ever appearing as its own
+    // candidate. Use it rather than planning a silent video.
+    if (!(primary.audioFiles || []).length) {
+      const pairedAudio = winner && winner.candidate && winner.candidate.audioUrl;
+      if (pairedAudio && isSafeUrl(pairedAudio)) {
+        const audioHeaders = winner.candidate.audioHeaders &&
+          Object.keys(winner.candidate.audioHeaders).length
+          ? winner.candidate.audioHeaders : winner.candidate.headers;
+        primary.audioFiles = [{
+          url: pairedAudio,
+          language: "",
+          name: "",
+          headers: headerMap(audioHeaders),
+        }];
+      }
     }
   }
-  if (primary.kind === "hls-media" && primary.sourceUrl && primary.sourceUrl !== primary.url &&
+  if (primary.kind === "hls-synthesized" && primary.sourceUrl && isSafeUrl(primary.sourceUrl) &&
+      !entries.some((entry) => entry.url === primary.sourceUrl)) {
+    // The prepare worker already wrote the master, so the raw media playlist is
+    // no longer automatically in the ladder. Keep it as the first fallback.
+    entries.splice(1, 0, {
+      url: primary.sourceUrl,
+      sourceUrl: primary.sourceUrl,
+      kind: "hls-media",
+      headers: primary.headers,
+      start: primary.start,
+      subs: [],
+      audioFiles: [],
+      effectiveUrl: primary.sourceUrl,
+    });
+    if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
+  } else if (primary.kind === "hls-media" && primary.sourceUrl && primary.sourceUrl !== primary.url &&
       !entries.some((entry) => entry.url === primary.sourceUrl)) {
     entries.splice(1, 0, {
       url: primary.sourceUrl,
@@ -1208,7 +1272,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // captured candidate as a retry rung, and the page URL behind it when mpv's
   // ytdl_hook can resolve that host.
   if (String((winner && winner.candidate && winner.candidate.kind) || "").toLowerCase() === "hls-video-only" &&
-      primary.kind !== "hls-master") {
+      primary.kind !== "hls-master" && primary.kind !== "hls-synthesized") {
     const rawUrl = String(primary.sourceUrl || (winner.candidate && winner.candidate.url) || "");
     // A media-playlist entry resolves to the captured URL itself; pushing it
     // again only duplicated rung 0 (log: rungs=0:403,1:-) and burned a second
@@ -1284,6 +1348,7 @@ module.exports = {
   previewGate,
   readHlsMedia,
   synthesizeMaster,
+  sweepSynthesizedMasters,
   buildPlan,
   headersForUrl,
   pickAudioRendition,

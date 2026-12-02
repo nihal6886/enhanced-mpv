@@ -10,7 +10,9 @@ const path = require("path");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
 const { defaultCacheDir, atomicWriteJson, readJsonSafe } = require("./resolve-cache");
-const { probeRace, isSignedManifestCandidate } = require("./stream-plan");
+const { verifyCandidates, synthesizeMaster, splitAudioFor, isSignedManifestCandidate,
+  sweepSynthesizedMasters, SYNTHESIZED_MASTER_TTL_MS } = require("./stream-plan");
+const { synthesizedMasterPath } = require("./protocol");
 
 const PREPARE_TTL_MS = 60 * 1000;
 const PREPARE_TIMEOUT_MS = 1500;
@@ -33,6 +35,33 @@ function entryFile(cacheDir, hash) {
 
 function cleanReason(reason) {
   return String(reason || "").slice(0, 60);
+}
+
+function synthesizedTtl(options = {}) {
+  const ttl = Number(options.synthesizedMasterTtlMs);
+  return Number.isFinite(ttl) && ttl > 0 ? ttl : SYNTHESIZED_MASTER_TTL_MS;
+}
+
+// A cache entry may point at a generated master in os.tmpdir(). The path is
+// the only URL-free part of synthesis, so it can live on disk; every read and
+// delete still goes through the protocol's tmpdir/name gate.
+function removeSynthesizedMaster(entry) {
+  const localPath = entry && entry.synthesizedMaster && entry.synthesizedMaster.localPath;
+  const safe = synthesizedMasterPath(localPath);
+  if (!safe) return;
+  try { fs.unlinkSync(safe); } catch { /* already gone */ }
+}
+
+function preparedSynthesizedPath(entry, now) {
+  const record = entry && entry.synthesizedMaster;
+  const safe = synthesizedMasterPath(record && record.localPath);
+  if (!safe) return "";
+  const expiresAt = Number(record.expiresAt) || 0;
+  if (expiresAt > 0 && expiresAt <= now) {
+    removeSynthesizedMaster(entry);
+    return "";
+  }
+  return fs.existsSync(safe) ? safe : "";
 }
 
 function verdictFor(result) {
@@ -58,6 +87,9 @@ function entryFromProbe(result, options = {}) {
       urlHash: variant.url ? urlHash(variant.url) : "",
     }))
     : [];
+  const synthesized = result && result.synthesizedMaster;
+  const synthesizedPath = synthesizedMasterPath(synthesized && synthesized.localPath);
+  const synthesizedExpiresAt = Number(synthesized && synthesized.expiresAt) || 0;
   return {
     urlHash: urlHash(result && result.candidate && result.candidate.url),
     createdAt: now,
@@ -71,6 +103,9 @@ function entryFromProbe(result, options = {}) {
     live: Boolean(parsed && parsed.live),
     drm: Boolean((result && result.drm) || (parsed && parsed.drm)),
     elapsedMs: Math.max(0, Number(result && result.elapsedMs) || 0),
+    ...(synthesizedPath && synthesizedExpiresAt > 0
+      ? { synthesizedMaster: { localPath: synthesizedPath, expiresAt: synthesizedExpiresAt } }
+      : {}),
   };
 }
 
@@ -87,6 +122,7 @@ function prunePrepared(cacheDir, now = Date.now()) {
     const file = path.join(cacheDir, name);
     const entry = readJsonSafe(file);
     if (!entry || !(Number(entry.expiresAt) > now)) {
+      removeSynthesizedMaster(entry);
       try { fs.unlinkSync(file); } catch { /* best effort */ }
       continue;
     }
@@ -95,6 +131,7 @@ function prunePrepared(cacheDir, now = Date.now()) {
   if (kept.length <= MAX_CACHE_FILES) return;
   kept.sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs);
   for (const file of kept.slice(0, kept.length - MAX_CACHE_FILES)) {
+    removeSynthesizedMaster(readJsonSafe(file));
     try { fs.unlinkSync(file); } catch { /* best effort */ }
   }
 }
@@ -103,7 +140,12 @@ function writePrepared(result, options = {}) {
   const cacheDir = prepareCacheDir(options);
   const entry = entryFromProbe(result, options);
   if (!entry.urlHash) return null;
-  atomicWriteJson(entryFile(cacheDir, entry.urlHash), entry);
+  const target = entryFile(cacheDir, entry.urlHash);
+  const previous = readJsonSafe(target);
+  const previousPath = previous && previous.synthesizedMaster && previous.synthesizedMaster.localPath;
+  const nextPath = entry.synthesizedMaster && entry.synthesizedMaster.localPath;
+  if (previousPath && previousPath !== nextPath) removeSynthesizedMaster(previous);
+  atomicWriteJson(target, entry);
   prunePrepared(cacheDir, entry.createdAt);
   return entry;
 }
@@ -113,7 +155,10 @@ function readPrepared(url, options = {}) {
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   const entry = readJsonSafe(entryFile(cacheDir, urlHash(url)));
   if (!entry || typeof entry !== "object") return null;
-  if (!(Number(entry.expiresAt) > now)) return null;
+  if (!(Number(entry.expiresAt) > now)) {
+    removeSynthesizedMaster(entry);
+    return null;
+  }
   return entry;
 }
 
@@ -159,6 +204,7 @@ function preparedResults(intent = {}, prefs = {}, options = {}) {
     if (!entry || entry.verdict !== "playable") continue;
     if (tooShortPreview(entry, intent)) continue;
     const master = entry.kind === "hls-master" && Array.isArray(entry.variants) && entry.variants.length > 0;
+    const synthesizedLocalPath = preparedSynthesizedPath(entry, Number.isFinite(options.now) ? options.now : Date.now());
     results.push({
       candidate,
       ok: true,
@@ -172,9 +218,46 @@ function preparedResults(intent = {}, prefs = {}, options = {}) {
       prepared: true,
       // A master plays as-is: mpv picks the variant, capped by cached metadata.
       hlsBitrate: master ? hlsBitrateCap(entry.variants, currentHeight, prefs.maxHeight) : 0,
+      ...(synthesizedLocalPath ? { synthesizedLocalPath } : {}),
     });
   }
   return results;
+}
+
+// The worker verifies the same candidate the click will promote and writes the
+// local master ahead of time. The cache only stores the tmpdir path and its
+// expiry; the master itself keeps the signed video/audio/subtitle URIs.
+function synthesizePreparedMaster(result, intent, raceResults, options) {
+  if (options.verifiedPrimary === false) return null;
+  if (!result || !result.ok || !result.candidate || !result.candidate.url) return null;
+  const kind = String(result.kind || result.candidate.kind || "").toLowerCase();
+  if (!/^hls-(?:media|video-only)$/.test(kind)) return null;
+  const audio = splitAudioFor(result, intent, raceResults);
+  const candidateAudio = !audio && result.candidate.audioUrl
+    ? {
+      url: result.candidate.audioUrl,
+      language: "",
+      name: "",
+      headers: result.candidate.audioHeaders || result.candidate.headers || {},
+    }
+    : null;
+  const subs = Array.isArray(intent.subs) ? intent.subs
+    : Array.isArray(intent.subtitles) ? intent.subtitles
+      : Array.isArray(intent.tracks) ? intent.tracks : [];
+  const entry = {
+    url: result.candidate.url,
+    sourceUrl: result.candidate.url,
+    kind,
+    effectiveUrl: result.effectiveUrl || result.candidate.url,
+    headers: result.headers || result.candidate.headers || {},
+    audioFiles: audio ? [audio] : candidateAudio ? [candidateAudio] : [],
+    subs,
+  };
+  return synthesizeMaster(entry, intent, {
+    ...options,
+    manifestText: result.manifestText,
+    synthesizedMasterTtlMs: synthesizedTtl(options),
+  });
 }
 
 async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
@@ -190,22 +273,33 @@ async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
   }
   const startedAt = Date.now();
   const budget = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : PREPARE_TIMEOUT_MS;
-  const race = await (options.probeRace || probeRace)(probeable, {
+  const race = await (options.probeRace || verifyCandidates)(probeable, {
     ...(options.probe ? { probe: options.probe } : {}),
     fetch: options.fetch,
     timeoutMs: budget,
     raceBudgetMs: budget,
   });
   const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const ttlMs = synthesizedTtl(options);
+  let synthesized = 0;
+  for (const result of race.results) {
+    const master = synthesizePreparedMaster(result, intent, race.results, options);
+    if (master) {
+      result.synthesizedMaster = { localPath: master.localPath, expiresAt: now + ttlMs };
+      synthesized += 1;
+    }
+  }
   const written = [];
   for (const result of race.results) {
     const entry = writePrepared(result, { ...options, now });
     if (entry) written.push(entry.verdict);
+    else if (result.synthesizedMaster) removeSynthesizedMaster(result);
   }
   return {
     ok: true,
     prepared: written.length,
     playable: written.filter((verdict) => verdict === "playable").length,
+    synthesized,
     elapsedMs: Date.now() - startedAt,
   };
 }
@@ -220,7 +314,12 @@ async function runPrepareWorkerFromArgv(argv = process.argv, stdin = process.std
     allowLoopback: planMessage.allowLoopback === true,
   });
   if (!validated.ok) return { ok: false, error: validated.error };
+  const planOptions = planMessage.planOptions && typeof planMessage.planOptions === "object"
+    ? planMessage.planOptions : {};
+  // A previous hover may have written a master the click never used.
+  sweepSynthesizedMasters({ synthesizedMasterTtlMs: planOptions.synthesizedMasterTtlMs });
   const result = await prepareIntent(validated.intent, validated.prefs, {
+    ...planOptions,
     ...deps,
     cacheDir: cacheDir || undefined,
     allowLoopback: validated.allowLoopback,
@@ -254,7 +353,16 @@ function readStdinJson(stream, deps = {}) {
 function spawnPrepareWorker(intent, prefs, options = {}) {
   const cacheDir = prepareCacheDir(options);
   const spawnFn = options.spawn || spawn;
-  const payload = JSON.stringify({ intent, prefs, allowLoopback: options.allowLoopback === true });
+  const payload = JSON.stringify({
+    intent,
+    prefs,
+    allowLoopback: options.allowLoopback === true,
+    planOptions: {
+      verifiedPrimary: options.verifiedPrimary,
+      verifySegmentFetch: options.verifySegmentFetch,
+      synthesizedMasterTtlMs: options.synthesizedMasterTtlMs,
+    },
+  });
   const isNodeExec = /[\\/]node(?:\.exe)?$/i.test(process.execPath);
   const workerArgs = [__filename, "--prepare-worker", "--cache-dir", cacheDir];
   const command = isNodeExec ? [process.execPath, ...workerArgs] : workerArgs;

@@ -140,6 +140,139 @@ describe("prepare cache", () => {
     assert.equal(prepare.hlsBitrateCap([], 0, 720), 0);
   });
 
+  it("pre-builds the verified primary master and reuses it on the click plan", async () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const video = "https://cdn.example.test/hls/v1080/index.m3u8?sig=SECRETTOKEN";
+    const audio = "https://cdn.example.test/hls/audio/index.m3u8?sig=SECRETTOKEN";
+    const intent = {
+      pageUrl: "https://pages.example.test/watch",
+      currentTime: 42,
+      candidates: [
+        { url: video, kind: "hls-video-only", headers: { Referer: "https://pages.example.test/watch" } },
+        { url: audio, kind: "hls-audio-only", headers: { Referer: "https://pages.example.test/watch" } },
+      ],
+      subs: [{ url: "https://pages.example.test/subs/en.vtt", kind: "subtitles", language: "en" }],
+    };
+    const media = {
+      ok: true,
+      reason: "playable",
+      status: 200,
+      kind: "hls-video-only",
+      parsed: { kind: "hls-media", variants: [], duration: 900, live: false },
+      manifestText: "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-0.ts\n#EXT-X-ENDLIST\n",
+      effectiveUrl: video,
+      elapsedMs: 5,
+    };
+    const result = await prepare.prepareIntent(intent, {}, {
+      cacheDir,
+      now: 5000,
+      synthesizedMasterTtlMs: 30000,
+      probe: async (candidate) => candidate.url === video
+        ? { ...media, candidate }
+        : {
+          candidate,
+          ok: true,
+          reason: "playable",
+          status: 200,
+          kind: "hls-audio-only",
+          parsed: { kind: "hls-media", variants: [], duration: 900, live: false },
+          elapsedMs: 1,
+        },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.synthesized, 1);
+
+    const cached = prepare.readPrepared(video, { cacheDir, now: 5000 });
+    assert.ok(cached && cached.synthesizedMaster, "the prebuilt master path must be cached");
+    const localPath = cached.synthesizedMaster.localPath;
+    assert.equal(path.dirname(localPath), os.tmpdir());
+    assert.equal(fs.existsSync(localPath), true);
+    const masterText = fs.readFileSync(localPath, "utf8");
+    assert.equal(masterText.includes(video), true);
+    assert.equal(masterText.includes(audio), true);
+    assert.equal(masterText.includes("en.vtt"), true);
+
+    // The cache file itself still holds no URL, token or header value.
+    const cacheText = fs.readFileSync(prepare.entryFile(cacheDir, prepare.urlHash(video)), "utf8");
+    for (const needle of ["Cookie", "Referer", "SECRET", "http", "example.test", "sig="]) {
+      assert.equal(cacheText.includes(needle), false, "cache leaked " + needle);
+    }
+
+    // A click consumes the same file and keeps the raw playlist as fallback.
+    const prepared = prepare.preparedResults(intent, {}, { cacheDir, now: 5001 });
+    assert.equal(prepared[0].synthesizedLocalPath, localPath);
+    const plan = await buildPlan(intent, {}, {
+      prepared,
+      verifiedPrimary: true,
+      synthesizedMasterTtlMs: 30000,
+    });
+    assert.equal(plan.primary.kind, "hls-synthesized");
+    assert.equal(plan.primary.localPath, localPath);
+    assert.equal(plan.primary.audioFiles.length, 0);
+    assert.equal(plan.primary.subs.length, 0);
+    assert.equal(plan.fallbacks[0].url, video);
+    assert.equal(plan.fallbacks.filter((entry) => entry.url === video).length, 1,
+      "the raw playlist must appear exactly once behind the master");
+    fs.unlinkSync(localPath);
+  });
+
+  it("hands the verified-primary options to the detached prepare worker", () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    let payload = null;
+    const child = {
+      pid: 4242,
+      stdin: { on() {}, end(data) { payload = JSON.parse(data); } },
+      unref() {},
+    };
+    const result = prepare.spawnPrepareWorker({ candidates: [] }, {}, {
+      cacheDir,
+      spawn: () => child,
+      verifiedPrimary: false,
+      verifySegmentFetch: false,
+      synthesizedMasterTtlMs: 1234,
+    });
+    assert.equal(result.workerPid, 4242);
+    assert.deepEqual(payload.planOptions, {
+      verifiedPrimary: false,
+      verifySegmentFetch: false,
+      synthesizedMasterTtlMs: 1234,
+    });
+  });
+
+  it("worker honors planOptions from the hover payload", async () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const video = "https://cdn.example.test/hls/v1080/index.m3u8?sig=SECRETTOKEN";
+    const audio = "https://cdn.example.test/hls/audio/index.m3u8?sig=SECRETTOKEN";
+    const result = await prepare.runPrepareWorkerFromArgv(
+      ["--prepare-worker", "--cache-dir", cacheDir],
+      null,
+      {
+        payload: {
+          intent: {
+            candidates: [{ url: video, kind: "hls-video-only" }, { url: audio, kind: "hls-audio-only" }],
+            subs: [],
+          },
+          prefs: {},
+          planOptions: { verifiedPrimary: false, synthesizedMasterTtlMs: 5000 },
+        },
+        probe: async (candidate) => ({
+          candidate,
+          ok: true,
+          reason: "playable",
+          status: 200,
+          kind: candidate.url === video ? "hls-video-only" : "hls-audio-only",
+          parsed: { kind: "hls-media", variants: [], duration: 900, live: false },
+          elapsedMs: 1,
+        }),
+      },
+    );
+    assert.equal(result.ok, true);
+    assert.equal(result.synthesized, 0);
+    const cached = prepare.readPrepared(video, { cacheDir });
+    assert.ok(cached, "the verified result must still be cached");
+    assert.equal(Boolean(cached.synthesizedMaster), false);
+  });
+
   it("prepares the top three candidates and keeps secrets out of cache and log", async () => {
     const root = tempDir();
     const cacheDir = path.join(root, "prepare");

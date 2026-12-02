@@ -3,6 +3,8 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
+const os = require("os");
+const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
 const { launchPlanned, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
@@ -201,6 +203,55 @@ describe("launch port validation", () => {
     // No duplicate Referer: the promoted name is absent from the per-file list.
     const perFile = planEntryOptions(primary, null, promote)["http-header-fields"];
     assert.equal(perFile.split(",").some((field) => /^Referer:/i.test(field)), false);
+  });
+
+  it("opens a synthesized local master with unsafe-playlist and protocol flags", () => {
+    const localPath = path.join(os.tmpdir(), "enhanced-mpv-deadbeef.m3u8");
+    const primary = entry(localPath, {
+      kind: "hls-synthesized",
+      localPath,
+      sourceUrl: "https://cdn.example.test/video.m3u8?token=video",
+      headers: {
+        Referer: "https://page.example.test/watch",
+        Origin: "https://page.example.test",
+        "User-Agent": "Brave/158",
+        Cookie: "must-stay-per-file-only",
+      },
+    });
+    const promote = sharedHeaderPromotion([primary]);
+    const values = promotedHeaderValues(primary, promote);
+    const args = planLaunchArgs("pipe-1", planPrimaryArgs(primary, null, promote, values),
+      primary, null, { promote, promoteValues: values });
+
+    // The local master references remote child playlists and segments; mpv and
+    // ffmpeg both need explicit permission for that shape.
+    assert.equal(args.includes("--load-unsafe-playlists=yes"), true);
+    assert.equal(args.includes("--cache-pause-initial=no"), true);
+    assert.equal(args.includes("--demuxer-lavf-o-append=http_persistent=1"), true);
+    assert.equal(args.includes(
+      "--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto"), true);
+    // The local path is the file in its own group, URL first.
+    const start = args.indexOf("--{");
+    const end = args.indexOf("--}", start);
+    assert.ok(start >= 0 && end > start);
+    assert.equal(args[start + 1], localPath);
+    assert.equal(args.slice(start + 1, end).some((arg) => arg.startsWith("--load-unsafe")), false,
+      "session options belong outside the per-file group");
+    // Headers are promoted once and stay out of the per-file list, so nested
+    // HTTPS requests inherit them without a duplicate on the wire.
+    assert.equal(args.filter((arg) => arg.startsWith("--referrer=")).length, 1);
+    assert.equal(args.filter((arg) => arg.startsWith("--user-agent=")).length, 1);
+    // Secrets stay per-file: no Cookie/Authorization global flag.
+    assert.equal(args.slice(0, start).some((arg) => /cookie|authorization/i.test(arg)), false);
+    const perFile = planEntryOptions(primary, null, promote, values)["http-header-fields"] || "";
+    assert.equal(perFile.split(",").some((field) => /^(?:referer|user-agent):/i.test(field)), false);
+
+    // A raw rung keeps the old option set: no unsafe playlist opening.
+    const raw = planLaunchArgs("pipe-2", [], entry("https://cdn.example.test/video.m3u8", {
+      kind: "hls-media",
+    }));
+    assert.equal(raw.includes("--load-unsafe-playlists=yes"), false);
+    assert.equal(raw.includes("--cache-pause-initial=no"), false);
   });
 
   it("promotes primary headers globally for audio-add sub-demuxers", () => {

@@ -3,8 +3,9 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
-const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan } = require("./protocol");
-const { buildPlan } = require("./stream-plan");
+const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan,
+  synthesizedMasterPath } = require("./protocol");
+const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan, materializeSubtitles } = require("./mpv-launcher");
 const players = require("./players");
 const relay = require("./stream-relay");
@@ -573,6 +574,61 @@ const PLAN_NO_FRAME_TIMEOUT_MS = 20000;
 const PLAN_RETIRE_TIMEOUT_MS = 1500;
 const STALL = Symbol("plan-no-frame");
 
+// Verified-Primary Contract: a synthesized master is a temporary local file in
+// os.tmpdir(). Keep every file this host creates in one registry so a process
+// exit or a retired planned player removes it even if the TTL timer never runs.
+const synthesizedMasterFiles = new Set();
+let synthesizedMasterExitHookInstalled = false;
+
+function unlinkSynthesizedMaster(localPath) {
+  try { fs.unlinkSync(localPath); } catch { /* already gone */ }
+}
+
+function cleanupSynthesizedMasters() {
+  for (const localPath of synthesizedMasterFiles) unlinkSynthesizedMaster(localPath);
+  synthesizedMasterFiles.clear();
+}
+
+function registerSynthesizedMasterCleanup(localPath, ttlMs) {
+  const safe = synthesizedMasterPath(localPath);
+  if (!safe) return "";
+  synthesizedMasterFiles.add(safe);
+  if (!synthesizedMasterExitHookInstalled) {
+    synthesizedMasterExitHookInstalled = true;
+    process.once("exit", cleanupSynthesizedMasters);
+  }
+  const ttl = Number(ttlMs);
+  if (Number.isFinite(ttl) && ttl > 0) {
+    const timer = setTimeout(() => {
+      synthesizedMasterFiles.delete(safe);
+      unlinkSynthesizedMaster(safe);
+    }, ttl);
+    if (typeof timer.unref === "function") timer.unref();
+  }
+  return safe;
+}
+
+function releaseSynthesizedMasters(localPaths) {
+  for (const localPath of (Array.isArray(localPaths) ? localPaths : [localPaths])) {
+    const safe = synthesizedMasterPath(localPath);
+    if (!safe) continue;
+    synthesizedMasterFiles.delete(safe);
+    unlinkSynthesizedMaster(safe);
+  }
+}
+
+function isSynthesizedEntry(entry) {
+  return String((entry && entry.kind) || "").toLowerCase() === "hls-synthesized";
+}
+
+function synthesizedMasterPathsForPlan(plan) {
+  const entries = [plan && plan.primary, ...((plan && plan.fallbacks) || [])];
+  return entries
+    .filter(isSynthesizedEntry)
+    .map((entry) => entry.localPath || entry.url)
+    .filter(Boolean);
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -601,7 +657,7 @@ function redactMpvStderr(text) {
 
 function isHlsEntry(entry) {
   const kind = String((entry && entry.kind) || "").toLowerCase();
-  return kind === "hls-media" || kind === "hls-master";
+  return kind === "hls-media" || kind === "hls-master" || kind === "hls-synthesized";
 }
 
 function planEntryStartSeconds(entry) {
@@ -763,6 +819,17 @@ function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, dep
     // http_persistent/fflags list, and a comma-packed -append value is kept as
     // one unparsed item.
     ...LAVF_IO_OPTION_LIST.map((option) => "--demuxer-lavf-o-append=" + option),
+    // A synthesized master is a local playlist whose child playlists and
+    // segments are remote. mpv refuses that shape unless unsafe playlists are
+    // allowed, and ffmpeg needs both file (the master) and http(s) (its
+    // children) in the protocol whitelist. cache-pause-initial=no and
+    // http_persistent=1 keep Keyframe 1 immediate and reuse TLS connections.
+    ...(isSynthesizedEntry(primary) ? [
+      "--load-unsafe-playlists=yes",
+      "--cache-pause-initial=no",
+      "--demuxer-lavf-o-append=http_persistent=1",
+      "--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto",
+    ] : []),
     // Promoted headers are installed exactly once here and removed from every
     // per-file list, so mpv never sends a duplicate Referer/User-Agent.
     ...globalHeaderArgs(primary, deps.promote || []),
@@ -959,6 +1026,9 @@ function prepareStreams(msg, deps = {}) {
     return { ok: true, error: null, code: "OK", skipped: true, reason: "disabled", command: [] };
   }
   const options = { ...(deps.prepareOptions || {}), allowLoopback: validated.allowLoopback };
+  if (options.synthesizedMasterTtlMs === undefined) options.synthesizedMasterTtlMs = cfg.synthesizedMasterTtlMs;
+  if (options.verifiedPrimary === undefined) options.verifiedPrimary = cfg.verifiedPrimary !== false;
+  if (options.verifySegmentFetch === undefined) options.verifySegmentFetch = cfg.verifySegmentFetch !== false;
   if (options.spawn === undefined) delete options.spawn;
   const top = validated.intent.candidates.slice(0, prepareCache.MAX_PREPARED);
   if (top.length && top.every((candidate) => prepareCache.isPreparedFresh(candidate.url, options))) {
@@ -1092,6 +1162,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, {
       // config.pageRung only turns the last rung off; the planner defaults on.
       pageRung: cfg.pageRung !== false,
+      // Verified-Primary Contract flags are config-driven, and a test/embedded
+      // caller can still override them through deps.planOptions.
+      verifiedPrimary: cfg.verifiedPrimary !== false,
+      verifySegmentFetch: cfg.verifySegmentFetch !== false,
+      synthesizedMasterTtlMs: cfg.synthesizedMasterTtlMs,
       ...(deps.planOptions || {}),
       prepared,
     });
@@ -1132,8 +1207,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
 
+  // The synthesized master is only needed while mpv opens it. Register every
+  // generated file now; a process exit, a retired player or the TTL removes it.
+  const synthesizedPaths = synthesizedMasterPathsForPlan(plan);
+  for (const localPath of synthesizedPaths) {
+    registerSynthesizedMasterCleanup(localPath, cfg.synthesizedMasterTtlMs);
+  }
+  const releaseSynthesized = () => releaseSynthesizedMasters(synthesizedPaths);
+
   const mpvBin = (deps.findMpv || findMpv)();
   if (!mpvBin) {
+    releaseSynthesized();
     send("failed", { reason: "mpv was not found on PATH", code: "MPV_NOT_FOUND" });
     return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", events, command: [] };
   }
@@ -1147,7 +1231,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // player makes itself (audio-add, sub-add, HLS child playlists) inherits them;
   // a rung with a different value keeps its own per-file copy, which overrides
   // the global flag for that rung only. Never duplicate the same header.
-  const promotion = sharedHeaderPromotion([plan.primary, ...plan.fallbacks]);
+  // A synthesized master's nested https playlists must inherit the primary's
+  // headers even when a fallback rung carries a different value, so its
+  // promotion is computed from the primary alone; launchHeaders still keeps a
+  // per-file copy for any rung whose value differs.
+  const promotion = isSynthesizedEntry(plan.primary)
+    ? sharedHeaderPromotion([plan.primary])
+    : sharedHeaderPromotion([plan.primary, ...plan.fallbacks]);
   const promoteValues = promotedHeaderValues(plan.primary, promotion);
   const planDeps = { ...deps, promote: promotion, promoteValues };
   const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, planDeps);
@@ -1175,6 +1265,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       env: { ...process.env, ENHANCED_MPV_LADDER: "1" },
     });
   } catch (error) {
+    releaseSynthesized();
     send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
     return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
   }
@@ -1200,6 +1291,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   process.once("exit", killOnHostExit);
   child.once("exit", () => {
     process.removeListener("exit", killOnHostExit);
+    releaseSynthesized();
     void players.withLock(registryFile, async () => {
       const registry = players.readRegistry(registryFile);
       players.removeLaunch(registry, plannedId);
@@ -1350,6 +1442,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   // HLS start and subtitles are best effort and must never delay or fail the
   // launch: they run behind "started" and only log when they cannot be done.
+  // A synthesized master already embeds its split audio and subtitle
+  // renditions. Re-adding them over IPC opens the same playlists a second time
+  // and can select a duplicate track, so both attach paths stay off.
+  const embeddedTracks = isSynthesizedEntry(plan.primary);
   let loadFailure = null;
   void (async () => {
     try {
@@ -1365,7 +1461,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           "] planned HLS start seek=skipped (duration unknown)");
       }
       // A launch with nothing to attach must not wait on file-loaded at all.
-      const attached = Array.isArray(plan.subs) && plan.subs.length
+      const attached = !embeddedTracks && Array.isArray(plan.subs) && plan.subs.length
         ? await waitForPlanFileLoaded(ipcPipe, deps)
           .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps))
         : [];
@@ -1382,7 +1478,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Split audio (FebBox-style external HLS audio playlist) is attached in the
   // background once the video frame is up: a slow or rejected audio manifest
   // must never delay or fail the video start.
-  if (plan.primary.audioFiles && plan.primary.audioFiles.length) {
+  if (!embeddedTracks && plan.primary.audioFiles && plan.primary.audioFiles.length) {
     (async () => {
       try {
         const waitMs = Number.isFinite(Number(deps.audioWaitMs))
@@ -1465,6 +1561,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     // window to actually go, so a dark force-window=immediate player is never
     // left behind.
     await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
+    releaseSynthesized();
     const rung = rungs[currentRung];
     if (rung && !rung.failed) {
       rung.failed = true;
@@ -1624,6 +1721,11 @@ function main() {
     return;
   }
   ensureDir(configDir());
+  // Remove masters a previous hover prepared but the click never used; the
+  // prepare worker's own TTL timer cannot outlive the worker process.
+  try {
+    sweepSynthesizedMasters({ synthesizedMasterTtlMs: readConfig().synthesizedMasterTtlMs });
+  } catch { /* best effort */ }
   if (process.argv.includes("--clipboard-watch")) {
     startClipboardWatch();
   }
@@ -1681,6 +1783,9 @@ module.exports = {
   planPrimaryArgs,
   seekPlannedHlsStart,
   attachAudioToPlayer,
+  registerSynthesizedMasterCleanup,
+  releaseSynthesizedMasters,
+  cleanupSynthesizedMasters,
   pageUrlForState,
   playerWindowVisible,
   players,
