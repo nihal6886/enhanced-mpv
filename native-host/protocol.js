@@ -154,9 +154,15 @@ function sanitizeEvent(event, options = {}) {
   }
   if (name === "planned") {
     const primary = event.primary;
-    const url = primary && typeof primary === "object" ? primary.url : "";
+    const kind = primary && typeof primary === "object" ? cleanText(primary.kind, 40) : "";
+    // A synthesized primary's url is a local os.tmpdir() master; surface its
+    // remote sourceUrl in planned events so diagnostics keep the kind without
+    // ever leaking a local filesystem path.
+    const url = primary && typeof primary === "object"
+      ? (kind === "hls-synthesized" ? (primary.sourceUrl || primary.effectiveUrl || "") : primary.url)
+      : "";
     out.primary = url && isSafePlanUrl(url, options)
-      ? { url: String(url), kind: cleanText(primary.kind, 40) }
+      ? { url: String(url), kind }
       : null;
     out.fallbackCount = Math.max(0, Math.min(MAX_LADDER, Number(event.fallbackCount) || 0));
     out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => cleanText(r, 200));

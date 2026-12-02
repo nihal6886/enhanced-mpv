@@ -643,6 +643,11 @@ function selectVerifyCandidates(candidates) {
   return selected;
 }
 
+function isAudioOnlyResult(result) {
+  const kind = String((result && ((result.candidate && result.candidate.kind) || result.kind)) || "").toLowerCase();
+  return kind === "hls-audio-only";
+}
+
 // Runs the top three distinct candidates at once. The first success starts the
 // score-grace window; when it closes the shared AbortController cancels every
 // slower loser. A rejecting probe can never reject the race.
@@ -659,7 +664,9 @@ async function verifyCandidates(candidates, options = {}) {
     try { controller.abort(); } catch { /* already aborted */ }
   };
   const noteResult = (result) => {
-    if (!result || !result.ok || aborted || loserTimer) return;
+    // Split audio probes are verified for pairing only and must never abort
+    // a slower video candidate or steal the race winner slot.
+    if (!result || !result.ok || isAudioOnlyResult(result) || aborted || loserTimer) return;
     const grace = Number.isFinite(Number(options.scoreGraceMs))
       ? Math.max(0, Number(options.scoreGraceMs)) : SCORE_GRACE_MS;
     if (grace === 0) { abortLosers(); return; }
@@ -696,7 +703,7 @@ async function verifyCandidates(candidates, options = {}) {
     await allDone;
   }
   if (loserTimer) clearTimeout(loserTimer);
-  const valid = results.filter((result) => result.ok).sort((a, b) =>
+  const valid = results.filter((result) => result.ok && !isAudioOnlyResult(result)).sort((a, b) =>
     a.completedAt - b.completedAt ||
     (Number(b.candidate.staticScore) || 0) - (Number(a.candidate.staticScore) || 0) ||
     compareStrings(String(a.candidate.url), String(b.candidate.url))
@@ -950,10 +957,22 @@ function intentSubs(intent, baseUrl, headers) {
   return subs;
 }
 
+function failedProbeUrls(raceResults) {
+  const failed = new Set();
+  for (const result of (Array.isArray(raceResults) ? raceResults : [])) {
+    if (!result || result.ok) continue;
+    const candidateUrl = result.candidate && result.candidate.url;
+    if (candidateUrl) failed.add(String(candidateUrl));
+    if (result.effectiveUrl) failed.add(String(result.effectiveUrl));
+  }
+  return failed;
+}
+
 function splitAudioFor(winner, intent, raceResults) {
   if (!winner || !winner.candidate ||
       String(winner.candidate.kind || "").toLowerCase() !== "hls-video-only") return null;
   const results = Array.isArray(raceResults) ? raceResults : [];
+  const failed = failedProbeUrls(results);
   const probed = results.find((result) => result && result.ok && result.candidate &&
     String(result.candidate.kind || "").toLowerCase() === "hls-audio-only");
   if (probed) {
@@ -967,7 +986,7 @@ function splitAudioFor(winner, intent, raceResults) {
   }
   const captured = ((intent && intent.candidates) || []).find((candidate) => candidate &&
     String(candidate.kind || "").toLowerCase() === "hls-audio-only" &&
-    candidate.url && isSafeUrl(candidate.url));
+    candidate.url && isSafeUrl(candidate.url) && !failed.has(String(candidate.url)));
   if (!captured) return null;
   return {
     url: captured.url,
@@ -1210,8 +1229,8 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     : skipSignedProbe
       ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
       : await verifyCandidates(candidates, options);
-  const playable = race.results.filter((result) => result.ok && !previewGate(result, intent));
-  let winner = race.winner && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
+  const playable = race.results.filter((result) => result.ok && !isAudioOnlyResult(result) && !previewGate(result, intent));
+  let winner = race.winner && !isAudioOnlyResult(race.winner) && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {
     const fallbackResult = fallbackManifestResult(intent);
     if (fallbackResult) {
@@ -1260,8 +1279,9 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     // candidate (audioUrl), without the audio playlist ever appearing as its own
     // candidate. Use it rather than planning a silent video.
     if (!(primary.audioFiles || []).length) {
+      const failed = failedProbeUrls(race.results);
       const pairedAudio = winner && winner.candidate && winner.candidate.audioUrl;
-      if (pairedAudio && isSafeUrl(pairedAudio)) {
+      if (pairedAudio && isSafeUrl(pairedAudio) && !failed.has(String(pairedAudio))) {
         const audioHeaders = winner.candidate.audioHeaders &&
           Object.keys(winner.candidate.audioHeaders).length
           ? winner.candidate.audioHeaders : winner.candidate.headers;

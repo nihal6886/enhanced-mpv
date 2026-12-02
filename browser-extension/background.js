@@ -142,8 +142,7 @@ function pageCaptureHeaders(state) {
   return {
     referer: pageUrl ? pageUrl.href : "",
     origin: pageUrl ? pageUrl.origin : "",
-    userAgent: navigator.userAgent,
-    cookie: state.cookies,
+    "user-agent": navigator.userAgent,
   };
 }
 
@@ -1054,6 +1053,7 @@ async function harvestFrameAudioResources(tabId) {
 
 function siblingAudioUrl(videoUrl) {
   if (!videoUrl || !PROXY_VIDEO_RE.test(videoUrl)) return null;
+  if (hasSignedQueryParams(videoUrl)) return null;
   const sib = videoUrl.replace(/(\/m3u8_proxy\/)video\//i, "$1audio/");
   return sib === videoUrl ? null : sib;
 }
@@ -1237,7 +1237,7 @@ function ensureAudioRecovery(tabId, url, headers, frameId) {
           const sib = siblingAudioUrl(url);
           if (sib) {
             addAudioStream(tabId, sib, { frameId: null, headers });
-          } else {
+          } else if (!hasSignedQueryParams(url)) {
             await probeAndPromoteParentMaster(tabId, url, headers);
           }
         }
@@ -1521,11 +1521,13 @@ function isJunkVideo(url, details) {
 // capture (MAIN-world hook, restored session) had none, so those three alone do
 // not prove the browser made a request. Anything beyond them, or an observed
 // 2xx/3xx response, does.
-const BACKFILLED_ONLY_HEADERS = new Set(["origin", "referer", "user-agent"]);
+const BACKFILLED_ONLY_HEADERS = new Set(["origin", "referer", "user-agent", "useragent"]);
 
 function realHeaderCount(headers) {
   if (!headers || typeof headers !== "object") return 0;
-  return Object.keys(headers).filter((name) => !BACKFILLED_ONLY_HEADERS.has(String(name).toLowerCase())).length;
+  return Object.entries(headers).filter(([name, value]) =>
+    typeof value === "string" && value.length > 0 && !BACKFILLED_ONLY_HEADERS.has(String(name).toLowerCase())
+  ).length;
 }
 
 // The richer header set wins; the other map only fills keys it is missing, so
@@ -1553,10 +1555,15 @@ function upsert(list, item, keyFn) {
     // the paused standby load on every scan.
     const previous = list[idx];
     const merged = { ...previous, ...item, id: previous.id || item.id };
+    if (item.frameId == null && previous.frameId != null) merged.frameId = previous.frameId;
     // A later MAIN-world/restored scan re-adds the same URL with only the
     // backfilled trio and no response; plain spreading let it erase the real
     // webRequest capture (13 headers, status 200) that proves the URL works.
-    merged.headers = mergeCapturedHeaders(previous.headers, item.headers);
+    const keepPreviousHeaders = !item.response && Boolean(previous.response) &&
+      realHeaderCount(item.headers) <= realHeaderCount(previous.headers);
+    merged.headers = keepPreviousHeaders
+      ? mergeCapturedHeaders(item.headers, previous.headers)
+      : mergeCapturedHeaders(previous.headers, item.headers);
     if (!item.response && previous.response) merged.response = previous.response;
     if (item.verified !== true && previous.verified === true) merged.verified = true;
     if (!item.audioUrl && previous.audioUrl) merged.audioUrl = previous.audioUrl;
@@ -1608,7 +1615,9 @@ function addVideo(tabId, url, extra) {
   if (isJunkVideo(url, extra)) return;
   const state = getState(tabId);
   const requestHeaders = state.requestHeaders.get(url) || {};
-  const merged = { ...requestHeaders, ...(extra?.headers || {}) };
+  const merged = Object.keys(requestHeaders).length
+    ? mergeCapturedHeaders(extra && extra.headers, requestHeaders)
+    : { ...(extra && extra.headers ? extra.headers : {}) };
   const headers = requestHeaderMap(backfillStreamHeaders(
     merged, url,
     (extra && (extra.frameUrl || extra.documentUrl)) || "",
@@ -1936,7 +1945,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     const classification = classifyStreamCandidate(url, headers);
     const requestHeaders = getState(details.tabId).requestHeaders.get(url) || {};
     recordSegmentEvidence(details.tabId, url, { requestHeaders, responseHeaders: headers }, details.frameId);
-    if (["hls", "dash", "progressive"].includes(classification)) {
+    if (["hls", "dash", "progressive", "audio"].includes(classification)) {
       addVideo(details.tabId, url, { ...details, classification, response, responseHeaders: headers, headers: requestHeaders });
       if (classification === "hls" && details.tabId > 0) {
         const state = getState(details.tabId);
@@ -2252,7 +2261,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const headers = pageCaptureHeaders(state);
         addVideo(tabId, url, {
           type: "manifest-hook",
-          frameId: null,
+          frameId: sender && sender.frameId != null ? sender.frameId : null,
           headers,
           playerType,
         });
@@ -2282,13 +2291,20 @@ function pickUrl(info, tab) {
 function httpHeaderObject(headers) {
   const source = headers || {};
   const out = {};
-  if (source.referer) out.Referer = source.referer;
-  if (source.origin) out.Origin = source.origin;
-  if (source.userAgent) out["User-Agent"] = source.userAgent;
-  if (source.cookie) out.Cookie = source.cookie;
+  const canonical = {
+    referer: "Referer",
+    origin: "Origin",
+    useragent: "User-Agent",
+    "user-agent": "User-Agent",
+    cookie: "Cookie",
+  };
   for (const [key, value] of Object.entries(source)) {
-    if (/^(referer|origin|useragent|cookie)$/i.test(key)) continue;
     if (!value || typeof value !== "string") continue;
+    const mapped = canonical[String(key).toLowerCase()];
+    if (mapped) {
+      out[mapped] = value;
+      continue;
+    }
     if (!/^[a-zA-Z0-9-]+$/.test(key)) continue;
     out[key] = value;
   }
@@ -2341,7 +2357,9 @@ function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
     : null;
   const audioInfo = audio ? [...(state.audioStreams || []), ...(state.videos || [])]
     .find((item) => item.url === audio) : null;
-  const audioHeaders = audio ? httpHeaderObject((bestAudio && bestAudio.headers) || headers) : null;
+  const audioHeaders = audio
+    ? httpHeaderObject((bestAudio && bestAudio.headers) || (audioInfo && audioInfo.headers) || headers)
+    : null;
   const height = Number(info && info.bestHeight) || 0;
   const width = Number(info && info.bestWidth) || 0;
   const bandwidth = Number((info && info.bestBandwidth) || video.bitrate) || 0;
@@ -2529,25 +2547,37 @@ async function buildPayload(tab, url, extra) {
       }
     : null;
 
-  // Merge per-domain cookies onto every candidate and its paired audio track.
-  // `headers` is the only header representation the host accepts; the old
-  // referer/userAgent/cookies scalars made the host emit duplicate headers.
-  const domainCookies = await getDomainCookies(pageUrl);
+  // Merge per-URL cookies onto every candidate and its paired audio track so
+  // top-page cookies never bleed onto cross-origin media or audio requests.
+  const cookieCache = new Map();
+  const cookiesForUrl = async (targetUrl) => {
+    const parsed = parseHttpUrl(targetUrl);
+    if (!parsed) return "";
+    if (!cookieCache.has(parsed.href)) {
+      cookieCache.set(parsed.href, await getDomainCookies(parsed.href));
+    }
+    return cookieCache.get(parsed.href);
+  };
   const withCookie = (map, cookie) => {
     const out = { ...(map || {}) };
     if (cookie && !Object.keys(out).some((key) => key.toLowerCase() === "cookie")) out.Cookie = cookie;
     return out;
   };
-  const enrichedCandidates = candidates.map(c => ({
-    ...c,
-    headers: withCookie(c.headers, c.cookies || domainCookies),
-    audioHeaders: withCookie(c.audioHeaders, domainCookies),
+  const enrichedCandidates = await Promise.all(candidates.map(async (c) => {
+    const urlCookies = c.cookies || await cookiesForUrl(c.url);
+    const audioCookies = c.audioUrl ? await cookiesForUrl(c.audioUrl) : "";
+    return {
+      ...c,
+      headers: withCookie(c.headers, urlCookies),
+      audioHeaders: c.audioUrl ? withCookie(c.audioHeaders, audioCookies) : (c.audioHeaders || {}),
+    };
   }));
   // A stream captured before webRequest had headers may have none; backfill the
   // three always-safe values so the thin launch is not header-less.
+  const playCookies = requestHeaders.cookie || await cookiesForUrl(playUrl) || (playUrl === pageUrl ? cookies : "");
   const launchHeaderMap = withCookie(
     backfillStreamHeaders(headers, playUrl, "", pageUrl),
-    requestHeaders.cookie || cookies,
+    playCookies,
   );
 
   return {
@@ -2633,13 +2663,21 @@ const FRESH_CAPTURE_SKIP_MS = 8000;
 // first HTTP client to touch the manifest and the host promotes it to rung 0.
 const SIGNED_STREAM_QUERY_RE = /^(?:key\d+|sign|signature|token|expires?|expiry|hdnts|policy|sig|auth|auth_key|hash)$/i;
 
+function hasSignedQueryParams(value) {
+  try {
+    const parsed = new URL(String(value));
+    for (const name of parsed.searchParams.keys()) {
+      if (SIGNED_STREAM_QUERY_RE.test(name)) return true;
+    }
+  } catch { /* not a parseable URL */ }
+  return false;
+}
+
 function isSignedStreamUrl(value) {
   try {
     const parsed = new URL(String(value));
     if (!/\.m3u8$/i.test(parsed.pathname)) return false;
-    for (const name of parsed.searchParams.keys()) {
-      if (SIGNED_STREAM_QUERY_RE.test(name)) return true;
-    }
+    return hasSignedQueryParams(value);
   } catch { /* not a parseable URL */ }
   return false;
 }
@@ -2725,6 +2763,59 @@ function liveCandidateFromState(state) {
     })[0] || null;
 }
 
+async function getTabVideoState(tabId, preferredFrameId = null) {
+  if (!Number.isInteger(tabId) || tabId <= 0) return null;
+  const state = getState(tabId);
+  const frameIds = new Set([0]);
+  const addFrame = (raw) => {
+    const id = Number(raw);
+    if (Number.isInteger(id) && id >= 0) frameIds.add(id);
+  };
+  addFrame(preferredFrameId);
+  if (state.frameResources && typeof state.frameResources.keys === "function") {
+    for (const frameId of state.frameResources.keys()) addFrame(frameId);
+  }
+  for (const video of state.videos || []) addFrame(video && video.frameId);
+  if (state.requestMeta && typeof state.requestMeta.values === "function") {
+    for (const meta of state.requestMeta.values()) addFrame(meta && meta.frameId);
+  }
+  const videos = [];
+  await Promise.all([...frameIds].map(async (frameId) => {
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }, { frameId });
+      const list = Array.isArray(res && res.videos) ? res.videos : [];
+      for (const item of list) {
+        if (item && typeof item === "object") {
+          videos.push(item.frameId != null ? item : { ...item, frameId });
+        }
+      }
+    } catch { /* frame may not have content script */ }
+  }));
+  return videos.length ? { videos } : null;
+}
+
+function mergeLiveCandidate(tabId, current, live) {
+  const tabStateEntry = tabId > 0 ? getState(tabId) : null;
+  const capturedHeaders = tabStateEntry && tabStateEntry.requestHeaders.get(live.url);
+  const baseHeaders = (live.headers && Object.keys(live.headers).length ? live.headers : null) ||
+    (capturedHeaders && Object.keys(capturedHeaders).length ? capturedHeaders : null) ||
+    (current && current.headers) || {};
+  const baseAudioHeaders = (live.audioHeaders && Object.keys(live.audioHeaders).length ? live.audioHeaders : null) ||
+    (current && current.audioHeaders) || {};
+  return {
+    ...(current || {}),
+    ...live,
+    url: live.url,
+    kind: live.kind || (current && current.kind) || undefined,
+    headers: baseHeaders,
+    audioUrl: live.audioUrl || (current && current.audioUrl) || "",
+    audioHeaders: baseAudioHeaders,
+    frameId: live.frameId != null ? live.frameId : (current && current.frameId != null ? current.frameId : null),
+    capturedAt: Date.now(),
+    verified: true,
+  };
+}
+
 // Returns { pageLaunch: true } when the only remaining rung is the page itself.
 // Mutates payload.candidates only when a fresher URL really replaced the stale
 // one, so the plan message never carries a URL that was just rejected.
@@ -2748,13 +2839,10 @@ async function refreshStaleCandidate(payload) {
   // Dead link: keep it out of the ladder and ask the player for its current one.
   selected.verified = false;
   const tabId = Number.isInteger(source.tabId) ? source.tabId : 0;
-  let state = null;
-  if (tabId > 0) {
-    try { state = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }); } catch { state = null; }
-  }
+  const state = tabId > 0 ? await getTabVideoState(tabId, selected.frameId) : null;
   const live = liveCandidateFromState(state);
   if (live && live.url !== selected.url) {
-    const next = { ...live, verified: true };
+    const next = mergeLiveCandidate(tabId, selected, live);
     source.candidates = [next, ...candidates.slice(1).filter((item) => item && item.url !== next.url)];
     const recheck = await probeStreamUrl(next);
     if (!recheck.stale) {
@@ -2783,21 +2871,24 @@ function isStaleLaunchFailure(result) {
 async function retryWithLiveCandidate(payload) {
   const source = payload && typeof payload === "object" ? payload : {};
   if (source.liveRetry === true) return null;
-  const tabId = Number.isInteger(source.tabId) ? source.tabId : 0;
+  const tabId = Number.isInteger(source.tabId) ? source.tabId
+    : Number.isInteger(source.intent && source.intent.tabId) ? source.intent.tabId : 0;
   if (tabId <= 0) return null;
-  let state = null;
-  try { state = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }); } catch { state = null; }
+  const currentList = Array.isArray(source.candidates) ? source.candidates
+    : (source.intent && Array.isArray(source.intent.candidates) ? source.intent.candidates : []);
+  const current = currentList[0] || null;
+  const state = await getTabVideoState(tabId, current && current.frameId);
   const live = liveCandidateFromState(state);
   if (!live || typeof live.url !== "string" || !live.url) return null;
-  const current = Array.isArray(source.candidates) ? source.candidates[0] : null;
   if (current && current.url === live.url) return null;
-  const next = { ...live, verified: true };
+  const next = mergeLiveCandidate(tabId, current, live);
   bgLog("launch retry: planned URL died, retrying the tab's live player URL");
   return launchPlanDispatch({
     ...source,
+    action: "play",
+    url: live.url,
     liveRetry: true,
-    candidates: [next, ...(Array.isArray(source.candidates) ? source.candidates : [])
-      .filter((item) => item && item.url && item.url !== next.url)],
+    candidates: [next, ...currentList.filter((item) => item && item.url && item.url !== next.url)],
   });
 }
 
@@ -3091,7 +3182,7 @@ function markThinLaunchFallback(result) {
 // Opens the connectNative launch port and resolves as soon as playback has
 // started (or failed). The port stays open across playback so host events keep
 // updating the stored status, and is closed on ended/failed.
-function openLaunchPort(planMessage) {
+function openLaunchPort(planMessage, retryPayload = null) {
   return new Promise((resolve) => {
     let port = null;
     let settled = false;
@@ -3140,7 +3231,7 @@ function openLaunchPort(planMessage) {
             // A failure before "started" is retried by launchPlanDispatch so
             // the two paths never relaunch twice.
             if (wasSettled && planMessage.liveRetry !== true && isStaleLaunchFailure(failure)) {
-              void retryWithLiveCandidate(planMessage).catch(() => {});
+              void retryWithLiveCandidate(retryPayload || planMessage).catch(() => {});
             }
           } else if (message.event === "ended") {
             closePort();
@@ -3210,7 +3301,7 @@ async function launchPlanDispatch(payload) {
     markThinLaunchFallback(result);
     return result;
   }
-  const outcome = await openLaunchPort(planMessage);
+  const outcome = await openLaunchPort(planMessage, payload);
   if (outcome && outcome.portFailed) {
     bgLog("launchPlan port unavailable: " + String(outcome.error || "unknown") + "; falling back to thin launch");
     const result = await nativeSend(buildThinLaunchMessage(payload));
@@ -3333,7 +3424,7 @@ async function launch(tab, url, action, extra) {
   if (startTime == null && (!extra || extra.start == null) && !startTimeSource &&
       tab && Number.isInteger(tab.id) && tab.id >= 0) {
     try {
-      const videoState = await chrome.tabs.sendMessage(tab.id, { type: "getVideoState" }).catch(() => null);
+      const videoState = await getTabVideoState(tab.id).catch(() => null);
       const videos = Array.isArray(videoState && videoState.videos) ? videoState.videos : [];
       const activeVideo = videos
         .filter((v) => v && !v.ended && Number.isFinite(Number(v.currentTime)) && Number(v.currentTime) > 0)

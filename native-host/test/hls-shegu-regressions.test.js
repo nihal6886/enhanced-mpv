@@ -1,0 +1,409 @@
+"use strict";
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("os");
+const path = require("path");
+const vm = require("vm");
+
+const { sanitizeEvent } = require("../protocol");
+const { buildPlan, headerMap } = require("../stream-plan");
+
+function fakeResponse({ body = "", status = 200, headers = {}, url = "" } = {}) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  return {
+    status,
+    url,
+    headers: new Headers(headers),
+    body: null,
+    arrayBuffer: async () => Uint8Array.from(buf).buffer,
+  };
+}
+
+function createFakeNativePort(eventsFor) {
+  const messageListeners = [];
+  const disconnectListeners = [];
+  const posted = [];
+  const port = {
+    posted,
+    onMessage: { addListener: (fn) => messageListeners.push(fn) },
+    onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
+    postMessage: (msg) => {
+      posted.push(msg);
+      const sequence = typeof eventsFor === "function" ? eventsFor(msg) : (eventsFor || []);
+      setTimeout(() => {
+        for (const event of sequence) for (const fn of messageListeners) fn(event);
+      }, 0);
+    },
+    disconnect: () => {},
+  };
+  return port;
+}
+
+function createHarness({ cookiesByUrl = {}, tabSendMessage = null, executeScript = null, launchEvents = null } = {}) {
+  const file = path.join(__dirname, "..", "..", "browser-extension", "background.js");
+  const code = fs.readFileSync(file, "utf8");
+  const listeners = {};
+  const nativeCalls = [];
+  const ports = [];
+  const tabMessages = [];
+  const noop = () => {};
+  const listener = (name) => ({ addListener: (fn) => { listeners[name] = fn; } });
+
+  const chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      lastError: null,
+      onMessage: listener("message"),
+      onInstalled: listener("installed"),
+      onStartup: listener("startup"),
+      sendMessage: async () => ({ ok: true }),
+      connectNative: () => {
+        const port = createFakeNativePort(launchEvents || []);
+        ports.push(port);
+        return port;
+      },
+      sendNativeMessage: (_host, payload, cb) => {
+        nativeCalls.push(payload);
+        cb({ ok: true, error: null, code: "OK" });
+      },
+    },
+    webRequest: {
+      onBeforeRequest: listener("beforeRequest"),
+      onBeforeSendHeaders: listener("beforeSendHeaders"),
+      onHeadersReceived: listener("headersReceived"),
+    },
+    contextMenus: { onClicked: listener("menu"), removeAll: noop, create: noop },
+    tabs: {
+      onRemoved: listener("removed"),
+      onUpdated: listener("updated"),
+      query: async () => [],
+      get: async (tabId) => ({ id: tabId, url: "https://www.febbox.com/share/fixture", title: "FebBox Fixture" }),
+      sendMessage: async (tabId, msg, opts) => {
+        tabMessages.push({ tabId, msg, opts: opts || null });
+        if (typeof tabSendMessage === "function") return tabSendMessage(tabId, msg, opts);
+        return null;
+      },
+    },
+    action: { setBadgeBackgroundColor: noop, setBadgeTextColor: noop, setBadgeText: noop },
+    storage: {
+      session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+      local: { get: async () => ({}), set: async () => {} },
+      sync: { get: async () => ({}) },
+    },
+    cookies: {
+      getAll: async ({ url }) => {
+        const key = Object.keys(cookiesByUrl).find((prefix) => String(url || "").startsWith(prefix));
+        return key ? cookiesByUrl[key] : [];
+      },
+    },
+    notifications: { create: async () => {} },
+    scripting: {
+      executeScript: async (opts) => (typeof executeScript === "function" ? executeScript(opts) : []),
+    },
+  };
+
+  const sandbox = {
+    chrome,
+    navigator: { userAgent: "Mozilla/5.0 TestBrowser/158" },
+    URL,
+    Headers,
+    fetch: async () => ({ ok: false, status: 403 }),
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "..", "..", "browser-extension", "shared", "stream-score.js"), "utf8"),
+    sandbox,
+    { filename: "stream-score.js" }
+  );
+  vm.runInContext(code, sandbox, { filename: "background.js" });
+  return { bg: sandbox, listeners, nativeCalls, ports, tabMessages };
+}
+
+describe("hls.shegu.net end-to-end regressions", () => {
+  it("preserves hls-synthesized planned.primary without leaking os.tmpdir() path", () => {
+    const localPath = path.join(os.tmpdir(), "enhanced-mpv-11223344aabbccdd.m3u8");
+    const sourceUrl = "https://hls.shegu.net/m3u8_proxy/video/40123557/dv1942975/video_4k_hdr.m3u8?KEY2=1796219594&sign=fixture";
+    const event = sanitizeEvent({
+      event: "planned",
+      launchId: "planned-1-1",
+      primary: {
+        url: localPath,
+        localPath,
+        sourceUrl,
+        kind: "hls-synthesized",
+      },
+      fallbackCount: 1,
+      reasons: [],
+    });
+
+    assert.ok(event.primary, "planned.primary must not collapse to null for hls-synthesized");
+    assert.equal(event.primary.kind, "hls-synthesized");
+    assert.equal(event.primary.url, sourceUrl);
+    assert.equal(JSON.stringify(event).includes(os.tmpdir()), false);
+    assert.equal(JSON.stringify(event).includes("enhanced-mpv-"), false);
+  });
+
+  it("never lets hls-audio-only steal the race winner and block fallbackManifestResult", async () => {
+    const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k_hdr.m3u8?KEY2=1796219594&sign=v";
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/video/1/audio_128.m3u8?KEY2=1796219594&sign=a";
+    const headers = {
+      accept: "*/*",
+      Referer: "https://www.febbox.com/share/fixture",
+      Origin: "https://www.febbox.com",
+      "User-Agent": "Mozilla/5.0 TestBrowser/158",
+    };
+
+    const plan = await buildPlan(
+      {
+        pageUrl: "https://www.febbox.com/share/fixture",
+        candidates: [
+          { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers, audioUrl },
+          { url: audioUrl, kind: "hls-audio-only", staticScore: 100, headers },
+        ],
+      },
+      {},
+      {
+        synthesizedMasterTtlMs: 0,
+        probe: async (candidate) => {
+          if (candidate.kind === "hls-audio-only") {
+            return {
+              candidate,
+              ok: true,
+              kind: "hls-audio-only",
+              parsed: null,
+              headers: headerMap(candidate.headers),
+              effectiveUrl: candidate.url,
+              completedAt: Date.now(),
+            };
+          }
+          return {
+            candidate,
+            ok: false,
+            status: 403,
+            reason: "not playable",
+            completedAt: Date.now(),
+          };
+        },
+        raceBudgetMs: 100,
+      }
+    );
+
+    assert.ok(plan.primary, "audio probe winning must not yield primary: null");
+    assert.equal(plan.primary.kind, "hls-synthesized");
+    try {
+      const text = fs.readFileSync(plan.primary.localPath, "utf8");
+      assert.ok(text.includes(videoUrl));
+      assert.ok(text.includes(audioUrl));
+    } finally {
+      try { fs.unlinkSync(plan.primary.localPath); } catch { /* already gone */ }
+    }
+  });
+
+  it("drops a verified-403 split audio URL when the video playlist is verified playable", async () => {
+    const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k_hdr.m3u8?KEY2=1796219594&sign=v";
+    const badAudioUrl = "https://hls.shegu.net/m3u8_proxy/audio/1/video_4k_hdr.m3u8?KEY2=1796219594&sign=v";
+    const headers = {
+      accept: "*/*",
+      Referer: "https://www.febbox.com/share/fixture",
+      Origin: "https://www.febbox.com",
+      "User-Agent": "Mozilla/5.0 TestBrowser/158",
+    };
+    const MEDIA = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n";
+
+    const plan = await buildPlan(
+      {
+        pageUrl: "https://www.febbox.com/share/fixture",
+        candidates: [
+          { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers, audioUrl: badAudioUrl },
+          { url: badAudioUrl, kind: "hls-audio-only", staticScore: 100, headers },
+        ],
+      },
+      {},
+      {
+        synthesizedMasterTtlMs: 0,
+        fetch: async (url) => {
+          if (url === badAudioUrl) return fakeResponse({ status: 403, body: "forbidden", url });
+          if (url === videoUrl) return fakeResponse({ status: 200, body: MEDIA, headers: { "content-type": "application/vnd.apple.mpegurl" }, url });
+          return fakeResponse({ status: 206, body: Buffer.from([0x47]), headers: { "content-type": "video/mp2t" }, url });
+        },
+      }
+    );
+
+    assert.ok(plan.primary);
+    assert.equal(plan.primary.kind, "hls-media", "must not synthesize a master pointing at a verified-403 audio URL");
+    assert.equal(plan.primary.url, videoUrl);
+    assert.equal(plan.primary.audioFiles.length, 0);
+  });
+
+  it("updates audioStreams with onSendHeaders metadata and preserves iframe Referer across manifestUrl", async () => {
+    const { bg, listeners } = createHarness({
+      cookiesByUrl: {
+        "https://www.febbox.com": [{ name: "feb_sess", value: "page-only" }],
+        "https://hls.shegu.net": [{ name: "cdn_tok", value: "cdn-only" }],
+      },
+    });
+    const tabId = 91;
+    const iframeUrl = "https://player.febbox.test/embed/40123557?view=1";
+    const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k_hdr.m3u8?KEY2=1796219594&sign=v";
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/audio/1/audio_128?KEY2=1796219594&sign=a";
+    bg.getState(tabId).page.url = "https://www.febbox.com/share/fixture";
+
+    // Browser requests video & extensionless audio from inside the player iframe.
+    listeners.beforeRequest({ tabId, url: videoUrl, frameId: 5 });
+    listeners.beforeSendHeaders({
+      tabId,
+      url: videoUrl,
+      frameId: 5,
+      requestHeaders: [
+        { name: "Origin", value: "https://player.febbox.test" },
+        { name: "Referer", value: iframeUrl },
+        { name: "User-Agent", value: "Mozilla/5.0 RealBrowser/158" },
+        { name: "Accept", value: "*/*" },
+      ],
+    });
+    listeners.headersReceived({
+      tabId,
+      url: videoUrl,
+      frameId: 5,
+      statusCode: 200,
+      responseHeaders: [{ name: "content-type", value: "application/vnd.apple.mpegurl" }],
+    });
+
+    listeners.beforeRequest({ tabId, url: audioUrl, frameId: 5 });
+    listeners.beforeSendHeaders({
+      tabId,
+      url: audioUrl,
+      frameId: 5,
+      requestHeaders: [
+        { name: "Origin", value: "https://player.febbox.test" },
+        { name: "Referer", value: iframeUrl },
+        { name: "User-Agent", value: "Mozilla/5.0 RealBrowser/158" },
+        { name: "Accept", value: "*/*" },
+      ],
+    });
+    listeners.headersReceived({
+      tabId,
+      url: audioUrl,
+      frameId: 5,
+      statusCode: 200,
+      responseHeaders: [{ name: "content-type", value: "application/vnd.apple.mpegurl" }],
+    });
+
+    // MAIN-world hook later reports manifestUrl with top-page URL context.
+    let messageHandler = null;
+    listeners.message({ type: "manifestUrl", url: videoUrl, playerType: "hls.js" }, { tab: { id: tabId, url: "https://www.febbox.com/share/fixture" }, frameId: 5 }, (r) => { messageHandler = r; });
+    await new Promise((r) => setTimeout(r, 10));
+    void messageHandler;
+
+    const state = bg.getState(tabId);
+    assert.equal(state.audioStreams.length, 1, "extensionless audio proxy must be captured onHeadersReceived");
+    assert.equal(state.audioStreams[0].headers.referer, iframeUrl);
+    assert.equal(state.videos[0].headers.referer, iframeUrl, "manifestUrl must not overwrite real iframe Referer");
+
+    const payload = await bg.buildPayload({ id: tabId, url: "https://www.febbox.com/share/fixture", title: "Test" }, videoUrl, { action: "play" });
+    const cand = payload.candidates[0];
+    assert.equal(cand.headers.Referer, iframeUrl);
+    assert.equal(cand.audioUrl, audioUrl);
+    assert.equal(cand.audioHeaders.Referer, iframeUrl);
+    assert.equal(String(cand.headers.Cookie || "").includes("feb_sess"), false, "page cookies must not leak onto cross-origin hls.shegu.net");
+    assert.equal(String(cand.headers.Cookie || "").includes("cdn_tok"), true, "candidate origin cookies should attach");
+    assert.equal(String(cand.audioHeaders.Cookie || "").includes("feb_sess"), false, "page cookies must not leak onto cross-origin audio");
+  });
+
+  it("does not fabricate an unverified siblingAudioUrl for signed video_4k_hdr manifests", async () => {
+    const { bg } = createHarness({
+      executeScript: async () => [{ frameId: 5, result: [] }],
+    });
+    const tabId = 92;
+    const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/40123557/dv1942975/video_4k_hdr.m3u8?KEY2=1796219594&sign=v";
+    await bg.ensureAudioRecovery(tabId, videoUrl, { referer: "https://www.febbox.com/" }, 5);
+    assert.equal(bg.getState(tabId).audioStreams.length, 0, "must not invent an unverified signed /m3u8_proxy/audio/... URL");
+  });
+
+  it("preserves capitalized headers in httpHeaderObject", () => {
+    const { bg } = createHarness();
+    const out = bg.httpHeaderObject({
+      Referer: "https://player.febbox.test/embed/1",
+      Origin: "https://player.febbox.test",
+      "User-Agent": "UA",
+      Cookie: "c=1",
+    });
+    assert.equal(out.Referer, "https://player.febbox.test/embed/1");
+    assert.equal(out.Origin, "https://player.febbox.test");
+    assert.equal(out["User-Agent"], "UA");
+    assert.equal(out.Cookie, "c=1");
+  });
+
+  it("queries iframe getVideoState when retrying a 403 launch from an iframe player", async () => {
+    const oldUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video.m3u8?KEY2=1796219594&sign=old";
+    const freshUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video.m3u8?KEY2=1796219999&sign=fresh";
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/video/1/audio_128.m3u8?KEY2=1796219999&sign=aud";
+    const iframeHeaders = {
+      accept: "*/*",
+      Referer: "https://player.febbox.test/embed/1",
+      Origin: "https://player.febbox.test",
+      "User-Agent": "Mozilla/5.0 TestBrowser/158",
+    };
+
+    const { bg, ports } = createHarness({
+      tabSendMessage: async (_tabId, msg, opts) => {
+        if (msg.type === "getVideoState") {
+          // Frame 0 (and unframed sendMessage) only sees the empty top page.
+          if (!opts || opts.frameId === 0) return { videos: [] };
+          if (opts.frameId === 5) return { videos: [{ url: freshUrl, currentTime: 42, duration: 3600 }] };
+        }
+        return null;
+      },
+      launchEvents: (msg) => {
+        const first = msg.intent.candidates[0];
+        if (first && first.url === oldUrl) {
+          return [
+            { event: "planned", primary: { url: first.url, kind: first.kind }, fallbackCount: 0, reasons: [] },
+            { event: "started", pid: 1001 },
+            { event: "failed", code: "PLAN_NO_FRAME", reason: "mpv exited before playback mpv stderr: [curl] HTTP error 403", stderrTail: ["[curl] HTTP error 403"] },
+          ];
+        }
+        return [
+          { event: "planned", primary: { url: first.url, kind: first.kind }, fallbackCount: 0, reasons: [] },
+          { event: "started", pid: 1002 },
+          { event: "first-frame", ms: 200 },
+        ];
+      },
+    });
+
+    const tabId = 93;
+    bg.getState(tabId).frameResources.set(5, [{ type: "manifest", url: oldUrl }]);
+    const result = await bg.launchPlanDispatch({
+      action: "play",
+      tabId,
+      pageUrl: "https://www.febbox.com/share/fixture",
+      url: oldUrl,
+      candidates: [{
+        url: oldUrl,
+        kind: "hls-video-only",
+        frameId: 5,
+        headers: iframeHeaders,
+        audioUrl,
+        audioHeaders: iframeHeaders,
+        capturedAt: Date.now(),
+        score: 3000,
+      }],
+    });
+    assert.equal(result.ok, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ports.length, 2, "403 must trigger retryWithLiveCandidate using iframe frameId 5");
+    const retried = ports[1].posted[0].intent.candidates[0];
+    assert.equal(retried.url, freshUrl);
+    assert.equal(retried.kind, "hls-video-only");
+    assert.equal(retried.audioUrl, audioUrl);
+    assert.equal(retried.headers.Referer, "https://player.febbox.test/embed/1");
+  });
+});
