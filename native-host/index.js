@@ -1,94 +1,78 @@
 "use strict";
 
-const RELEASE_VERSION = "1.1.0";
-
 const fs = require("fs");
 const path = require("path");
-const http = require("http");
-const { spawnSync } = require("child_process");
-const { encodeMessage, createFramer } = require("./protocol");
-const { fastDispatch, findMpv, attachAudio, ipcAlive, spawnMpv, appendLaunchLog, setRelayInProcess } = require("./mpv-launcher");
-const { ensureLaunchDaemon, readDaemonEndpoint } = require("./launch-daemon");
+const { spawn, spawnSync } = require("child_process");
+const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan } = require("./protocol");
+const { buildPlan } = require("./stream-plan");
+const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan, materializeSubtitles } = require("./mpv-launcher");
+const players = require("./players");
 const relay = require("./stream-relay");
-const { readConfig, writeConfig, configDir, ensureDir, ipcPath } = require("./config");
-const { isSafeUrl } = require("./sanitizer");
+const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
+const { isSafeUrl, launchHeaders, sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs,
+  joinHeaderFields, ytdlSupported } = require("./sanitizer");
+const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, buildYtdlRawOptions,
+  readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
 const { convertSubtitle } = require("./vtt-converter");
+const { isWindows, isMacOS } = require("./platform");
+const resolveCache = require("./resolve-cache");
+const prepareCache = require("./prepare-cache");
 
 const HOST_NAME = "com.enhanced.mpv.host";
-const HOST_USER_AGENT = `EnhancedMPV/${RELEASE_VERSION}`;
-const CHROME_REG_KEYS = [
-  "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + HOST_NAME,
-  "HKCU\\Software\\Chromium\\NativeMessagingHosts\\" + HOST_NAME,
-  "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\" + HOST_NAME,
-  "HKCU\\Software\\BraveSoftware\\Brave\\NativeMessagingHosts\\" + HOST_NAME,
-];
+
+function buildRegistryKeys(hostName = HOST_NAME) {
+  const chromium = [
+    "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + hostName,
+    "HKCU\\Software\\Chromium\\NativeMessagingHosts\\" + hostName,
+    "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\" + hostName,
+    "HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\" + hostName,
+  ];
+  const firefox = "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\" + hostName;
+  return {
+    chromium,
+    firefox,
+    all: [...chromium, firefox],
+  };
+}
+
+function buildManifestPaths({
+  hostName = HOST_NAME,
+  execDir = path.dirname(process.execPath),
+  userConfigDir = configDir(),
+  moduleDir = __dirname,
+} = {}) {
+  const dirs = [
+    path.join(execDir, "manifests"),
+    path.join(userConfigDir, "native-messaging"),
+    path.join(moduleDir, "manifests"),
+  ];
+  const chromium = [];
+  const firefox = [];
+  for (const dir of dirs) {
+    chromium.push(path.join(dir, hostName + ".chrome.json"));
+    chromium.push(path.join(dir, "chrome.json"));
+    firefox.push(path.join(dir, hostName + ".firefox.json"));
+    firefox.push(path.join(dir, "firefox.json"));
+  }
+  return { chromium, firefox };
+}
+
+const CHROME_REG_KEYS = buildRegistryKeys().chromium;
 
 function writeOut(obj) {
   const buf = encodeMessage(obj);
   fs.writeSync(1, buf);
 }
 
-function requestDaemon(endpoint, pathname, payload) {
-  return new Promise((resolve, reject) => {
-    const body = payload == null ? null : Buffer.from(JSON.stringify(payload), "utf8");
-    const req = http.request({
-      host: "127.0.0.1", port: endpoint.port, path: pathname,
-      method: body ? "POST" : "GET", timeout: 1200,
-      headers: {
-        ...(body ? { "content-type": "application/json", "content-length": body.length } : {}),
-        "x-enhanced-mpv-token": endpoint.token,
-      },
-    }, (res) => {
-      let data = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => { data += chunk; });
-      res.on("end", () => {
-        let parsed = {};
-        try { parsed = data ? JSON.parse(data) : {}; } catch { /* malformed response */ }
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(parsed.error || "daemon status " + res.statusCode));
-        } else resolve(parsed);
-      });
-    });
-    req.on("timeout", () => req.destroy(new Error("daemon request timed out")));
-    req.on("error", reject);
-    if (body) req.write(body);
-    req.end();
-  });
-}
-
-async function dispatchThroughLiveDaemon(msg) {
-  const endpoint = readDaemonEndpoint();
-  if (!endpoint || !Number.isInteger(endpoint.port) || !endpoint.token) return null;
-  try {
-    await requestDaemon(endpoint, "/health");
-  } catch { return null; }
-  try {
-    return await requestDaemon(endpoint, "/dispatch", msg);
-  } catch (err) {
-    return { ok: false, error: String(err.message || err), code: "DAEMON_DISPATCH_FAILED", command: [] };
-  }
-}
-
 // Where a Native Messaging manifest for Chromium may live: next to the compiled
 // host, in the legacy install.ps1 folder, or inside the source checkout.
 function manifestCandidates() {
-  const dirs = [
-    path.join(path.dirname(process.execPath), "manifests"),
-    path.join(configDir(), "native-messaging"),
-    path.join(__dirname, "manifests"),
-  ];
-  const files = [];
-  for (const dir of dirs) {
-    files.push(path.join(dir, HOST_NAME + ".chrome.json"));
-    files.push(path.join(dir, "chrome.json"));
-  }
-  return files;
+  return buildManifestPaths().chromium;
 }
 
 function registryManifestPaths() {
-  if (process.platform !== "win32") return [];
+  if (!isWindows()) return [];
   const out = [];
   for (const key of CHROME_REG_KEYS) {
     const r = spawnSync("reg", ["query", key, "/ve"], { encoding: "utf8", windowsHide: true });
@@ -136,7 +120,7 @@ function psQuote(value) {
 // Native Messaging manifest untouched.
 function confirmWithOS(message, title) {
   try {
-    if (process.platform === "win32") {
+    if (isWindows()) {
       const script = [
         "Add-Type -AssemblyName System.Windows.Forms;",
         "$r=[System.Windows.Forms.MessageBox]::Show(" + psQuote(message) + "," + psQuote(title) +
@@ -146,7 +130,7 @@ function confirmWithOS(message, title) {
       const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script], { windowsHide: true, timeout: 120000 });
       return r.status === 0;
     }
-    if (process.platform === "darwin") {
+    if (isMacOS()) {
       const script = "display dialog " + JSON.stringify(message) + " with title " + JSON.stringify(title) +
         ' buttons {"Cancel", "Link"} default button "Link" cancel button "Cancel"';
       const r = spawnSync("osascript", ["-e", script], { timeout: 120000 });
@@ -219,21 +203,14 @@ function registerId(extensionId) {
   };
 }
 
-async function handle(msg) {
+async function handle(msg, deps = {}) {
   if (!msg || typeof msg !== "object") {
     return { ok: false, error: "invalid payload", code: "BAD_URL", command: [] };
   }
   const action = msg.action || "play";
   switch (action) {
-    case "getConfig": {
-      const config = readConfig();
-      const endpoint = readDaemonEndpoint();
-      if (endpoint && endpoint.port && endpoint.token) {
-        config.daemonPort = endpoint.port;
-        config.daemonToken = endpoint.token;
-      }
-      return { ok: true, error: null, code: "OK", config, command: [] };
-    }
+    case "getConfig":
+      return { ok: true, error: null, code: "OK", config: readConfig(), command: [] };
     case "setConfig":
       return { ok: true, error: null, code: "OK", config: writeConfig(msg.config || {}), command: [] };
     case "parseFilename":
@@ -245,91 +222,1290 @@ async function handle(msg) {
     case "register_id":
       return registerId(msg.extensionId);
     case "queue":
-      return (await dispatchThroughLiveDaemon({ ...msg, action: "queue" })) || fastDispatch(msg, "queue");
+      return launchThin({ ...msg, action: "launch", mode: "queue" });
     case "play":
     case "playNow":
-      return (await dispatchThroughLiveDaemon({ ...msg, action: "play" })) || fastDispatch(msg, "replace");
+      // One launcher: play is the thin launch that owns window reuse, the
+      // registry and cleanup, instead of the old daemon-era fast dispatch.
+      return launchThin({ ...msg, action: "launch", mode: "play" });
     case "attachAudio":
-      return attachAudio(msg);
-    case "prewarm": {
-      const warmed = await prewarmMpv();
-      const endpoint = process.env.ENHANCED_MPV_DAEMON === "1"
-        ? readDaemonEndpoint()
-        : await ensureLaunchDaemon(2500);
-      if (endpoint && endpoint.port && endpoint.token) {
-        return { ok: true, port: endpoint.port, token: endpoint.token, daemon: endpoint };
-      }
-      // If prewarm succeeded but no endpoint yet, still include endpoint info if available
-      const daemonInfo = endpoint || readDaemonEndpoint();
-      return { ok: true, error: null, code: "OK", ...warmed, ...(daemonInfo ? { port: daemonInfo.port, token: daemonInfo.token, daemon: daemonInfo } : {}) };
-    }
-    case "ping": {
-      const endpoint = process.env.ENHANCED_MPV_DAEMON === "1"
-        ? readDaemonEndpoint()
-        : await ensureLaunchDaemon(2500);
-      if (endpoint && endpoint.port && endpoint.token) {
-        return { ok: true, port: endpoint.port, token: endpoint.token, daemon: endpoint };
-      }
-      return { ok: false, error: "daemon not ready", code: "DAEMON_NOT_READY" };
-    }
-    case "startRelay": {
-      // Start localhost HLS relay for protected streams
-      const { url, headers } = msg;
-      if (!url || !headers) {
-        return { ok: false, error: "missing url or headers", code: "BAD_URL", command: [] };
-      }
-      try {
-        const relayUrl = await relay.startRelay(url, headers);
-        return { ok: true, error: null, code: "OK", relayUrl, command: [] };
-      } catch (err) {
-        return { ok: false, error: err.message, code: "RELAY_FAILED", command: [] };
-      }
-    }
-    case "copyCommand": {
-      const result = (await dispatchThroughLiveDaemon({ ...msg, action: "play" })) || await fastDispatch({ ...msg, action: "play" }, "replace");
-      return result;
-    }
+      return attachAudioToPlayer(msg, deps);
+    case "prewarm":
+      return resolveCache.prewarm(msg.url || msg.videoId, msg);
+    case "prepare":
+      return prepareStreams(msg, deps);
+    case "launch":
+      return launchThin(msg);
+    case "launchPlan":
+      return launchPlanned(msg, deps.emit || writeOut, deps);
+    case "copyCommand":
+      return launchThin({ ...msg, action: "launch", mode: "play" });
     default:
       if (msg.url) {
-        const mode = action === "queue" ? "queue" : "replace";
-        const routed = await dispatchThroughLiveDaemon({ ...msg, action: mode === "queue" ? "queue" : "play" });
-        return routed || fastDispatch(msg, mode);
+        const mode = action === "queue" ? "queue" : "play";
+        return launchThin({ ...msg, action: "launch", mode });
       }
       return { ok: false, error: "unknown action", code: "BAD_URL", command: [] };
   }
 }
 
-async function prewarmMpv() {
-  const mpvBin = findMpv();
-  if (!mpvBin) {
-    return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
+let launchSeq = 0;
+
+const NEW_WINDOW_MODES = new Set(["new", "new-window", "newwindow"]);
+
+// Keep only the origin and path: query strings and fragments can carry
+// signed tokens or cookies, and this file must never hold secrets.
+function pageUrlForState(raw) {
+  try {
+    const parsed = new URL(String(raw));
+    return parsed.origin + parsed.pathname;
+  } catch {
+    return "";
   }
-  const cfg = readConfig();
-  if (!cfg.keepWarm) {
-    return { ok: true, error: null, code: "OK", warmed: false, command: [] };
+}
+
+async function livePlayerState(state, deps = {}) {
+  if (!state) return false;
+  const ipcSend = deps.sendIpc || sendIpc;
+  const check = {
+    isProcessAlive: deps.isProcessAlive || isProcessAlive,
+    processLooksLikeMpv: deps.processLooksLikeMpv || processLooksLikeMpv,
+  };
+  if (!players.isLive(state, check)) return false;
+  try {
+    const reply = await ipcSend(["get_property", "pid"], state.pipe, 500);
+    return Boolean(reply && reply.error === "success");
+  } catch {
+    return false;
   }
-  if (await ipcAlive()) {
-    const endpoint = readDaemonEndpoint();
-    return { ok: true, error: null, code: "OK", warmed: true, command: [], ...(endpoint ? { port: endpoint.port, token: endpoint.token, daemon: endpoint } : {}) };
+}
+
+// Sidecars for a reused window: the fresh-spawn path carries --sub-file instead.
+async function attachSubtitleFiles(files, pipe, deps = {}) {
+  if (!Array.isArray(files) || !files.length) return 0;
+  const ipcSend = deps.sendIpc || sendIpc;
+  let attached = 0;
+  for (const file of files) {
+    try {
+      await ipcSend(["sub-add", file, "auto", "", ""], pipe, 900);
+      attached += 1;
+    } catch {
+      // A missing sidecar must not stop playback.
+    }
   }
-  const warmArgs = [
+  return attached;
+}
+
+function playerWindowVisible(pid) {
+  if (!isWindows()) return true;
+  const script = [
+    "Add-Type -TypeDefinition @'",
+    "using System; using System.Runtime.InteropServices;",
+    "public static class EnhancedMpvWindowProbe {",
+    "  delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);",
+    "  [DllImport(\"user32.dll\")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);",
+    "  [DllImport(\"user32.dll\")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);",
+    "  [DllImport(\"user32.dll\")] static extern bool IsWindowVisible(IntPtr hwnd);",
+    "  [DllImport(\"user32.dll\")] static extern bool IsIconic(IntPtr hwnd);",
+    "  public static bool HasVisibleWindow(uint wantedPid) { bool found = false; EnumWindows((hwnd, unused) => { uint pid; GetWindowThreadProcessId(hwnd, out pid); if (pid == wantedPid && IsWindowVisible(hwnd) && !IsIconic(hwnd)) { found = true; return false; } return true; }, IntPtr.Zero); return found; }",
+    "}",
+    "'@; if ([EnhancedMpvWindowProbe]::HasVisibleWindow(" + Number(pid) + ")) { exit 0 } else { exit 1 }",
+  ].join("\n");
+  try {
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      windowsHide: true,
+      timeout: 3000,
+    });
+    return result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function closeHiddenPlayer(state, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  try {
+    await ipcSend(["quit"], state.pipe, 500);
+  } catch {
+    // A hidden player may not answer IPC; terminate only its recorded mpv PID.
+  }
+  const alive = deps.isProcessAlive || isProcessAlive;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (!alive(state.pid)) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  try {
+    if (isWindows()) {
+      spawnSync("taskkill", ["/F", "/T", "/PID", String(state.pid)], { windowsHide: true, timeout: 3000 });
+    } else {
+      process.kill(state.pid, "SIGKILL");
+    }
+  } catch {
+    // The process may have exited between the liveness check and the kill.
+  }
+}
+
+async function raisePlayerWindow(pipe, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  try {
+    await ipcSend(["script-message", "bring-to-front"], pipe, 300);
+    const ontop = await ipcSend(["get_property", "ontop"], pipe, 300);
+    if (ontop && ontop.error === "success" && ontop.data === false) {
+      await ipcSend(["set_property", "ontop", true], pipe, 300);
+      await ipcSend(["set_property", "ontop", false], pipe, 300);
+    }
+  } catch {
+    // Best effort: the window is visible, just possibly behind another app.
+  }
+}
+
+async function launchThin(msg, deps = {}) {
+  if (!msg || typeof msg !== "object" || !isSafeUrl(msg.url)) {
+    return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
+  }
+  const cfgReader = deps.readConfig || readConfig;
+  const cfg = cfgReader();
+  const spawnFn = deps.spawn || spawn;
+  const cacheResolver = deps.resolveLaunchSource || resolveCache.resolveLaunchSource;
+  const queue = msg.mode === "queue" || msg.action === "queue";
+  const newWindow = !queue && NEW_WINDOW_MODES.has(String(cfg.launchMode || "replace").toLowerCase());
+  // A plan fallback must own a fresh player: attaching to the recorded
+  // instance turns the launch into a loadfile handoff whose host can exit code 0
+  // while the recorded player keeps running, which reads as "ended".
+  const reusePlayer = msg.noReuse !== true && msg.reuse !== false;
+  const registryFile = players.registryPath(deps);
+  const launchNumber = ++launchSeq;
+  const ipcPipe = resolveCache.uniqueIpcPipe(process.pid, launchNumber);
+  const launchId = "thin-" + process.pid + "-" + launchNumber;
+
+  let resolved;
+  try {
+    const cacheOptions = { ...(deps.cacheOptions || {}) };
+    if (cacheOptions.ytdlpUnpackedDir === undefined) cacheOptions.ytdlpUnpackedDir = cfg.ytdlpUnpackedDir;
+    resolved = await cacheResolver(msg, cacheOptions);
+  } catch {
+    resolved = {
+      videoId: resolveCache.extractVideoId(msg.url),
+      playUrl: msg.url,
+      audioUrl: null,
+      headersPayload: {},
+      title: msg.title || "",
+      duration: Number(msg.duration) || 0,
+      useYtdl: true,
+      cacheHit: false,
+      inFlightWaited: false,
+    };
+  }
+
+  // Sidecar subtitles are materialized before the launch so a fresh player can
+  // carry --sub-file and a reused one can sub-add them after loadfile.
+  let subtitleFiles = [];
+  if (Array.isArray(msg.subtitles) && msg.subtitles.length) {
+    try {
+      subtitleFiles = await (deps.materializeSubtitles || materializeSubtitles)({
+        subtitles: msg.subtitles,
+        headers: msg.headers,
+      }) || [];
+    } catch {
+      subtitleFiles = [];
+    }
+  }
+
+  const startTime = msg.start !== undefined ? msg.start : msg.startTime;
+  const args = resolveCache.buildLaunchArgs({
+    playUrl: resolved.playUrl,
+    audioUrl: resolved.audioUrl,
+    headersPayload: resolved.headersPayload,
+    title: resolved.title,
+    startTime,
+    duration: resolved.duration,
+    startTimeSource: msg.startTimeSource,
+    useYtdl: resolved.useYtdl,
+    ytdlFormat: resolveYtdlFormat(msg, cfg),
+    ytdlExtractorArgs: msg.ytdlExtractorArgs !== undefined ? msg.ytdlExtractorArgs : cfg.ytdlExtractorArgs,
+    subtitleLangs: cfg.subtitleLangs,
+    cacheDir: deps.cacheOptions && deps.cacheOptions.cacheDir,
+    ipcPipe,
+    profile: msg.profile || msg.mpvProfile || "",
+    configDir: msg.configDir || "",
+    readaheadRamp: cfg.readaheadRamp === true,
+    startReadaheadSecs: cfg.startReadaheadSecs,
+    ytdlPath: planYtdlPath(cfg, deps),
+    ytdlpUnpackedDir: cfg.ytdlpUnpackedDir,
+    subtitleFiles,
+  });
+
+  // One lock covers "choose a player, retire the rest, spawn and record" so two
+  // launches cannot both spawn (or both attach to) the same window.
+  const outcome = await players.withLock(registryFile, async () => {
+    const registry = players.readRegistry(registryFile);
+    const recorded = reusePlayer && !newWindow ? players.newestLive(registry, deps) : null;
+    if (recorded) {
+      if (await livePlayerState(recorded, deps)) {
+        const isVisible = deps.isPlayerWindowVisible || playerWindowVisible;
+        if (isVisible(recorded.pid)) {
+          const ipcLoader = deps.loadFileIpc || loadFileIpc;
+          try {
+            await ipcLoader(resolved.playUrl, queue ? "append" : "replace", startTime, recorded.pipe, {
+              duration: resolved.duration,
+              startTimeSource: msg.startTimeSource,
+              title: resolved.title,
+              options: loadfilePlan(args).options,
+            });
+            if (!queue) {
+              await raisePlayerWindow(recorded.pipe, deps);
+              players.updateLaunch(registry, recorded.id, { pageUrl: pageUrlForState(msg.url) });
+              players.writeRegistry(registryFile, registry);
+              await attachSubtitleFiles(subtitleFiles, recorded.pipe, deps);
+            }
+            return {
+              ok: true,
+              error: null,
+              code: "OK",
+              pid: recorded.pid,
+              ipcPipe: recorded.pipe,
+              reused: true,
+              queued: queue,
+              cacheHit: Boolean(resolved.cacheHit),
+              ytdl: Boolean(resolved.useYtdl),
+              inFlightWaited: Boolean(resolved.inFlightWaited),
+              command: [],
+            };
+          } catch (err) {
+            appendLaunchLog("[" + new Date().toISOString() + "] player reuse failed, spawning a new window: " +
+              String((err && err.message) || err));
+          }
+        } else {
+          await (deps.closeHiddenPlayer || closeHiddenPlayer)(recorded, deps);
+        }
+      }
+      players.removeLaunch(registry, recorded.id);
+    }
+
+    // Retire every recorded player this launch is not deliberately keeping.
+    // launchMode "new" keeps the existing window by design.
+    await players.retireAll(registry, {
+      ...deps,
+      keepIds: newWindow ? registry.launches.map((entry) => entry.id) : [],
+    });
+
+    const mpvFinder = deps.findMpv || findMpv;
+    const mpvBin = mpvFinder();
+    if (!mpvBin) {
+      players.writeRegistry(registryFile, registry);
+      return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
+    }
+
+    let child;
+    try {
+      child = spawnFn(mpvBin, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: false,
+        shell: false,
+        env: process.env,
+      });
+    } catch (err) {
+      players.writeRegistry(registryFile, registry);
+      return {
+        ok: false,
+        error: String((err && err.message) || err),
+        code: "LAUNCH_FAILED",
+        ipcPipe,
+        command: publicCommand(mpvBin, args),
+      };
+    }
+    if (typeof child.unref === "function") {
+      child.unref();
+    }
+    if (Number.isInteger(child.pid) && child.pid > 0) {
+      players.recordLaunch(registry, {
+        id: launchId,
+        pid: child.pid,
+        pipe: ipcPipe,
+        kind: "thin",
+        pageUrl: pageUrlForState(msg.url),
+        startedAt: new Date().toISOString(),
+      });
+    }
+    players.writeRegistry(registryFile, registry);
+    return {
+      ok: true,
+      error: null,
+      code: "OK",
+      pid: child.pid || null,
+      ipcPipe,
+      reused: false,
+      queued: queue,
+      cacheHit: Boolean(resolved.cacheHit),
+      ytdl: Boolean(resolved.useYtdl),
+      inFlightWaited: Boolean(resolved.inFlightWaited),
+      command: publicCommand(mpvBin, args),
+    };
+  }, deps);
+  return outcome;
+}
+
+// Card S4a: launch-port path. The ladder is loaded as an mpv playlist with
+// per-entry options, the host stays alive while mpv runs, and lifecycle events
+// are framed on stdout for the extension's connectNative port.
+const PLAN_IPC_TIMEOUT_MS = 5000;
+const PLAN_EVENT_PREFIX = "ENHANCED_EVENT ";
+// A load failure can leave mpv momentarily idle between ladder rungs. Give
+// stream-controller.lua time to advance before treating idle as "ladder over".
+const PLAN_IDLE_QUIT_GRACE_MS = 1500;
+const PLAN_STDERR_MAX_LINES = 8;
+// Split audio is attached only after video playback starts; this bounds how long
+// that background attach may wait for a first frame.
+const PLAN_AUDIO_WAIT_MS = 5000;
+// A plan player that is alive but never renders a frame must not hold the
+// launch port open; after this deadline the host retries via launchThin.
+const PLAN_NO_FRAME_TIMEOUT_MS = 20000;
+// Before the thin fallback spawns, the planned player is killed and given this
+// long to actually exit, so its force-window=immediate window cannot linger
+// beside the new player (FebBox left pid 13384 dark on screen).
+const PLAN_RETIRE_TIMEOUT_MS = 1500;
+const STALL = Symbol("plan-no-frame");
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// A pending deadline must never keep the host process (and the launch port)
+// alive on its own.
+function sleepUnref(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, Math.max(0, ms));
+    if (timer.unref) timer.unref();
+  });
+}
+
+// mpv stderr can contain signed URLs and header values. Keep only the error
+// text that explains a failed load, with credentials and URLs removed.
+function redactMpvStderr(text) {
+  return String(text || "")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[url]")
+    .replace(/(cookie|authorization|token|signature|key|secret)=[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/([?&][^=&\s]*(?:key|token|sig|sign|auth|secret)[^=&\s]*=)[^&\s]+/gi, "$1[redacted]")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 600);
+}
+
+function isHlsEntry(entry) {
+  const kind = String((entry && entry.kind) || "").toLowerCase();
+  return kind === "hls-media" || kind === "hls-master";
+}
+
+function planEntryStartSeconds(entry) {
+  const start = Number(entry && entry.start);
+  return Number.isFinite(start) && start > 0 ? start : 0;
+}
+
+// A per-file --http-header-fields list replaces the process-wide one installed
+// by planLaunchArgs for that file only (mpv 0.42: the file's requests carried
+// the per-file list, not the global one). The promoted Origin lives in that
+// global list so audio-add / sub-add sub-demuxers inherit it, so a rung that
+// still has fields of its own must repeat Origin here, or every request for
+// that file — nested HLS segments included — loses it. Referer and User-Agent
+// use --referrer / --user-agent and are unaffected by this list.
+function perFileHeaderFields(headers) {
+  const origin = headers.map.get("origin");
+  if (!origin || !headers.fields || !headers.promoted.includes("origin")) return headers.fields;
+  return joinHeaderFields([origin.name + ": " + origin.value, ...headers.lines]);
+}
+
+function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null) {
+  // One header truth: the same builder the probe and the thin launcher use.
+  // Promoted names are installed once as global flags and left out here, unless
+  // this rung carries a different value (then it keeps its own per-file copy).
+  const headers = launchHeaders(entry, { promote, promotedValues });
+  const startSeconds = planEntryStartSeconds(entry);
+  // A ladder rung's loadfile happens before the HLS proxy playlist has a
+  // duration, so an entry-level start is dropped. launchPlanned seeks over IPC
+  // once file-loaded has given mpv the manifest duration.
+  const deferHlsStart = startSeconds > 0 && isHlsEntry(entry);
+  // Only a page-URL rung is meant for mpv's ytdl_hook; direct HLS/MP4 rungs
+  // must not be re-resolved by ytdl_hook (it rejects m3u8_proxy-style URLs).
+  const pageEntry = String((entry && entry.kind) || "").toLowerCase() === "page";
+  const options = {
+    // Every value must be a string: mpv rejects a JSON array with "invalid
+    // parameter" and refuses the whole loadfile, so the header list uses the
+    // same escaped, comma-joined form as the CLI.
+    ytdl: pageEntry ? "yes" : "no",
+    "resume-playback": "no",
+    start: startSeconds > 0 && !deferHlsStart ? "+" + String(startSeconds) : "none",
+  };
+  const rampStart = readaheadRampSeconds(cfg);
+  if (rampStart) options["demuxer-readahead-secs"] = rampStart;
+  const fields = perFileHeaderFields(headers);
+  if (fields) options["http-header-fields"] = fields;
+  // Split audio is attached with audio-add after file-loaded. Passing
+  // audio-files here as well makes mpv open the external HLS audio playlist a
+  // second time and can fail the loadfile.
+  return options;
+}
+
+// The HLS start seek is best effort and now runs behind "started": a manifest
+// that never reports a duration must cost 1.2 s at most, not the 4 s it used
+// to add to every dead rung before the launch was even reported.
+const PLAN_HLS_DURATION_TIMEOUT_MS = 1200;
+const PLAN_HLS_DURATION_POLL_MS = 100;
+
+// Apply an HLS start timestamp only after the manifest duration is known:
+// mpv parses the nested proxy playlist during file-loaded, and a seek issued
+// from the loadfile options is discarded before that point. Polling duration
+// over IPC is the file-loaded signal; a live stream that never reports one is
+// left at its live edge.
+async function seekPlannedHlsStart(entry, target, deps = {}) {
+  const start = planEntryStartSeconds(entry);
+  if (!start || !isHlsEntry(entry)) return { sought: false, reason: "not-needed" };
+  const ipcSend = deps.sendIpc || sendIpc;
+  const waitMs = Number.isFinite(Number(deps.hlsDurationWaitMs))
+    ? Math.max(0, Number(deps.hlsDurationWaitMs)) : PLAN_HLS_DURATION_TIMEOUT_MS;
+  const pollMs = Math.max(10, Number(deps.hlsDurationPollMs) || PLAN_HLS_DURATION_POLL_MS);
+  const deadline = Date.now() + waitMs;
+  let duration = 0;
+  for (;;) {
+    try {
+      const reply = await ipcSend(["get_property", "duration"], target, 500);
+      duration = Number(reply && reply.data);
+    } catch {
+      duration = 0;
+    }
+    if (Number.isFinite(duration) && duration > 0) break;
+    if (Date.now() >= deadline) return { sought: false, reason: "duration-unknown" };
+    await sleep(pollMs);
+  }
+  if (start >= duration) return { sought: false, reason: "past-end", duration };
+  try {
+    const reply = await ipcSend(["seek", start, "absolute+exact"], target, 900);
+    return { sought: Boolean(reply && reply.error === "success"), duration };
+  } catch {
+    return { sought: false, reason: "seek-failed", duration };
+  }
+}
+
+
+// Card O5-3a: the planned player spawns yt-dlp through ytdl_hook for page
+// rungs, so hand it the same binary the host resolved. A bare "yt-dlp" is the
+// hook's default and is left out; stream-controller-ladder=1 always stays.
+function planYtdlPath(cfg, deps = {}) {
+  const resolveBin = deps.resolveYtDlpBinary || resolveCache.resolveYtDlpBinary;
+  try {
+    return resolveBin({
+      unpackedDir: cfg && cfg.ytdlpUnpackedDir,
+      env: deps.env,
+      platform: deps.platform,
+      existsSync: deps.existsSync,
+    });
+  } catch {
+    return "";
+  }
+}
+
+// A page-URL launch is resolved by mpv's ytdl_hook, so the caption options must
+// reach yt-dlp there too: mpv.conf carries a copy, but a CLI value replaces it
+// and keeps an older config from silently disabling write-subs.
+function planYtdlRawOptions(cfg, entry) {
+  const kind = String((entry && entry.kind) || "").toLowerCase();
+  const url = String((entry && entry.url) || "");
+  if (kind !== "page" && !ytdlSupported(url)) return "";
+  return buildYtdlRawOptions({
+    subtitleLangs: (cfg && cfg.subtitleLangs) || "",
+    extractorArgs: cfg && cfg.ytdlExtractorArgs,
+  });
+}
+
+function planLaunchArgs(ipcPipe, extraArgs = [], primary = null, cfg = null, deps = {}) {
+  const rampStart = readaheadRampSeconds(cfg);
+  const scriptOpts = buildScriptOptsValue({ ladder: true, ytdlPath: planYtdlPath(cfg, deps) });
+  const slangs = String((cfg && cfg.subtitleLangs) || "").trim();
+  const ytdlRawOptions = planYtdlRawOptions(cfg, primary);
+  return [
+    "--force-window=immediate",
+    // --no-terminal suppresses every mpv log line on Windows (mpv.exe writes
+    // its terminal log to the piped stdout, not stderr), so a failed launch
+    // reported stderrTail: []. Keep the terminal writer on, strip colour and
+    // the status line, and let the host capture error lines from either pipe.
+    "--terminal=yes",
+    "--no-msg-color",
+    "--term-status-msg=",
+    // The whole ladder is passed on the command line (see the spawn below), so
+    // mpv has a file before the first IPC command and a next entry if the
+    // primary is rejected. idle=yes keeps a rejected rung from ending the whole
+    // playlist: with idle=no a 403 primary exits mpv in ~100 ms and fails the
+    // launch. A finished session is quit by the host poll, which reports
+    // code 0 / cause quit instead of the failed rung's exit code.
     "--idle=yes",
-    "--force-window=no",
-    "--input-ipc-server=" + ipcPath(),
-    "--demuxer-lavf-analyzeduration=0.25",
-    "--demuxer-lavf-probesize=131072",
-    "--cache=yes",
-    "--cache-secs=15",
-    "--demuxer-readahead-secs=8",
-    "--cache-pause-initial=no",
-    "--cache-pause-wait=0.1",
-    "--vd-lavc-threads=0",
-    "--user-agent=" + HOST_USER_AGENT,
-    "--hls-bitrate=max",
+    "--input-ipc-server=" + ipcPipe,
+    "--sid=auto",
+    "--sub-auto=fuzzy",
+    // Process-wide, not per-file: mpv.conf enables resume-playback, and a
+    // planned launch always carries its own start (or none), so a watch-later
+    // remembered position must never override the rung it is playing.
+    "--resume-playback=no",
+    ...(slangs ? ["--slang=" + slangs] : []),
+    ...(ytdlRawOptions ? ["--ytdl-raw-options=" + ytdlRawOptions] : []),
+    "--script-opts=" + scriptOpts,
+    ...(rampStart ? ["--demuxer-readahead-secs=" + rampStart] : []),
+    "--msg-level=ffmpeg=error,demux=error,cplayer=warn",
+    // rw_timeout/reconnect bound a stalled CDN read; allowed_extensions=ALL
+    // accepts disguised HLS segments on every site, not just known proxies.
+    // Append one pair per flag: a plain --demuxer-lavf-o= replaces mpv.conf's
+    // http_persistent/fflags list, and a comma-packed -append value is kept as
+    // one unparsed item.
+    ...LAVF_IO_OPTION_LIST.map((option) => "--demuxer-lavf-o-append=" + option),
+    // Promoted headers are installed exactly once here and removed from every
+    // per-file list, so mpv never sends a duplicate Referer/User-Agent.
+    ...globalHeaderArgs(primary, deps.promote || []),
+    ...(Array.isArray(extraArgs) ? extraArgs.filter((a) => typeof a === "string" && !a.includes("\0")) : []),
   ];
-  if (cfg.profile) warmArgs.push("--profile=" + cfg.profile);
-  spawnMpv(mpvBin, warmArgs);
-  return { ok: true, error: null, code: "OK", warmed: true, command: [] };
+}
+
+// Only these options belong in the spawn-time per-file group. mpv 0.42 accepts
+// other option names inside --{ ... --} without an error, but they are not
+// file-local, so they either leak into every file or are silently dropped; a
+// spawn-time group is also the wrong place for anything the whole session needs
+// (headers, readahead, resume), which planLaunchArgs installs once.
+const PRIMARY_GROUP_OPTIONS = new Set(["start", "ytdl", "force-media-title", "http-header-fields"]);
+
+// mpv applies a per-file option group (--{ ... --}) only to the files passed
+// inside it, so the primary URL must sit between the markers: with the URL after
+// --}, mpv discards every option in the group (mpv 0.42: --start=7 and
+// --force-media-title=GROUPED were ignored, and took effect once the URL moved
+// inside). Passing the rungs at spawn time is also what keeps a rejected entry
+// from ending the session: the next one is already in the playlist.
+function planPrimaryArgs(entry, cfg = null, promote = [], promotedValues = null) {
+  if (!entry || !entry.url) return [];
+  const options = planEntryOptions(entry, cfg, promote, promotedValues);
+  const flags = [];
+  for (const [key, value] of Object.entries(options)) {
+    if (!PRIMARY_GROUP_OPTIONS.has(key)) continue;
+    flags.push("--" + key + "=" + value);
+  }
+  return ["--{", entry.url, ...flags, "--}"];
+}
+
+async function waitForPlanIpc(target, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  const deadline = Date.now() + PLAN_IPC_TIMEOUT_MS;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      await ipcSend(["get_property", "idle-active"], target, 600);
+      return;
+    } catch (error) {
+      lastError = error;
+      await sleep(150);
+    }
+  }
+  throw lastError || new Error("mpv IPC did not become ready");
+}
+
+// sub-add must land after file-loaded: the primary's track list (and sid=auto)
+// only exists once the file is open, and an add issued during the load can be
+// ignored, which reads as "no subtitles". Bounded, best effort, never fatal.
+const PLAN_FILE_LOADED_TIMEOUT_MS = 2000;
+const PLAN_FILE_LOADED_POLL_MS = 50;
+
+async function waitForPlanFileLoaded(target, deps = {}) {
+  const ipcSend = deps.sendIpc || sendIpc;
+  const waitMs = Number.isFinite(Number(deps.fileLoadedWaitMs))
+    ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS;
+  const pollMs = Math.max(10, Number(deps.fileLoadedPollMs) || PLAN_FILE_LOADED_POLL_MS);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      const reply = await ipcSend(["get_property", "file-loaded"], target, 500);
+      if (reply && reply.data === true) return true;
+      // An unknown property means this mpv cannot answer; do not stall the launch.
+      if (reply && reply.error && reply.error !== "success") return false;
+    } catch {
+      return false;
+    }
+    if (Date.now() >= deadline) return false;
+    await sleep(pollMs);
+  }
+}
+
+// Planned launches load a ladder over IPC, so --sub-file cannot be used. Fetch
+// each validated subtitle with the page headers, convert it to UTF-8 SRT and
+// attach the local file with sub-add. Header values never enter a log or event.
+async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
+  if (!Array.isArray(subs) || !subs.length) return [];
+  try {
+    const materialize = deps.materializeSubtitles || materializeSubtitles;
+    const ipcSend = deps.sendIpc || sendIpc;
+    const attached = [];
+    const preferred = subs.find((sub) => sub && sub.language) || null;
+    if (preferred) {
+      await ipcSend(["script-message-to", "smart_sub_manager", "set-sub-pref",
+        String(preferred.language).slice(0, 20)], target, 500).catch(() => {});
+    }
+    for (const sub of subs) {
+      if (!sub || !sub.url) continue;
+      // Subtitle fetches use the page headers plus the subtitle's own; one map.
+      const files = await materialize({
+        subtitles: [sub],
+        headers: { ...((msg && msg.headers) || {}), ...((sub && sub.headers) || {}) },
+      });
+      for (const file of files) {
+        try {
+          await ipcSend(["sub-add", file, "auto", sub.language || "und", sub.label || "Web subtitle"], target, 900);
+          attached.push(file);
+        } catch { /* a missing sub must not stop playback */ }
+      }
+    }
+    // "auto" only selects a track when nothing else is selected yet, and the
+    // track list can settle after the add; pick the preferred attached track
+    // explicitly when nothing was selected.
+    if (attached.length) {
+      try {
+        const current = await ipcSend(["get_property", "sid"], target, 500);
+        const sid = current && current.data;
+        if (sid === "no" || sid == null) {
+          const listing = await ipcSend(["get_property", "track-list"], target, 700);
+          const tracks = listing && Array.isArray(listing.data) ? listing.data : [];
+          const external = tracks.filter((track) => track && track.type === "sub" && track.external);
+          const wanted = String((preferred && preferred.language) || "").toLowerCase();
+          const best = external.find((track) => wanted && String(track.lang || "").toLowerCase() === wanted) ||
+            external[external.length - 1];
+          if (best && best.id !== undefined) await ipcSend(["set_property", "sid", best.id], target, 500);
+        }
+      } catch { /* an unselected track must not fail the launch */ }
+    }
+    return attached;
+  } catch {
+    return [];
+  }
+}
+
+// Split HLS audio: per-file audio-files options do not reliably initialise the
+// nested HLS demuxer in mpv 0.42. Once loadfile has been issued, attach each
+// paired audio playlist over the same IPC pipe, the way sub-add attaches subs.
+// URLs are validated first and never logged; the global header flags already
+// installed by planLaunchArgs cover these nested audio requests too.
+async function attachPlannedAudio(audioFiles, target, deps = {}) {
+  if (!Array.isArray(audioFiles) || !audioFiles.length) return [];
+  const ipcSend = deps.sendIpc || sendIpc;
+  const attached = [];
+  for (const audio of audioFiles) {
+    const url = audio && audio.url;
+    if (!url || !isSafeUrl(url)) continue;
+    try {
+      await ipcSend(["audio-add", url, "select"], target, 900);
+      attached.push(url);
+    } catch (error) {
+      // Report the reason (redacted, never the URL) into launch diagnostics: a
+      // silent failure here is exactly the "video with no sound" symptom.
+      if (typeof deps.onAudioError === "function") deps.onAudioError(error);
+    }
+  }
+  return attached;
+}
+
+// Hot-attach a paired audio playlist to whichever player the registry says is
+// live. There is no second IPC endpoint to guess at any more.
+async function attachAudioToPlayer(msg, deps = {}) {
+  const url = msg && msg.audioUrl;
+  if (!url || !isSafeUrl(url)) {
+    return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
+  }
+  const registryFile = players.registryPath(deps);
+  const live = players.newestLive(players.readRegistry(registryFile), {
+    isProcessAlive: deps.isProcessAlive || isProcessAlive,
+    processLooksLikeMpv: deps.processLooksLikeMpv || processLooksLikeMpv,
+  });
+  if (!live) {
+    return { ok: false, error: "no live player", code: "NO_PLAYER", command: [] };
+  }
+  try {
+    await (deps.sendIpc || sendIpc)(["audio-add", url, "select"], live.pipe, 900);
+    return { ok: true, error: null, code: "OK", pid: live.pid, ipcPipe: live.pipe, command: [] };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err), code: "AUDIO_ATTACH_FAILED", command: [] };
+  }
+}
+
+// A thin fallback is spawned detached and unref'd. Once launchPlanned returns,
+// nothing would keep this native-messaging host (or its port) alive, so the
+// port used to close ~13 ms after "started" and the extension recorded a false
+// "ended (code 0)" while mpv was still playing. Hold the session until the
+// fallback player itself exits, then report the end once.
+async function holdFallbackPlayer(fallback, deps = {}) {
+  const pid = Number(fallback && fallback.pid);
+  if (!fallback || fallback.ok !== true || !Number.isInteger(pid) || pid <= 0) return;
+  const alive = deps.isProcessAlive || isProcessAlive;
+  const pollMs = Math.max(20, Number(deps.fallbackPollMs) || 1000);
+  while (alive(pid)) await sleep(pollMs);
+}
+
+// Card S5: prepare. Spawns a short-lived detached worker that probes the top
+// three candidates; the click path then reads only non-secret cache data.
+function prepareStreams(msg, deps = {}) {
+  const startedAt = Date.now();
+  const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
+  if (!validated.ok) return { ok: false, error: validated.error, code: "BAD_PLAN", command: [] };
+  const cfg = deps.config || readConfig();
+  if (cfg.prepareStreams === false) {
+    return { ok: true, error: null, code: "OK", skipped: true, reason: "disabled", command: [] };
+  }
+  const options = { ...(deps.prepareOptions || {}), allowLoopback: validated.allowLoopback };
+  if (options.spawn === undefined) delete options.spawn;
+  const top = validated.intent.candidates.slice(0, prepareCache.MAX_PREPARED);
+  if (top.length && top.every((candidate) => prepareCache.isPreparedFresh(candidate.url, options))) {
+    return { ok: true, error: null, code: "OK", cached: true, prepared: top.length, command: [] };
+  }
+  try {
+    const spawned = prepareCache.spawnPrepareWorker(validated.intent, validated.prefs, {
+      ...options,
+      spawn: deps.spawnPrepare || options.spawn,
+    });
+    appendLaunchLog("[" + new Date().toISOString() + "] prepare started candidates=" + top.length +
+      " hint_ms=" + (Date.now() - startedAt));
+    return {
+      ok: true,
+      error: null,
+      code: "OK",
+      started: true,
+      candidates: top.length,
+      workerPid: spawned.workerPid,
+      command: [],
+    };
+  } catch (error) {
+    appendLaunchLog("[" + new Date().toISOString() + "] prepare skipped: " + String((error && error.message) || error));
+    return { ok: true, error: null, code: "OK", skipped: true, reason: "spawn_failed", command: [] };
+  }
+}
+
+// The plan message may carry no top-level url (an intent-only build), so the
+// click's page URL from the intent is what the thin fallback launches.
+function thinFallbackMessage(msg, validated, plan) {
+  if (msg && isSafeUrl(msg.url)) return msg;
+  // With no top-level URL, retry the original manifest rather than only the
+  // page: launchThin owns header handling and its own HLS/yt-dlp heuristics.
+  const rawUrl = plan && plan.primary && (plan.primary.sourceUrl || plan.primary.url);
+  if (rawUrl && isSafeUrl(rawUrl)) {
+    const pageUrl = validated && validated.intent && validated.intent.pageUrl;
+    return { ...(msg || {}), action: "launch", url: rawUrl, pageUrl };
+  }
+  const pageUrl = validated && validated.intent && validated.intent.pageUrl;
+  if (pageUrl && isSafeUrl(pageUrl)) {
+    return { ...(msg || {}), action: "launch", url: pageUrl, pageUrl };
+  }
+  // Last rung: the top captured stream URL (highest static score) is still a
+  // playable target even when neither the click payload nor the page URL is
+  // usable. launchThin owns its own header/yt-dlp handling for that URL.
+  const candidates = (validated && validated.intent && validated.intent.candidates) || [];
+  const top = candidates
+    .filter((candidate) => candidate && isSafeUrl(candidate.url))
+    .sort((a, b) => (Number(b.staticScore) || 0) - (Number(a.staticScore) || 0))[0];
+  if (top) {
+    return { ...(msg || {}), action: "launch", url: top.url, pageUrl };
+  }
+  return null;
+}
+
+// A planned player can still own a force-window=immediate window when the
+// launch fails. Kill the tree (taskkill /T /F on Windows) and wait briefly for
+// the process to exit so a dark orphan window never sits on screen.
+async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
+  if (!child) return;
+  try { child.kill(); } catch { /* already gone */ }
+  const alive = deps.isProcessAlive || isProcessAlive;
+  const pid = Number(child.pid);
+  const stillAlive = () => {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try { return alive(pid) === true; } catch { return false; }
+  };
+  // A bare child.kill() can leave a yt-dlp child (and the window it wrote to)
+  // behind on Windows; take the whole tree by pid while it is still alive.
+  if (stillAlive()) {
+    try { (deps.killPid || players.killPid)(pid, deps); } catch { /* already gone */ }
+  }
+  const waitMs = Number.isFinite(Number(timeoutMs))
+    ? Math.max(0, Number(timeoutMs)) : PLAN_RETIRE_TIMEOUT_MS;
+  await Promise.race([exited || Promise.resolve(), sleepUnref(waitMs)]);
+}
+
+async function launchPlanned(msg, emit = () => {}, deps = {}) {
+  const startedAt = Date.now();
+  const cfg = deps.config || (deps.readConfig || readConfig)();
+  const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
+  // One id for this launch: every event carries it so a superseded session's
+  // late event can be ignored by the extension.
+  const planLaunchNumber = ++launchSeq;
+  const plannedId = "planned-" + process.pid + "-" + planLaunchNumber;
+  const events = [];
+  const emitEvent = (event) => {
+    if (!event) return;
+    events.push(event);
+    try { emit(event); } catch { /* a closed port must not stop playback */ }
+  };
+  const send = (name, data) => emitEvent(sanitizeEvent(
+    { event: name, launchId: plannedId, ...(data || {}) },
+    { allowLoopback: validated.allowLoopback },
+  ));
+  // Every plan fallback is a fresh player: no player.json attach/handoff, and
+  // the port stays open for as long as that player runs.
+  const startThinFallback = (fallbackMsg) =>
+    (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
+  const finishThinFallback = async (fallback) => {
+    await holdFallbackPlayer(fallback, deps);
+    // No exit code is observable for a detached fallback player; the host
+    // session ends while the player keeps running, so it is a quit, not an eof.
+    send("ended", { cause: "quit", thin: true });
+  };
+
+  if (!validated.ok) {
+    // Safety: even a rejected plan must not leave the user without a window.
+    const fallbackMsg = thinFallbackMessage(msg, validated);
+    if (fallbackMsg) {
+      const fallback = await startThinFallback(fallbackMsg);
+      if (fallback.ok) {
+        send("started", { pid: fallback.pid, thin: true });
+        await finishThinFallback(fallback);
+        return { ...fallback, planned: false, events };
+      }
+    }
+    send("failed", { reason: validated.error, code: "BAD_PLAN" });
+    return { ok: false, error: validated.error, code: "BAD_PLAN", events, command: [] };
+  }
+
+  let plan = null;
+  let planSource = "probe";
+  if (validated.ladder.length) {
+    plan = { primary: validated.ladder[0], fallbacks: validated.ladder.slice(1), reasons: [] };
+    planSource = "ladder";
+  } else {
+    // Warm cache only supplies probe results; buildPlan is the sole planner.
+    const prepared = prepareCache.preparedResults(validated.intent, validated.prefs, deps.prepareOptions || {});
+    if (prepared.length) planSource = "prepare";
+    plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, {
+      // config.pageRung only turns the last rung off; the planner defaults on.
+      pageRung: cfg.pageRung !== false,
+      ...(deps.planOptions || {}),
+      prepared,
+    });
+    if (plan && Array.isArray(plan.probes) && plan.probes.some((result) => result && result.probeSkipped)) {
+      planSource = "signed";
+    }
+  }
+  appendLaunchLog("[" + new Date().toISOString() + "] plan decision source=" + planSource +
+    " decision_ms=" + (Date.now() - startedAt) +
+    " candidates=" + validated.intent.candidates.length +
+    " primary=" + (plan && plan.primary ? "yes" : "no") +
+    " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0));
+
+  // Never spawn mpv with an empty playlist. A null/URL-less primary exits
+  // ~10 ms later with code 0, which the extension reports as a crash. The
+  // thin path keeps the window alive (or fails with a real reason).
+  if (!plan || !plan.primary || !plan.primary.url) {
+    send("planned", {
+      primary: null,
+      fallbackCount: (plan && plan.fallbacks ? plan.fallbacks.length : 0),
+      reasons: (plan && plan.reasons) || ["No playable stream"],
+    });
+    // Safety: a failed plan must never leave the user without a window.
+    const fallbackMsg = thinFallbackMessage(msg, validated);
+    if (!fallbackMsg) {
+      send("failed", { reason: "no playable stream and no page URL to fall back to", code: "BAD_URL" });
+      return { ok: false, error: "no playable stream and no page URL to fall back to", code: "BAD_URL", events, command: [] };
+    }
+    const fallback = await startThinFallback(fallbackMsg);
+    if (fallback.ok) {
+      send("started", { pid: fallback.pid, thin: true });
+      await finishThinFallback(fallback);
+    } else {
+      send("failed", { reason: fallback.error, code: fallback.code, thin: true });
+    }
+    return { ...fallback, planned: false, events };
+  }
+
+  send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
+
+  const mpvBin = (deps.findMpv || findMpv)();
+  if (!mpvBin) {
+    send("failed", { reason: "mpv was not found on PATH", code: "MPV_NOT_FOUND" });
+    return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", events, command: [] };
+  }
+
+  const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
+  const registryFile = players.registryPath(deps);
+  const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
+  const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
+  if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
+  // Promotable headers become global CLI flags so every nested request the
+  // player makes itself (audio-add, sub-add, HLS child playlists) inherits them;
+  // a rung with a different value keeps its own per-file copy, which overrides
+  // the global flag for that rung only. Never duplicate the same header.
+  const promotion = sharedHeaderPromotion([plan.primary, ...plan.fallbacks]);
+  const promoteValues = promotedHeaderValues(plan.primary, promotion);
+  const planDeps = { ...deps, promote: promotion, promoteValues };
+  const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, planDeps);
+  // The whole ladder is on the command line, each rung in its own per-file
+  // group. Alternates appended over IPC lose the race: a rejected primary
+  // (403) exits an idle=no player in ~100 ms, before the pipe exists, so mpv
+  // must already own the next entry to advance (measured: 1.7 s to a frame on
+  // entry 2 versus a dead player with the IPC append).
+  const ladderArgs = [plan.primary, ...plan.fallbacks]
+    .filter((rung) => rung && rung.url)
+    .flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
+  // A planned launch is the only player the user asked for: retire every
+  // recorded player before spawning so two windows can never coexist.
+  await players.withLock(registryFile, async () => {
+    const registry = players.readRegistry(registryFile);
+    await players.retireAll(registry, deps);
+    players.writeRegistry(registryFile, registry);
+  }, deps);
+  let child;
+  try {
+    child = (deps.spawn || spawn)(mpvBin, [...args, ...ladderArgs], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: false,
+      shell: false,
+      env: { ...process.env, ENHANCED_MPV_LADDER: "1" },
+    });
+  } catch (error) {
+    send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
+    return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
+  }
+  if (Number.isInteger(child.pid) && child.pid > 0) {
+    await players.withLock(registryFile, async () => {
+      const registry = players.readRegistry(registryFile);
+      players.recordLaunch(registry, {
+        id: plannedId,
+        pid: child.pid,
+        pipe: ipcPipe,
+        kind: "planned",
+        pageUrl: pageUrlForState(msg.pageUrl || msg.url || ""),
+        startedAt: new Date().toISOString(),
+      });
+      players.writeRegistry(registryFile, registry);
+    }, deps);
+  }
+  // If the host dies mid-session (MV3 worker death, port closed), the planned
+  // window must not survive it. Exit handlers may only run synchronous work.
+  const killOnHostExit = () => {
+    if (Number.isInteger(child.pid)) players.killOnExit(registryFile, child.pid);
+  };
+  process.once("exit", killOnHostExit);
+  child.once("exit", () => {
+    process.removeListener("exit", killOnHostExit);
+    void players.withLock(registryFile, async () => {
+      const registry = players.readRegistry(registryFile);
+      players.removeLaunch(registry, plannedId);
+      players.writeRegistry(registryFile, registry);
+    }, deps).catch(() => {});
+  });
+
+  let firstFrameMs = null;
+  let stdoutBuffer = "";
+  let lastProgressAt = Date.now();
+  const stderrLines = [];
+  const stderrDetail = () => (stderrLines.length ? " mpv stderr: " + stderrLines.join(" | ") : "");
+  // Bounded, redacted stderr lines travel with a failed/failover event so Copy
+  // diagnostics can explain a dark window without exposing URLs or headers.
+  const stderrTail = () => stderrLines.slice(-PLAN_STDERR_MAX_LINES);
+  // One row per ladder rung: which the player tried, which rendered a frame and
+  // what stopped it. No URL is kept here, so the summary that travels in the
+  // failed event cannot leak a signed link.
+  const rungs = [plan.primary, ...plan.fallbacks]
+    .filter((rung) => rung && rung.url)
+    .map((rung, index) => ({
+      index,
+      kind: String(rung.kind || "").slice(0, 24),
+      played: false,
+      failed: false,
+      httpStatus: null,
+      phase: "",
+      reason: "",
+    }));
+  let currentRung = 0;
+  const rungSummary = () => rungs.map((rung) => ({
+    index: rung.index,
+    kind: rung.kind,
+    played: rung.played,
+    failed: rung.failed,
+    httpStatus: rung.httpStatus,
+    phase: rung.phase,
+    reason: rung.reason.slice(0, 60),
+  }));
+  // Script option resets (an old config key a bundled script no longer takes)
+  // are not playback errors. Leaving them in the 8-line tail pushed the real
+  // curl/demuxer line out, which is how "keeponpause is invalid" ended up as the
+  // explanation for a 403 launch.
+  const isHarmlessOptionWarning = (line) =>
+    /keeponpause value .* is invalid/i.test(line) ||
+    (/\bis invalid\. Resetting to\b/i.test(line) && /^\s*\[/.test(line));
+  // stderr is the only place an HTTP status and the failing request kind appear;
+  // attribute them to the rung that is loading right now so a 403 is never
+  // reported as "exited early".
+  const noteRungStatus = (line) => {
+    const rung = rungs[currentRung];
+    if (!rung) return;
+    const match = /\bHTTP error (\d{3})\b/i.exec(line);
+    if (match && rung.httpStatus === null) rung.httpStatus = Number(match[1]);
+    if (/\b(segment|fragment)\b/i.test(line)) rung.phase = "segment";
+    else if (!rung.phase && /\b(failed to open|failed to load|error opening|manifest)\b/i.test(line)) {
+      rung.phase = "manifest";
+    }
+  };
+  // Windows mpv.exe writes its --msg-level terminal log to stdout while Unix
+  // mpv writes it to stderr, so both pipes feed the same bounded, redacted tail.
+  const captureLogLine = (line) => {
+    if (isHarmlessOptionWarning(line)) return;
+    if (!/error|failed|cannot|unable|forbidden|not found|403|401|404|timeout|invalid/i.test(line)) return;
+    const clean = redactMpvStderr(line);
+    if (!clean || stderrLines.includes(clean)) return;
+    noteRungStatus(clean);
+    stderrLines.push(clean);
+    if (stderrLines.length > PLAN_STDERR_MAX_LINES) stderrLines.shift();
+  };
+  let releaseFirstFrameWait = () => {};
+  const firstFrameSeen = new Promise((resolve) => { releaseFirstFrameWait = resolve; });
+  const failoverTargets = new Set();
+  const emitFirstFrame = (ms) => {
+    if (firstFrameMs !== null) return;
+    firstFrameMs = Math.max(0, Number(ms) || Date.now() - startedAt);
+    const rung = rungs[currentRung];
+    if (rung) rung.played = true;
+    lastProgressAt = Date.now();
+    releaseFirstFrameWait();
+    send("first-frame", { ms: firstFrameMs });
+  };
+  const emitFailover = (from, to, reason, position) => {
+    const key = String(to);
+    if (failoverTargets.has(key)) return;
+    failoverTargets.add(key);
+    lastProgressAt = Date.now();
+    const fromIndex = Number.isFinite(Number(from)) ? Number(from) : currentRung;
+    const fromRung = rungs[fromIndex];
+    if (fromRung) {
+      fromRung.failed = true;
+      if (!fromRung.reason) fromRung.reason = String(reason || "error").slice(0, 60);
+    }
+    const toIndex = Number.isFinite(Number(to)) ? Number(to) : fromIndex + 1;
+    if (toIndex >= 0 && toIndex < rungs.length) currentRung = toIndex;
+    send("failover", {
+      from, to, reason: reason || "error", position: position || 0,
+      ...(firstFrameMs === null ? { stderrTail: stderrTail() } : {}),
+    });
+  };
+  const handleMarker = (marker) => {
+    if (!marker || typeof marker !== "object") return;
+    if (marker.event === "first-frame") emitFirstFrame(marker.ms);
+    else if (marker.event === "failover") emitFailover(marker.from, marker.to, marker.reason, marker.position);
+  };
+
+  if (child.stdout) {
+    child.stdout.on("data", (chunk) => {
+      stdoutBuffer += chunk.toString("utf8");
+      let index = stdoutBuffer.indexOf("\n");
+      while (index !== -1) {
+        const line = stdoutBuffer.slice(0, index).trim();
+        stdoutBuffer = stdoutBuffer.slice(index + 1);
+        if (line.startsWith(PLAN_EVENT_PREFIX)) {
+          try { handleMarker(JSON.parse(line.slice(PLAN_EVENT_PREFIX.length))); } catch { /* ignore malformed markers */ }
+        } else if (line) {
+          captureLogLine(line);
+        }
+        index = stdoutBuffer.indexOf("\n");
+      }
+    });
+  }
+  if (child.stderr) {
+    if (child.stderr.setEncoding) child.stderr.setEncoding("utf8");
+    let pending = "";
+    child.stderr.on("data", (chunk) => {
+      pending += chunk.toString("utf8");
+      const lines = pending.split(/\r?\n/);
+      pending = lines.pop() || "";
+      for (const line of lines) {
+        captureLogLine(line);
+      }
+    });
+  }
+
+  const exited = new Promise((resolve) => child.once("exit", (code) => {
+    // A dead player will never render a frame; release the background audio
+    // attach instead of letting it sit on the full timeout.
+    releaseFirstFrameWait();
+    resolve(code);
+  }));
+
+  // The player exists the moment mpv is spawned: report it now. Gating
+  // "started" on the HLS duration poll and the subtitle attach made a rejected
+  // manifest emit "failover" first and "started" 3.9 s later, while the
+  // extension kept the launch in "starting".
+  send("started", { pid: child.pid || null, thin: false });
+
+  // HLS start and subtitles are best effort and must never delay or fail the
+  // launch: they run behind "started" and only log when they cannot be done.
+  let loadFailure = null;
+  void (async () => {
+    try {
+      await waitForPlanIpc(ipcPipe, deps);
+      // HLS start is applied here, after the manifest duration is known,
+      // instead of in the loadfile options (see planEntryOptions).
+      const startSeconds = planEntryStartSeconds(plan.primary);
+      const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);
+      if (hlsSeek.sought) {
+        appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" + String(startSeconds));
+      } else if (startSeconds > 0 && hlsSeek.reason === "duration-unknown") {
+        appendLaunchLog("[" + new Date().toISOString() +
+          "] planned HLS start seek=skipped (duration unknown)");
+      }
+      // A launch with nothing to attach must not wait on file-loaded at all.
+      const attached = Array.isArray(plan.subs) && plan.subs.length
+        ? await waitForPlanFileLoaded(ipcPipe, deps)
+          .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps))
+        : [];
+      if (attached.length) {
+        appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
+      }
+    } catch (error) {
+      loadFailure = error;
+      appendLaunchLog("[" + new Date().toISOString() + "] planned load task failed: " +
+        redactMpvStderr(String((error && error.message) || error)));
+    }
+  })();
+
+  // Split audio (FebBox-style external HLS audio playlist) is attached in the
+  // background once the video frame is up: a slow or rejected audio manifest
+  // must never delay or fail the video start.
+  if (plan.primary.audioFiles && plan.primary.audioFiles.length) {
+    (async () => {
+      try {
+        const waitMs = Number.isFinite(Number(deps.audioWaitMs))
+          ? Math.max(0, Number(deps.audioWaitMs)) : PLAN_AUDIO_WAIT_MS;
+        await Promise.race([firstFrameSeen, sleepUnref(waitMs)]);
+        const attached = await Promise.race([
+          attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
+            ...deps,
+            onAudioError: (error) => {
+              const reason = redactMpvStderr(String((error && error.message) || error));
+              captureLogLine("audio-add failed: " + reason);
+              appendLaunchLog("[" + new Date().toISOString() + "] planned split audio failed: " + reason);
+            },
+          }),
+          sleepUnref(waitMs).then(() => []),
+        ]);
+        if (attached.length) {
+          appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + attached.length);
+        }
+      } catch { /* a missing audio track must not touch playback */ }
+    })();
+  }
+
+  const pollMs = Math.max(150, Number(deps.pollMs) || 400);
+  let quitSent = false;
+  const poll = setInterval(async () => {
+    try {
+      const ipcSend = deps.sendIpc || sendIpc;
+      // Failover comes from stream-controller.lua's end-file reasons only; the
+      // host no longer infers rung changes from a playlist-pos snapshot.
+      if (firstFrameMs === null) {
+        const timeReply = await ipcSend(["get_property", "time-pos"], ipcPipe, 500);
+        if (Number(timeReply && timeReply.data) > 0) emitFirstFrame(Date.now() - startedAt);
+      }
+      // mpv is kept idle while the ladder loads (so a fast failure has a next
+      // entry). Only quit after a grace period with no new frame/failover, or
+      // stream-controller.lua could still be advancing the ladder.
+      const graceMs = Number.isFinite(Number(deps.idleQuitGraceMs))
+        ? Number(deps.idleQuitGraceMs) : PLAN_IDLE_QUIT_GRACE_MS;
+      if (!quitSent && (firstFrameMs !== null || failoverTargets.size > 0) &&
+          Date.now() - lastProgressAt >= graceMs) {
+        const idleReply = await ipcSend(["get_property", "idle-active"], ipcPipe, 500);
+        if (idleReply && idleReply.data === true) {
+          quitSent = true;
+          await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
+        }
+      }
+    } catch { /* mpv is exiting */ }
+  }, pollMs);
+  if (poll.unref) poll.unref();
+
+  // A player that is still alive but has produced no frame (rejected loadfile,
+  // CDN stall) must not hold the session open indefinitely: mpv idles with a
+  // dark window and the launcher never reports a reason. Break the wait, kill
+  // the stuck player and retry the primary manifest through launchThin.
+  const stallMs = Number.isFinite(Number(deps.noFrameTimeoutMs))
+    ? Math.max(0, Number(deps.noFrameTimeoutMs)) : PLAN_NO_FRAME_TIMEOUT_MS;
+  let stallTimer = null;
+  const stalled = new Promise((resolve) => {
+    if (!(stallMs > 0)) return;
+    stallTimer = setTimeout(() => resolve(STALL), stallMs);
+    if (stallTimer.unref) stallTimer.unref();
+  });
+  let code = await Promise.race([exited, stalled]);
+  if (code === STALL && firstFrameMs !== null) {
+    // The frame arrived before the deadline: wait for the real exit instead.
+    code = await exited;
+  }
+  if (stallTimer) clearTimeout(stallTimer);
+  const stalledWithoutFrame = code === STALL;
+  if (stalledWithoutFrame) code = null;
+  clearInterval(poll);
+  // A launch that never rendered a frame is a failure even when mpv exits 0
+  // (clean idle shutdown). It is reported as one failure and nothing else: a
+  // second player pointed at the same rejected URL only produced a dark window
+  // and a false "ended" (measured: 403 -> failover, then started, then ended).
+  if (firstFrameMs === null) firstFrameMs = 0;
+  if (firstFrameMs === 0) {
+    // taskkill /T /F the whole tree (mpv plus a yt-dlp child) and wait for the
+    // window to actually go, so a dark force-window=immediate player is never
+    // left behind.
+    await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
+    const rung = rungs[currentRung];
+    if (rung && !rung.failed) {
+      rung.failed = true;
+      rung.reason = stalledWithoutFrame ? "no frame" : "exit " + String(code);
+    }
+    const loadDetail = loadFailure
+      ? " (load: " + redactMpvStderr(String(loadFailure.message || loadFailure)) + ")"
+      : "";
+    const reason = (stalledWithoutFrame
+      ? "mpv produced no frame within " + stallMs + " ms"
+      : "mpv exited before playback") + loadDetail + stderrDetail();
+    appendLaunchLog("[" + new Date().toISOString() + "] planned ladder failed: rungs=" +
+      rungs.map((item) => String(item.index) + ":" + (item.httpStatus || "-")).join(","));
+    send("failed", {
+      reason,
+      code: "PLAN_NO_FRAME",
+      stderrTail: stderrTail(),
+      rungs: rungSummary(),
+    });
+    return {
+      ok: false,
+      error: reason,
+      code: "PLAN_NO_FRAME",
+      pid: child.pid || null,
+      ipcPipe,
+      planned: true,
+      firstFrameMs,
+      events,
+      command: publicCommand(mpvBin, args),
+    };
+  }
+  // An ended event carries why the player is gone: the host quit it after an
+  // idle ladder, mpv reported an error, or it reached end of file. A port that
+  // disappears is tagged host-lost by the extension, never as a clean eof.
+  const endedCause = quitSent ? "quit" : (Number.isFinite(code) && code !== 0 ? "error" : "eof");
+  send("ended", { code: Number.isFinite(code) ? code : null, cause: endedCause });
+  return {
+    ok: true,
+    error: null,
+    code: "OK",
+    pid: child.pid || null,
+    ipcPipe,
+    planned: true,
+    firstFrameMs,
+    events,
+    command: publicCommand(mpvBin, args),
+  };
 }
 
 function relayLog(message) {
@@ -403,9 +1579,9 @@ function startClipboardWatch() {
     const cfg = readConfig();
     if (!cfg.clipboardWatch) return;
     let child;
-    if (process.platform === "win32") {
+    if (isWindows()) {
       child = spawn("powershell", ["-NoProfile", "-Command", "try { Get-Clipboard -Raw } catch { }"], { windowsHide: true });
-    } else if (process.platform === "darwin") {
+    } else if (isMacOS()) {
       child = spawn("pbpaste");
     } else {
       child = spawn("xclip", ["-selection", "clipboard", "-o"]);
@@ -427,18 +1603,18 @@ function startClipboardWatch() {
 }
 
 function main() {
-  if (process.argv.includes("--relay-config") || process.argv.includes("--relay-daemon")) {
-    runRelayDaemonConfig();
+  if (process.argv.includes("--prepare-worker")) {
+    prepareCache.runPrepareWorkerFromArgv(process.argv)
+      .then(() => process.exit(0))
+      .catch(() => process.exit(1));
     return;
   }
-  if (process.argv.includes("--launch-daemon")) {
-    ensureDir(configDir());
-    setRelayInProcess(true);
-    const { startLaunchDaemon } = require("./launch-daemon");
-    startLaunchDaemon().catch((err) => {
-      appendLaunchLog("[" + new Date().toISOString() + "] launch daemon failed: " + String((err && err.message) || err));
-      process.exit(1);
-    });
+  if (process.argv.includes("--resolve-worker")) {
+    resolveCache.runWorkerFromArgv(process.argv).catch(() => process.exit(1));
+    return;
+  }
+  if (process.argv.includes("--relay-config") || process.argv.includes("--relay-daemon")) {
+    runRelayDaemonConfig();
     return;
   }
   ensureDir(configDir());
@@ -446,11 +1622,18 @@ function main() {
     startClipboardWatch();
   }
 
+  let inFlight = 0;
+  let stdinEnded = false;
+  const maybeExit = () => {
+    if (stdinEnded && inFlight === 0) process.exit(0);
+  };
   process.stdin.on("error", () => process.exit(1));
   const framer = createFramer(async (msg) => {
+    inFlight += 1;
     try {
-      const result = await handle(msg);
+      const result = await handle(msg, { emit: writeOut });
       writeOut(result);
+      if (msg && msg.action === "launchPlan") stdinEnded = true;
     } catch (err) {
       writeOut({
         ok: false,
@@ -458,17 +1641,41 @@ function main() {
         code: "LAUNCH_FAILED",
         command: findMpv() ? [findMpv()] : [],
       });
+    } finally {
+      inFlight -= 1;
+      maybeExit();
     }
   }, (err) => {
     writeOut({ ok: false, error: String(err.message || err), code: "BAD_URL", command: [] });
   });
 
   process.stdin.on("data", (chunk) => framer.push(chunk));
-  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("end", () => {
+    stdinEnded = true;
+    maybeExit();
+  });
 }
 
 if (require.main === module) {
   main();
 }
 
-module.exports = { handle, writeOut, registerId, prewarmMpv, dispatchThroughLiveDaemon };
+module.exports = {
+  HOST_NAME,
+  buildRegistryKeys,
+  buildManifestPaths,
+  handle,
+  writeOut,
+  registerId,
+  launchThin,
+  launchPlanned,
+  prepareStreams,
+  planEntryOptions,
+  planLaunchArgs,
+  planPrimaryArgs,
+  seekPlannedHlsStart,
+  attachAudioToPlayer,
+  pageUrlForState,
+  playerWindowVisible,
+  players,
+};

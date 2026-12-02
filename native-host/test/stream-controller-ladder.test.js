@@ -1,0 +1,54 @@
+"use strict";
+
+// stream-controller.lua runs inside mpv, which the unit suite must not start,
+// and no Lua interpreter is assumed on the build machine. These assertions pin
+// the Step 4 contract structurally: the ladder rules live in one pure module,
+// they are driven by playlist_entry_id and real end-file reasons, and neither
+// the old file-loaded counter nor the pos<1 heuristic survives anywhere.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const ROOT = path.join(__dirname, "..", "..");
+const script = fs.readFileSync(path.join(ROOT, "mpv-config", "scripts", "stream-controller.lua"), "utf8");
+const corePath = path.join(ROOT, "mpv-config", "scripts", "script-modules", "stream-controller-core.lua");
+const core = fs.existsSync(corePath) ? fs.readFileSync(corePath, "utf8") : "";
+const host = fs.readFileSync(path.join(ROOT, "native-host", "index.js"), "utf8");
+
+test("the ladder rules live in the shipped core module", () => {
+  assert.ok(core, "script-modules/stream-controller-core.lua must exist");
+  assert.match(core, /function M\.create\(\)/, "the core must expose a factory");
+  for (const name of ["on_position", "on_file_loaded", "on_end_file", "on_playback_restart", "ended_cause"]) {
+    assert.match(core, new RegExp("function self\\." + name + "\\b"), "core is missing " + name);
+  }
+  assert.match(script, /require, "stream-controller-core"/,
+    "stream-controller.lua must load the shared core instead of its own copy");
+});
+
+test("failover is driven by playlist_entry_id and end-file reason=error only", () => {
+  assert.match(core, /reason\.playlist_entry_id/, "entry identity must come from playlist_entry_id");
+  assert.match(core, /if name ~= "error" then return nil end/,
+    "only a real end-file error may fail a rung");
+  // The old heuristics are gone from both files.
+  assert.equal(script.includes("ladder.pos < 1"), false, "pos<1 heuristic must not survive");
+  assert.equal(script.includes("ladder.entry = ladder.entry + 1"),
+    false, "the file-loaded entry counter must not survive");
+  assert.equal(core.includes("pos < 1"), false, "core must not treat a short position as failure");
+});
+
+test("the host no longer infers failover from a playlist-pos poll", () => {
+  assert.equal(host.includes('get_property", "playlist-pos'), false,
+    "playlist-pos must not be polled; end-file markers own failover");
+  assert.equal(host.includes("lastPlaylistPos"), false, "the poll's bookkeeping must be gone");
+});
+
+test("ended events carry an explicit cause", () => {
+  for (const cause of ["eof", "quit", "error", "host-lost"]) {
+    assert.ok(core.includes('"' + cause + '"'), "core must know the " + cause + " cause");
+  }
+  assert.match(host, /send\("ended", \{ code: .*cause: endedCause/,
+    "the planned player must report a cause with its exit code");
+  assert.match(host, /send\("ended", \{ cause: "quit", thin: true \}\)/,
+    "a detached fallback is a quit, labelled as a thin retry");
+});

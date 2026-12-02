@@ -4,6 +4,7 @@ const http = require("http");
 const https = require("https");
 const { URL } = require("url");
 const crypto = require("crypto");
+const os = require("os");
 const { isSafeUrl } = require("./sanitizer");
 
 const RELAY_TIMEOUT_MS = 3000;
@@ -11,13 +12,27 @@ const MAX_RELAYS = 10;
 const TOKEN_BYTES = 16;
 
 // RAM Segment Ring - LRU Prefetch Cache
-const PREFETCH_CACHE_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB
+const TOTAL_RAM_BYTES = os.totalmem();
+const PREFETCH_CACHE_MAX_BYTES = TOTAL_RAM_BYTES < 4 * 1024 ** 3 ? 4 * 1024 * 1024
+  : TOTAL_RAM_BYTES < 8 * 1024 ** 3 ? 8 * 1024 * 1024 : 32 * 1024 * 1024;
 const PREFETCH_CACHE_TTL_MS = 60 * 1000; // 60 seconds
 const PREFETCH_MAX_SEGMENTS = 2; // Segments #0 and #1
 
 const prefetchCache = new Map(); // key -> { data: Buffer, timestamp: number, size: number }
 let prefetchCacheSize = 0;
 const prefetchInFlight = new Set();
+const prefetchMetrics = { hits: 0, misses: 0, hitBytes: 0, firstByteSamples: 0, firstByteTotalMs: 0 };
+
+function recordRelayFirstByte(hit, elapsedMs, bytes = 0) {
+  if (hit) {
+    prefetchMetrics.hits += 1;
+    prefetchMetrics.hitBytes += bytes;
+  } else {
+    prefetchMetrics.misses += 1;
+  }
+  prefetchMetrics.firstByteSamples += 1;
+  prefetchMetrics.firstByteTotalMs += elapsedMs;
+}
 
 function prefetchCacheKey(videoUrl, audioUrl) {
   return videoUrl + "|" + (audioUrl || "");
@@ -75,10 +90,11 @@ function cleanupPrefetchCache() {
 }
 
 // Periodic cache cleanup
-setInterval(cleanupPrefetchCache, 30000);
+const prefetchCleanupTimer = setInterval(cleanupPrefetchCache, 30000);
+if (typeof prefetchCleanupTimer.unref === "function") prefetchCleanupTimer.unref();
 
 // Fetch and cache master playlist, variant playlist, init segment, and first 2 segments
-async function prefetchStreamSegments(masterUrl, headers) {
+async function prefetchSingleStreamSegments(masterUrl, headers) {
   const cacheKey = prefetchCacheKey(masterUrl, null);
   if (prefetchInFlight.has(cacheKey)) return;
   if (getFromPrefetchCache(cacheKey)) return; // Already cached
@@ -138,19 +154,27 @@ async function prefetchStreamSegments(masterUrl, headers) {
 
     if (urlsToFetch.length === 0) return;
 
-    const results = await fetchSegmentsConcurrently(urlsToFetch, headers, { concurrency: 3 });
-
-    // 5. Store init data and the first two segments separately in the RAM LRU.
-    for (let i = 0; i < results.length; i++) {
-      if (results[i].ok) {
-        addToPrefetchCache(resourceCacheKey(urlsToFetch[i]), results[i].res.body);
-      }
-    }
+    // 5. Publish each completed chunk as soon as it arrives. mpv can consume
+    //    the init segment / first media chunk while later prefetches continue.
+    await fetchSegmentsConcurrently(urlsToFetch, headers, {
+      concurrency: 3,
+      onResult: (result, index) => {
+        if (result.ok) addToPrefetchCache(resourceCacheKey(urlsToFetch[index]), result.res.body);
+      },
+    });
   } catch {
     // Silently ignore prefetch failures
   } finally {
     prefetchInFlight.delete(cacheKey);
   }
+}
+
+async function prefetchStreamSegments(videoUrl, videoHeaders, audioUrl, audioHeaders) {
+  const tasks = [prefetchSingleStreamSegments(videoUrl, videoHeaders)];
+  if (audioUrl && /\.m3u8(?:$|[?#])/i.test(audioUrl)) {
+    tasks.push(prefetchSingleStreamSegments(audioUrl, audioHeaders || videoHeaders));
+  }
+  await Promise.all(tasks);
 }
 
 // Serve prefetched data from cache if available
@@ -421,8 +445,14 @@ async function fetchSegmentsConcurrently(urls, headers, options = {}) {
         const i = idx++;
         running++;
         fetchWithHeaders(urls[i], headers).then(
-          (res) => { results[i] = { ok: true, res }; },
-          (err) => { results[i] = { ok: false, err }; }
+          (res) => {
+            results[i] = { ok: true, res };
+            if (typeof options.onResult === "function") options.onResult(results[i], i);
+          },
+          (err) => {
+            results[i] = { ok: false, err };
+            if (typeof options.onResult === "function") options.onResult(results[i], i);
+          }
         ).finally(() => {
           running--;
           done++;
@@ -557,10 +587,13 @@ async function relayPlaylist(res, playlistUrl, headers, base) {
 // from a master) are rewritten too, so their segments, keys, and init
 // segments also go through the authenticated relay.
 async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
+  const relayStartedAt = Date.now();
   // Check prefetch cache first for instant serving of init segment + first 2 segments
   if (masterUrl) {
-    const cacheKey = resourceCacheKey(masterUrl);
+    const cacheKey = resourceCacheKey(resourceUrl);
+    const cachedEntry = prefetchCache.get(cacheKey);
     if (serveFromPrefetchCache(cacheKey, res)) {
+      recordRelayFirstByte(true, Date.now() - relayStartedAt, cachedEntry ? cachedEntry.data.length : 0);
       return;
     }
   }
@@ -568,6 +601,16 @@ async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
   const upstreamHeaders = { ...headers };
   if (req.headers.range) upstreamHeaders.Range = req.headers.range;
   const { res: upstream, finalUrl } = await openUpstream(resourceUrl, upstreamHeaders);
+  if (masterUrl) {
+    let recorded = false;
+    const record = () => {
+      if (recorded) return;
+      recorded = true;
+      recordRelayFirstByte(false, Date.now() - relayStartedAt);
+    };
+    upstream.once("data", record);
+    upstream.once("end", record);
+  }
   if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
     upstream.resume();
     res.writeHead(502);
@@ -851,7 +894,16 @@ function getPrefetchCacheStats() {
   return {
     bytesPrefetched: totalBytes,
     segmentsCached: segmentCount,
-    cacheHitRate: 0, // Would need hit/miss tracking
+    cacheHitRate: prefetchMetrics.hits + prefetchMetrics.misses > 0
+      ? prefetchMetrics.hits / (prefetchMetrics.hits + prefetchMetrics.misses) : 0,
+    cacheHits: prefetchMetrics.hits,
+    cacheMisses: prefetchMetrics.misses,
+    cacheHitBytes: prefetchMetrics.hitBytes,
+    relayFirstByteAvgMs: prefetchMetrics.firstByteSamples
+      ? prefetchMetrics.firstByteTotalMs / prefetchMetrics.firstByteSamples : null,
+    relayFirstByteSamples: prefetchMetrics.firstByteSamples,
+    totalRamBytes: TOTAL_RAM_BYTES,
+    activeRelays: activeRelays.size,
     maxBytes: PREFETCH_CACHE_MAX_BYTES,
     ttlMs: PREFETCH_CACHE_TTL_MS,
   };

@@ -19,23 +19,9 @@ function shortUrl(u) {
   }
 }
 
-// Pipeline stages from unified state machine
-const PipelineStage = {
-  IDLE: "IDLE",
-  SNIFFING: "SNIFFING",
-  PROBING: "PROBING",
-  PREWARMING: "PREWARMING",
-  SHADOW_READY: "SHADOW_READY",
-  LAUNCHING: "LAUNCHING",
-  PLAYING: "PLAYING",
-  FAILOVER: "FAILOVER",
-};
-
-let cachedPipelineState = null;
-
 // Clear stream quality badges (4K / 1080p / HLS / YT-DLP) derived from the URL.
- // Adds AUDIO+VIDEO badge for verified master manifests with audio, or video-only with paired audio.
-  // Adds a VIDEO ONLY warning for video-only sub-playlists without paired audio.
+// Adds AUDIO+VIDEO badge for verified master manifests with audio, or video-only with paired audio.
+// Adds a VIDEO ONLY warning for video-only sub-playlists without paired audio.
 function qualityBadges(it) {
   const u = String(it.url || "").toLowerCase();
   const badges = [];
@@ -61,46 +47,23 @@ function qualityBadges(it) {
     if (manifestInfo.hasAudio === true) {
       badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
     }
-  }
-  // AUDIO+VIDEO badge for video-only that successfully paired with audio
-  else if (it.kind === "hls-video-only" && it.audioUrl) {
+  } else if (it.kind === "hls-video-only" && it.audioUrl) {
     badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
-  }
-  // VIDEO ONLY warning for video-only sub-playlists without paired audio
-  else if (it.kind === "hls-video-only" && !it.audioUrl) {
-      badges.push({ text: "VIDEO ONLY", class: "video-only" });
-  }
-  // YouTube extracted stream badges
-  if (it.type === "youtube-extracted" || it.type === "youtube-extracted") {
-    if (it.hasAudio === false && it.isVideoOnly) {
+  } else if (it.kind === "hls-video-only" && !it.audioUrl) {
     badges.push({ text: "VIDEO ONLY", class: "video-only" });
+  }
+  if (it.type === "youtube-extracted") {
+    if (it.hasAudio === false && it.isVideoOnly) {
+      badges.push({ text: "VIDEO ONLY", class: "video-only" });
     } else if (it.hasAudio) {
       badges.push({ text: "AUDIO+VIDEO", class: "audio-video" });
     }
     if (it.codecs) {
       const codecBadge = it.codecs.includes("av01") ? "AV1" :
-                         it.codecs.includes("hev") || it.codecs.includes("h265") ? "HEVC" :
-                         it.codecs.includes("avc") || it.codecs.includes("h264") ? "H264" :
-                         it.codecs.includes("vp9") ? "VP9" : "";
+        it.codecs.includes("hev") || it.codecs.includes("h265") ? "HEVC" :
+        it.codecs.includes("avc") || it.codecs.includes("h264") ? "H264" :
+        it.codecs.includes("vp9") ? "VP9" : "";
       if (codecBadge) badges.push({ text: codecBadge, class: "" });
-    }
-  }
-
-  // PipelineState badges
-  if (cachedPipelineState) {
-    const stage = cachedPipelineState.stage;
-    if (stage === PipelineStage.SHADOW_READY) {
-      badges.unshift({ text: "SHADOW READY", class: "shadow-ready" });
-    } else if (stage === PipelineStage.PREWARMING) {
-      badges.unshift({ text: "PREWARMING", class: "prewarming" });
-    } else if (stage === PipelineStage.PROBING) {
-      badges.unshift({ text: "PROBING", class: "probing" });
-    } else if (stage === PipelineStage.SNIFFING) {
-      badges.unshift({ text: "SNIFFING", class: "sniffing" });
-    } else if (stage === PipelineStage.LAUNCHING) {
-      badges.unshift({ text: "LAUNCHING", class: "launching" });
-    } else if (stage === PipelineStage.FAILOVER) {
-      badges.unshift({ text: "FAILOVER", class: "failover" });
     }
   }
 
@@ -112,6 +75,7 @@ const COPY_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="
   + '<path d="M3.5 10.5V3.5a1 1 0 0 1 1-1h7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
 
 function renderList(el, items, empty) {
+  if (!el) return;
   if (!items || items.length === 0) {
     el.textContent = empty;
     el.classList.add("muted");
@@ -174,10 +138,72 @@ function showError(result) {
   $("errorText").textContent = why;
 }
 
+// Card S4b: live launch status from native-host events.
+function launchStatusLabel(status) {
+  switch (status && status.state) {
+    case "planning": return "Planning stream…";
+    case "planned":
+    case "starting": return "Starting player…";
+    case "playing": return "Playing";
+    case "failover": return "Switched to backup source";
+    case "ended": return "Player closed";
+    case "failed": return "Player failed";
+    default: return "";
+  }
+}
+
+function telemetryValue(value) {
+  return value === null || value === undefined || value === "" ? "–" : String(value);
+}
+
+function renderLaunchStatus(status) {
+  const box = $("launchStatus");
+  if (!box) return;
+  if (!status || !status.state) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const live = ["planning", "planned", "starting", "playing", "failover"].includes(status.state);
+  box.classList.toggle("live", live);
+  box.classList.toggle("failed", status.state === "failed");
+  if ($("launchStatusText")) $("launchStatusText").textContent = launchStatusLabel(status);
+  const planned = status.planned || null;
+  if ($("telPlan")) {
+    $("telPlan").textContent = planned
+      ? telemetryValue(planned.fallbackCount === 1 ? "1 fallback" : planned.fallbackCount + " fallbacks")
+      : "–";
+  }
+  if ($("telFirstFrame")) {
+    $("telFirstFrame").textContent = status.firstFrameMs != null && Number.isFinite(Number(status.firstFrameMs))
+      ? Math.round(Number(status.firstFrameMs)) + " ms"
+      : "–";
+  }
+  if ($("telFailover")) {
+    $("telFailover").textContent = Number(status.failoverCount) > 0 ? String(status.failoverCount) : "–";
+  }
+  if ($("telQuality")) {
+    $("telQuality").textContent = status.quality && Number(status.quality.height) > 0
+      ? Number(status.quality.height) + "p"
+      : "–";
+  }
+}
+
+async function refreshLaunchStatus() {
+  try {
+    if (!chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== "function") return;
+    const stored = await chrome.storage.session.get("launchStatus");
+    const status = stored && stored.launchStatus;
+    renderLaunchStatus(status);
+    if (status && status.state === "failed") showError({ ok: false, error: status.error, code: status.code });
+  } catch { /* no stored status yet */ }
+}
+
 async function activeTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   return tabs[0];
 }
+
 
 // Confirm native host reachability and whether this extension id is registered.
 async function refreshLinkStatus() {
@@ -191,221 +217,71 @@ async function refreshLinkStatus() {
   btn.hidden = linked;
   text.textContent = linked ? "Connected" : (res && res.ok ? "Not linked" : "Host offline");
 
-  // Also fetch daemon status
-  await fetchDaemonStatus();
   return linked;
 }
 
-// Resolve the live daemon port/token: config on disk first, then a ping that
-// asks the native host to (re)start and report the daemon.
-async function resolveDaemonEndpoint() {
-  try {
-    const res = await chrome.runtime.sendMessage({ type: "native", payload: { action: "getConfig" } });
-    if (res && res.config && res.config.daemonPort && res.config.daemonToken) {
-      return { port: res.config.daemonPort, token: res.config.daemonToken };
-    }
-  } catch {
-    // native host unavailable; try ping below
-  }
-  try {
-    const result = await chrome.runtime.sendMessage({ type: "native", payload: { action: "ping" } });
-    const ep = (result && result.daemon) || (result && result.port ? { port: result.port, token: result.token } : null);
-    if (ep && ep.port && ep.token) return { port: ep.port, token: ep.token };
-  } catch {
-    // ignore
-  }
-  return null;
+function needsAudioScan(state) {
+  if (!state || !Array.isArray(state.videos)) return false;
+  return state.videos.some((v) => /m3u8_proxy\/video\//i.test(v.url || "") && v.kind === "hls-video-only" && !v.audioUrl);
 }
 
-// Fetch daemon status via HTTP /health
-async function fetchDaemonStatus() {
-  const daemonDot = document.getElementById("daemonDot");
-  const daemonText = document.getElementById("daemonText");
-
-  if (!daemonDot || !daemonText) return;
-
-  const endpoint = await resolveDaemonEndpoint();
-  if (endpoint) {
-    try {
-      const healthRes = await fetch(`http://127.0.0.1:${endpoint.port}/health`, {
-        method: "GET",
-        cache: "no-store",
-        signal: AbortSignal.timeout(600),
-      });
-      if (healthRes.ok) {
-        daemonDot.classList.add("connected");
-        daemonDot.classList.remove("offline");
-        daemonText.textContent = "LIVE";
-        daemonText.style.color = "var(--emerald-bright)";
-        return;
-      }
-    } catch {
-      // fall through to offline
-    }
-  }
-
-  daemonDot.classList.add("offline");
-  daemonDot.classList.remove("connected");
-  daemonText.textContent = "OFFLINE";
-  daemonText.style.color = "var(--rose)";
+function applyPopupState(state) {
+  const videos = (state && Array.isArray(state.videos)) ? state.videos : [];
+  const subs = (state && Array.isArray(state.subs)) ? state.subs : [];
+  renderList($("videos"), videos, "None yet. Play the page video once.");
+  renderList($("subs"), subs, "None captured.");
+  if ($("count")) $("count").textContent = String(videos.length + subs.length);
 }
 
-// Update PipelineState UI from daemon
-function updatePipelineStateUI(pipelineState) {
-  if (!pipelineState) return;
-
-  cachedPipelineState = pipelineState;
-
-  const stagePill = document.getElementById("stagePill");
-  const prewarmEl = document.getElementById("prewarmMs");
-  const relayStatsEl = document.getElementById("relayStats");
-
-  if (stagePill) {
-    stagePill.className = "stage-pill";
-    const stage = pipelineState.stage;
-    if (stage === PipelineStage.SHADOW_READY) {
-      stagePill.classList.add("shadow-ready");
-      stagePill.textContent = "SHADOW READY";
-    } else if (stage === PipelineStage.PREWARMING) {
-      stagePill.classList.add("prewarming");
-      stagePill.textContent = "PREWARMING";
-    } else if (stage === PipelineStage.PROBING) {
-      stagePill.classList.add("probing");
-      stagePill.textContent = "PROBING";
-    } else if (stage === PipelineStage.SNIFFING) {
-      stagePill.classList.add("sniffing");
-      stagePill.textContent = "SNIFFING";
-    } else if (stage === PipelineStage.LAUNCHING) {
-      stagePill.classList.add("launching");
-      stagePill.textContent = "LAUNCHING";
-    } else if (stage === PipelineStage.FAILOVER) {
-      stagePill.classList.add("failover");
-      stagePill.textContent = "FAILOVER";
-    } else {
-      stagePill.textContent = stage;
+async function load() {
+  const tab = await activeTab();
+  if (tab) {
+    if ($("pageTitle")) $("pageTitle").textContent = tab.title || tab.url || "";
+    let state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
+    if (needsAudioScan(state)) {
+      const rescanned = await chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url });
+      if (rescanned) state = rescanned;
     }
-  }
-
-  if (prewarmEl && pipelineState.prewarmMs) {
-    prewarmEl.textContent = `${pipelineState.prewarmMs}ms`;
-    prewarmEl.style.display = "inline";
-  } else if (prewarmEl) {
-    prewarmEl.style.display = "none";
-  }
-
-  if (relayStatsEl && pipelineState.relayStats && pipelineState.relayStats.bytesPrefetched) {
-    const mb = (pipelineState.relayStats.bytesPrefetched / 1024 / 1024).toFixed(1);
-    const segs = pipelineState.relayStats.segmentsCached || 0;
-    relayStatsEl.textContent = `RAM Ring: ${mb} MiB / ${segs} segs`;
-    relayStatsEl.style.display = "inline";
-  } else if (relayStatsEl) {
-    relayStatsEl.style.display = "none";
-  }
-
-  // Re-render lists to show PipelineState badges (async, non-blocking)
-  if (cachedPipelineState && cachedPipelineState.candidates) {
-    void (async () => {
-      try {
-        const tab = await activeTab();
-        if (tab) {
-          const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
-          if (state && state.videos) {
-            renderList($("videos"), state.videos, "None yet. Play the page video once.");
+    applyPopupState(state);
+    if (tab.id != null) {
+      chrome.runtime.sendMessage({ type: "REQUEST_TAB_SCAN", tabId: tab.id })
+        .then((scanned) => {
+          if (!scanned || !Array.isArray(scanned.videos)) return;
+          if (needsAudioScan(scanned)) {
+            return chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url })
+              .then((rescanned) => applyPopupState(rescanned || scanned));
           }
-        }
-      } catch { /* ignore */ }
-    })();
-  }
-}
-
-// PipelineState polling via HTTP /state endpoint (only while popup is open)
-let pipelinePollTimer = null;
-let daemonEndpoint = null;
-
-// Fetch daemon endpoint from the native host (validated via /health).
-async function fetchDaemonEndpoint() {
-  return resolveDaemonEndpoint();
-}
-
-// Poll PipelineState from daemon via HTTP /state
-async function pollPipelineState() {
-  if (!daemonEndpoint) {
-    daemonEndpoint = await fetchDaemonEndpoint();
-    if (!daemonEndpoint) return;
-  }
-
-  try {
-    const res = await fetch(`http://127.0.0.1:${daemonEndpoint.port}/state`, {
-      method: "GET",
-      cache: "no-store",
-      headers: { "X-Enhanced-Mpv-Token": daemonEndpoint.token },
-      signal: AbortSignal.timeout(400),
-    });
-    if (!res.ok) {
-      if (res.status === 401 || res.status === 403) {
-        daemonEndpoint = null; // Force re-fetch
-      }
-      return;
+          applyPopupState(scanned);
+          return null;
+        })
+        .catch(() => {});
     }
-    const data = await res.json();
-    if (data && data.payload) {
-      cachedPipelineState = data.payload;
-      updatePipelineStateUI(data.payload);
-    }
-  } catch {
-    // Ignore network errors - daemon may be restarting
   }
-}
-
-function startPipelineStatePolling() {
-  if (pipelinePollTimer) return;
-  // Initial immediate poll
-  pollPipelineState();
-  // Then poll every 400ms
-  pipelinePollTimer = setInterval(pollPipelineState, 400);
-}
-
-function stopPipelineStatePolling() {
-  if (pipelinePollTimer) {
-    clearInterval(pipelinePollTimer);
-    pipelinePollTimer = null;
+  if (chrome.storage && chrome.storage.sync && typeof chrome.storage.sync.get === "function") {
+    await loadPointerPrewarm();
+    const sync = await chrome.storage.sync.get(["autoIntercept", "autoPlay"]);
+    if ($("autoIntercept")) $("autoIntercept").checked = Boolean(sync && sync.autoIntercept);
+    if ($("autoPlay")) $("autoPlay").checked = !(sync && sync.autoPlay === false);
   }
-  daemonEndpoint = null;
+  await refreshLinkStatus();
+  if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+    const stored = await chrome.storage.local.get("lastLaunch");
+    const last = stored && stored.lastLaunch;
+    if (last && last.result) showError(last.result);
+  }
+  await refreshLaunchStatus();
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  chrome.runtime.sendMessage({ type: "native", payload: { action: "prewarm" } }).catch(() => {});
-  refreshLinkStatus();
-  startPipelineStatePolling();
-  fetchDaemonStatus();
-
-  chrome.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
-    const tab = tabs && tabs[0];
-    if (tab && tab.id != null) {
-      chrome.runtime.sendMessage({ type: "REQUEST_TAB_SCAN", tabId: tab.id }).catch(() => {});
-    }
-  }).catch(() => {});
+  void load();
 });
 
-window.addEventListener("beforeunload", () => {
-  stopPipelineStatePolling();
-});
 
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") {
-    startPipelineStatePolling();
-  } else {
-    stopPipelineStatePolling();
-  }
-});
-
-async function selectedUrl() {
-  const tab = await activeTab();
-  const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
-  const radio = document.querySelector("input[name=stream]:checked");
-  const idx = radio ? Number(radio.value) : 0;
-  if (state && state.videos && state.videos[idx]) return state.videos[idx].url;
-  return tab.url;
+function isYoutubeTab(tab) {
+  try {
+    const host = new URL(tab && tab.url).hostname;
+    return /(^|\.)youtube\.com$|(^|\.)youtu\.be$/i.test(host);
+  } catch { return false; }
 }
 
 async function pauseBrowserVideos(tabId) {
@@ -626,11 +502,104 @@ async function pausePlaybackInFrame(tabId, best) {
   }
 }
 
+let launchPending = false;
+
+function resetLaunchProgress(progressEl, primaryActions) {
+  if (progressEl) {
+    progressEl.hidden = true;
+    progressEl.querySelectorAll(".progress-step").forEach((step) => {
+      step.classList.remove("active", "done");
+    });
+  }
+  if (primaryActions) primaryActions.style.display = "";
+  if ($("play")) $("play").disabled = false;
+  if ($("queue")) $("queue").disabled = false;
+  if ($("fallback")) $("fallback").disabled = false;
+}
+
+async function selectedStream(tabOverride = null) {
+  const tab = tabOverride || await activeTab();
+  const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
+  const radio = document.querySelector("input[name=stream]:checked");
+  const idx = radio ? Number(radio.value) : 0;
+  const candidate = state && state.videos && state.videos[idx] || null;
+  return { url: candidate ? candidate.url : tab.url, candidate };
+}
+
+async function selectedYoutubeAudioTrack(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: "MAIN",
+      func: () => {
+        const player = window.movie_player || document.getElementById("movie_player");
+        if (!player) return null;
+        let track = null;
+        for (const method of ["getAudioTrack", "getAudioTrackInfo"]) {
+          if (typeof player[method] === "function") {
+            try {
+              track = player[method]();
+              if (track) break;
+            } catch { /* try the next player API */ }
+          }
+        }
+        if (!track && typeof player.getAudioTrackId === "function") {
+          try { track = player.getAudioTrackId(); } catch { /* player API unavailable */ }
+        }
+        if (typeof track === "string") track = { id: track };
+        if (!track || typeof track !== "object") return null;
+        const displayName = typeof track.displayName === "string" ? track.displayName
+          : track.displayName?.simpleText || track.displayName?.runs?.map((part) => part.text || "").join("") || "";
+        const id = String(track.id || track.trackId || "");
+        const idLanguage = id.match(/(?:^|[._])([a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?=[._]|$)/i)?.[1] || "";
+        const language = String(track.languageCode || track.language || track.lang || idLanguage);
+        return id || language || displayName ? { id, language, displayName } : null;
+      },
+    });
+    return results && results[0] && results[0].result || null;
+  } catch { /* non-YouTube tab, unavailable player API, or activeTab restriction */ }
+  return null;
+}
+// Card O5-8: a hover or keyboard focus on Launch is a strong signal a click is
+// coming. Send one prepare hint (the host probes, never spawns) so the click
+// starts warm. Off when the user sets pointerPrewarm to false.
+let pointerPrewarm = true;
+let pointerPrewarmAt = 0;
+const POINTER_PREWARM_GAP_MS = 5000;
+
+async function loadPointerPrewarm() {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: "native", payload: { action: "getConfig" } });
+    if (res && res.ok && res.config && typeof res.config.pointerPrewarm === "boolean") {
+      pointerPrewarm = res.config.pointerPrewarm;
+    }
+  } catch { /* prewarm is an optimization; the click still launches */ }
+}
+
+async function prewarmOnPointer() {
+  if (!pointerPrewarm || launchPending) return;
+  const now = Date.now();
+  if (now - pointerPrewarmAt < POINTER_PREWARM_GAP_MS) return;
+  pointerPrewarmAt = now;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = tabs && tabs[0];
+    if (!tab || tab.id == null) return;
+    await chrome.runtime.sendMessage({ type: "prewarmHint", tabId: tab.id });
+  } catch { /* best effort */ }
+}
+
 async function go(action, explicitUrl, forcePageUrl = false) {
+  if (launchPending) return;
+  launchPending = true;
   const progressEl = $("launchProgress");
   const primaryActions = document.querySelector(".primary-actions");
 
   // Show progress indicator immediately (< 16ms)
+  if ($("errorBox")) $("errorBox").hidden = true;
+  if ($("play")) $("play").disabled = true;
+  if ($("queue")) $("queue").disabled = true;
+  if ($("fallback")) $("fallback").disabled = true;
   if (primaryActions) primaryActions.style.display = "none";
   if (progressEl) {
     progressEl.hidden = false;
@@ -640,74 +609,98 @@ async function go(action, explicitUrl, forcePageUrl = false) {
     });
   }
 
-  // Step 1: Pausing browser player
-  setStep(progressEl, 1, "active");
-  const tab = await activeTab();
-  // Start takeover immediately while stream selection and playback position are resolved.
-  const takeover = tab && tab.id != null
-    ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
-    : Promise.resolve(null);
-  const selectedUrlTask = explicitUrl ? Promise.resolve(explicitUrl) : selectedUrl();
-  let startTime;
-  let duration;
-  let startTimeSource = "none";
-  if (tab && tab.id != null) {
-    // Recover playback position from every frame (works for iframe players like
-    // febbox.com / ShowBox / CineSrc where the top frame reports currentTime 0).
-    const results = await collectPlaybackFrames(tab.id);
-    let best = pickBestPlayback(results);
-    let via = "executeScript";
-    if (!best) {
-      const states = await videoStateAcrossFrames(tab.id, results.map((r) => r && r.frameId));
-      best = pickBestPlayback(states);
-      via = "getVideoState";
+  let out;
+  try {
+    // Step 1: Pausing browser player
+    setStep(progressEl, 1, "active");
+    const tab = await activeTab();
+    // Start takeover, stream selection, YouTube audio-track probe, and playback
+    // collection/pause in parallel once the active tab is known.
+    const takeover = tab && tab.id != null
+      ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
+      : Promise.resolve(null);
+    const selectedStreamTask = explicitUrl
+      ? Promise.resolve({ url: explicitUrl, candidate: null })
+      : selectedStream(tab);
+    const selectedAudioTrackTask = tab && tab.id != null && isYoutubeTab(tab)
+      ? selectedYoutubeAudioTrack(tab.id)
+      : Promise.resolve(null);
+    const autoPlayChecked = Boolean($("autoPlay") && $("autoPlay").checked);
+    const playbackTask = (async () => {
+      let startTime;
+      let duration;
+      let startTimeSource = "none";
+      if (tab && tab.id != null) {
+        // Recover playback position from every frame (works for iframe players like
+        // febbox.com / ShowBox / CineSrc where the top frame reports currentTime 0).
+        const results = await collectPlaybackFrames(tab.id);
+        let best = pickBestPlayback(results);
+        let via = "executeScript";
+        if (!best) {
+          const states = await videoStateAcrossFrames(tab.id, results.map((r) => r && r.frameId));
+          best = pickBestPlayback(states);
+          via = "getVideoState";
+        }
+        if (best) {
+          startTime = best.currentTime;
+          duration = best.duration;
+          startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
+        }
+        const toPause = best || pickBestPlayback(results, false);
+        if (toPause && (toPause.src || toPause.hookId != null)) {
+          await pausePlaybackInFrame(tab.id, toPause);
+        } else if (toPause) {
+          try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
+        } else if (autoPlayChecked) {
+          await pauseBrowserVideos(tab.id);
+        }
+      }
+      return { startTime, duration, startTimeSource };
+    })();
+
+    const [playback, selection, , selectedAudioTrack] = await Promise.all([
+      playbackTask,
+      selectedStreamTask,
+      takeover,
+      selectedAudioTrackTask,
+    ]);
+
+    // Step 2: Handing off to native host
+    setStep(progressEl, 1, "done");
+    setStep(progressEl, 2, "active");
+
+    out = await chrome.runtime.sendMessage({
+      type: "launch",
+      url: selection.url,
+      candidate: forcePageUrl ? null : selection.candidate,
+      action,
+      start: playback.startTime,
+      startTime: playback.startTime,
+      duration: playback.duration,
+      startTimeSource: playback.startTimeSource,
+      forcePageUrl,
+      selectedAudioTrack,
+    });
+
+    if (out && out.result && out.result.ok) {
+      // Step 3: Opening Enhanced MPV
+      setStep(progressEl, 2, "done");
+      setStep(progressEl, 3, "active");
+
+      // Brief delay to show completion, then close
+      await new Promise(r => setTimeout(r, 200));
+      setStep(progressEl, 3, "done");
+
+      await new Promise(r => setTimeout(r, 100));
     }
-    if (best) {
-      startTime = best.currentTime;
-      duration = best.duration;
-      startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
-    }
-    const toPause = best || pickBestPlayback(results, false);
-    if (toPause && (toPause.src || toPause.hookId != null)) {
-      await pausePlaybackInFrame(tab.id, toPause);
-    } else if (toPause) {
-      try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
-    } else if ($("autoPlay").checked) {
-      await pauseBrowserVideos(tab.id);
-    }
+  } catch (error) {
+    out = { result: { ok: false, error: error && error.message ? error.message : String(error) } };
+  } finally {
+    launchPending = false;
+    resetLaunchProgress(progressEl, primaryActions);
   }
 
-  // Step 2: Handing off to native host
-  setStep(progressEl, 1, "done");
-  setStep(progressEl, 2, "active");
-
-  const [url] = await Promise.all([selectedUrlTask, takeover]);
-  const launchTask = chrome.runtime.sendMessage({
-    type: "launch",
-    url,
-    action,
-    startTime,
-    duration,
-    startTimeSource,
-    forcePageUrl,
-  });
-  const out = await launchTask;
-
-  // Step 3: Opening Enhanced MPV
-  setStep(progressEl, 2, "done");
-  setStep(progressEl, 3, "active");
-
-  // Brief delay to show completion, then close
-  await new Promise(r => setTimeout(r, 200));
-  setStep(progressEl, 3, "done");
-
-  // Hide progress and restore buttons
-  await new Promise(r => setTimeout(r, 100));
-  if (progressEl) progressEl.hidden = true;
-  if (primaryActions) primaryActions.style.display = "";
-
-  $("play").disabled = false;
-  showError(out && out.result);
+  showError((out && out.result) || { ok: false, error: "Launch failed." });
 }
 
 function setStep(container, stepNum, state) {
@@ -720,6 +713,9 @@ function setStep(container, stepNum, state) {
 }
 
 $("play").addEventListener("click", () => go("play"));
+for (const event of ["pointerenter", "focus"]) {
+  $("play").addEventListener(event, () => { void prewarmOnPointer(); });
+}
 $("queue").addEventListener("click", () => go("queue"));
 $("fallback").addEventListener("click", async () => {
   const tab = await activeTab();
@@ -743,6 +739,16 @@ $("copyCmd").addEventListener("click", async () => {
   setTimeout(() => { $("copyCmd").textContent = "Copy mpv CLI command"; }, 1500);
 });
 
+$("copyDiagnostics").addEventListener("click", async () => {
+  const tab = await activeTab();
+  if (!tab || tab.id == null) return;
+  const diagnostics = await chrome.runtime.sendMessage({ type: "copyDiagnostics", tabId: tab.id });
+  const text = JSON.stringify(diagnostics || {}, null, 2);
+  await navigator.clipboard.writeText(text);
+  $("copyDiagnostics").textContent = "Copied";
+  setTimeout(() => { $("copyDiagnostics").textContent = "Copy diagnostics"; }, 1500);
+});
+
 $("linkExtension").addEventListener("click", async () => {
   const btn = $("linkExtension");
   const text = $("linkText");
@@ -758,6 +764,16 @@ $("linkExtension").addEventListener("click", async () => {
   btn.disabled = false;
   await refreshLinkStatus();
 });
+
+if (chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === "function") {
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.type !== "launchStatus") return;
+    renderLaunchStatus(msg.status);
+    if (msg.status && msg.status.state === "failed") {
+      showError({ ok: false, error: msg.status.error || "Launch failed", code: msg.status.code });
+    }
+  });
+}
 
 bindList($("videos"));
 bindList($("subs"));

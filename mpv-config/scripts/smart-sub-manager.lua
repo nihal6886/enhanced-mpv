@@ -22,7 +22,7 @@ local opts = {
 }
 options.read_options(opts, "smart_sub_manager")
 
-local USER_AGENT = "EnhancedMPV v1.1.0"
+local USER_AGENT = "EnhancedMPV v1.3.0"
 local OS_API = "https://api.opensubtitles.com/api/v1"
 local last_candidates = {}
 local os_token = nil
@@ -722,7 +722,38 @@ local function search_flow(interactive)
   end)
 end
 
+-- Web subtitles are attached with sub-add after loadfile. mpv's slang usually
+-- selects one for us; when it leaves sid=no, pick the browser's active language
+-- (set-sub-pref) or the configured preferred list instead of showing no subs.
+local web_sub_pref = ""
+local auto_select_deadline = 0
+mp.register_script_message("set-sub-pref", function(lang)
+  web_sub_pref = tostring(lang or ""):lower():match("%a+") or ""
+end)
+
+local function auto_select_web_subtitle()
+  if mp.get_time() > auto_select_deadline then return end
+  local sid = mp.get_property_native("sid")
+  if sid and sid ~= "no" then auto_select_deadline = 0; return end
+  local wanted = {}
+  if web_sub_pref ~= "" then wanted[#wanted + 1] = web_sub_pref end
+  for _, lang in ipairs(preferred_langs()) do wanted[#wanted + 1] = lang end
+  local best
+  for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+    if t.type == "sub" and t.external then
+      if lang_matches(t.lang, wanted) then best = t; break end
+      if not best then best = t end
+    end
+  end
+  if best and best.id then
+    mp.set_property_number("sid", tonumber(best.id) or 0)
+    auto_select_deadline = 0
+  end
+end
+
 local function on_file_loaded()
+  web_sub_pref = ""
+  auto_select_deadline = mp.get_time() + 15
   mp.add_timeout(0.8, function()
     local path = mp.get_property("path") or ""
     if is_network_path(path) and path:match("^https?://") then
@@ -736,6 +767,7 @@ local function on_file_loaded()
     end
     -- Web subtitles were handed over by the browser extension; the cloud hash
     -- lookup would be redundant, so skip the automatic search entirely.
+    auto_select_web_subtitle()
     if has_web_subtitles() or has_usable_subtitle() then
       return
     end
@@ -1026,6 +1058,9 @@ mp.register_script_message("prefetch-next", prefetch_next)
 mp.register_script_message("search-subtitles", function() search_flow(true) end)
 mp.register_script_message("autosync", autosync)
 
+mp.observe_property("track-list", "native", function(_, tracks)
+  if type(tracks) == "table" then auto_select_web_subtitle() end
+end)
 mp.observe_property("time-remaining", "number", function(_, rem)
   if rem and rem > 0 and rem < 45 then
     prefetch_next()

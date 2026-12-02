@@ -7,28 +7,93 @@
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230D1117'/%3E%3Cpath d='M12 9.5L23.5 16L12 22.5V9.5Z' fill='%234ADE80'/%3E%3C/svg%3E" />
 <style>
   :root {
-    --term-font: "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-    --bg-canvas: #0D1117;
-    --grid-line: rgba(255, 255, 255, 0.03);
-    --neon-emerald: rgba(74, 222, 128, 0.14);
-    --neon-cyan: rgba(100, 210, 255, 0.08);
-    --neon-rim: rgba(74, 222, 128, 0.09);
-    --term-black: #0D1117;
-    --term-elevated: #161B22;
-    --term-hover: #1F2937;
-    --titlebar-bg: #161B22;
-    --titlebar-border: #30363D;
-    --border: #30363D;
-    --border-bright: #484F58;
-    --text: #E6EDF3;
-    --muted: #8B949E;
-    --dim: #6E7681;
-    --green: #4ADE80;
-    --green-soft: rgba(74, 222, 128, 0.14);
-    --green-border: rgba(74, 222, 128, 0.35);
-    --cyan: #64D2FF;
-    --amber: #FFD60A;
-  }
+  color-scheme: dark;
+  --empv-canvas: #06080B;
+  --empv-surface: #0D1016;
+  --empv-surface-elevated: #141922;
+  --empv-surface-card: #12161E;
+  --empv-surface-row: #0B0E14;
+  --empv-surface-hover: #1C222E;
+  --empv-text: #F5F7FA;
+  --empv-text-secondary: #CBD5E1;
+  --empv-muted: #8492A6;
+  --empv-dim: #5A6577;
+  --empv-accent: #34D399;
+  --empv-accent-bright: #6EE7B7;
+  --empv-accent-vivid: #10B981;
+  --empv-info: #38BDF8;
+  --empv-warning: #FBBF24;
+  --empv-danger: #FB7185;
+  --empv-border: #30363D;
+  --empv-outline: #484F58;
+  --bg-canvas: var(--empv-canvas);
+  --bg: var(--empv-canvas);
+  --bg-elev: var(--empv-surface-elevated);
+  --surface-base: var(--empv-surface);
+  --surface-elevated: var(--empv-surface-elevated);
+  --surface-card: var(--empv-surface-card);
+  --surface-row: var(--empv-surface-row);
+  --surface-hover: var(--empv-surface-hover);
+  --fg: var(--empv-text);
+  --text-primary: var(--empv-text);
+  --text-secondary: var(--empv-text-secondary);
+  --text-muted: var(--empv-muted);
+  --text-dim: var(--empv-dim);
+  --muted: var(--empv-muted);
+  --dim: var(--empv-dim);
+  --accent: var(--empv-accent);
+  --emerald: var(--empv-accent);
+  --emerald-bright: var(--empv-accent-bright);
+  --emerald-vivid: var(--empv-accent-vivid);
+  --sky: var(--empv-info);
+  --amber: var(--empv-warning);
+  --rose: var(--empv-danger);
+  --green: var(--empv-accent);
+  --cyan: var(--empv-info);
+  --danger: var(--empv-danger);
+  --border: var(--empv-border);
+  --border-hairline: rgba(255,255,255,.08);
+  --border-subtle: rgba(255,255,255,.045);
+  --border-bright: rgba(255,255,255,.16);
+  --border-focus: rgba(255,255,255,.24);
+  --emerald-soft: rgba(52,211,153,.12);
+  --emerald-border: rgba(52,211,153,.36);
+  --emerald-glow: rgba(52,211,153,.28);
+  --sky-soft: rgba(56,189,248,.1);
+  --sky-border: rgba(56,189,248,.28);
+  --amber-soft: rgba(251,191,36,.12);
+  --amber-border: rgba(251,191,36,.32);
+  --rose-soft: rgba(251,113,133,.12);
+  --rose-border: rgba(251,113,133,.36);
+  --term-black: var(--empv-canvas);
+  --term-elevated: var(--empv-surface-elevated);
+  --term-hover: var(--empv-surface-hover);
+  --titlebar-bg: var(--empv-surface-elevated);
+  --titlebar-border: var(--empv-border);
+  --text: var(--empv-text);
+  --btn: var(--empv-surface-hover);
+  --btn-fg: var(--empv-text);
+  --radius-window: 16px;
+  --radius-panel: 12px;
+  --radius-item: 8px;
+  --radius-btn: 9px;
+  --ui-font: -apple-system, BlinkMacSystemFont, Segoe UI, Inter, system-ui, sans-serif;
+  --term-font: SF Mono, JetBrains Mono, ui-monospace, Menlo, Consolas, monospace;
+  --empv-font-xs: 9px;
+  --empv-font-sm: 11px;
+  --empv-font-base: 12px;
+  --empv-font-label: 13px;
+  --empv-font-lg: 16px;
+  --empv-space-xs: 4px;
+  --empv-space-sm: 8px;
+  --empv-space-md: 12px;
+  --empv-space-lg: 16px;
+  --empv-space-xl: 24px;
+  --empv-stroke-thin: 1px;
+  --empv-stroke-icon: 1.4px;
+  --empv-stroke-strong: 2px;
+  font-family: var(--ui-font);
+}
 
   /* Universal reset so buttons and inputs inherit the terminal font */
   *, *::before, *::after {
@@ -663,7 +728,7 @@
             <span class="task-title"><span class="step-num">3.</span>Paste the folder path</span>
             <span class="task-desc">In the folder window, press <kbd id="mod-key">Ctrl</kbd> + <kbd>V</kbd> and press <kbd id="enter-key">Enter</kbd>.</span>
             <span class="task-desc" style="margin-top:8px;">Extension folder:
-              <code id="ext-path" style="display:inline-block;margin-top:4px;padding:4px 8px;border:1px solid var(--border-bright);background:var(--term-elevated);color:var(--green);cursor:pointer;user-select:all;">%LOCALAPPDATA%\Programs\Enhanced MPV\extension</code>
+              <code id="ext-path" style="display:inline-block;margin-top:4px;padding:4px 8px;border:1px solid var(--border-bright);background:var(--term-elevated);color:var(--green);cursor:pointer;user-select:all;">%LOCALAPPDATA%\Programs\Enhanced MPV\browser-extension</code>
               <span id="copy-status" style="margin-left:8px;color:var(--muted);font-size:11px;">click to copy</span>
             </span>
           </span>
@@ -715,7 +780,7 @@
   const extPathEl = document.getElementById("ext-path");
   const copyStatusEl = document.getElementById("copy-status");
   const params = new URLSearchParams(window.location.search);
-  const extPath = params.get("extPath") || "%LOCALAPPDATA%\\Programs\\Enhanced MPV\\extension";
+  const extPath = params.get("extPath") || "%LOCALAPPDATA%\\Programs\\Enhanced MPV\\browser-extension";
   extPathEl.textContent = extPath;
   extPathEl.title = "Click to copy extension path";
   extPathEl.addEventListener("click", async () => {

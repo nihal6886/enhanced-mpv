@@ -20,18 +20,25 @@
 local mp = require("mp")
 local utils = require("mp.utils")
 local msg = require("mp.msg")
+local module_pattern = mp.command_native({ "expand-path", "~~/scripts/script-modules/?.lua" })
+if type(module_pattern) ~= "string" or module_pattern == "" then
+  local config_dir = mp.get_property("config-dir") or ""
+  module_pattern = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua"
+end
+package.path = module_pattern:gsub("\\", "/") .. ";" .. package.path
+local TOKENS = require("design-tokens")
 
 local render
 
 
-local NEON_GREEN = "4ADE80"
-local DARK_BG = "0D1117"
-local TEXT_WHITE = "E6EDF3"
-local TEXT_MUTED = "8B949E"
-local BORDER_COLOR = "30363D"
-local RED = "FF453A"
-local ORANGE = "FFA500"
-local AMBER = "FBBF24"
+local NEON_GREEN = TOKENS.ass.accent
+local DARK_BG = TOKENS.ass.canvas
+local TEXT_WHITE = TOKENS.ass.text
+local TEXT_MUTED = TOKENS.ass.muted
+local BORDER_COLOR = TOKENS.ass.border
+local RED = TOKENS.ass.danger
+local ORANGE = TOKENS.ass.warning
+local AMBER = TOKENS.ass.warning
 
 local overlay = mp.create_osd_overlay("ass-events")
 local visible = false
@@ -46,6 +53,7 @@ local pipeline_relay_stats = {}
 local pipeline_prewarm_ms = 0
 local pipeline_launch_ms = 0
 local zero_wait_ready = false
+local performance_tier = 0
 
 local function safe_ass(text)
   return tostring(text or ""):gsub("[\r\n]+", " "):gsub("{", "("):gsub("}", ")")
@@ -104,6 +112,11 @@ local function get_stream_info()
   info.width = mp.get_property_number("width") or 0
   info.height = mp.get_property_number("height") or 0
   info.fps = mp.get_property_number("container-fps") or 0
+  info.video_bitrate = mp.get_property_number("video-bitrate") or 0
+  info.audio_bitrate = mp.get_property_number("audio-bitrate") or 0
+  info.hwdec = mp.get_property("hwdec-current") or ""
+  info.frame_drops = mp.get_property_number("frame-drop-count") or 0
+  info.vo_delayed = mp.get_property_number("vo-delayed-frame-count") or 0
   info.demuxer_cache = mp.get_property_number("demuxer-cache-duration") or 0
   info.cache_buffering = mp.get_property_number("cache-buffering-state") or 0
   info.idle_active = mp.get_property_bool("idle-active")
@@ -171,7 +184,7 @@ mp.register_script_message("sniffer_state_change", function(json)
   end
 end)
 
--- Receive player telemetry from launch-daemon.js via the loopback HTTP bridge
+-- Receive player telemetry updates sent via script-message
 mp.register_script_message("player:telemetry", function(json)
   local ok, data = pcall(utils.parse_json, json)
   if ok and data and data.state then
@@ -230,7 +243,7 @@ render = function()
 
   local cx, cy = math.floor(w / 2), math.floor(h / 2)
   local panel_w = math.min(1020, w - 80)
-  local panel_h = 580
+  local panel_h = performance_tier >= 2 and 500 or 580
   local x = cx - math.floor(panel_w / 2)
   local y = cy - math.floor(panel_h / 2)
 
@@ -293,29 +306,28 @@ render = function()
     add_row("Title:", cand.title or "N/A", TEXT_WHITE)
     add_row("Stream Type:", get_stream_type(cand.url), TEXT_WHITE)
 
-    -- URLs
-    local url_display = cand.url
-    if #url_display > 95 then url_display = url_display:sub(1, 92) .. "..." end
-    add_row("Resolved URL:", url_display, TEXT_MUTED)
-
-    if cand.audioUrl and cand.audioUrl ~= "" then
-      local aurl = cand.audioUrl
-      if #aurl > 95 then aurl = aurl:sub(1, 92) .. "..." end
-      add_row("Audio URL:", aurl, TEXT_MUTED)
+    if performance_tier < 2 then
+      -- URLs and header diagnostics are omitted while mpv is under load.
+      local url_display = cand.url
+      if #url_display > 95 then url_display = url_display:sub(1, 92) .. "..." end
+      add_row("Resolved URL:", url_display, TEXT_MUTED)
+      if cand.audioUrl and cand.audioUrl ~= "" then
+        local aurl = cand.audioUrl
+        if #aurl > 95 then aurl = aurl:sub(1, 92) .. "..." end
+        add_row("Audio URL:", aurl, TEXT_MUTED)
+      end
+      local hdrs = extract_headers(cand.headers or "")
+      local referer_ok = hdrs.referer and "OK" or "MISSING"
+      local origin_ok = hdrs.origin and "OK" or "MISSING"
+      local cookie_ok = hdrs.cookie and "OK" or "MISSING"
+      local ua_ok = hdrs["user-agent"] and "OK" or "MISSING"
+      local auth_ok = hdrs.authorization and "OK" or "MISSING"
+      add_row("Headers:", string.format("Referer:%s  Origin:%s  Cookie:%s  UA:%s  Auth:%s",
+        referer_ok, origin_ok, cookie_ok, ua_ok, auth_ok), TEXT_WHITE)
     end
 
-    -- Headers status
-    local hdrs = extract_headers(cand.headers or "")
-    local referer_ok = hdrs.referer and "OK" or "MISSING"
-    local origin_ok = hdrs.origin and "OK" or "MISSING"
-    local cookie_ok = hdrs.cookie and "OK" or "MISSING"
-    local ua_ok = hdrs["user-agent"] and "OK" or "MISSING"
-    local auth_ok = hdrs.authorization and "OK" or "MISSING"
-    add_row("Headers:", string.format("Referer:%s  Origin:%s  Cookie:%s  UA:%s  Auth:%s",
-      referer_ok, origin_ok, cookie_ok, ua_ok, auth_ok), TEXT_WHITE)
-
     -- Qualities
-    if cand.qualities and #cand.qualities > 0 then
+    if performance_tier < 2 and cand.qualities and #cand.qualities > 0 then
       local qlabels = {}
       for _, q in ipairs(cand.qualities) do
         table.insert(qlabels, q.label or (q.height and (q.height .. "p")) or "Auto")
@@ -343,6 +355,7 @@ render = function()
   local live_demuxer_cache = player_telemetry.demuxer_cache or stream_info.demuxer_cache
   local live_media_title = player_telemetry.media_title or mp.get_property("media-title") or ""
 
+  add_row("Tier:", tostring(performance_tier), TEXT_MUTED)
   add_row("Media Title:", safe_ass(live_media_title, "N/A"), TEXT_WHITE)
   add_row("Resolution:", string.format("%dx%d", live_width, live_height), live_width > 0 and NEON_GREEN or TEXT_MUTED)
   add_row("Time Pos:", string.format("%.1fs / %.1fs", live_time_pos, stream_info.duration), TEXT_WHITE)
@@ -352,6 +365,13 @@ render = function()
      TEXT_WHITE)
   add_row("Video Codec:", stream_info.video_codec, TEXT_WHITE)
   add_row("Audio Codec:", stream_info.audio_codec, TEXT_WHITE)
+  local video_rate = stream_info.video_bitrate > 0
+      and string.format("%.1f Mb/s", stream_info.video_bitrate / 1000000) or "—"
+  local audio_rate = stream_info.audio_bitrate > 0
+      and string.format("%.1f Mb/s", stream_info.audio_bitrate / 1000000) or "—"
+  add_row("Bitrate V/A:", video_rate .. " / " .. audio_rate, TEXT_WHITE)
+  add_row("HW Decode:", stream_info.hwdec ~= "" and stream_info.hwdec or "—", TEXT_WHITE)
+  add_row("Drops / delayed:", string.format("%d / %d", stream_info.frame_drops, stream_info.vo_delayed), TEXT_WHITE)
 
   -- Stream info (local properties for comparison)
   row_y = row_y + 8
@@ -359,16 +379,18 @@ render = function()
     x + 16, row_y, ass_rgb(NEON_GREEN)))
   row_y = row_y + row_h
 
-  add_row("Path:", stream_info.path ~= "" and stream_info.path or "N/A", TEXT_WHITE)
-  add_row("Type:", stream_info.stream_type, NEON_GREEN)
-  add_row("Video:", string.format("%s  %dx%d  %.0ffps", stream_info.video_codec, stream_info.width,
-     stream_info.height, stream_info.fps), TEXT_WHITE)
-  add_row("Audio:", stream_info.audio_codec, TEXT_WHITE)
-  add_row("Demuxer Cache:", string.format("%.1fs  (buffering: %d%%)", stream_info.demuxer_cache,
-     stream_info.cache_buffering), TEXT_WHITE)
-  add_row("Position:", string.format("%.1fs / %.1fs", stream_info.time_pos, stream_info.duration), TEXT_WHITE)
-  add_row("State:", (stream_info.idle_active and "IDLE" or (stream_info.pause and "PAUSED" or "PLAYING")),
-     stream_info.pause and ORANGE or NEON_GREEN)
+  if performance_tier < 2 then
+    add_row("Path:", stream_info.path ~= "" and stream_info.path or "N/A", TEXT_WHITE)
+    add_row("Type:", stream_info.stream_type, NEON_GREEN)
+    add_row("Video:", string.format("%s  %dx%d  %.0ffps", stream_info.video_codec, stream_info.width,
+       stream_info.height, stream_info.fps), TEXT_WHITE)
+    add_row("Audio:", stream_info.audio_codec, TEXT_WHITE)
+    add_row("Demuxer Cache:", string.format("%.1fs  (buffering: %d%%)", stream_info.demuxer_cache,
+       stream_info.cache_buffering), TEXT_WHITE)
+    add_row("Position:", string.format("%.1fs / %.1fs", stream_info.time_pos, stream_info.duration), TEXT_WHITE)
+    add_row("State:", (stream_info.idle_active and "IDLE" or (stream_info.pause and "PAUSED" or "PLAYING")),
+       stream_info.pause and ORANGE or NEON_GREEN)
+  end
 
   -- Recent errors
   if #last_errors > 0 then
@@ -414,6 +436,12 @@ end
 mp.add_key_binding("Ctrl+Shift+D", "dev-tools/toggle", toggle)
 mp.add_key_binding("RIGHT", "dev-tools/next", function() nav(1) end)
 mp.add_key_binding("LEFT", "dev-tools/prev", function() nav(-1) end)
+local function set_performance_tier(value)
+  performance_tier = tonumber(value) or 0
+  if visible then render() end
+end
+mp.observe_property("user-data/enhanced-mpv/tier", "number", function(_, value) set_performance_tier(value) end)
+mp.register_script_message("enhanced-mpv-performance-tier", set_performance_tier)
 
 -- Auto-hide on file end
 mp.register_event("end-file", function()

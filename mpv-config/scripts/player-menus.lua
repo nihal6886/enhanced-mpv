@@ -9,19 +9,27 @@
 local mp = require("mp")
 local msg = require("mp.msg")
 local utils = require("mp.utils")
+local module_pattern = mp.command_native({ "expand-path", "~~/scripts/script-modules/?.lua" })
+if type(module_pattern) ~= "string" or module_pattern == "" then
+  local config_dir = mp.get_property("config-dir") or ""
+  module_pattern = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua"
+end
+package.path = module_pattern:gsub("\\", "/") .. ";" .. package.path
+local TOKENS = require("design-tokens")
 
-local NEON_GREEN = "4ADE80"
-local DARK_BG = "0D1117"
-local DARK_CARD = "161B22"
-local TEXT_WHITE = "E6EDF3"
-local TEXT_MUTED = "8B949E"
-local BORDER_COLOR = "30363D"
-local HOVER_BG = "1F2937"
+local NEON_GREEN = TOKENS.ass.accent
+local DARK_BG = TOKENS.ass.canvas
+local DARK_CARD = TOKENS.ass.surfaceElevated
+local TEXT_WHITE = TOKENS.ass.text
+local TEXT_MUTED = TOKENS.ass.muted
+local BORDER_COLOR = TOKENS.ass.border
+local HOVER_BG = TOKENS.ass.surfaceHover
 
 local menu_overlay = mp.create_osd_overlay("ass-events")
 local active_menu = nil
 local menu_items = {}
 local selected_index = 1
+local performance_tier = 0
 
 local sources_state = {
   title = "",
@@ -188,6 +196,21 @@ local function get_subtitle_tracks()
   return sub_tracks
 end
 
+local function live_telemetry_label()
+  local w, h = mp.get_property_number("width") or 0, mp.get_property_number("height") or 0
+  local video_rate = mp.get_property_number("video-bitrate") or 0
+  local audio_rate = mp.get_property_number("audio-bitrate") or 0
+  local cache = mp.get_property_number("demuxer-cache-duration")
+  local codec = mp.get_property("video-codec") or ""
+  local hwdec = mp.get_property("hwdec-current") or ""
+  local resolution = (w > 0 and h > 0) and string.format("%dx%d", w, h) or "—"
+  local rates = (video_rate > 0 and string.format("%.1f", video_rate / 1000000) or "—") .. "/" ..
+    (audio_rate > 0 and string.format("%.1f", audio_rate / 1000000) or "—") .. " Mb/s"
+  local cache_text = cache and string.format("%.1fs", cache) or "—"
+  return string.format("LIVE  %s  %s  %s  %s  %s", resolution, codec ~= "" and codec or "—", rates,
+    cache_text, hwdec ~= "" and hwdec or "—")
+end
+
 local function ass_rgb(rgb)
   return string.format("&H%s&", rgb)
 end
@@ -220,7 +243,7 @@ local function build_menu_ass(title, items, selected)
     local prefix = is_active and "* " or "  "
 
     local display_label = item.label
-    if item.qualities and type(item.qualities) == "table" and #item.qualities > 0 then
+    if performance_tier < 2 and item.qualities and type(item.qualities) == "table" and #item.qualities > 0 then
       local quality_lines = {}
       for _, q in ipairs(item.qualities) do
         local qlabel = q.label or "Auto"
@@ -235,7 +258,7 @@ local function build_menu_ass(title, items, selected)
         table.insert(quality_lines, qlabel)
       end
       display_label = item.label .. "\\N" .. table.concat(quality_lines, "\\N")
-    elseif item.is_source and item.url and sources_state.candidates then
+    elseif performance_tier < 2 and item.is_source and item.url and sources_state.candidates then
       local src = sources_state.candidates and sources_state.candidates[tonumber(item.label:match("^(%d+)"))]
       if src and src.qualities and type(src.qualities) == "table" and #src.qualities > 0 then
         local quality_lines = {}
@@ -352,6 +375,11 @@ local function show_menu(menu_type)
     end
   end
 
+  if menu_type == "quality" or menu_type == "sources" then
+    table.insert(menu_items, 1, { label = live_telemetry_label(), info = true })
+    selected_index = (#menu_items > 1) and 2 or 1
+  end
+
   local title = menu_type == "sources" and "Scraped Sources" or (menu_type:sub(1,1):upper() .. menu_type:sub(2))
   menu_overlay.res_x = 1920
   menu_overlay.res_y = 1080
@@ -397,6 +425,7 @@ activate_menu_item = function()
     mp.set_property("sid", item.id)
     mp.osd_message("Subtitles: " .. item.label, 1.5)
   end
+  if item.info then return end
   hide_menu()
 end
 
@@ -450,5 +479,17 @@ mp.register_script_message("player-menu-navigate", function(dir)
 end)
 
 mp.register_script_message("player-menu-activate", activate_menu_item)
+
+local function set_performance_tier(value)
+  performance_tier = tonumber(value) or 0
+  if active_menu then
+    local title = active_menu == "sources" and "Scraped Sources"
+      or (active_menu:sub(1, 1):upper() .. active_menu:sub(2))
+    menu_overlay.data = build_menu_ass(title, menu_items, selected_index)
+    menu_overlay:update()
+  end
+end
+mp.observe_property("user-data/enhanced-mpv/tier", "number", function(_, value) set_performance_tier(value) end)
+mp.register_script_message("enhanced-mpv-performance-tier", set_performance_tier)
 
 msg.info("player-menus.lua loaded")

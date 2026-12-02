@@ -83,4 +83,221 @@ async function readExact(stream, n) {
   return Buffer.concat(chunks, n);
 }
 
-module.exports = { encodeMessage, createFramer, readExact, MAX_MESSAGE };
+// Card S4a: launch-port events. The host emits these on the connectNative port;
+// they carry no header values, cookies or tokens.
+const HOST_EVENTS = new Set(["planned", "started", "first-frame", "failover", "failed", "ended", "quality"]);
+const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
+const MAX_LADDER = 3;
+
+function cleanText(value, max = 300) {
+  return String(value == null ? "" : value).replace(/[\0\r\n]/g, " ").slice(0, max);
+}
+
+function finite(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+// mpv stderr lines are already redacted by the host; this only bounds and
+// normalizes them so a failure event can carry an explanation safely.
+function cleanStderrTail(value) {
+  return (Array.isArray(value) ? value : []).slice(-8)
+    .map((line) => cleanText(line, 300))
+    .filter(Boolean);
+}
+
+// Per-rung outcome for a failed launch: index/kind/status only. The ladder's
+// URLs never leave the host, so no signed link can leak through diagnostics.
+function cleanRungs(value) {
+  return (Array.isArray(value) ? value : []).slice(0, MAX_LADDER + 1).map((rung) => {
+    const status = Number(rung && rung.httpStatus);
+    return {
+      index: finite(rung && rung.index) ?? 0,
+      kind: cleanText(rung && rung.kind, 24),
+      played: rung && rung.played === true,
+      failed: rung && rung.failed === true,
+      httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+      phase: rung && (rung.phase === "manifest" || rung.phase === "segment") ? rung.phase : "",
+      reason: cleanText(rung && rung.reason, 60),
+    };
+  });
+}
+
+function cleanHeaders(headers, sanitizeHeaderValue) {
+  const out = {};
+  if (!headers || typeof headers !== "object") return out;
+  for (const [name, value] of Object.entries(headers)) {
+    const key = String(name).replace(/[^\w-]/g, "");
+    if (!key || /^(host|connection|content-length|range)$/i.test(key)) continue;
+    const clean = sanitizeHeaderValue(value);
+    if (clean) out[key] = clean;
+  }
+  return out;
+}
+
+// Normalizes an outbound host event. Unknown events and unknown fields are
+// dropped; URLs must pass the plan URL policy (loopback needs an explicit flag).
+function sanitizeEvent(event, options = {}) {
+  if (!event || typeof event !== "object") return null;
+  const name = String(event.event || "");
+  if (!HOST_EVENTS.has(name)) return null;
+  const { isSafePlanUrl } = require("./sanitizer");
+  const out = { event: name };
+  // Every event of one launch shares an id so a superseded session's late event
+  // cannot overwrite the current one in the extension.
+  if (typeof event.launchId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(event.launchId)) {
+    out.launchId = event.launchId;
+  }
+  if (name === "planned") {
+    const primary = event.primary;
+    const url = primary && typeof primary === "object" ? primary.url : "";
+    out.primary = url && isSafePlanUrl(url, options)
+      ? { url: String(url), kind: cleanText(primary.kind, 40) }
+      : null;
+    out.fallbackCount = Math.max(0, Math.min(MAX_LADDER, Number(event.fallbackCount) || 0));
+    out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => cleanText(r, 200));
+  } else if (name === "started") {
+    out.pid = finite(event.pid);
+    // Only a host-internal retry says so; a planned player keeps the old shape.
+    if (event.thin === true) out.thin = true;
+  } else if (name === "first-frame") {
+    out.ms = Math.max(0, finite(event.ms) || 0);
+  } else if (name === "failover") {
+    out.from = finite(event.from);
+    out.to = finite(event.to);
+    out.reason = cleanText(event.reason || "error", 120);
+    out.position = Math.max(0, finite(event.position) || 0);
+    out.stderrTail = cleanStderrTail(event.stderrTail);
+  } else if (name === "failed") {
+    out.reason = cleanText(event.reason || "launch failed", 200);
+    out.code = cleanText(event.code || "LAUNCH_FAILED", 40);
+    out.stderrTail = cleanStderrTail(event.stderrTail);
+    if (event.thin === true) out.thin = true;
+    if (Array.isArray(event.rungs)) out.rungs = cleanRungs(event.rungs);
+  } else if (name === "ended") {
+    out.code = finite(event.code);
+    // Why the player is gone: a disconnect must never look like a clean eof.
+    out.cause = END_CAUSES.has(event.cause) ? String(event.cause) : "";
+    if (event.thin === true) out.thin = true;
+  } else if (name === "quality") {
+    out.height = finite(event.height);
+    out.bitrate = finite(event.bitrate);
+  }
+  return out;
+}
+
+// Validates an inbound launchPlan message. Returns normalized intent, prefs,
+// an optional explicit ladder, and whether loopback (fixture) URLs are allowed.
+function validateLaunchPlan(msg, options = {}) {
+  const { isSafePlanUrl, sanitizeHeaderValue } = require("./sanitizer");
+  if (!msg || typeof msg !== "object") return { ok: false, error: "invalid plan message" };
+  const allowLoopback = options.allowLoopback === true || msg.allowLoopback === true;
+  const urlPolicy = { allowLoopback };
+
+  // Subtitles arrive from page <track> elements and from HLS renditions found
+  // by stream-plan.js. Validate the URL with the same policy as candidates and
+  // keep language/label/headers so a protected CDN can still serve the file.
+  const subEntry = (raw) => {
+    if (!raw || typeof raw !== "object") return null;
+    const rawUrl = raw.url || raw.src;
+    if (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, urlPolicy)) return null;
+    const kind = /^(subtitles|captions|vtt|srt|ass)$/i.test(String(raw.kind || "")) ? String(raw.kind) : "subtitles";
+    return {
+      url: String(rawUrl),
+      kind,
+      language: cleanText(raw.language || raw.srclang, 20),
+      label: cleanText(raw.label || raw.name, 80),
+      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+    };
+  };
+  const audioEntry = (raw) => {
+    if (!raw || typeof raw !== "object" || !isSafePlanUrl(raw.url, urlPolicy)) return null;
+    return {
+      url: String(raw.url),
+      language: cleanText(raw.language, 20),
+      name: cleanText(raw.name || raw.label, 80),
+      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+    };
+  };
+  // An explicit ladder entry keeps everything the planner put on it: dropping
+  // sourceUrl/audioFiles/subs/effectiveUrl here made a host-built ladder play a
+  // different stream than the one that was probed.
+  const entry = (raw) => {
+    if (!raw || typeof raw !== "object" || !isSafePlanUrl(raw.url, urlPolicy)) return null;
+    const start = finite(raw.start);
+    const height = finite(raw.height);
+    const sourceUrl = typeof raw.sourceUrl === "string" && isSafePlanUrl(raw.sourceUrl, urlPolicy)
+      ? String(raw.sourceUrl) : "";
+    const effectiveUrl = typeof raw.effectiveUrl === "string" && isSafePlanUrl(raw.effectiveUrl, urlPolicy)
+      ? String(raw.effectiveUrl) : "";
+    const audioUrl = typeof raw.audioUrl === "string" && isSafePlanUrl(raw.audioUrl, urlPolicy)
+      ? String(raw.audioUrl) : "";
+    return {
+      url: String(raw.url),
+      sourceUrl,
+      effectiveUrl,
+      audioUrl,
+      audioHeaders: cleanHeaders(raw.audioHeaders, sanitizeHeaderValue),
+      kind: cleanText(raw.kind || "stream", 40),
+      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+      start: start && start > 0 ? Math.min(start, 86400) : 0,
+      height: height && height > 0 ? height : 0,
+      audioFiles: (Array.isArray(raw.audioFiles) ? raw.audioFiles : []).map(audioEntry).filter(Boolean).slice(0, 20),
+      subs: (Array.isArray(raw.subs) ? raw.subs : []).map(subEntry).filter(Boolean).slice(0, 20),
+    };
+  };
+
+  const rawIntent = msg.intent && typeof msg.intent === "object" ? msg.intent : {};
+  const now = rawIntent.nowPlaying && typeof rawIntent.nowPlaying === "object" ? rawIntent.nowPlaying : {};
+  const candidates = (Array.isArray(rawIntent.candidates) ? rawIntent.candidates : [])
+    .slice(0, 50)
+    .map((c) => {
+      const clean = entry(c);
+      if (!clean) return null;
+      const score = finite(c.staticScore);
+      return { ...clean, frameId: finite(c.frameId), staticScore: score === null ? 0 : score };
+    })
+    .filter(Boolean);
+
+  const rawSubs = Array.isArray(rawIntent.subs) ? rawIntent.subs
+    : Array.isArray(rawIntent.subtitles) ? rawIntent.subtitles
+      : Array.isArray(rawIntent.tracks) ? rawIntent.tracks : [];
+  const subs = rawSubs.map(subEntry).filter(Boolean).slice(0, 20);
+
+  const intent = {
+    pageUrl: isSafePlanUrl(rawIntent.pageUrl, urlPolicy) ? String(rawIntent.pageUrl) : "",
+    tabId: finite(rawIntent.tabId),
+    candidates,
+    subs,
+    currentTime: Math.max(0, finite(rawIntent.currentTime) || 0),
+    duration: Math.max(0, finite(rawIntent.duration) || 0),
+    nowPlaying: {
+      height: finite(now.height) || 0,
+      duration: finite(now.duration) || 0,
+      currentTime: Math.max(0, finite(now.currentTime) || 0),
+      subLang: cleanText(now.subLang, 20),
+    },
+  };
+  const rawPrefs = msg.prefs && typeof msg.prefs === "object" ? msg.prefs : {};
+  const maxHeight = finite(rawPrefs.maxHeight);
+  const prefs = { maxHeight: maxHeight && maxHeight > 0 ? maxHeight : 0 };
+  const ladder = (Array.isArray(msg.ladder) ? msg.ladder : [])
+    .map(entry)
+    .filter(Boolean)
+    .slice(0, MAX_LADDER);
+  if (!ladder.length && !candidates.length) return { ok: false, error: "no usable candidates" };
+  return { ok: true, allowLoopback, intent, prefs, ladder };
+}
+
+module.exports = {
+  encodeMessage,
+  createFramer,
+  readExact,
+  MAX_MESSAGE,
+  HOST_EVENTS,
+  MAX_LADDER,
+  cleanText,
+  cleanHeaders,
+  sanitizeEvent,
+  validateLaunchPlan,
+};

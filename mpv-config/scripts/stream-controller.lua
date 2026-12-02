@@ -18,6 +18,12 @@ local mp = require("mp")
 local msg = require("mp.msg")
 local utils = require("mp.utils")
 
+-- Card S4a: the host asks for ladder lifecycle markers only on planned
+-- launches (--script-opts=stream-controller-ladder=1). Everything below keeps
+-- the legacy candidate state machine out of that path.
+local ladder_mode = os.getenv("ENHANCED_MPV_LADDER") == "1" or
+  mp.get_opt("ladder") == "1" or mp.get_opt("ladder") == "yes"
+
 local advance_candidate, build_header_fields, get_stream_type
 
 -- Pipeline stages from daemon
@@ -35,6 +41,7 @@ local PipelineStage = {
 local state = {
   candidates = {},
   current_idx = 1,
+  failed_urls = {},
   current_url = "",
   current_title = "",
   stream_type = "UNKNOWN",
@@ -77,10 +84,30 @@ local function update_loading_screen(status)
   send_state_update("sniffer_state_change", { state = state.sniffer_state, loading = status })
 end
 
+local function is_idle_or_dummy_source(path)
+  local source = (path or mp.get_property("path") or ""):lower()
+  return source == "" or source:find("lavfi", 1, true) ~= nil or
+    mp.get_property_native("idle-active") == true
+end
+
 local function arm_failover()
+  if ladder_mode then
+    state.failover_armed = false
+    return false
+  end
   if state.failover_timer then
     state.failover_timer:kill()
     state.failover_timer = nil
+  end
+  if is_idle_or_dummy_source() then
+    state.failover_armed = false
+    return false
+  end
+  -- A verified shadow preload is deliberately paused while it waits for a
+  -- click. It is standby work, not a failed foreground launch.
+  if mp.get_property_native("pause") == true then
+    state.failover_armed = false
+    return false
   end
   state.failover_armed = true
   state.sniffer_state = PipelineStage.FAILOVER
@@ -135,7 +162,7 @@ end
 
 local function find_verified_candidate()
   for i, c in ipairs(state.candidates) do
-    if c.verified and c.url and c.url ~= "" then
+    if c.verified and c.url and c.url ~= "" and not state.failed_urls[c.url] then
       return i, c
     end
   end
@@ -195,6 +222,9 @@ local function switch_to_candidate(idx, preserve_time)
 end
 
 advance_candidate = function()
+  if state.current_url and state.current_url ~= "" then
+    state.failed_urls[state.current_url] = true
+  end
   if #state.candidates <= 1 then
     msg.warn("stream-controller: no fallback candidates available")
     update_loading_screen("NO FALLBACK STREAMS")
@@ -202,8 +232,21 @@ advance_candidate = function()
     return false
   end
 
-  local next_idx = state.current_idx + 1
-  if next_idx > #state.candidates then next_idx = 1 end
+  local next_idx = nil
+  for offset = 1, #state.candidates do
+    local idx = ((state.current_idx + offset - 1) % #state.candidates) + 1
+    local candidate = state.candidates[idx]
+    if candidate and candidate.url and not state.failed_urls[candidate.url] then
+      next_idx = idx
+      break
+    end
+  end
+  if not next_idx then
+    msg.warn("stream-controller: all candidates failed")
+    update_loading_screen("NO WORKING STREAMS")
+    send_state_update("failover_exhausted", {})
+    return false
+  end
 
   msg.info("stream-controller: failover to candidate " .. next_idx .. "/" .. #state.candidates)
   return switch_to_candidate(next_idx, true)
@@ -297,12 +340,26 @@ end
 
 -- Initialize on file load
 mp.register_event("file-loaded", function()
+  local loadedPath = mp.get_property("path") or ""
+  if is_idle_or_dummy_source(loadedPath) then
+    disarm_failover()
+    state.current_url = ""
+    state.video_width, state.video_height = 0, 0
+    state.sniffer_state = PipelineStage.IDLE
+    state.zero_wait_ready = false
+    update_loading_screen("IDLE")
+    send_state_update("standby_idle", { url = loadedPath })
+    return
+  end
+  if loadedPath ~= state.current_url then
+    state.failed_urls = {}
+  end
   state.last_time_pos = 0
   state.last_duration = mp.get_property_number("duration") or 0
   state.video_width = mp.get_property_number("width") or 0
   state.video_height = mp.get_property_number("height") or 0
 
-  local path = mp.get_property("path") or ""
+  local path = loadedPath
   if path ~= state.current_url and #state.candidates > 0 then
     -- New file loaded via external means (e.g., mpv-launcher.js)
     -- Find matching candidate
@@ -324,20 +381,34 @@ mp.register_event("file-loaded", function()
 end)
 
 -- Track video-out-params to disarm failover when real frame arrives
+local function mark_stream_ready()
+  if is_idle_or_dummy_source() or mp.get_property_native("core-idle") == true then return end
+  local w = mp.get_property_number("width") or 0
+  local h = mp.get_property_number("height") or 0
+  if w <= 0 or h <= 0 then return end
+  state.video_width, state.video_height = w, h
+  if state.failover_armed then
+    disarm_failover()
+    update_loading_screen("READY")
+    send_state_update("stream_ready", { width = w, height = h })
+  end
+  state.sniffer_state = PipelineStage.PLAYING
+  state.zero_wait_ready = true
+  send_state_update("sniffer_state_change", { state = PipelineStage.PLAYING, zero_wait_ready = true })
+end
+
 mp.observe_property("video-out-params", "native", function(_, value)
+  if is_idle_or_dummy_source() then return end
   if value and value.w and value.h and value.w > 0 and value.h > 0 then
     state.video_width = value.w
     state.video_height = value.h
-    if state.failover_armed then
-      disarm_failover()
-      update_loading_screen("READY")
-      send_state_update("stream_ready", { width = value.w, height = value.h })
-    end
-    state.sniffer_state = PipelineStage.PLAYING
-    state.zero_wait_ready = true
-    send_state_update("sniffer_state_change", { state = PipelineStage.PLAYING, zero_wait_ready = true })
+    mark_stream_ready()
   end
 end)
+
+-- file-loaded may observe dimensions before the VO reports video-out-params;
+-- playback-restart is the reliable point to cancel the failover timer.
+mp.register_event("playback-restart", mark_stream_ready)
 
 -- Track playback position for seamless switching
 mp.observe_property("time-pos", "number", function(_, val)
@@ -483,7 +554,7 @@ mp.register_script_message("stream-controller-get-state", function()
   })
 end)
 
--- WebSocket bridge status updates from launch-daemon.js
+-- Bridge status updates sent via script-message
 mp.register_script_message("bridge-status", function(json)
   local ok, data = pcall(utils.parse_json, json)
   if ok and data then
@@ -493,8 +564,11 @@ mp.register_script_message("bridge-status", function(json)
   end
 end)
 
--- Load candidates from sources.json on startup
-load_candidates()
+-- Load candidates from sources.json on startup (never in ladder mode: the
+-- host owns the playlist there).
+if not ladder_mode then
+  load_candidates()
+end
 
 -- Initial state broadcast
 send_state_update("initialized", {
@@ -503,5 +577,73 @@ send_state_update("initialized", {
   bridge_connected = state.bridge_connected,
   bridge_candidate_count = state.bridge_candidate_count
 })
+
+-- Card S4a: ladder lifecycle markers. The host spawns mpv with the ladder as
+-- a playlist; mpv advances to the next entry when one fails, and this block
+-- restores the last position on the new entry and reports the events.
+if ladder_mode then
+  local function emit_host_event(name, data)
+    data = data or {}
+    data.event = name
+    local ok, json = pcall(utils.format_json, data)
+    if not ok or not json then return end
+    io.stdout:write("ENHANCED_EVENT " .. json .. "\n")
+    io.stdout:flush()
+  end
+
+  -- The ladder rules live in one pure module (script-modules), so the same
+  -- state machine is used here and can be exercised without mpv.
+  local function load_core()
+    local ok, mod = pcall(require, "stream-controller-core")
+    if ok and mod then return mod end
+    local expanded = nil
+    local ok_expand, value = pcall(mp.command_native, { "expand-path", "~~/scripts/script-modules/?.lua" })
+    if ok_expand and type(value) == "string" and value ~= "" then expanded = value end
+    if not expanded then
+      local ok_dir, dir = pcall(mp.command_native, { "expand-path", "~~/scripts" })
+      if ok_dir and type(dir) == "string" and dir ~= "" then
+        expanded = dir .. "/script-modules/?.lua"
+      end
+    end
+    if not expanded then return nil end
+    package.path = package.path .. ";" .. expanded
+    local ok_req, required = pcall(require, "stream-controller-core")
+    if ok_req and required then return required end
+    return nil
+  end
+
+  local core_module = load_core()
+  if not core_module then
+    msg.error("stream-controller: script-modules/stream-controller-core.lua missing; ladder events disabled")
+  else
+    local core = core_module.create()
+
+    mp.observe_property("time-pos", "number", function(_, value)
+      core.on_position(value)
+    end)
+
+    mp.register_event("file-loaded", function(event)
+      local entry_id = event and event.playlist_entry_id or nil
+      local position = mp.get_property_number("playlist-pos")
+      if not entry_id and position and position >= 0 then entry_id = position + 1 end
+      local seek_to = core.on_file_loaded(entry_id)
+      if seek_to then
+        mp.commandv("seek", string.format("%.3f", seek_to), "absolute")
+      end
+    end)
+
+    mp.register_event("end-file", function(reason)
+      local event = core.on_end_file(reason, mp.get_property_number("playlist-count") or 0)
+      if event then emit_host_event(event.event, event) end
+    end)
+
+    mp.register_event("playback-restart", function()
+      local event = core.on_playback_restart(mp.get_property_number("width"))
+      if event then emit_host_event(event.event, event) end
+    end)
+
+    msg.info("stream-controller: ladder events enabled")
+  end
+end
 
 msg.info("stream-controller.lua loaded")

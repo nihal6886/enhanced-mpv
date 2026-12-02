@@ -3,6 +3,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { isWindows } = require("./platform");
 
 function configDir() {
   if (process.env.ENHANCED_MPV_CONFIG_DIR) {
@@ -21,11 +22,32 @@ const DEFAULTS = {
   opensubtitles: { apiKey: "", username: "", password: "" },
   videoQuality: "best",
   queueMode: "replace",
+  launchMode: "replace",
   autoIntercept: false,
   autoInterceptDomains: [],
   clipboardWatch: false,
   ytdlFormat: "bestvideo*+bestaudio/best",
+  ytdlExtractorArgs: "youtube:player_client=default,web;skip=hls,dash",
+  subtitleLangs: "en,en-US,en-GB",
   keepWarm: true,
+  // Card S5: hint-driven prepare of the stream plan. false disables the
+  // detached prepare worker; launches then use the 400 ms probe race again.
+  prepareStreams: true,
+  performanceGovernorTier: "auto",
+  // Card O5-2: launcher-side demuxer readahead ramp. Off until its gate passes.
+  readaheadRamp: false,
+  // Card O5-8: hovering/focusing the popup Launch button sends one throttled
+  // prepare hint so the host can probe before the click.
+  pointerPrewarm: true,
+  // Keep the page (yt-dlp) as the last rung behind every derived HLS ladder: a
+  // signed manifest can be dead by the time mpv opens it, and only the page can
+  // mint a fresh signature. false restores the manifest-only ladder.
+  pageRung: true,
+  startReadaheadSecs: 1.5,
+  playReadaheadSecs: 15,
+  // Card O5-3a: directory of the unpacked yt-dlp build. Empty means
+  // %LOCALAPPDATA%\EnhancedMPV\yt-dlp; ignored on non-Windows platforms.
+  ytdlpUnpackedDir: "",
   profiles: [
     { name: "Anime Upscale", mpvProfile: "anime-upscale" },
     { name: "Battery Saver", mpvProfile: "battery-saver" },
@@ -42,17 +64,11 @@ function ensureDir(dir) {
 }
 
 function readConfig() {
-  ensureDir(configDir());
+  // Reading never writes: a launch must not create or rewrite state just to
+  // learn a default. config.json is created by the installer or writeConfig.
   const p = configPath();
   try {
-    if (!fs.existsSync(p)) {
-      try {
-        fs.writeFileSync(p, JSON.stringify(DEFAULTS, null, 2), "utf8");
-      } catch {
-        // Ignore write failures in read-only/sandboxed environments
-      }
-      return { ...DEFAULTS };
-    }
+    if (!fs.existsSync(p)) return { ...DEFAULTS };
     const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
     return { ...DEFAULTS, ...parsed, opensubtitles: { ...DEFAULTS.opensubtitles, ...(parsed.opensubtitles || {}) } };
   } catch {
@@ -74,7 +90,7 @@ function ipcPath() {
   if (process.env.ENHANCED_MPV_IPC_PATH) {
     return process.env.ENHANCED_MPV_IPC_PATH;
   }
-  if (process.platform === "win32") {
+  if (isWindows()) {
     return "\\\\.\\pipe\\enhanced-mpv-socket";
   }
   return path.join(configDir(), "mpv-socket");

@@ -1,0 +1,1230 @@
+"use strict";
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const { EventEmitter } = require("events");
+const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
+const { launchPlanned, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart } = require("../index");
+const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
+const { buildPlan } = require("../stream-plan");
+
+const LOOPBACK = { allowLoopback: true };
+
+function entry(url, overrides = {}) {
+  return { url, kind: "mp4", headers: { Referer: "http://127.0.0.1:9000/" }, start: 0, ...overrides };
+}
+
+class FakeChild extends EventEmitter {
+  constructor(pid = 4321) {
+    super();
+    this.pid = pid;
+    this.stdout = new EventEmitter();
+    this.stderr = new EventEmitter();
+    this.killed = false;
+  }
+  kill() { this.killed = true; }
+}
+
+async function until(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("condition not met in time");
+}
+
+describe("launch port validation", () => {
+  it("sanitizes known events and drops unknown events and fields", () => {
+    assert.equal(sanitizeEvent({ event: "mystery" }), null);
+    // ended carries why the player is gone; an unknown cause is dropped.
+    assert.deepEqual(sanitizeEvent({ event: "ended", code: 0, cause: "eof", cookie: "secret" }),
+      { event: "ended", code: 0, cause: "eof" });
+    assert.deepEqual(sanitizeEvent({ event: "ended", code: null, cause: "host-lost" }),
+      { event: "ended", code: 0, cause: "host-lost" });
+    assert.deepEqual(sanitizeEvent({ event: "ended", code: 0, cause: "clean" }), { event: "ended", code: 0, cause: "" });
+    assert.deepEqual(
+      sanitizeEvent({ event: "planned", primary: { url: "https://cdn.example.test/a.mp4", kind: "mp4" }, fallbackCount: 2, reasons: ["ok"], headers: { Cookie: "x" } }),
+      { event: "planned", primary: { url: "https://cdn.example.test/a.mp4", kind: "mp4" }, fallbackCount: 2, reasons: ["ok"] },
+    );
+    assert.equal(sanitizeEvent({ event: "failover", from: 0, to: 1, reason: "http 403", position: 12.5, url: "https://x" }).url, undefined);
+  });
+
+  it("carries bounded per-rung status on failed, never a URL", () => {
+    const event = sanitizeEvent({
+      event: "failed", reason: "no frame", code: "PLAN_NO_FRAME",
+      rungs: [
+        { index: 0, kind: "hls-media", failed: true, httpStatus: 403, reason: "http 403", url: "https://cdn.test/secret" },
+        { index: 1, kind: "hls-master", played: false, httpStatus: 0 },
+      ],
+    });
+    assert.deepEqual(event.rungs, [
+      { index: 0, kind: "hls-media", played: false, failed: true, httpStatus: 403, phase: "", reason: "http 403" },
+      { index: 1, kind: "hls-master", played: false, failed: false, httpStatus: null, phase: "", reason: "" },
+    ]);
+    assert.equal(JSON.stringify(event).includes("secret"), false);
+    assert.equal(sanitizeEvent({ event: "failed", reason: "x", code: "Y" }).rungs, undefined);
+  });
+
+  it("forwards a bounded launch id and drops a malformed one", () => {
+    assert.equal(sanitizeEvent({ event: "started", pid: 5, launchId: "planned-42-1" }).launchId, "planned-42-1");
+    assert.equal(sanitizeEvent({ event: "started", pid: 5, launchId: "bad id!" }).launchId, undefined);
+  });
+
+  it("allows loopback plan URLs only with an explicit flag", () => {
+    const remote = { event: "planned", primary: { url: "https://cdn.example.test/a.mp4", kind: "mp4" }, fallbackCount: 0, reasons: [] };
+    assert.equal(sanitizeEvent(remote).primary.url, "https://cdn.example.test/a.mp4");
+    const local = { event: "planned", primary: { url: "http://127.0.0.1:9000/a.mp4", kind: "mp4" }, fallbackCount: 0, reasons: [] };
+    assert.equal(sanitizeEvent(local).primary, null);
+    assert.equal(sanitizeEvent(local, LOOPBACK).primary.url, "http://127.0.0.1:9000/a.mp4");
+  });
+
+  it("validates the launch message, caps the ladder and strips unsafe headers", () => {
+    const good = validateLaunchPlan({
+      allowLoopback: true,
+      ladder: [
+        entry("http://127.0.0.1:9000/first.mp4", { headers: { Referer: "http://127.0.0.1:9000/", Host: "evil", Cookie: "a=b\r\nX: y" } }),
+        entry("file:///etc/passwd"),
+        entry("http://127.0.0.1:9000/second.mp4", { start: 12.5 }),
+        entry("http://127.0.0.1:9000/third.mp4"),
+        entry("http://127.0.0.1:9000/fourth.mp4"),
+      ],
+    });
+    assert.equal(good.ok, true);
+    assert.equal(good.ladder.length, 3);
+    assert.deepEqual(good.ladder[0].headers, { Referer: "http://127.0.0.1:9000/", Cookie: "a=bX: y" });
+    assert.equal(good.ladder[1].start, 12.5);
+
+    const denied = validateLaunchPlan({ ladder: [entry("http://127.0.0.1:9000/only.mp4")] });
+    assert.equal(denied.ok, false);
+  });
+
+  it("preserves safe subtitles from page tracks and HLS renditions and rejects unsafe URLs", () => {
+    const result = validateLaunchPlan({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+      intent: {
+        subs: [
+          { url: "https://cdn.example.test/en.vtt", language: "en", label: "English", kind: "subtitles", headers: { Referer: "https://page.example.test/" } },
+          { url: "https://cdn.example.test/captions.m3u8", srclang: "es", name: "Spanish", kind: "captions", headers: { Cookie: "a=b" } },
+          { url: "file:///etc/passwd", language: "en" },
+          { url: "javascript:alert(1)" },
+        ],
+        nowPlaying: { subLang: "en" },
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.intent.subs.length, 2);
+    assert.equal(result.intent.subs[0].url, "https://cdn.example.test/en.vtt");
+    assert.equal(result.intent.subs[0].label, "English");
+    assert.deepEqual(result.intent.subs[0].headers, { Referer: "https://page.example.test/" });
+    assert.equal(result.intent.subs[1].kind, "captions");
+    assert.deepEqual(result.intent.subs[1].headers, { Cookie: "a=b" });
+    assert.equal(result.intent.nowPlaying.subLang, "en");
+  });
+
+  it("builds per-entry options with a string IPC header list and force-window immediate args", () => {
+    const options = planEntryOptions(entry("https://cdn.example.test/a.mp4", {
+      start: 2.5,
+      headers: {
+        Referer: "https://page.example.test/",
+        "User-Agent": "Brave/158",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    }));
+    // mpv answers a loadfile option map with a non-string value (including a
+    // JSON array for a string-list option) with "invalid parameter" and then
+    // sits idle, so every value must be a string.
+    for (const [key, value] of Object.entries(options)) {
+      assert.equal(typeof value, "string", key + " must stay a string");
+    }
+    assert.equal(options.start, "+2.5");
+    // The list uses the CLI form: escaped commas keep header values such as
+    // Accept/User-Agent in one field.
+    assert.equal(options["http-header-fields"],
+      "Referer: https://page.example.test/,User-Agent: Brave/158," +
+      "Accept: text/html\\,application/xhtml+xml");
+    assert.equal(options.ytdl, "no");
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/a.mp4")).start, "none");
+    assert.equal("http-header-fields" in planEntryOptions({ url: "https://cdn.example.test/a.mp4", headers: {} }), false);
+    const args = planLaunchArgs("pipe-1");
+    assert.equal(args.includes("--force-window=immediate"), true);
+    // A rejected rung must not end the playlist, and the host quits the
+    // finished session itself, so idle stays on for planned launches.
+    assert.equal(args.includes("--idle=yes"), true, "a planned player must survive a rejected rung");
+    // The script-opts value also carries ytdl_hook-ytdl_path when a yt-dlp
+    // build exists on this machine, so match the prefix rather than the whole arg.
+    assert.equal(args.some((arg) => arg.startsWith("--script-opts=stream-controller-ladder=1")), true);
+    assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
+  });
+
+  it("forwards Origin at CLI level and keeps external audio out of loadfile options", () => {
+    const audioUrls = [
+      "https://cdn.example.test/audio/en.m3u8",
+      "https://cdn.example.test/audio/es.m3u8",
+    ];
+    const primary = entry("https://hls.shegu.net/m3u8_proxy/8700/video.m3u8", {
+      headers: {
+        Referer: "https://page.example.test/",
+        Origin: "https://page.example.test",
+        "User-Agent": "Brave/158",
+        Cookie: "must-stay-per-file-only",
+      },
+      audioFiles: audioUrls.map((url) => ({ url, headers: {} })),
+    });
+
+    // Shared rung headers are promoted once; the per-file list leaves them out.
+    const promote = sharedHeaderPromotion([primary]);
+    const options = planEntryOptions(primary, null, promote);
+    // Origin stays in the per-file list: mpv replaces the global list with the
+    // per-file one for that file, so dropping it here would strip Origin from
+    // every request of the primary, nested HLS segments included.
+    assert.equal(options["http-header-fields"].includes("Origin: https://page.example.test"), true);
+    assert.equal(options["http-header-fields"].includes("Referer:"), false);
+    assert.equal(options["http-header-fields"].includes("Cookie: must-stay-per-file-only"), true);
+    // Split audio is attached with audio-add after file-loaded. Repeating it
+    // here makes mpv open the external HLS audio playlist a second time.
+    assert.equal("audio-files" in options, false);
+    assert.equal(options.ytdl, "no");
+
+    const args = planLaunchArgs("pipe-1", [], primary, null, { promote });
+    assert.equal(args.includes("--http-header-fields=Origin: https://page.example.test"), true);
+    assert.equal(args.includes("--referrer=https://page.example.test/"), true);
+    assert.equal(args.includes("--user-agent=Brave/158"), true);
+    // Secrets stay per-file; no Cookie/Authorization is promoted to a global flag.
+    assert.equal(args.some((arg) => /cookie|authorization/i.test(arg)), false);
+    // Lower-cased captured names must still be recognised.
+    const lowerEntry = entry("https://cdn.example.test/a.m3u8", { headers: { origin: "https://page.test" } });
+    const lower = planLaunchArgs("pipe-2", [], lowerEntry, null,
+      { promote: sharedHeaderPromotion([lowerEntry]) });
+    assert.equal(lower.includes("--http-header-fields=Origin: https://page.test"), true);
+    // No duplicate Referer: the promoted name is absent from the per-file list.
+    const perFile = planEntryOptions(primary, null, promote)["http-header-fields"];
+    assert.equal(perFile.split(",").some((field) => /^Referer:/i.test(field)), false);
+  });
+
+  it("promotes primary headers globally for audio-add sub-demuxers", () => {
+    const primary = entry("https://cdn.example.test/video.m3u8", {
+      headers: {
+        Referer: "https://page.example.test/",
+        Origin: "https://page.example.test",
+        "User-Agent": "Brave/158",
+        Cookie: "per-file-only",
+      },
+      audioFiles: [{ url: "https://cdn.example.test/audio/en.m3u8" }],
+    });
+    // A rung with no headers at all must not stop the promotion: the global
+    // flags are the only headers an audio-add sub-demuxer can inherit.
+    const bare = entry("https://cdn2.example.test/video.m3u8", { headers: {} });
+    const promote = sharedHeaderPromotion([primary, bare]);
+    assert.deepEqual(promote.sort(), ["origin", "referer", "user-agent"]);
+    const values = promotedHeaderValues(primary, promote);
+    const args = planLaunchArgs("pipe-1", [], primary, null, { promote, promoteValues: values });
+    assert.equal(args.includes("--referrer=https://page.example.test/"), true);
+    assert.equal(args.includes("--user-agent=Brave/158"), true);
+    assert.equal(args.includes("--http-header-fields=Origin: https://page.example.test"), true);
+    // Exactly one of each global flag, and no Cookie/Authorization promoted.
+    assert.equal(args.filter((arg) => arg.startsWith("--referrer=")).length, 1);
+    assert.equal(args.some((arg) => /cookie|authorization/i.test(arg)), false);
+    // The primary group no longer repeats the promoted headers (no duplicates
+    // on the wire) but keeps the non-promotable Cookie.
+    const perFile = planEntryOptions(primary, null, promote, values)["http-header-fields"];
+    assert.equal(perFile, "Origin: https://page.example.test,Cookie: per-file-only");
+    // A rung with a different Referer keeps its own per-file copy, which
+    // overrides the global flag for that file only.
+    const other = entry("https://cdn3.example.test/video.m3u8", {
+      headers: { Referer: "https://other.example.test/" },
+    });
+    const otherPromote = sharedHeaderPromotion([primary, other]);
+    assert.equal(otherPromote.includes("referer"), false);
+    const otherPerFile = planEntryOptions(other, null, otherPromote, promotedHeaderValues(primary, otherPromote));
+    assert.equal(otherPerFile["http-header-fields"], "Referer: https://other.example.test/");
+    assert.equal(otherPromote.includes("user-agent"), true);
+    // A header only a fallback carries is still promoted, but the global flags
+    // install the primary's values, so that rung keeps its own per-file copy
+    // instead of losing the header entirely.
+    const noRef = entry("https://cdn4.example.test/video.m3u8", {
+      headers: { "User-Agent": "Brave/158" },
+    });
+    const withRef = entry("https://cdn5.example.test/video.m3u8", {
+      headers: { Referer: "https://fallback.example.test/" },
+    });
+    const mixedPromote = sharedHeaderPromotion([noRef, withRef]);
+    assert.deepEqual(mixedPromote.slice().sort(), ["referer", "user-agent"]);
+    assert.equal(globalHeaderArgs(noRef, mixedPromote).some((arg) => arg.startsWith("--referrer=")), false);
+    const mixedValues = promotedHeaderValues(noRef, mixedPromote);
+    assert.equal(planEntryOptions(withRef, null, mixedPromote, mixedValues)["http-header-fields"],
+      "Referer: https://fallback.example.test/");
+  });
+
+  it("passes the primary URL inside its per-file group and keeps Origin there", () => {
+    const primary = entry("https://hls.shegu.net/m3u8_proxy/8700/video.m3u8", {
+      kind: "hls-media",
+      headers: {
+        Referer: "https://page.example.test/",
+        Origin: "https://page.example.test",
+        "User-Agent": "Brave/158",
+        Cookie: "sid=1",
+      },
+    });
+    const promote = sharedHeaderPromotion([primary]);
+    const values = promotedHeaderValues(primary, promote);
+    const args = planPrimaryArgs(primary, null, promote, values);
+    // mpv only applies a --{ ... --} group to files inside it; a URL after --}
+    // silently disables every per-file option (ytdl, start, headers, title).
+    assert.equal(args[0], "--{");
+    assert.equal(args[1], primary.url);
+    assert.equal(args.at(-1), "--}");
+    assert.equal(args.indexOf(primary.url) < args.indexOf("--}"), true);
+    assert.equal(args.filter((arg) => arg === primary.url).length, 1);
+    // The per-file header list replaces the global one for this file, so the
+    // promoted Origin must be repeated next to the rung's own fields; that list
+    // then applies to the nested HLS segment requests as well.
+    const fields = args.find((arg) => arg.startsWith("--http-header-fields="));
+    assert.equal(fields, "--http-header-fields=Origin: https://page.example.test,Cookie: sid=1");
+    // Only mpv-verified per-file options may sit in the spawn-time group; mpv
+    // accepts other names there without scoping them, so the group stays lean
+    // and everything process-wide is installed once by planLaunchArgs.
+    const grouped = args.slice(2, -1).map((arg) => arg.slice(2, arg.indexOf("=")));
+    for (const name of grouped) {
+      assert.equal(["start", "ytdl", "force-media-title", "http-header-fields"].includes(name), true,
+        name + " must not be in the primary per-file group");
+    }
+    assert.equal(args.some((arg) => arg.startsWith("--resume-playback")), false);
+    // The process-wide flag stays for audio-add / sub-add sub-demuxers.
+    const launch = planLaunchArgs("pipe-1", [], primary, null, { promote, promoteValues: values });
+    assert.equal(launch.includes("--http-header-fields=Origin: https://page.example.test"), true);
+    assert.equal(launch.includes("--referrer=https://page.example.test/"), true);
+    // Resume and the readahead ramp are session-wide, never per-file.
+    assert.equal(launch.includes("--resume-playback=no"), true);
+  });
+
+  it("keeps the readahead ramp and headers out of the primary per-file group", () => {
+    const primary = entry("https://cdn.example.test/live/index.m3u8", {
+      kind: "hls-media",
+      headers: { Referer: "https://page.example.test/", Cookie: "sid=1" },
+    });
+    const cfg = { readaheadRamp: true, startReadaheadSecs: 1.5, playReadaheadSecs: 15 };
+    const args = planPrimaryArgs(primary, cfg);
+    assert.equal(args.includes("--demuxer-readahead-secs=1.5"), false);
+    assert.equal(args.includes("--resume-playback=no"), false);
+    const launch = planLaunchArgs("pipe-1", [], primary, cfg);
+    assert.equal(launch.includes("--demuxer-readahead-secs=1.5"), true);
+    assert.equal(launch.includes("--resume-playback=no"), true);
+  });
+
+  it("hands ytdl subtitle options to a page-URL launch", () => {
+    const page = entry("https://www.youtube.com/watch?v=abc123", { kind: "page" });
+    const cfg = { subtitleLangs: "en,en-US,en-GB" };
+    const args = planLaunchArgs("pipe-1", [], page, cfg);
+    assert.equal(args.includes("--sid=auto"), true);
+    assert.equal(args.includes("--sub-auto=fuzzy"), true);
+    assert.equal(args.includes("--slang=en,en-US,en-GB"), true);
+    const raw = args.find((arg) => arg.startsWith("--ytdl-raw-options="));
+    assert.ok(raw, "a page launch must pass ytdl-raw-options");
+    // Values with commas use mpv's %<len>% framing, so match the keys.
+    for (const part of ["write-subs=", "write-auto-subs=", "sub-langs=", "en.*", "skip=hls,dash"]) {
+      assert.equal(raw.includes(part), true, part + " missing from " + raw);
+    }
+    // Direct stream rungs are not resolved by yt-dlp and must not get the option.
+    const direct = planLaunchArgs("pipe-2", [], entry("https://cdn.example.test/a.mp4"), cfg);
+    assert.equal(direct.some((arg) => arg.startsWith("--ytdl-raw-options=")), false);
+    // Without a configured list, mpv.conf's edges are preserved: sid stays auto.
+    assert.equal(planLaunchArgs("pipe-3", [], page, {}).includes("--sid=auto"), true);
+  });
+
+  it("defers an HLS start timestamp to the post-load seek", () => {
+    const hls = entry("https://cdn.example.test/video.m3u8", {
+      kind: "hls-media",
+      start: 42,
+      audioFiles: [{ url: "https://cdn.example.test/audio/en.m3u8" }],
+    });
+    const options = planEntryOptions(hls);
+    // mpv has no manifest duration at loadfile time, so the seek is applied by
+    // launchPlanned after file-loaded instead of (and not twice via) the rung.
+    assert.equal(options.start, "none");
+    assert.equal("audio-files" in options, false);
+    // Non-HLS rungs keep the timestamp in the loadfile options.
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/a.mp4", { start: 42 })).start, "+42");
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/a.webm", { start: 2.5 })).start, "+2.5");
+    // An HLS rung without a start needs no deferred seek.
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/b.m3u8", { kind: "hls-master" })).start, "none");
+  });
+
+  it("seeks an HLS start only after the manifest duration is known", async () => {
+    const calls = [];
+    let duration = 0;
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "get_property" && command[1] === "duration") {
+        return { error: "success", data: duration };
+      }
+      return { error: "success", data: null };
+    };
+    const pending = seekPlannedHlsStart(
+      entry("https://cdn.example.test/video.m3u8", { kind: "hls-media", start: 42 }),
+      "pipe-1",
+      { sendIpc: ipc, hlsDurationPollMs: 10, hlsDurationWaitMs: 500 },
+    );
+    // Before file-loaded there is no duration: no seek may be issued yet.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(calls.some((command) => command[0] === "seek"), false);
+    duration = 3600;
+    const result = await pending;
+    assert.equal(result.sought, true);
+    assert.deepEqual(calls.filter((command) => command[0] === "seek"),
+      [["seek", 42, "absolute+exact"]]);
+    // A start past the end of the manifest is not applied.
+    const past = await seekPlannedHlsStart(
+      entry("https://cdn.example.test/video.m3u8", { kind: "hls-media", start: 9999 }),
+      "pipe-2",
+      { sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 100 : null }) },
+    );
+    assert.equal(past.sought, false);
+  });
+
+  it("bounds ffmpeg network reads with per-pair lavf appends", () => {
+    const args = planLaunchArgs("pipe-1");
+    // A plain --demuxer-lavf-o= replaces mpv.conf's http_persistent/fflags
+    // list, and a comma-packed -append value is stored as one unparsed item.
+    assert.equal(args.some((arg) => arg.startsWith("--demuxer-lavf-o=")), false);
+    const appends = args.filter((arg) => arg.startsWith("--demuxer-lavf-o-append="));
+    assert.deepEqual(appends, [
+      "--demuxer-lavf-o-append=rw_timeout=8000000",
+      "--demuxer-lavf-o-append=reconnect=1",
+      "--demuxer-lavf-o-append=reconnect_streamed=1",
+      "--demuxer-lavf-o-append=reconnect_delay_max=2",
+      "--demuxer-lavf-o-append=allowed_extensions=ALL",
+    ]);
+  });
+
+  it("keeps the raw HLS master as a fallback rung when a variant is picked", async () => {
+    const master = "https://hls.shegu.net/m3u8_proxy/8700/master.m3u8";
+    const variant = "https://hls.shegu.net/m3u8_proxy/8700/video_720.m3u8";
+    const playlist = Buffer.from("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4,\nseg.ts\n");
+    const masterBody = Buffer.from("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n" +
+      "video_720.m3u8\n");
+    const plan = await buildPlan(
+      {
+        pageUrl: "https://page.example.test/watch",
+        candidates: [{ url: master, kind: "hls-master", headers: { Referer: "https://page.example.test/" } }],
+        nowPlaying: { height: 720 },
+      },
+      { maxHeight: 1080 },
+      {
+        probe: async (candidate) => ({
+          ok: true,
+          candidate,
+          kind: "hls-master",
+          effectiveUrl: master,
+          headers: { Referer: "https://page.example.test/" },
+          parsed: {
+            kind: "hls-master",
+            variants: [{ url: variant, height: 720, bandwidth: 2000000 }],
+            groups: {},
+          },
+          completedAt: Date.now(),
+          elapsedMs: 1,
+        }),
+        fetch: async (url) => ({
+          status: 200,
+          url,
+          headers: { get: () => "application/vnd.apple.mpegurl" },
+          arrayBuffer: async () => (url === master ? masterBody : playlist),
+        }),
+      }
+    );
+    assert.equal(plan.primary.url, variant);
+    assert.equal(plan.primary.kind, "hls-media");
+    assert.equal(plan.fallbacks.length >= 1, true);
+    assert.equal(plan.fallbacks[0].url, master);
+    assert.equal(plan.fallbacks[0].kind, "hls-master");
+  });
+
+  it("keeps the page as the last rung behind a variant and its master", async () => {
+    const master = "https://hls.example.test/m3u8_proxy/8700/master.m3u8";
+    const variant = "https://hls.example.test/m3u8_proxy/8700/video_720.m3u8";
+    const pageUrl = "https://youtu.be/abc123";
+    const playlist = Buffer.from("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4,\nseg.ts\n");
+    const masterBody = Buffer.from("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n" +
+      "video_720.m3u8\n");
+    const headers = { Referer: "https://page.example.test/watch" };
+    const options = {
+      probe: async (candidate) => ({
+        ok: true,
+        candidate,
+        kind: "hls-master",
+        effectiveUrl: master,
+        headers,
+        parsed: {
+          kind: "hls-master",
+          variants: [{ url: variant, height: 720, bandwidth: 2000000 }],
+          groups: {},
+        },
+        completedAt: Date.now(),
+        elapsedMs: 1,
+      }),
+      fetch: async (url) => ({
+        status: 200,
+        url,
+        headers: { get: () => "application/vnd.apple.mpegurl" },
+        arrayBuffer: async () => (url === master ? masterBody : playlist),
+      }),
+    };
+    const intent = {
+      pageUrl,
+      candidates: [{ url: master, kind: "hls-master", headers }],
+      nowPlaying: { height: 720 },
+    };
+    const plan = await buildPlan(intent, { maxHeight: 1080 }, options);
+    assert.deepEqual(plan.fallbacks.map((rung) => rung.kind), ["hls-master", "page"]);
+    assert.equal(plan.fallbacks[1].url, pageUrl);
+    // The page rung inherits the captured request headers for its own requests.
+    assert.equal(plan.fallbacks[1].headers.Referer, headers.Referer);
+
+    // pageRung=false restores a manifest-only ladder.
+    const off = await buildPlan(intent, { maxHeight: 1080 }, { ...options, pageRung: false });
+    assert.deepEqual(off.fallbacks.map((rung) => rung.kind), ["hls-master"]);
+  });
+});
+
+describe("launchPlanned ladder", () => {
+  it("opens the ladder, forwards markers and ends with the player", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    let spawnArgs = [];
+    const ipc = async (command) => {
+      calls.push(command);
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    const emitted = [];
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: (bin, argv) => { spawnArgs = argv; return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      extraMpvArgs: ["--no-config"],
+      launchThin: async () => ({ ok: false, error: "should not be used", code: "NOPE" }),
+      pollMs: 1000,
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4"), entry("http://127.0.0.1:9000/second.mp4", { start: 4 })],
+    }, (event) => emitted.push(event), deps);
+
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403","position":0}\n'));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":850}\n'));
+    child.emit("exit", 0);
+    const result = await pending;
+
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failover", "first-frame", "ended"]);
+    assert.equal(emitted[0].fallbackCount, 1);
+    assert.equal(emitted[2].to, 1);
+    assert.equal(emitted[3].ms, 850);
+    assert.equal(emitted[4].code, 0);
+
+    // Every rung is on the command line in its own per-file group: a primary
+    // rejected at open (403) exits an idle=no player before the host can
+    // append anything, so mpv must already own the next entry to advance.
+    const groups = [];
+    for (let i = 0; i < spawnArgs.length; i += 1) {
+      if (spawnArgs[i] === "--{") groups.push(spawnArgs.slice(i + 1, spawnArgs.indexOf("--}", i)));
+    }
+    assert.equal(groups.length, 2, "one group per ladder rung");
+    assert.equal(groups[0][0], "http://127.0.0.1:9000/first.mp4");
+    assert.equal(groups[1][0], "http://127.0.0.1:9000/second.mp4");
+    assert.equal(groups[1].includes("--start=+4"), true);
+    // A rejected rung must not end the playlist, and the host must quit the
+    // finished session itself so the failed rung's exit code is not reported.
+    assert.equal(spawnArgs.includes("--idle=yes"), true);
+    assert.equal(calls.filter((command) => command[0] === "loadfile").length, 0);
+    assert.equal(result.ok, true);
+    assert.equal(result.events.length, 5);
+  });
+
+  it("emits started before any blocking HLS seek or IPC wait", async () => {
+    const child = new FakeChild(9182);
+    const emitted = [];
+    const ipcCalls = [];
+    const startedAt = Date.now();
+    const pending = launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/live.m3u8", { kind: "hls-media", start: 30 })],
+    }, (event) => emitted.push(event), {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      // Never answers: an mpv that is alive but not talking must not hold the
+      // launch report, the HLS duration poll or the subtitle attach.
+      sendIpc: (command) => { ipcCalls.push(command); return new Promise(() => {}); },
+      allowLoopback: true,
+      pollMs: 1000,
+      noFrameTimeoutMs: 20,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "no page URL", code: "BAD_URL" }),
+    });
+    await until(() => emitted.some((event) => event.event === "started"));
+    assert.ok(Date.now() - startedAt < 50, "started must not wait on the seek or the IPC probe");
+    assert.equal(emitted.find((event) => event.event === "started").pid, 9182);
+    assert.equal(ipcCalls.some((command) => command[0] === "get_property" && command[1] === "duration"),
+      false, "no seek may be attempted before started");
+    child.emit("exit", 0);
+    await pending;
+  });
+
+  it("fails honestly instead of relaunching a dead URL when no frame arrives", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const thinCalls = [];
+    const killed = [];
+    const ipc = async (command) => ({
+      error: "success",
+      data: command[0] === "get_property" ? (command[1] === "idle-active" ? true : null) : null,
+    });
+    const startedAt = Date.now();
+    const result = await launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+    }, (event) => emitted.push(event), {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      isProcessAlive: (pid) => pid === child.pid,
+      killPid: (pid) => killed.push(pid),
+      allowLoopback: true,
+      pollMs: 1000,
+      noFrameTimeoutMs: 40,
+      retireTimeoutMs: 20,
+      launchThin: async (message) => {
+        thinCalls.push(message);
+        return { ok: true, pid: 9999, code: "OK" };
+      },
+    });
+    assert.ok(Date.now() - startedAt < 5000, "the stall guard must not wait for the player to exit");
+    assert.equal(child.killed, true);
+    assert.deepEqual(killed, [child.pid], "the dark window is taken down by pid");
+    assert.equal(thinCalls.length, 0, "a zero-frame launch must not spawn a second player");
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PLAN_NO_FRAME");
+    assert.equal(result.firstFrameMs, 0);
+    assert.equal(/no frame within 40 ms/.test(result.error), true);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failed"]);
+  });
+
+  it("forwards primary User-Agent and Referer as top-level mpv flags", async () => {
+    const primary = entry("http://127.0.0.1:9000/first.mp4", {
+      headers: {
+        Referer: "http://127.0.0.1:9000/",
+        "User-Agent": "Brave/158",
+        Cookie: "not-a-real-secret",
+      },
+    });
+    const args = planLaunchArgs("pipe-1", [], primary,
+      null, { promote: sharedHeaderPromotion([primary]) });
+    assert.equal(args.includes("--user-agent=Brave/158"), true);
+    assert.equal(args.includes("--referrer=http://127.0.0.1:9000/"), true);
+    assert.equal(args.some((a) => a.startsWith("--http-header-fields=") && /user-agent|referer/i.test(a)), false,
+      "promoted headers must not also appear in the global http-header-fields list");
+    // CRLF/NUL in a header must never reach a CLI argument.
+    const dirtyEntry = entry("https://cdn.example.test/a.mp4", {
+      headers: { "User-Agent": "Brave\r\nX: 1", Referer: "https://page.example.test/\0" },
+    });
+    const dirty = planLaunchArgs("pipe-1", [], dirtyEntry,
+      null, { promote: sharedHeaderPromotion([dirtyEntry]) });
+    assert.equal(dirty.some((a) => /[\r\n\0]/.test(a)), false);
+
+    const child = new FakeChild();
+    let spawnArgs = [];
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: (bin, spawnedArgs) => { spawnArgs = spawnedArgs; return child; },
+      sendIpc: async () => ({ error: "success", data: null }),
+      allowLoopback: true,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      pollMs: 1000,
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      ladder: [primary, entry("http://127.0.0.1:9000/second.mp4", {
+        headers: { Referer: "http://127.0.0.1:9000/", "User-Agent": "Brave/158" },
+      })],
+    }, () => {}, deps);
+    await until(() => spawnArgs.length > 0);
+    assert.equal(spawnArgs.includes("--user-agent=Brave/158"), true);
+    assert.equal(spawnArgs.includes("--referrer=http://127.0.0.1:9000/"), true);
+    assert.equal(spawnArgs.includes("--idle=yes"), true);
+    // The cookie must reach mpv (it is a per-file header), but never the log.
+    assert.equal(spawnArgs.some((a) => a.includes("not-a-real-secret")), true);
+    child.emit("exit", 0);
+    const result = await pending;
+    // No frame ever rendered: the launch is a failure, not a clean end.
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PLAN_NO_FRAME");
+    assert.equal(result.command.includes("--user-agent=<redacted>"), true);
+    assert.equal(result.command.includes("--referrer=<redacted>"), true);
+    assert.equal(result.command.some((a) => a.includes("not-a-real-secret")), false);
+  });
+
+  it("keeps mpv terminal logging on so a failed launch can carry a diagnostic tail", () => {
+    const args = planLaunchArgs("pipe-1", []);
+    // --no-terminal silences every log line on Windows mpv.exe, which is why
+    // Copy diagnostics reported stderrTail: [] for a failed FebBox launch.
+    assert.equal(args.includes("--no-terminal"), false);
+    assert.equal(args.includes("--terminal=yes"), true);
+    assert.equal(args.includes("--no-msg-color"), true);
+    assert.equal(args.includes("--term-status-msg="), true);
+    assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
+  });
+
+  it("captures Windows mpv terminal errors written to stdout", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      allowLoopback: true,
+      pollMs: 1000,
+      retireTimeoutMs: 20,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({ primary: entry("http://127.0.0.1:9000/first.mp4"), fallbacks: [], reasons: [] }),
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+    }, (event) => emitted.push(event), deps);
+    await until(() => emitted.some((event) => event.event === "started"));
+    // Windows mpv.exe writes --msg-level output to stdout, not stderr.
+    child.stdout.emit("data", Buffer.from(
+      "[curl] error: Could not connect to server\n" +
+      "Failed to open https://cdn.example.test/a.m3u8?token=SECRETVALUE\n",
+    ));
+    child.emit("exit", 1);
+    await pending;
+
+    const failed = emitted.find((event) => event.event === "failed");
+    assert.ok(failed, "a launch without a frame must report failed");
+    assert.ok(failed.stderrTail.length >= 1, "stdout log lines must populate stderrTail");
+    assert.equal(failed.stderrTail.join(" ").includes("SECRETVALUE"), false);
+    assert.equal(/https?:\/\//.test(failed.stderrTail.join(" ")), false);
+  });
+
+
+  it("attaches plan.subs with sub-add after the ladder is loaded", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "get_property") {
+        return { error: "success", data: command[1] === "file-loaded" ? true : 0 };
+      }
+      return { error: "success", data: null };
+    };
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/first.mp4"),
+        fallbacks: [],
+        reasons: [],
+        subs: [{ url: "https://cdn.example.test/en.vtt", language: "en", label: "English", headers: {} }],
+      }),
+      materializeSubtitles: async (payload) => {
+        assert.equal(payload.subtitles.length, 1);
+        assert.equal(payload.subtitles[0].language, "en");
+        return ["C:/tmp/web-en.srt"];
+      },
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      referer: "https://page.example.test/",
+      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "sub-add"));
+    child.emit("exit", 0);
+    await pending;
+    assert.deepEqual(calls.find((command) => command[0] === "sub-add"),
+      ["sub-add", "C:/tmp/web-en.srt", "auto", "en", "English"]);
+    assert.deepEqual(calls.find((command) => command[0] === "script-message-to"),
+      ["script-message-to", "smart_sub_manager", "set-sub-pref", "en"]);
+    assert.equal(planLaunchArgs("pipe-1").includes("--sid=auto"), true);
+  });
+
+  it("waits for file-loaded before sub-add so the track can be selected", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    let loaded = false;
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "get_property") {
+        return { error: "success", data: command[1] === "file-loaded" ? loaded : 0 };
+      }
+      return { error: "success", data: null };
+    };
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      fileLoadedPollMs: 20,
+      fileLoadedWaitMs: 500,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/first.mp4"),
+        fallbacks: [],
+        reasons: [],
+        subs: [{ url: "https://cdn.example.test/en.vtt", language: "en", label: "English", headers: {} }],
+      }),
+      materializeSubtitles: async () => ["C:/tmp/web-en.srt"],
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "get_property" && command[1] === "file-loaded"));
+    // While mpv is still opening the file there is no track list to add to.
+    assert.equal(calls.some((command) => command[0] === "sub-add"), false);
+    loaded = true;
+    await until(() => calls.some((command) => command[0] === "sub-add"));
+    child.emit("exit", 0);
+    await pending;
+    const loadedAt = calls.findIndex((command) => command[0] === "get_property" && command[1] === "file-loaded");
+    assert.ok(calls.findIndex((command) => command[0] === "sub-add") > loadedAt);
+  });
+
+  it("lets only a page-URL rung use ytdl_hook", () => {
+    assert.equal(planEntryOptions({ url: "https://page.example.test/watch", kind: "page" }).ytdl, "yes");
+    assert.equal(planEntryOptions(entry("https://cdn.example.test/a.mp4")).ytdl, "no");
+  });
+
+  it("attaches paired split HLS audio with audio-add over IPC after loadfile", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const ipc = async (command) => {
+      calls.push(command);
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { calls.push(["spawn"]); return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [{ url: audioUrl, headers: { Referer: "https://page.example.test/" } }],
+        }),
+        fallbacks: [],
+        reasons: [],
+        audioFiles: [{ url: audioUrl }],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "spawn"));
+    // The attach waits for the video frame: it must not run before it.
+    assert.equal(calls.some((command) => command[0] === "audio-add"), false);
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":700}\n'));
+    await until(() => calls.some((command) => command[0] === "audio-add"));
+    child.emit("exit", 0);
+    await pending;
+
+    const audioCalls = calls.filter((command) => command[0] === "audio-add");
+    assert.deepEqual(audioCalls, [["audio-add", audioUrl, "select"]]);
+    assert.ok(calls.findIndex((command) => command[0] === "audio-add") >
+      calls.findIndex((command) => command[0] === "spawn"),
+    "audio must be attached after the video itself started loading");
+  });
+
+  it("loads an HLS rung without start/audio options, then attaches audio and seeks", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "get_property" && command[1] === "duration") {
+        return { error: "success", data: 3600 };
+      }
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    let spawnArgs = [];
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: (bin, argv) => { calls.push(["spawn"]); spawnArgs = argv; return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          start: 42,
+          audioFiles: [{ url: audioUrl, headers: {} }],
+        }),
+        fallbacks: [],
+        reasons: [],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "seek"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":700}\n'));
+    await until(() => calls.some((command) => command[0] === "audio-add"));
+    child.emit("exit", 0);
+    await pending;
+
+    // HLS rungs carry start=none in the spawn-time per-file group (the seek is
+    // applied once the manifest duration is known) and never a second audio list.
+    assert.ok(spawnArgs.includes("--start=none"), "HLS start must wait for file-loaded");
+    assert.equal(spawnArgs.some((a) => a.startsWith("--audio-files")), false,
+      "split audio must not be attached twice");
+    const loadIndex = calls.findIndex((command) => command[0] === "spawn");
+    const seekIndex = calls.findIndex((command) => command[0] === "seek");
+    const audioIndex = calls.findIndex((command) => command[0] === "audio-add");
+    assert.ok(loadIndex >= 0 && seekIndex > loadIndex && audioIndex >= 0);
+    // Audio is attached in the background after the frame, never before the
+    // video load/seek path, so a slow audio playlist cannot delay playback.
+    assert.ok(audioIndex > seekIndex, "audio attach must not block the video seek");
+    assert.deepEqual(calls.find((command) => command[0] === "audio-add"), ["audio-add", audioUrl, "select"]);
+  });
+
+  it("reports bounded, redacted mpv stderr when a launch never renders a frame", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const ipc = async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null });
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({ primary: entry("http://127.0.0.1:9000/first.mp4"), fallbacks: [], reasons: [] }),
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
+    }, (event) => emitted.push(event), deps);
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stderr.emit("data", Buffer.from(
+      "[ffmpeg] http error 403 https://cdn.example.test/a.m3u8?token=SECRETVALUE\n" +
+      "[cplayer] Failed to open https://cdn.example.test/v.mp4\n",
+    ));
+    child.emit("exit", 1);
+    await pending;
+
+    const failed = emitted.find((event) => event.event === "failed");
+    assert.ok(failed, "a launch without a frame must report failed");
+    assert.ok(failed.stderrTail.length >= 1, "failed must carry the mpv stderr tail");
+    for (const line of failed.stderrTail) {
+      assert.equal(line.includes("SECRETVALUE"), false, "query values stay out of stderr tail");
+      assert.equal(/https?:\/\//.test(line), false, "URLs stay out of stderr tail");
+    }
+    assert.ok(failed.stderrTail.join(" ").includes("[url]"));
+  });
+
+  it("does not let a stalled split-audio attach hold the launch", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "audio-add") return new Promise(() => {}); // never answers
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { calls.push(["spawn"]); return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      pollMs: 1000,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [{ url: audioUrl, headers: {} }],
+        }),
+        fallbacks: [],
+        reasons: [],
+      }),
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "spawn"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":500}\n'));
+    await until(() => calls.some((command) => command[0] === "audio-add"));
+    child.emit("exit", 0);
+    const result = await pending;
+
+    assert.equal(result.ok, true);
+    assert.ok(result.firstFrameMs > 0);
+  });
+
+  it("falls back to the direct launch path when the plan is rejected", async () => {
+    const emitted = [];
+    let fallbackMessage = null;
+    const deps = {
+      launchThin: async (message) => { fallbackMessage = message; return { ok: true, pid: 555 }; },
+      spawn: () => { throw new Error("must not spawn"); },
+      isProcessAlive: () => false,
+    };
+    const result = await launchPlanned({
+      url: "https://page.example.test/watch",
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+    }, (event) => emitted.push(event), deps);
+    assert.equal(result.ok, true);
+    assert.deepEqual(emitted.map((event) => event.event), ["started", "ended"]);
+    assert.equal(emitted[0].pid, 555);
+    // A host retry is labelled so diagnostics do not read it as the planned
+    // player, and its end says so too.
+    assert.equal(emitted[0].thin, true);
+    assert.equal(emitted[1].thin, true);
+    // A fallback owns a fresh player instead of attaching to player.json.
+    assert.equal(fallbackMessage.noReuse, true);
+  });
+
+  it("falls back to the intent page URL when the plan has no primary", async () => {
+    const emitted = [];
+    let fallbackMessage = null;
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { throw new Error("must not spawn"); },
+      buildPlan: async () => ({ primary: null, fallbacks: [], reasons: ["DRM protected"] }),
+      launchThin: async (message) => {
+        fallbackMessage = message;
+        return { ok: true, pid: 777 };
+      },
+      isProcessAlive: () => false,
+    };
+    const result = await launchPlanned({
+      action: "launchPlan",
+      intent: {
+        pageUrl: "https://page.example.test/watch",
+        candidates: [{ url: "https://cdn.example.test/a/master.m3u8", kind: "hls-master", headers: {} }],
+      },
+    }, (event) => emitted.push(event), deps);
+
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "ended"]);
+    assert.equal(emitted[0].primary, null);
+    assert.deepEqual(emitted[0].reasons, ["DRM protected"]);
+    assert.equal(emitted[1].pid, 777);
+    assert.equal(fallbackMessage.noReuse, true);
+    assert.equal(result.ok, true);
+    assert.equal(result.planned, false);
+    // The plan message carries no top-level url; the thin fallback must still
+    // get the click's page URL, or launchThin rejects it with BAD_URL.
+    assert.equal(fallbackMessage && fallbackMessage.url, "https://page.example.test/watch");
+    assert.equal(fallbackMessage && fallbackMessage.action, "launch");
+  });
+
+  it("never spawns mpv on 'No playable stream': uses the top captured stream URL", async () => {
+    const emitted = [];
+    let spawned = false;
+    let fallbackMessage = null;
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { spawned = true; throw new Error("must not spawn an empty playlist"); },
+      buildPlan: async () => ({ primary: null, fallbacks: [], reasons: ["No playable stream"] }),
+      launchThin: async (message) => {
+        fallbackMessage = message;
+        return { ok: true, pid: 909 };
+      },
+      isProcessAlive: () => false,
+    };
+    const result = await launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [
+        { url: "https://cdn.test/a.m3u8", kind: "hls-media", staticScore: 3000 },
+        { url: "https://cdn.test/b.mp4", kind: "progressive", staticScore: 800 },
+      ] },
+    }, (event) => emitted.push(event), deps);
+
+    assert.equal(spawned, false);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "ended"]);
+    assert.deepEqual(emitted[0].reasons, ["No playable stream"]);
+    assert.equal(emitted[0].primary, null);
+    assert.equal(fallbackMessage && fallbackMessage.url, "https://cdn.test/a.m3u8");
+    assert.equal(result.ok, true);
+    assert.equal(result.planned, false);
+  });
+
+  it("keeps working when the click payload url is not usable", async () => {
+    const emitted = [];
+    const deps = {
+      launchThin: async () => { throw new Error("must not fall back without a page URL"); },
+      spawn: () => { throw new Error("must not spawn"); },
+    };
+    const result = await launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [] },
+    }, (event) => emitted.push(event), deps);
+    assert.equal(result.ok, false);
+    assert.equal(emitted.some((event) => event.event === "failed"), true);
+  });
+
+  it("reports redacted mpv stderr and the failing rung when no frame arrives", async () => {
+    const master = "https://hls.example.test/m3u8_proxy/8700/master.m3u8";
+    const emitted = [];
+    let thinCalls = 0;
+    const child = new FakeChild();
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      allowLoopback: true,
+      pollMs: 1000,
+      retireTimeoutMs: 20,
+      launchThin: async () => { thinCalls += 1; return { ok: false, error: "BAD_URL", code: "BAD_URL" }; },
+      buildPlan: async () => ({ primary: entry(master, { kind: "hls-master" }), fallbacks: [], reasons: [] }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { pageUrl: "https://page.example.test/watch", candidates: [{ url: master, kind: "hls-master" }] },
+    }, (event) => emitted.push(event), deps);
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stderr.emit("data", Buffer.from('[curl] HTTP error 403\n'));
+    child.stderr.emit("data", Buffer.from('[ffmpeg] Failed to open URL: ' + master + '?KEY7=secret\n'));
+    child.stderr.emit("data", Buffer.from('[demux] hls.example.test/seg.ts?KEY7=secret forbidden\n'));
+    child.emit("exit", 1);
+    await pending;
+    const failed = emitted.find((event) => event.event === "failed");
+    assert.ok(failed);
+    assert.equal(failed.code, "PLAN_NO_FRAME");
+    assert.match(failed.reason, /Failed to open URL/);
+    assert.doesNotMatch(failed.reason, /KEY7=secret/);
+    // The rung carries the status that stopped it, never the signed URL.
+    assert.equal(failed.rungs[0].httpStatus, 403);
+    assert.equal(failed.rungs[0].failed, true);
+    assert.doesNotMatch(JSON.stringify(failed.rungs), /KEY7|m3u8_proxy/);
+    assert.equal(thinCalls, 0);
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failed"]);
+  });
+
+  it("keeps option-reset noise out of stderrTail and records the failing phase", async () => {
+    const child = new FakeChild();
+    const emitted = [];
+    const pending = launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+    }, (event) => emitted.push(event), {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      allowLoopback: true,
+      pollMs: 1000,
+      retireTimeoutMs: 20,
+      isProcessAlive: () => false,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+    });
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stdout.emit("data", Buffer.from(
+      "[modernz] keeponpause value 'yes' is invalid. Resetting to 'no'.\n"));
+    child.stdout.emit("data", Buffer.from("[ffmpeg] https: HTTP error 403\n"));
+    child.stdout.emit("data", Buffer.from("[ffmpeg] Failed to open segment 3 of playlist 0\n"));
+    child.emit("exit", 1);
+    await pending;
+    const failed = emitted.find((event) => event.event === "failed");
+    assert.ok(failed);
+    assert.equal(failed.stderrTail.some((line) => /keeponpause/.test(line)), false,
+      "an option reset is not a launch error");
+    assert.equal(failed.stderrTail.some((line) => /HTTP error 403/.test(line)), true);
+    assert.equal(failed.rungs[0].httpStatus, 403);
+    assert.equal(failed.rungs[0].phase, "segment");
+  });
+
+  it("kills the tree and emits one failed event when every rung is dead", async () => {
+    const primary = entry("http://127.0.0.1:9000/first.mp4", {
+      headers: {
+        Referer: "http://127.0.0.1:9000/page",
+        Origin: "http://127.0.0.1:9000",
+        "User-Agent": "Brave/158",
+        Cookie: "sid=1",
+      },
+    });
+    const child = new FakeChild(5150);
+    const emitted = [];
+    const killed = [];
+    let thinCalls = 0;
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      allowLoopback: true,
+      pollMs: 1000,
+      retireTimeoutMs: 20,
+      isProcessAlive: (pid) => pid === child.pid,
+      killPid: (pid) => killed.push(pid),
+      launchThin: async () => { thinCalls += 1; return { ok: true, pid: 606 }; },
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      referer: "http://127.0.0.1:9000/page",
+      userAgent: "PageUA/1",
+      ladder: [primary, entry("http://127.0.0.1:9000/second.mp4")],
+    }, (event) => emitted.push(event), deps);
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stderr.emit("data", Buffer.from("[curl] HTTP error 403\n"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403"}\n'));
+    child.emit("exit", 0);
+    const result = await pending;
+
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PLAN_NO_FRAME");
+    assert.equal(result.firstFrameMs, 0);
+    assert.equal(thinCalls, 0, "the dead URL must not be relaunched through launchThin");
+    assert.equal(child.killed, true);
+    assert.deepEqual(killed, [child.pid], "taskkill by pid takes the whole tree");
+    const failed = emitted.filter((event) => event.event === "failed");
+    assert.equal(failed.length, 1, "exactly one failed event");
+    assert.deepEqual(failed[0].rungs.map((rung) => [rung.index, rung.failed, rung.httpStatus]),
+      [[0, true, 403], [1, true, null]]);
+    assert.equal(emitted.some((event) => event.event === "ended"), false,
+      "a failed launch must not also report a clean end");
+    assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failover", "failed"]);
+  });
+
+  it("waits through a failover before quitting an idle mpv", async () => {
+    const child = new FakeChild();
+    const quits = [];
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => {
+        if (command[0] === "quit") quits.push(command);
+        return {
+          error: "success",
+          data: command[0] === "get_property" && command[1] === "idle-active" ? true : 0,
+        };
+      },
+      allowLoopback: true,
+      pollMs: 20,
+      idleQuitGraceMs: 50,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+    };
+    const pending = launchPlanned({
+      ladder: [entry("http://127.0.0.1:9000/first.mp4"), entry("http://127.0.0.1:9000/second.mp4")],
+    }, () => {}, deps);
+    await until(() => quits.length === 0 && child.listenerCount("exit") > 0);
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403"}\n'));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(quits.length, 0);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(quits.length > 0, true);
+    child.emit("exit", 0);
+    await pending;
+  });
+});

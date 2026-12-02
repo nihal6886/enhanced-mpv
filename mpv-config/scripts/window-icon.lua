@@ -29,8 +29,9 @@ local IMAGE_ICON = 1
 local LR_LOADFROMFILE = 0x00000010
 
 -- Window show/restore/foreground constants
+local SW_SHOW = 5
+local SW_SHOWNORMAL = 1
 local SW_RESTORE = 9
-local SW_HIDE = 0
 local HWND_TOPMOST = -1
 local HWND_NOTOPMOST = -2
 local SWP_NOSIZE = 0x0001
@@ -58,12 +59,14 @@ local declared = pcall(function()
     int ShowWindow(void* hWnd, int nCmdShow);
     int SetWindowPos(void* hWnd, void* hWndInsertAfter, int X, int Y,
                      int cx, int cy, unsigned int uFlags);
+    int BringWindowToTop(void* hWnd);
     int SetForegroundWindow(void* hWnd);
     unsigned int GetCurrentProcessId(void);
     unsigned int GetCurrentThreadId(void);
     unsigned long GetWindowThreadProcessId(void* hWnd, void* lpdwProcessId);
     int EnumWindows(void* lpEnumFunc, void* lParam);
     int IsWindowVisible(void* hWnd);
+    int IsIconic(void* hWnd);
     int AttachThreadInput(unsigned int idAttach, unsigned int idAttachTo, int fAttach);
     // DWM API for Windows 11 window chrome theming
     long DwmSetWindowAttribute(void* hwnd, unsigned int attr,
@@ -86,7 +89,7 @@ local cached_icon_small = nil
 local cached_icon_big = nil
 local cached_icon_path = nil
 local dwm_applied = false
-local window_revealed = false
+local revealed_hwnd = 0
 
 -- UTF-8 path -> NUL-terminated UTF-16LE buffer so non-ASCII user names are
 -- handled correctly by the *W APIs (surrogate pairs included).
@@ -240,37 +243,46 @@ local function apply_dwm_theme(hwnd)
   dwm_applied = true
 end
 
--- Force foreground focus using AttachThreadInput + SetForegroundWindow
+-- Raise window without permanent --ontop: restore if minimized, then cycle
+-- HWND_TOPMOST -> HWND_NOTOPMOST (works without foreground rights), and ask
+-- Windows for foreground focus when permitted.
 local function force_foreground(hwnd)
   local h = ffi.cast("void*", hwnd)
   pcall(function()
-    -- Get the foreground window's thread ID
+    local win_tid = tonumber(user32.GetWindowThreadProcessId(h, nil))
     local fg_hwnd = user32.GetForegroundWindow()
-    if fg_hwnd ~= nil then
-      local fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, nil)
-      -- Attach our thread input to the foreground thread
-      user32.AttachThreadInput(self_tid, tonumber(fg_tid), 1)
+    local fg_tid = (fg_hwnd ~= nil) and tonumber(user32.GetWindowThreadProcessId(fg_hwnd, nil)) or 0
+    local attach_tid = (win_tid ~= 0) and win_tid or self_tid
+    local attached = false
+    if fg_tid ~= 0 and attach_tid ~= 0 and fg_tid ~= attach_tid then
+      attached = user32.AttachThreadInput(attach_tid, fg_tid, 1) ~= 0
     end
-    -- Show and bring to front
-    user32.ShowWindow(h, SW_RESTORE)
+    if user32.IsIconic(h) ~= 0 then
+      user32.ShowWindow(h, SW_RESTORE)
+    elseif user32.IsWindowVisible(h) == 0 then
+      user32.ShowWindow(h, SW_SHOW)
+    end
     user32.SetWindowPos(h, ffi.cast("void*", HWND_TOPMOST), 0, 0, 0, 0,
       SWP_NOSIZE + SWP_NOMOVE + SWP_SHOWWINDOW)
     user32.SetWindowPos(h, ffi.cast("void*", HWND_NOTOPMOST), 0, 0, 0, 0,
       SWP_NOSIZE + SWP_NOMOVE + SWP_SHOWWINDOW)
+    user32.BringWindowToTop(h)
     user32.SetForegroundWindow(h)
-    -- Detach thread input
-    if fg_hwnd ~= nil then
-      local fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, nil)
-      user32.AttachThreadInput(self_tid, tonumber(fg_tid), 0)
+    if attached then
+      user32.AttachThreadInput(attach_tid, fg_tid, 0)
     end
   end)
 end
 
 -- Reveal window to foreground immediately: ShowWindow + SetWindowPos + SetForegroundWindow
 local function reveal_window(hwnd)
-  if window_revealed then return end
+  if revealed_hwnd == hwnd then return end
+  local h = ffi.cast("void*", hwnd)
+  if user32.IsWindowVisible(h) == 0 then
+    user32.ShowWindow(h, SW_SHOWNORMAL)
+  end
   force_foreground(hwnd)
-  window_revealed = true
+  revealed_hwnd = hwnd
 end
 
 local function do_apply()
@@ -283,14 +295,8 @@ local function do_apply()
   end)
   -- Apply DWM theme (fails silently on older Windows)
   pcall(apply_dwm_theme, hwnd)
-end
-
--- The standby player owns a real HWND, but must remain completely hidden
--- while the user browses. Only an explicit launch message reveals it.
-local function hide_standby()
-  local hwnd = find_window()
-  if hwnd and hwnd ~= 0 and not window_revealed then
-    pcall(function() user32.ShowWindow(ffi.cast("void*", hwnd), SW_HIDE) end)
+  if revealed_hwnd ~= hwnd then
+    reveal_window(hwnd)
   end
 end
 
@@ -298,10 +304,10 @@ local function reapply()
   pcall(do_apply)
 end
 
--- Handle script-message bring-to-front from mpv-launcher.js (a reused window
+-- Handle script-message bring-to-front from host (a reused window
 -- must surface again even after it was revealed once).
 mp.register_script_message("bring-to-front", function()
-  window_revealed = false
+  revealed_hwnd = 0
   pcall(do_apply)
   local hwnd = find_window()
   if hwnd and hwnd ~= 0 then reveal_window(hwnd) end
@@ -309,25 +315,23 @@ end)
 
 -- Handle enhanced-mpv-focus message for instant foreground focus on loadfile
 mp.register_script_message("enhanced-mpv-focus", function()
-  window_revealed = false
+  revealed_hwnd = 0
   pcall(do_apply)
   local hwnd = find_window()
   if hwnd and hwnd ~= 0 then reveal_window(hwnd) end
 end)
 
--- Apply chrome without revealing the standby window. Hide again after VO setup
--- because mpv may show its HWND while constructing the video output.
-mp.add_timeout(0, function() reapply(); hide_standby() end)
+mp.add_timeout(0, reapply)
 
-mp.register_event("file-loaded", function() reapply(); hide_standby() end)
-mp.register_event("video-reconfig", function() reapply(); hide_standby() end)
-mp.register_event("start-file", function() reapply(); hide_standby() end)
-mp.register_event("vo-configured", function() reapply(); hide_standby() end)
+mp.register_event("file-loaded", reapply)
+mp.register_event("video-reconfig", reapply)
+mp.register_event("start-file", reapply)
+mp.register_event("vo-configured", reapply)
 mp.observe_property("media-title", "string", reapply)
-mp.observe_property("window-id", "number", function() reapply(); hide_standby() end)
-mp.observe_property("idle-active", "bool", function() reapply(); hide_standby() end)
+mp.observe_property("window-id", "number", reapply)
+mp.observe_property("idle-active", "bool", reapply)
 
 -- Apply after native mpv has created its window and media title.
 for _, delay in ipairs({ 0.05, 0.15, 0.5, 1.2, 2.5 }) do
-  mp.add_timeout(delay, function() reapply(); hide_standby() end)
+  mp.add_timeout(delay, reapply)
 end

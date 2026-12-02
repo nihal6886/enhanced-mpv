@@ -7,7 +7,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -24,19 +28,38 @@ jobs:
       - name: ESLint
         run: npm run lint:js
 
-      - name: Install luacheck
+      - name: Manifest lint
+        run: npm run lint:manifest
+
+      - name: Install luacheck (Ubuntu)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lua-check
 
-      - name: Luacheck
+      - name: Luacheck (Ubuntu)
+        if: runner.os == 'Linux'
         run: npm run lint:lua
+
+      - name: Installer syntax (PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$env:GITHUB_WORKSPACE\scripts\install.ps1", [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+
+      - name: Installer syntax (POSIX shell)
+        if: runner.os != 'Windows'
+        run: bash -n scripts/install.sh
 
       - name: Doctor (report only; CI has no mpv install)
         run: node native-host/doctor.js || true
 
-      - name: Package extension artifacts
+      - name: Package extension artifacts (Ubuntu)
+        if: runner.os == 'Linux'
         run: npm run package
 
-      - name: Upload packaged extensions
+      - name: Upload packaged extensions (Ubuntu)
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: browser-extension-packages

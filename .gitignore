@@ -18,3 +18,8 @@ browser-extension/icons/*.png
 extension-key.pem
 scripts/extension-key.pem
 *.patch
+
+.opencode/
+.opencodeignore
+docs/reference-site/
+docs/diagnosis/evidence/

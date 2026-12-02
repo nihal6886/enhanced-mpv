@@ -7,55 +7,93 @@
   <link rel="stylesheet" href="theme.css" />
   <style>
     :root {
-      --term-font: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
-
-      /* Studio Obsidian & Graphite Surface Tokens */
-      --bg-canvas: #06080B;
-      --surface-base: rgba(13, 16, 22, 0.94);
-      --surface-elevated: rgba(20, 25, 34, 0.72);
-      --surface-card: rgba(18, 22, 30, 0.65);
-      --surface-row: rgba(11, 14, 20, 0.76);
-      --surface-hover: rgba(28, 34, 46, 0.88);
-
-      /* Machined Hairline Borders & Rim Lighting */
-      --border-hairline: rgba(255, 255, 255, 0.08);
-      --border-subtle: rgba(255, 255, 255, 0.045);
-      --border-bright: rgba(255, 255, 255, 0.16);
-      --border-focus: rgba(255, 255, 255, 0.24);
-
-      /* High-Contrast Typography Hierarchy */
-      --text-primary: #F5F7FA;
-      --text-secondary: #CBD5E1;
-      --text-muted: #8492A6;
-      --text-dim: #5A6577;
-
-      /* Precision Telemetry Accents */
-      --emerald: #34D399;
-      --emerald-bright: #6EE7B7;
-      --emerald-vivid: #10B981;
-      --emerald-soft: rgba(52, 211, 153, 0.12);
-      --emerald-border: rgba(52, 211, 153, 0.36);
-      --emerald-glow: rgba(52, 211, 153, 0.28);
-
-      --sky: #38BDF8;
-      --sky-soft: rgba(56, 189, 248, 0.1);
-      --sky-border: rgba(56, 189, 248, 0.28);
-
-      --amber: #FBBF24;
-      --amber-soft: rgba(251, 191, 36, 0.12);
-      --amber-border: rgba(251, 191, 36, 0.32);
-
-      --rose: #FB7185;
-      --rose-soft: rgba(251, 113, 133, 0.12);
-      --rose-border: rgba(251, 113, 133, 0.36);
-
-      /* Consistent Geometry */
-      --radius-window: 16px;
-      --radius-panel: 12px;
-      --radius-item: 8px;
-      --radius-btn: 9px;
-    }
+  color-scheme: dark;
+  --empv-canvas: #06080B;
+  --empv-surface: #0D1016;
+  --empv-surface-elevated: #141922;
+  --empv-surface-card: #12161E;
+  --empv-surface-row: #0B0E14;
+  --empv-surface-hover: #1C222E;
+  --empv-text: #F5F7FA;
+  --empv-text-secondary: #CBD5E1;
+  --empv-muted: #8492A6;
+  --empv-dim: #5A6577;
+  --empv-accent: #34D399;
+  --empv-accent-bright: #6EE7B7;
+  --empv-accent-vivid: #10B981;
+  --empv-info: #38BDF8;
+  --empv-warning: #FBBF24;
+  --empv-danger: #FB7185;
+  --empv-border: #30363D;
+  --empv-outline: #484F58;
+  --bg-canvas: var(--empv-canvas);
+  --bg: var(--empv-canvas);
+  --bg-elev: var(--empv-surface-elevated);
+  --surface-base: var(--empv-surface);
+  --surface-elevated: var(--empv-surface-elevated);
+  --surface-card: var(--empv-surface-card);
+  --surface-row: var(--empv-surface-row);
+  --surface-hover: var(--empv-surface-hover);
+  --fg: var(--empv-text);
+  --text-primary: var(--empv-text);
+  --text-secondary: var(--empv-text-secondary);
+  --text-muted: var(--empv-muted);
+  --text-dim: var(--empv-dim);
+  --muted: var(--empv-muted);
+  --dim: var(--empv-dim);
+  --accent: var(--empv-accent);
+  --emerald: var(--empv-accent);
+  --emerald-bright: var(--empv-accent-bright);
+  --emerald-vivid: var(--empv-accent-vivid);
+  --sky: var(--empv-info);
+  --amber: var(--empv-warning);
+  --rose: var(--empv-danger);
+  --green: var(--empv-accent);
+  --cyan: var(--empv-info);
+  --danger: var(--empv-danger);
+  --border: var(--empv-border);
+  --border-hairline: rgba(255,255,255,.08);
+  --border-subtle: rgba(255,255,255,.045);
+  --border-bright: rgba(255,255,255,.16);
+  --border-focus: rgba(255,255,255,.24);
+  --emerald-soft: rgba(52,211,153,.12);
+  --emerald-border: rgba(52,211,153,.36);
+  --emerald-glow: rgba(52,211,153,.28);
+  --sky-soft: rgba(56,189,248,.1);
+  --sky-border: rgba(56,189,248,.28);
+  --amber-soft: rgba(251,191,36,.12);
+  --amber-border: rgba(251,191,36,.32);
+  --rose-soft: rgba(251,113,133,.12);
+  --rose-border: rgba(251,113,133,.36);
+  --term-black: var(--empv-canvas);
+  --term-elevated: var(--empv-surface-elevated);
+  --term-hover: var(--empv-surface-hover);
+  --titlebar-bg: var(--empv-surface-elevated);
+  --titlebar-border: var(--empv-border);
+  --text: var(--empv-text);
+  --btn: var(--empv-surface-hover);
+  --btn-fg: var(--empv-text);
+  --radius-window: 16px;
+  --radius-panel: 12px;
+  --radius-item: 8px;
+  --radius-btn: 9px;
+  --ui-font: -apple-system, BlinkMacSystemFont, Segoe UI, Inter, system-ui, sans-serif;
+  --term-font: SF Mono, JetBrains Mono, ui-monospace, Menlo, Consolas, monospace;
+  --empv-font-xs: 9px;
+  --empv-font-sm: 11px;
+  --empv-font-base: 12px;
+  --empv-font-label: 13px;
+  --empv-font-lg: 16px;
+  --empv-space-xs: 4px;
+  --empv-space-sm: 8px;
+  --empv-space-md: 12px;
+  --empv-space-lg: 16px;
+  --empv-space-xl: 24px;
+  --empv-stroke-thin: 1px;
+  --empv-stroke-icon: 1.4px;
+  --empv-stroke-strong: 2px;
+  font-family: var(--ui-font);
+}
 
     *,
     *::before,
@@ -333,32 +371,6 @@
       margin-right: 3px;
     }
 
-    .daemon-status {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      margin-left: auto;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: rgba(0, 0, 0, 0.36);
-      border: 1px solid var(--border-hairline);
-    }
-
-    #daemonDot {
-      width: 6.5px !important;
-      height: 6.5px !important;
-      border-radius: 50%;
-      background: var(--text-dim);
-      transition: background-color 0.2s ease, box-shadow 0.2s ease;
-    }
-
-    #daemonText {
-      font-family: var(--term-font) !important;
-      font-size: 8px !important;
-      font-weight: 700 !important;
-      letter-spacing: 0.05em;
-      color: var(--text-muted) !important;
-    }
 
     /* Brand Title & Equalizer */
     .title-row {
@@ -411,73 +423,7 @@
       100% { transform: scaleY(1); opacity: 1; }
     }
 
-    /* Pipeline Stage Indicator (Integrated cleanly in flow) */
-    .pipeline-stage-pill {
-      position: static !important;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 4.5px 9px;
-      border-radius: 7px;
-      background: rgba(0, 0, 0, 0.35);
-      border: 1px solid var(--border-hairline);
-      font-family: var(--term-font);
-      font-size: 9px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      transition: all 0.2s ease;
-    }
 
-    .pipeline-stage-pill.shadow-ready {
-      background: var(--emerald-soft);
-      border-color: var(--emerald-border);
-      box-shadow: 0 0 14px rgba(52, 211, 153, 0.22);
-    }
-
-    .pipeline-stage-pill.prewarming {
-      background: var(--amber-soft);
-      border-color: var(--amber-border);
-    }
-
-    .pipeline-stage-pill.probing {
-      background: var(--sky-soft);
-      border-color: var(--sky-border);
-    }
-
-    .pipeline-stage-pill.sniffing {
-      background: var(--surface-hover);
-      border-color: var(--border-bright);
-    }
-
-    .pipeline-stage-pill.launching {
-      background: var(--emerald-soft);
-      border-color: var(--emerald-border);
-    }
-
-    .pipeline-stage-pill.failover {
-      background: var(--rose-soft);
-      border-color: var(--rose-border);
-    }
-
-    .pipeline-stage-pill .stage-label {
-      color: var(--text-primary);
-    }
-
-    .pipeline-stage-pill.shadow-ready .stage-label {
-      color: var(--emerald-bright);
-    }
-
-    .pipeline-stage-pill .prewarm-ms {
-      color: var(--text-muted);
-      font-size: 8.5px;
-      margin-left: auto;
-    }
-
-    .pipeline-stage-pill .relay-stats {
-      color: var(--text-dim);
-      font-size: 8.5px;
-    }
 
     /* Active Page Title / URL Bar */
     .muted {
@@ -1043,6 +989,80 @@
       color: var(--emerald-bright) !important;
     }
 
+    /* Live host-event status and telemetry strip */
+    .launch-status {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin: 0 !important;
+      padding: 9px 10px;
+      background: var(--surface-card) !important;
+      border: 1px solid var(--emerald-border) !important;
+      border-radius: var(--radius-panel);
+      animation: slideIn 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    .launch-status[hidden] {
+      display: none !important;
+    }
+
+    .launch-status.failed {
+      border-color: var(--rose-border) !important;
+      border-left: 3px solid var(--rose) !important;
+    }
+
+    .launch-status-line {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .launch-status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-dim);
+      flex-shrink: 0;
+    }
+
+    .launch-status.live .launch-status-dot {
+      background: var(--emerald-bright);
+      box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+    }
+
+    .launch-status.failed .launch-status-dot {
+      background: var(--rose);
+    }
+
+    .launch-status-text {
+      font-family: var(--ui-font);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted) !important;
+    }
+
+    .launch-status.live .launch-status-text {
+      color: var(--emerald-bright) !important;
+    }
+
+    .launch-status.failed .launch-status-text {
+      color: #FFE4E6 !important;
+    }
+
+    .telemetry-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 12px;
+      font-family: var(--term-font);
+      font-size: 10px;
+      color: var(--text-dim) !important;
+    }
+
+    .telemetry-strip b {
+      color: var(--text-muted) !important;
+      font-weight: 600;
+    }
+
     /* Grouped Preferences Container */
     .toggles-group {
       display: flex;
@@ -1392,26 +1412,16 @@
     <!-- Main Console Viewport -->
     <div class="terminal-body">
       <header class="term-header">
-        <div class="login-banner" aria-hidden="true">daemon: ipc socket</div>
+        <div class="login-banner" aria-hidden="true">native host: ipc socket</div>
         <div class="header-meta">
           <div class="eyebrow">active tab probe</div>
           <span id="count" class="badge">0</span>
-          <div class="daemon-status">
-            <span class="dot" id="daemonDot"></span>
-            <span id="daemonText">OFFLINE</span>
-          </div>
         </div>
         <div class="title-row">
           <h1>Enhanced MPV</h1>
           <div class="signal-bars" aria-hidden="true" title="Stream sniffer active">
             <i></i><i></i><i></i><i></i>
           </div>
-        </div>
-        <!-- PipelineState Pill - Live Stage Indicator -->
-        <div class="pipeline-stage-pill" id="stagePill" style="display:none;">
-          <span class="stage-label">IDLE</span>
-          <span class="prewarm-ms" id="prewarmMs"></span>
-          <span class="relay-stats" id="relayStats"></span>
         </div>
         <p class="muted" id="pageTitle">Detecting media…</p>
       </header>
@@ -1449,6 +1459,20 @@
         </div>
       </div>
 
+      <!-- Live launch status from native-host events (hidden until a launch) -->
+      <div id="launchStatus" class="launch-status" hidden>
+        <div class="launch-status-line">
+          <span class="launch-status-dot" aria-hidden="true"></span>
+          <span id="launchStatusText" class="launch-status-text"></span>
+        </div>
+        <div class="telemetry-strip">
+          <span>plan <b id="telPlan">–</b></span>
+          <span>first frame <b id="telFirstFrame">–</b></span>
+          <span>failover <b id="telFailover">–</b></span>
+          <span>quality <b id="telQuality">–</b></span>
+        </div>
+      </div>
+
       <div class="toggles-group">
         <label class="intercept-row">
           <span>Auto-intercept video pages</span>
@@ -1469,6 +1493,7 @@
 
       <div class="row">
         <button id="fallback" type="button">Fallback: Open Page URL via yt-dlp</button>
+        <button id="copyDiagnostics" type="button">Copy diagnostics</button>
       </div>
 
       <div class="row link-footer">

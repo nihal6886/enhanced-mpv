@@ -3,11 +3,12 @@
 # (irm .../scripts/install.ps1 | iex). When piped there is no local checkout, so
 # the source archive is fetched to a temp folder first.
 # 
-# Extension ID is locked to the public key in browser-extension/manifest.json.
-# Override with -ExtensionId only for development / unpacked builds.
+# The Chromium unpacked extension ID is derived automatically from the path of
+# the installed browser-extension folder (no manual lookup). -ExtensionId (or
+# ENHANCED_MPV_EXTENSION_ID) is only an override for a published store build.
 param(
   [switch]$Uninstall,
-  [string]$ExtensionId = $(if ($env:ENHANCED_MPV_EXTENSION_ID) { $env:ENHANCED_MPV_EXTENSION_ID } else { "oaholhjabdiapfijakeojjjoideniecl" }),
+  [string]$ExtensionId = $env:ENHANCED_MPV_EXTENSION_ID,
   [switch]$SkipDeps,
   [switch]$WithFfmpeg,
   [switch]$Yes,
@@ -80,6 +81,7 @@ $InstalledMpvFiles = Join-Path $UserCfg "installed-mpv-files.txt"
 $BackupDir = Join-Path $UserCfg "backups"
 $LaunchLog = Join-Path $UserCfg "last-launch.log"
 $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$IdPattern = '^[a-p]{32}$'
 # UTF-8 without BOM keeps mpv/ModernZ config and Native Messaging JSON clean.
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
@@ -89,10 +91,15 @@ function Test-Cmd($name) {
 
 # Native vanilla mpv is required; mpv.net is intentionally excluded.
 function Resolve-Mpv {
-  # Prioritize the stamped EnhancedMPV build with our custom icon.
-  $enhancedMpv = Join-Path $env:LOCALAPPDATA "Programs\EnhancedMPV\enhanced-mpv.exe"
+  # A self-contained release ships its pre-stamped player in the app folder.
+  $bundledMpv = Join-Path $Root "enhanced-mpv.exe"
+  if (Test-Path $bundledMpv) { return $bundledMpv }
+  # Prioritize the installed EnhancedMPV build with our custom icon (new then legacy path).
+  $enhancedMpv = Join-Path $env:LOCALAPPDATA "EnhancedMPV\enhanced-mpv.exe"
   if (Test-Path $enhancedMpv) { return $enhancedMpv }
-  
+  $legacyMpv = Join-Path $env:LOCALAPPDATA "Programs\EnhancedMPV\enhanced-mpv.exe"
+  if (Test-Path $legacyMpv) { return $legacyMpv }
+
   foreach ($name in @("mpv.exe", "mpv.com", "mpv")) {
     $c = Get-Command $name -ErrorAction SilentlyContinue
     if ($c -and $c.CommandType -eq "Application" -and
@@ -325,51 +332,217 @@ function Download-Zip($url, $dest) {
   Remove-Item $tmp -Recurse -Force
 }
 
-function Register-NativeHost($jsonPath) {
-  $keys = @(
-    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\BraveSoftware\Brave\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
+function Get-NativeHostRegistryKeys([string]$hostName = $HostName) {
+  return @{
+    Chromium = @(
+      "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName",
+      "HKCU:\Software\Chromium\NativeMessagingHosts\$hostName",
+      "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName",
+      "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$hostName"
+    )
+    Firefox = "HKCU:\Software\Mozilla\NativeMessagingHosts\$hostName"
+  }
+}
+
+function Get-NativeHostManifestPaths([string]$baseDir, [string]$hostName = $HostName) {
+  return @{
+    Chrome = Join-Path $baseDir "$hostName.chrome.json"
+    Firefox = Join-Path $baseDir "$hostName.firefox.json"
+  }
+}
+
+function Set-RegistryDefaultValue([string]$key, [string]$value) {
+  New-Item -Path $key -Force | Out-Null
+  Set-ItemProperty -Path $key -Name "(default)" -Value $value
+  Write-Host "Registry: $key"
+}
+
+# Chromium derives an unpacked extension's ID from SHA-256 of the UTF-16LE
+# absolute directory path: first 16 bytes, each nibble mapped 0-15 -> a-p.
+function Get-UnpackedExtensionId([string]$extensionDir) {
+  if (-not $extensionDir) { return $null }
+  try {
+    $full = (Resolve-Path -LiteralPath $extensionDir -ErrorAction Stop).Path
+  } catch {
+    return $null
+  }
+  $full = $full.TrimEnd([char[]]@('\', '/'))
+  $bytes = [System.Text.Encoding]::Unicode.GetBytes($full)
+  $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+  $alphabet = "abcdefghijklmnop"
+  $sb = New-Object System.Text.StringBuilder
+  for ($i = 0; $i -lt 16; $i++) {
+    [void]$sb.Append($alphabet[($hash[$i] -shr 4)])
+    [void]$sb.Append($alphabet[($hash[$i] -band 15)])
+  }
+  return $sb.ToString()
+}
+
+# Published store IDs already listed in the bundled manifest are always kept.
+function Get-PublishedExtensionIds([string]$templatePath) {
+  if (-not (Test-Path $templatePath -PathType Leaf)) { return @() }
+  try {
+    $template = Get-Content $templatePath -Raw | ConvertFrom-Json
+    return @(@($template.allowed_origins) | ForEach-Object {
+      if ($_ -match '^chrome-extension://([a-p]{32})/$') { $Matches[1] }
+    } | Where-Object { $_ } | Select-Object -Unique)
+  } catch {
+    return @()
+  }
+}
+
+function Get-BundledNodeExe([string]$appRoot, [string]$hostDir) {
+  foreach ($candidate in @(
+      (Join-Path $hostDir "node.exe"),
+      (Join-Path $appRoot "bin\node.exe"),
+      (Join-Path $appRoot "node.exe"),
+      (Join-Path $env:LOCALAPPDATA "EnhancedMPV\node.exe")
+    )) {
+    if ($candidate -and (Test-Path $candidate -PathType Leaf)) { return $candidate }
+  }
+  return $null
+}
+
+# Single launcher for every browser: bundled node.exe when shipped, otherwise
+# system node, with a compiled host as a last resort. Stdio is passed through.
+function New-HostCmd([string]$hostDir, [string]$indexJs, [string]$bundledNode, [string]$bundledHostExe) {
+  $lines = @(
+    "@echo off",
+    "setlocal",
+    "set `"EMPV_NODE=$bundledNode`"",
+    "if defined EMPV_NODE goto :have_node",
+    "for /f `"delims=`" %%N in ('where node 2^>nul') do (",
+    "  set `"EMPV_NODE=%%~fN`"",
+    "  goto :have_node",
+    ")"
   )
-  foreach ($k in $keys) {
-    New-Item -Path $k -Force | Out-Null
-    Set-ItemProperty -Path $k -Name "(default)" -Value $jsonPath
-    Write-Host "Registry: $k"
+  if ($bundledHostExe) {
+    $lines += @(
+      "if exist `"$bundledHostExe`" (",
+      "  `"$bundledHostExe`" %*",
+      "  exit /b %ERRORLEVEL%",
+      ")"
+    )
+  }
+  $lines += @(
+    "echo Enhanced MPV host: node.exe was not found 1>&2",
+    "exit /b 1",
+    ":have_node",
+    "`"%EMPV_NODE%`" `"$indexJs`" %*",
+    "exit /b %ERRORLEVEL%"
+  )
+  $hostCmd = Join-Path $hostDir "host.cmd"
+  [System.IO.File]::WriteAllText($hostCmd, (($lines -join "`r`n") + "`r`n"), $Utf8NoBom)
+  return $hostCmd
+}
+
+function New-ChromeManifestJson([string]$hostPath, [string[]]$extensionIds) {
+  $origins = @()
+  foreach ($id in $extensionIds) {
+    if ($id -and $id -match $IdPattern) {
+      $origin = "chrome-extension://$id/"
+      if ($origins -notcontains $origin) { $origins += $origin }
+    }
+  }
+  if (-not $origins) { throw "No valid Chromium extension IDs to allow." }
+  $manifest = [ordered]@{
+    name            = $HostName
+    description     = "Enhanced MPV Native Messaging Host"
+    path            = $hostPath
+    type            = "stdio"
+    allowed_origins = @($origins)
+  }
+  return ($manifest | ConvertTo-Json -Depth 5)
+}
+
+function Register-NativeHost([string]$chromeJsonPath, [string]$firefoxJsonPath) {
+  $regKeys = Get-NativeHostRegistryKeys $HostName
+  if ($chromeJsonPath) {
+    foreach ($k in $regKeys.Chromium) {
+      Set-RegistryDefaultValue $k $chromeJsonPath
+    }
+  }
+  if ($firefoxJsonPath) {
+    Set-RegistryDefaultValue $regKeys.Firefox $firefoxJsonPath
   }
 }
 
 function Unregister-NativeHost {
-  $keys = @(
-    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\BraveSoftware\Brave\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
-  )
+  $regKeys = Get-NativeHostRegistryKeys $HostName
+  $keys = @($regKeys.Chromium) + @($regKeys.Firefox)
   foreach ($k in $keys) {
     if (Test-Path $k) { Remove-Item $k -Recurse -Force }
   }
 }
 
+function Get-MpvProcesses {
+  return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.Name -match '(?i)^(mpv|mpv\.com|enhanced-mpv)\.(exe|com)$' -or
+    $_.ExecutablePath -match '(?i)\\enhanced-mpv\.exe$'
+  })
+}
+
 function Stop-InstalledAppProcesses {
   try {
-    $matches = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-      $_.ExecutablePath -match '(?i)\\enhanced-mpv\.exe$' -or
-      ($_.CommandLine -match '(?i)launch-daemon' -and $_.Name -match '^(node|enhanced-mpv-host)(\.exe)?$')
+    $matches = Get-MpvProcesses
+    foreach ($proc in $matches) {
+      Write-Host "Stopping running player process: $($proc.Name) (PID $($proc.ProcessId))"
+      Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
     }
-    $matches | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     do {
       Start-Sleep -Milliseconds 200
-      $matches = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.ExecutablePath -match '(?i)\\enhanced-mpv\.exe$' -or
-        ($_.CommandLine -match '(?i)launch-daemon' -and $_.Name -match '^(node|enhanced-mpv-host)(\.exe)?$')
-      }
+      $matches = Get-MpvProcesses
     } while ($matches -and [DateTime]::UtcNow -lt $deadline)
-    if ($matches) { throw "Enhanced MPV processes did not exit before installation continued." }
-  } catch { Write-Warning "Could not enumerate Enhanced MPV processes: $($_.Exception.Message)" }
+    if ($matches) { throw "mpv/enhanced-mpv processes did not exit before installation continued." }
+  } catch { Write-Warning "Could not stop running mpv processes: $($_.Exception.Message)" }
+}
+
+# Card O5-3b: the unpacked yt-dlp_win.zip build starts faster than the winget
+# exe wrapper and is what resolveYtDlpBinary() prefers. Download the latest
+# release asset, verify it against the release's SHA2-256SUMS, and keep any
+# existing install when the download or hash is bad.
+function Install-UnpackedYtDlp {
+  $dir = Join-Path $env:LOCALAPPDATA "EnhancedMPV\yt-dlp"
+  $zip = Join-Path $env:TEMP "yt-dlp_win.zip"
+  $sums = Join-Path $env:TEMP "yt-dlp_SHA2-256SUMS"
+  $staging = Join-Path $env:TEMP ("enhanced-mpv-ytdlp-" + [guid]::NewGuid().ToString("N"))
+  try {
+    $headers = @{ "User-Agent" = "enhanced-mpv-installer" }
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" -UseBasicParsing -Headers $headers -TimeoutSec 60
+    $asset = $release.assets | Where-Object { $_.name -eq "yt-dlp_win.zip" } | Select-Object -First 1
+    $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA2-256SUMS" } | Select-Object -First 1
+    if (-not $asset -or -not $sumsAsset) { throw "release is missing yt-dlp_win.zip or SHA2-256SUMS" }
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -UseBasicParsing -TimeoutSec 180
+    Invoke-WebRequest -Uri $sumsAsset.browser_download_url -OutFile $sums -UseBasicParsing -TimeoutSec 60
+    $expected = $null
+    foreach ($line in Get-Content -LiteralPath $sums) {
+      if ($line -match '^([0-9a-fA-F]{64})\s+\*?yt-dlp_win\.zip$') { $expected = $matches[1].ToLower(); break }
+    }
+    if (-not $expected) { throw "SHA2-256SUMS has no entry for yt-dlp_win.zip" }
+    $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $expected) { throw "checksum mismatch (expected $expected, got $actual)" }
+    New-Item -ItemType Directory -Force -Path $staging | Out-Null
+    Expand-Archive -LiteralPath $zip -DestinationPath $staging -Force
+    $exe = Join-Path $staging "yt-dlp.exe"
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "archive has no yt-dlp.exe" }
+    # yt-dlp_win.zip is a PyInstaller onedir build: yt-dlp.exe needs the
+    # _internal folder beside it, so swap in the whole verified tree.
+    if (-not (Test-Path -LiteralPath (Join-Path $staging "_internal") -PathType Container)) {
+      throw "archive has no _internal folder"
+    }
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Split-Path $dir -Parent) | Out-Null
+    Move-Item -LiteralPath $staging -Destination $dir -Force
+    $staging = $null
+    Write-Host "Installed unpacked yt-dlp: $(Join-Path $dir 'yt-dlp.exe')"
+    Write-Host "Update with: run this installer again (it keeps the winget yt-dlp as a fallback)."
+  } catch {
+    Write-Warning "Unpacked yt-dlp not installed: $($_.Exception.Message). The winget yt-dlp remains in use."
+  } finally {
+    foreach ($path in @($zip, $sums)) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } }
+    if ($staging -and (Test-Path -LiteralPath $staging)) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+  }
 }
 
 if ($Uninstall) {
@@ -390,8 +563,19 @@ if ($Uninstall) {
     }
     Remove-Item $InstalledMpvFiles -Force
   }
-  $enhancedExe = Join-Path $env:LOCALAPPDATA "Programs\EnhancedMPV\enhanced-mpv.exe"
-  if (Test-Path $enhancedExe) { Remove-Item $enhancedExe -Force -ErrorAction SilentlyContinue }
+  foreach ($enhancedExe in @(
+      (Join-Path $env:LOCALAPPDATA "EnhancedMPV\enhanced-mpv.exe"),
+      (Join-Path $env:LOCALAPPDATA "Programs\EnhancedMPV\enhanced-mpv.exe")
+    )) {
+    if (Test-Path $enhancedExe) { Remove-Item $enhancedExe -Force -ErrorAction SilentlyContinue }
+  }
+  $localMpvIco = Join-Path $env:LOCALAPPDATA "Programs\mpv\enhanced-mpv.ico"
+  if (Test-Path $localMpvIco) { Remove-Item $localMpvIco -Force -ErrorAction SilentlyContinue }
+  $unpackedYtDlp = Join-Path $env:LOCALAPPDATA "EnhancedMPV\yt-dlp"
+  if (Test-Path $unpackedYtDlp) {
+    Remove-Item $unpackedYtDlp -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Removed the unpacked yt-dlp build."
+  }
   $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Enhanced MPV.lnk"
   if (Test-Path $shortcut) { Remove-Item $shortcut -Force -ErrorAction SilentlyContinue }
   $nmDir = Join-Path $UserCfg "native-messaging"
@@ -402,6 +586,9 @@ if ($Uninstall) {
 }
 
 New-Item -ItemType Directory -Force -Path $MpvDir, (Join-Path $MpvDir "scripts"), (Join-Path $MpvDir "script-opts"), $UserCfg, $BackupDir | Out-Null
+
+# Release file locks before any config copy or binary stamping.
+Stop-InstalledAppProcesses
 
 # Delete any stale last-launch.log so cookies/headers from prior runs are never retained.
 if (Test-Path $LaunchLog) { Remove-Item $LaunchLog -Force -ErrorAction SilentlyContinue }
@@ -415,6 +602,7 @@ if (-not $SkipDeps) {
   }
   Install-Winget "OpenJS.NodeJS.LTS" "node"
   Install-Winget "yt-dlp.yt-dlp" "yt-dlp"
+  Install-UnpackedYtDlp
   # Optional: only needed for download/merge/remux features, not for playing.
   if ($WithFfmpeg) {
     Install-Winget "Gyan.FFmpeg.Essentials" "ffmpeg"
@@ -438,8 +626,9 @@ if ($MpvBin) {
 } else {
   Write-Warning "Native mpv.exe/mpv.com was not found. Install mpv.mpv via winget or rerun the installer."
 }
-if (-not (Test-Cmd "node") -and -not (Test-Path $BundledHostExe -PathType Leaf)) {
-  throw "Node.js or the bundled Enhanced MPV host is required."
+if (-not (Test-Cmd "node") -and -not (Test-Path $BundledHostExe -PathType Leaf) -and
+    -not (Get-BundledNodeExe $Root (Join-Path $UserCfg "native-messaging"))) {
+  throw "Node.js (system or bundled) or the bundled Enhanced MPV host is required."
 }
 if ($WithFfmpeg -and -not (Test-Cmd "ffmpeg")) {
   Write-Warning "ffmpeg is still missing after installing Gyan.FFmpeg.Essentials."
@@ -466,6 +655,16 @@ Get-ChildItem $BundledMpvConfig -File -Recurse | ForEach-Object {
   Copy-Item -LiteralPath $_.FullName -Destination $target -Force
 }
 
+# Sticker overlay assets (raw BGRA) -> %APPDATA%\mpv\assets\
+$assetsSource = Join-Path $BundledMpvConfig "assets"
+$assetsTarget = Join-Path $MpvDir "assets"
+if (Test-Path $assetsSource -PathType Container) {
+  New-Item -ItemType Directory -Force -Path $assetsTarget | Out-Null
+  Copy-Item -Path (Join-Path $assetsSource "*") -Destination $assetsTarget -Recurse -Force
+} else {
+  Write-Warning "mpv-config/assets missing - run: node scripts/build-sticker-assets.js"
+}
+
 # Custom player icon used by window-icon.lua and the Start Menu shortcut.
 $MpvIco = Join-Path $MpvDir "enhanced-mpv.ico"
 Copy-Item (Join-Path $Root "assets\enhanced-mpv.ico") $MpvIco -Force
@@ -477,85 +676,76 @@ $LocalMpvIco = Join-Path $LocalMpvDir "enhanced-mpv.ico"
 Copy-Item (Join-Path $Root "assets\enhanced-mpv.ico") $LocalMpvIco -Force
 Write-Host "Copied enhanced-mpv.ico to $LocalMpvDir"
 
-# Create EnhancedMPV folder and copy mpv.exe there as enhanced-mpv.exe, then stamp the icon.
+# Install a stamped player copy. rcedit only ever edits a temp copy, so the
+# upstream mpv.exe is never mutated and a locked destination cannot block it.
 function Stamp-EnhancedMpvIcon {
-  param(
-    [string]$SourceMpvExe
-  )
-  $EnhancedMpvDir = Join-Path $env:LOCALAPPDATA "Programs\EnhancedMPV"
+  param([string]$SourceMpvExe)
+
+  $EnhancedMpvDir = Join-Path $env:LOCALAPPDATA "EnhancedMPV"
   New-Item -ItemType Directory -Force -Path $EnhancedMpvDir | Out-Null
   $EnhancedMpvExe = Join-Path $EnhancedMpvDir "enhanced-mpv.exe"
 
-  # Determine source binary: prefer upstream mpv.exe when -Force (re-stamp), else use resolved $MpvBin
-  if (-not $SourceMpvExe) {
-    if ($Force) {
-      # Prefer the upstream mpv.exe from the standard install location
-      $upstream = Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.exe"
-      if (Test-Path $upstream) { $SourceMpvExe = $upstream }
-      else {
-        $upstreamCom = Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.com"
-        if (Test-Path $upstreamCom) { $SourceMpvExe = $upstreamCom }
-      }
+  # -Force re-stamps from upstream mpv.exe; otherwise use the resolved binary
+  # (which is the pre-stamped player for a self-contained release).
+  if (-not $SourceMpvExe -and $Force) {
+    foreach ($upstream in @(
+        (Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.com")
+      )) {
+      if (Test-Path $upstream -PathType Leaf) { $SourceMpvExe = $upstream; break }
     }
-    # Fall back to resolved $MpvBin
-    if (-not $SourceMpvExe) { $SourceMpvExe = $MpvBin }
+  }
+  if (-not $SourceMpvExe) { $SourceMpvExe = $MpvBin }
+  if (-not $SourceMpvExe -or -not (Test-Path $SourceMpvExe -PathType Leaf)) {
+    Write-Warning "No mpv binary found; enhanced-mpv.exe was not installed."
+    return
   }
 
-  if ($SourceMpvExe -and (Test-Path $SourceMpvExe)) {
-    # Only copy if source and destination are different (avoid self-copy)
-    if ($SourceMpvExe -ne $EnhancedMpvExe) {
-      Copy-Item $SourceMpvExe $EnhancedMpvExe -Force
-      Write-Host "Copied mpv to $EnhancedMpvExe"
+  $rceditCache = Join-Path $EnhancedMpvDir "rcedit-x64.exe"
+  $rceditCandidates = @(
+    $rceditCache,
+    (Join-Path $Root "rcedit-x64.exe"),
+    (Join-Path $env:LOCALAPPDATA "Programs\EnhancedMPV\rcedit-x64.exe")
+  )
+  $rcedit = $rceditCandidates | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+  if (-not $rcedit) {
+    $rceditUrl = "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe"
+    $rceditTmp = Join-Path $env:TEMP "rcedit-x64.exe"
+    Write-Host "Downloading rcedit..."
+    if (Download-FileWithRetry $rceditUrl $rceditTmp) {
+      New-Item -ItemType Directory -Force -Path $EnhancedMpvDir | Out-Null
+      Move-Item -LiteralPath $rceditTmp -Destination $rceditCache -Force
+      $rcedit = $rceditCache
     } else {
-      Write-Host "Source and destination are the same; skipping copy."
+      Write-Warning "Could not download rcedit; the player will be copied without a stamped icon."
     }
-    # Download rcedit-x64.exe from electron/rcedit releases if not cached.
-    $rceditCache = Join-Path $env:LOCALAPPDATA "Programs\EnhancedMPV\rcedit-x64.exe"
-    if (-not (Test-Path $rceditCache)) {
-      $rceditUrl = "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe"
-      $rceditTmp = Join-Path $env:TEMP "rcedit-x64.exe"
-      Write-Host "Downloading rcedit..."
-      if (Download-FileWithRetry $rceditUrl $rceditTmp) {
-        New-Item -ItemType Directory -Force -Path (Split-Path $rceditCache) | Out-Null
-        Move-Item $rceditTmp $rceditCache -Force
-      } else {
-        Write-Warning "Could not download rcedit; icon stamping skipped."
+  }
+
+  $iconPath = Join-Path $Root "assets\enhanced-mpv.ico"
+  $tmpCopy = Join-Path $env:TEMP ("empv-stamp-" + [guid]::NewGuid().ToString() + ".exe")
+  try {
+    Copy-Item -LiteralPath $SourceMpvExe -Destination $tmpCopy -Force
+    Set-ItemProperty -LiteralPath $tmpCopy -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+    if ($rcedit -and (Test-Path $iconPath)) {
+      & $rcedit $tmpCopy --set-icon $iconPath
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "rcedit failed (exit code $LASTEXITCODE); the player will be copied without a stamped icon."
         return
       }
     }
-    $rcedit = if (Test-Path $rceditCache) { $rceditCache } else { return }
-    $iconPath = Join-Path $Root "assets\enhanced-mpv.ico"
-    if (Test-Path $iconPath) {
-      Write-Host "Stamping Enhanced MPV icon into $EnhancedMpvExe..."
-      & $rcedit $EnhancedMpvExe --set-icon $iconPath
-      if ($LASTEXITCODE -eq 0) {
-        Write-Host "Icon stamped successfully on enhanced-mpv.exe."
-        # Also stamp the local mpv.exe so window-icon.lua finds it directly
-        $localMpvExe = Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.exe"
-        if (Test-Path $localMpvExe) {
-          Write-Host "Stamping Enhanced MPV icon into $localMpvExe..."
-          & $rcedit $localMpvExe --set-icon $iconPath
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Icon stamped successfully on local mpv.exe."
-          } else {
-            Write-Warning "rcedit failed (exit code $LASTEXITCODE) on local mpv.exe; icon may not be applied."
-          }
-        }
-        # Refresh Windows icon cache so the neon green play icon appears immediately
-        # in the window titlebar and taskbar.
-        $ie4uinit = "C:\Windows\System32\ie4uinit.exe"
-        if (Test-Path $ie4uinit) {
-          Write-Host "Refreshing Windows icon cache..."
-          & $ie4uinit -show
-        }
-      } else {
-        Write-Warning "rcedit failed (exit code $LASTEXITCODE) on enhanced-mpv.exe; icon may not be applied."
-      }
+    if (Test-Path $EnhancedMpvExe) {
+      Set-ItemProperty -LiteralPath $EnhancedMpvExe -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
     }
+    Move-Item -LiteralPath $tmpCopy -Destination $EnhancedMpvExe -Force
+    Write-Host "Installed stamped player: $EnhancedMpvExe"
+    $ie4uinit = "C:\Windows\System32\ie4uinit.exe"
+    if ($rcedit -and (Test-Path $ie4uinit)) {
+      try { & $ie4uinit -show 2>$null } catch { }
+    }
+  } finally {
+    if (Test-Path $tmpCopy) { Remove-Item -LiteralPath $tmpCopy -Force -ErrorAction SilentlyContinue }
   }
 }
-# When -Force is passed, re-stamp by preferring the upstream mpv.exe
-Stop-InstalledAppProcesses
 Stamp-EnhancedMpvIcon
 
 # Pin the resolved mpv binary into thumbfast and disable remote thumbnails so
@@ -567,12 +757,20 @@ function Set-YtdlHookPath($Dir, $Bin) {
   $hookDir = Join-Path $Dir "script-opts"
   New-Item -ItemType Directory -Force -Path $hookDir | Out-Null
   $hookFile = Join-Path $hookDir "ytdl_hook.conf"
-  $ytDlpExe = Get-Command yt-dlp -ErrorAction SilentlyContinue
-  if (-not $ytDlpExe) {
-    $ytDlpExe = Get-Command "yt-dlp.exe" -ErrorAction SilentlyContinue
-  }
-  if ($ytDlpExe) {
+  # Card O5-3b: prefer the unpacked build the installer just provisioned; the
+  # winget exe wrapper is only the fallback.
+  $unpackedYtDlpExe = Join-Path $env:LOCALAPPDATA "EnhancedMPV\yt-dlp\yt-dlp.exe"
+  if (Test-Path -LiteralPath $unpackedYtDlpExe -PathType Leaf) {
+    $ytDlpPath = $unpackedYtDlpExe
+  } else {
+    $ytDlpExe = Get-Command yt-dlp -ErrorAction SilentlyContinue
+    if (-not $ytDlpExe) {
+      $ytDlpExe = Get-Command "yt-dlp.exe" -ErrorAction SilentlyContinue
+    }
+    if (-not $ytDlpExe) { return }
     $ytDlpPath = $ytDlpExe.Source
+  }
+  if ($ytDlpPath) {
     [System.IO.File]::WriteAllText($hookFile, "ytdl_path=$ytDlpPath", $Utf8NoBom)
     Write-Host "ytdl_hook: ytdl_path=$ytDlpPath in $hookFile"
   } else {
@@ -602,101 +800,71 @@ if (-not (Test-Path (Join-Path $UserCfg "config.json"))) {
   Copy-Item (Join-Path $Root "native-host\default-config.json") (Join-Path $UserCfg "config.json")
 }
 
-# Strictly validate the Chromium extension ID (32 chars, each a-p) before it is
-# ever written into a Native Messaging manifest.
-$IdPattern = '^[a-p]{32}$'
+# Record a sha256 per installed script/script-opts file so doctor.js can tell a
+# current install from a stale one. Failure must never break playback.
+if (Get-Command node -ErrorAction SilentlyContinue) {
+  try {
+    node (Join-Path $Root "scripts\install-manifest.js") $MpvDir | Out-Null
+  } catch {
+    Write-Warning "Could not write the installed-file manifest: $_"
+  }
+}
+
+# Zero config: derive the unpacked ID from the installed extension folder and
+# add it to the published store IDs. -ExtensionId is an extra origin, never a
+# replacement for the deterministic local one.
 if ($ExtensionId) {
   $ExtensionId = $ExtensionId.Trim().ToLower()
   if ($ExtensionId -notmatch $IdPattern) {
     throw "Invalid extension ID '$ExtensionId'. Expected 32 characters, each in a-p."
   }
-} elseif (-not [Console]::IsInputRedirected) {
-  Write-Host ""
-  Write-Host "Enter your unpacked Chromium extension ID (chrome://extensions), or press Enter to skip."
-  $answer = (Read-Host "Extension ID").Trim().ToLower()
-  if ($answer) {
-    if ($answer -notmatch $IdPattern) {
-      throw "Invalid extension ID '$answer'. Expected 32 characters, each in a-p."
-    }
-    $ExtensionId = $answer
-  }
+}
+$ExtensionDir = Join-Path $Root "browser-extension"
+$LocalExtensionId = Get-UnpackedExtensionId $ExtensionDir
+if ($LocalExtensionId) {
+  Write-Host "Derived unpacked extension ID from the installed folder: $LocalExtensionId"
+}
+$ExtensionIds = @()
+if ($LocalExtensionId) { $ExtensionIds += $LocalExtensionId }
+if ($ExtensionId -and $ExtensionIds -notcontains $ExtensionId) { $ExtensionIds += $ExtensionId }
+foreach ($publishedId in Get-PublishedExtensionIds (Join-Path $Root "native-host\manifests\chrome.json")) {
+  if ($ExtensionIds -notcontains $publishedId) { $ExtensionIds += $publishedId }
+}
+if (-not $ExtensionIds) {
+  throw "No Chromium extension IDs could be derived from the installed extension folder."
 }
 
-if (Test-Path $BundledHostExe -PathType Leaf) {
-  $ChromeManifest = Join-Path $Root "manifests\$HostName.chrome.json"
-  $FfManifest = Join-Path $Root "manifests\$HostName.firefox.json"
-  if (-not (Test-Path $ChromeManifest) -or -not (Test-Path $FfManifest)) {
-    throw "Bundled Native Messaging manifests are missing from $Root\manifests"
-  }
-  if (-not $ExtensionId) { throw "A Chromium extension ID is required with the bundled host." }
-  Register-NativeHost $ChromeManifest
-  $firefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
-  New-Item -Path $firefoxKey -Force | Out-Null
-  Set-ItemProperty -Path $firefoxKey -Name "(default)" -Value $FfManifest
-} else {
-  $NmDir = Join-Path $UserCfg "native-messaging"
-  New-Item -ItemType Directory -Force -Path $NmDir | Out-Null
-  $NodeExe = (Get-Command node -ErrorAction Stop).Source
-  $IndexJs = Join-Path $Root "native-host\index.js"
-  $HostBat = Join-Path $NmDir "enhanced-mpv-host.bat"
-  $BatBody = "@echo off`r`n`"$NodeExe`" `"$IndexJs`" %*`r`n"
-  [System.IO.File]::WriteAllText($HostBat, $BatBody, $Utf8NoBom)
-  $HostEsc = $HostBat.Replace("\", "\\")
+$NmDir = Join-Path $UserCfg "native-messaging"
+New-Item -ItemType Directory -Force -Path $NmDir | Out-Null
+$IndexJs = Join-Path $Root "native-host\index.js"
+if (-not (Test-Path $IndexJs -PathType Leaf)) { throw "Native host entry point is missing: $IndexJs" }
+$BundledNode = Get-BundledNodeExe $Root $NmDir
+$HostCmd = New-HostCmd $NmDir $IndexJs $BundledNode $BundledHostExe
+if ($BundledNode) { Write-Host "Host launcher uses bundled node: $BundledNode" }
+else { Write-Host "Host launcher uses node from PATH." }
+$HostEsc = $HostCmd.Replace("\", "\\")
 
-  $FfTemplate = Get-Content (Join-Path $Root "native-host\manifests\firefox.json") -Raw
-  $FfJson = $FfTemplate.Replace("HOST_PATH", $HostEsc)
-  $FfManifest = Join-Path $NmDir "$HostName.firefox.json"
-  [System.IO.File]::WriteAllText($FfManifest, $FfJson, $Utf8NoBom)
-  $firefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
-  New-Item -Path $firefoxKey -Force | Out-Null
-  Set-ItemProperty -Path $firefoxKey -Name "(default)" -Value $FfManifest
-
-  if ($ExtensionId) {
-    $confirmed = $Yes -or (Confirm-Native ("Link browser extension '$ExtensionId' to Enhanced MPV?`n`n" +
-      "This writes chrome-extension://$ExtensionId/ into the Native Messaging manifest."))
-    if ($confirmed) {
-      $ChromeTemplate = Get-Content (Join-Path $Root "native-host\manifests\chrome.json") -Raw
-      $ChromeJson = $ChromeTemplate.Replace("HOST_PATH", $HostEsc).Replace("EXTENSION_ID", $ExtensionId)
-      $ChromeManifest = Join-Path $NmDir "$HostName.chrome.json"
-      [System.IO.File]::WriteAllText($ChromeManifest, $ChromeJson, $Utf8NoBom)
-      Register-NativeHost $ChromeManifest
-    }
-  } else {
-    Write-Host "No Chromium extension ID supplied - skipped Chromium host registration."
-  }
-}
+$manifests = Get-NativeHostManifestPaths $NmDir $HostName
+$ChromeManifest = $manifests.Chrome
+# ConvertTo-Json escapes the path itself; the raw path is needed here.
+[System.IO.File]::WriteAllText($ChromeManifest, (New-ChromeManifestJson $HostCmd $ExtensionIds), $Utf8NoBom)
+$FfTemplate = Get-Content (Join-Path $Root "native-host\manifests\firefox.json") -Raw
+$FfJson = $FfTemplate.Replace("HOST_PATH", $HostEsc)
+$FfManifest = $manifests.Firefox
+[System.IO.File]::WriteAllText($FfManifest, $FfJson, $Utf8NoBom)
+Register-NativeHost -chromeJsonPath $ChromeManifest -firefoxJsonPath $FfManifest
+Write-Host "Registered Native Messaging host for Chrome, Brave, Edge, Chromium and Firefox."
 
 Write-Host ""
 Write-Host "Done."
-Write-Host "1. Edge/Chrome: edge://extensions or chrome://extensions -> Load unpacked -> $Root\browser-extension"
-Write-Host "2. Re-run with -ExtensionId YOUR_ID to register the Chromium host (skipped if no id was given)."
-Write-Host "3. Health check: node `"$Root\native-host\doctor.js`""
-Write-Host "4. Re-run the installer anytime with: powershell -ExecutionPolicy Bypass -File `"$Root\scripts\install.ps1`""
-
-# Warm the local HTTP daemon at install time. Packaged installs use the bundled
-# host executable; source installs use node with the same launch-daemon entry.
-Stop-InstalledAppProcesses
-if (Test-Path $BundledHostExe -PathType Leaf) {
-  $daemonProc = Start-Process -FilePath $BundledHostExe -ArgumentList "--launch-daemon" -WindowStyle Hidden -PassThru
-} else {
-  $NodeExe = (Get-Command node -ErrorAction Stop).Source
-  $DaemonJs = Join-Path $Root "native-host\index.js"
-  $daemonProc = Start-Process -FilePath $NodeExe -ArgumentList "`"$DaemonJs`" --launch-daemon" -WindowStyle Hidden -PassThru
-}
-Write-Host "Launch daemon started (PID: $($daemonProc.Id))"
-$healthOk = $false
-for ($attempt = 1; $attempt -le 30; $attempt++) {
-  try {
-    $endpoint = Get-Content (Join-Path $UserCfg "daemon.json") -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    $health = Invoke-WebRequest -Uri "http://127.0.0.1:$($endpoint.port)/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
-    if ($health.StatusCode -eq 200) { $healthOk = $true; break }
-  } catch { Start-Sleep -Milliseconds 150 }
-}
-if (-not $healthOk) { Write-Warning "Launch daemon did not become healthy during the install check." }
+Write-Host "1. Chrome/Edge/Brave: load unpacked from $ExtensionDir (its ID is already allowed)."
+Write-Host "2. Health check: node `"$Root\native-host\doctor.js`""
+Write-Host "3. Re-run the installer anytime with: powershell -ExecutionPolicy Bypass -File `"$Root\scripts\install.ps1`""
 if ($OpenOnboarding) {
-  $onboarding = Join-Path $Root "onboarding\index.html"
-  if (Test-Path $onboarding) {
-    $extensionPath = [uri]::EscapeDataString((Join-Path $Root "browser-extension"))
-    Start-Process -FilePath ($onboarding + "?extPath=" + $extensionPath)
-  }
+  $onboardingCandidates = @(
+    (Join-Path $Root "onboarding\index.html"),
+    (Join-Path $Root "installer\onboarding\index.html")
+  )
+  $onboarding = $onboardingCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  if ($onboarding) { Start-Process -FilePath $onboarding }
 }
