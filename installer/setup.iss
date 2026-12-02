@@ -1021,6 +1021,12 @@ end;
 
 procedure InitializeWizard;
 begin
+  WizardForm.Color := $00F3F3EF;
+  WizardForm.MainPanel.Color := $00FFFFFF;
+  WizardForm.WelcomeLabel1.Font.Color := $00141514;
+  WizardForm.WelcomeLabel2.Font.Color := $00565955;
+  WizardForm.PageNameLabel.Font.Color := $00141514;
+  WizardForm.PageDescriptionLabel.Font.Color := $00565955;
   WizardForm.WelcomeLabel2.Caption := 'Enhanced MPV is ready to install. Choose the browsers to connect, then finish setup to install the native player and extension.';
 
   ProgressPage := CreateOutputProgressPage('Preparing dependencies',

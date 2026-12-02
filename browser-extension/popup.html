@@ -131,9 +131,9 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 8px 14px;
+      padding: 6px 12px;
       background: #EFF3F3;
-      border-bottom: 1px solid #CDD2D0;
+      border-bottom: 1.5px solid #141514;
     }
 
     .window-title {
@@ -151,10 +151,11 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      padding: 1px 5px;
-      border-radius: 3px;
-      background: #141514;
-      color: #EFF3F3;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid #141514;
+      background: #16A34A;
+      color: #FFFFFF;
       font-family: var(--term-font);
       font-size: 9px;
       font-weight: 700;
@@ -165,15 +166,16 @@
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 10px;
-      color: #555956;
-      padding: 1px 5px;
-      border: 1px solid #CDD2D0;
-      border-radius: 3px;
+      font-weight: 700;
+      color: #141514;
+      padding: 1px 6px;
+      border: 1px solid #141514;
+      border-radius: 4px;
       background: #FFFFFF;
     }
 
     .terminal-body {
-      padding: 10px 14px 10px;
+      padding: 8px 12px 9px;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -182,41 +184,61 @@
     /* Probe / Telemetry Status Box */
     .term-header {
       background: #FFFFFF;
-      border: 1px solid #CDD2D0;
-      border-radius: 4px;
+      border: 1.5px solid #141514;
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 #141514;
       padding: 8px 10px;
       display: flex;
       flex-direction: column;
       gap: 4px;
     }
 
-    .login-banner {
+    .header-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+
+    .header-left {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .header-right {
       display: flex;
       align-items: center;
-      justify-content: space-between;
+      gap: 5px;
+      flex: 0 0 auto;
+    }
+
+    .login-banner {
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 9.5px;
+      font-weight: 600;
       color: #555956;
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
 
-    .login-banner::after {
-      content: "READY";
-      font-weight: 700;
-      color: #141514;
-      padding: 0 5px;
-      border: 1px solid #CDD2D0;
-      border-radius: 3px;
-      background: #EFF3F3;
-    }
-
-    .header-meta {
-      display: flex;
+    .ready-pill {
+      display: inline-flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 8px;
+      justify-content: center;
+      height: 18px;
+      padding: 0 6px;
+      border-radius: 4px;
+      border: 1px solid #141514;
+      background: #16A34A;
+      color: #FFFFFF;
+      font-family: var(--term-font);
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
     }
 
     .eyebrow {
@@ -235,13 +257,19 @@
       min-width: 22px;
       height: 18px;
       padding: 0 6px;
-      border-radius: 3px;
+      border-radius: 4px;
+      border: 1px solid #141514;
       background: #141514;
-      color: #EFF3F3;
+      color: #FFFFFF;
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 10.5px;
       font-weight: 700;
+    }
+
+    .terminal-body:has(#videos input) #count.badge {
+      background: #16A34A;
+      color: #FFFFFF;
     }
 
     .title-row {
@@ -300,12 +328,13 @@
     /* Stream & Subtitle Cards */
     .card {
       background: #FFFFFF;
-      border: 1px solid #CDD2D0;
-      border-radius: 4px;
+      border: 1.5px solid #141514;
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 #141514;
       padding: 8px 10px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
     }
 
     .card strong {
@@ -323,17 +352,18 @@
       content: "HLS · DASH · MP4";
       font-family: var(--term-font);
       font-size: 9px;
-      font-weight: 600;
+      font-weight: 700;
       letter-spacing: 0.04em;
-      color: #141514;
-      padding: 1px 5px;
+      color: #FFFFFF;
+      padding: 1px 6px;
       border: 1px solid #141514;
-      border-radius: 3px;
-      background: #FFFFFF;
+      border-radius: 4px;
+      background: #2563EB;
     }
 
     .card + .card strong::after {
       content: "VTT · SRT · ASS";
+      background: #D97706;
     }
 
     #videos.list,
@@ -341,7 +371,7 @@
       display: flex;
       flex-direction: column;
       gap: 4px;
-      max-height: 98px;
+      max-height: 78px;
       overflow-y: auto;
       scrollbar-width: thin;
       scrollbar-color: #AFB2AF transparent;
@@ -349,9 +379,10 @@
 
     #videos.list.muted,
     #subs.list.muted {
-      padding: 7px 9px;
-      background: #F7F9F9;
-      border: 1px dashed #CDD2D0;
+      padding: 6px 8px;
+      max-height: 52px;
+      background: #EFF3F3;
+      border: 1px dashed #8E928F;
       border-radius: 4px;
       color: #555956;
       font-size: 11px;
@@ -546,8 +577,9 @@
       grid-template-columns: repeat(3, 1fr);
       gap: 6px;
       background: #FFFFFF;
-      border: 1px solid #CDD2D0;
-      border-radius: 4px;
+      border: 1.5px solid #141514;
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 #141514;
       padding: 6px 8px;
     }
 
@@ -599,8 +631,9 @@
     /* Live Launch Status & Telemetry */
     .launch-status {
       background: #FFFFFF;
-      border: 1px solid #CDD2D0;
-      border-radius: 4px;
+      border: 1.5px solid #141514;
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 #141514;
       padding: 7px 9px;
       display: flex;
       flex-direction: column;
@@ -631,7 +664,7 @@
     }
 
     .launch-status.live .launch-status-dot {
-      background: #141514;
+      background: #16A34A;
     }
 
     .launch-status.failed .launch-status-dot {
@@ -666,8 +699,9 @@
     /* Toggle Switches */
     .toggles-group {
       background: #FFFFFF;
-      border: 1px solid #CDD2D0;
-      border-radius: 4px;
+      border: 1.5px solid #141514;
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 #141514;
       overflow: hidden;
     }
 
@@ -676,7 +710,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding: 6px 10px;
+      padding: 5px 10px;
       font-size: 11.5px;
       font-weight: 500;
       color: #141514;
@@ -684,7 +718,7 @@
     }
 
     .intercept-row + .intercept-row {
-      border-top: 1px solid #CDD2D0;
+      border-top: 1px solid #141514;
     }
 
     .intercept-row:hover {
@@ -701,7 +735,7 @@
       margin: 0;
       border-radius: 999px;
       background: #CDD2D0;
-      border: 1px solid #AFB2AF;
+      border: 1px solid #141514;
       cursor: pointer;
       transition: background-color 140ms ease, border-color 140ms ease;
     }
@@ -719,43 +753,49 @@
     }
 
     input[type="checkbox"]:checked {
-      background: #141514;
+      background: #16A34A;
       border-color: #141514;
     }
 
     input[type="checkbox"]:checked::before {
       transform: translateX(13px);
-      background: #EFF3F3;
+      background: #FFFFFF;
     }
 
     /* Actions & Buttons */
     .row {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
     }
 
     .row > button {
       flex: 1 1 0;
     }
 
-    .primary-actions {
+    .primary-actions,
+    .secondary-actions {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 6px;
+      gap: 8px;
     }
 
     .primary-actions button.primary {
       grid-column: 1 / -1;
-      height: 34px;
+      height: 32px;
       font-size: 12px;
     }
 
+    .secondary-actions #fallback,
+    .secondary-actions #copyDiagnostics {
+      grid-column: 1 / -1;
+    }
+
     button {
-      height: 29px;
+      height: 27px;
       padding: 0 10px;
-      border-radius: 4px;
-      border: 1px solid #141514;
+      border-radius: 5px;
+      border: 1.5px solid #141514;
       background: #FFFFFF;
       color: #141514;
       font-family: var(--ui-font);
@@ -785,20 +825,21 @@
     button.primary {
       background: #141514;
       color: #EFF3F3;
-      border: 1px solid #141514;
+      border: 1.5px solid #141514;
+      box-shadow: 2px 2px 0 #16A34A;
       font-weight: 700;
       letter-spacing: 0.01em;
     }
 
     button.primary:hover {
       background: #262826;
-      border-color: #262826;
+      border-color: #141514;
     }
 
     #fallback,
     #copyDiagnostics,
     #linkExtension {
-      border-color: #9FA4A1;
+      border-color: #141514;
       background: #FFFFFF;
       color: #141514;
     }
@@ -812,12 +853,12 @@
 
     .link-footer {
       justify-content: space-between;
-      padding-top: 2px;
+      padding-top: 1px;
     }
 
     #linkExtension {
       flex: 0 0 auto;
-      height: 26px;
+      height: 25px;
       padding: 0 9px;
     }
 
@@ -831,13 +872,19 @@
       gap: 6px;
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
-      font-size: 10.5px;
-      font-weight: 600;
+      font-size: 10px;
+      font-weight: 700;
       color: #141514;
-      padding: 3px 8px;
-      border-radius: 3px;
-      background: #E3E7E6;
-      border: 1px solid #CDD2D0;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: #FFFFFF;
+      border: 1px solid #141514;
+    }
+
+    #linkStatus:has(.dot.connected) {
+      background: #16A34A;
+      color: #FFFFFF;
+      border-color: #141514;
     }
 
     #linkStatus.muted {
@@ -853,7 +900,7 @@
     }
 
     .dot.connected {
-      background: #141514;
+      background: #FFFFFF;
     }
 
     .dot.offline {
@@ -864,8 +911,8 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding-top: 6px;
-      border-top: 1px solid #CDD2D0;
+      padding-top: 5px;
+      border-top: 1px solid #141514;
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 9.5px;
@@ -894,10 +941,15 @@
 
     <div class="terminal-body">
       <header class="term-header">
-        <div class="login-banner" aria-hidden="true">native host: ipc socket</div>
-        <div class="header-meta">
-          <div class="eyebrow">active tab probe</div>
-          <span id="count" class="badge">0</span>
+        <div class="header-top">
+          <div class="header-left">
+            <div class="login-banner" aria-hidden="true">native host: ipc socket</div>
+            <div class="eyebrow">active tab probe</div>
+          </div>
+          <div class="header-right">
+            <span class="ready-pill" aria-hidden="true">READY</span>
+            <span id="count" class="badge">0</span>
+          </div>
         </div>
         <div class="title-row">
           <h1>Enhanced MPV</h1>
@@ -973,7 +1025,7 @@
         <button id="options" type="button">Settings</button>
       </div>
 
-      <div class="row">
+      <div class="row secondary-actions">
         <button id="fallback" type="button">Fallback: Open Page URL via yt-dlp</button>
         <button id="copyDiagnostics" type="button">Copy diagnostics</button>
       </div>

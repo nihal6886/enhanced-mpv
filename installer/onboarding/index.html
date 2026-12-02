@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Enhanced MPV: Load Extension</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230D1117'/%3E%3Cpath d='M12 9.5L23.5 16L12 22.5V9.5Z' fill='%234ADE80'/%3E%3C/svg%3E" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141514'/%3E%3Cpath d='M12 9.5L23.5 16L12 22.5V9.5Z' fill='%2316A34A'/%3E%3C/svg%3E" />
 <style>
   :root {
   color-scheme: light;
@@ -108,13 +108,13 @@
     display: grid;
     place-items: center;
     padding: 28px 16px;
-    background-color: var(--bg-canvas);
+    background-color: #EFF3F3;
     background-image:
-      linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
-      linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      linear-gradient(to right, rgba(20, 21, 20, 0.05) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(20, 21, 20, 0.05) 1px, transparent 1px);
     background-size: 28px 28px, 28px 28px;
     background-position: center center, center center;
-    color: var(--text);
+    color: #141514;
     font-family: var(--term-font);
     font-size: 13px;
     line-height: 1.55;
@@ -123,121 +123,82 @@
     overflow-x: hidden;
   }
 
-  /* Animated Ambient Neon Background Gradient */
-  body::before {
-    content: "";
-    position: fixed;
-    top: -40vmax;
-    left: -40vmax;
-    width: 180vmax;
-    height: 180vmax;
-    z-index: 0;
-    pointer-events: none;
-    background:
-      radial-gradient(circle at 30% 35%, rgba(48, 209, 88, 0.36) 0%, rgba(48, 209, 88, 0.14) 24%, transparent 52%),
-      radial-gradient(circle at 70% 65%, rgba(100, 210, 255, 0.30) 0%, rgba(100, 210, 255, 0.10) 24%, transparent 50%),
-      radial-gradient(circle at 65% 28%, rgba(48, 209, 88, 0.24) 0%, transparent 45%);
-    filter: blur(36px);
-    -webkit-filter: blur(36px);
-    transform-origin: center center;
-    will-change: transform;
-    animation: ambientGradientShift 8s ease-in-out infinite alternate;
-  }
-
-  @keyframes ambientGradientShift {
-    0% {
-      transform: translate3d(-14%, -12%, 0) scale(0.92) rotate(-25deg);
-    }
-    33% {
-      transform: translate3d(10%, -14%, 0) scale(1.08) rotate(12deg);
-    }
-    66% {
-      transform: translate3d(14%, 10%, 0) scale(0.96) rotate(42deg);
-    }
-    100% {
-      transform: translate3d(-10%, 14%, 0) scale(1.1) rotate(75deg);
-    }
-  }
-
-  /* macOS Terminal Window Frame */
+  /* Die-Cut Sticker Card Window Frame */
   main {
     position: relative;
     z-index: 1;
     width: 100%;
     max-width: 660px;
-    background: var(--term-black);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-top-color: rgba(255, 255, 255, 0.22);
-    border-radius: 10px;
+    background: #FFFFFF;
+    border: 1.5px solid #141514;
+    border-radius: 8px;
     overflow: hidden;
-    box-shadow:
-      0 32px 80px -12px rgba(0, 0, 0, 0.96),
-      0 12px 32px -8px rgba(0, 0, 0, 0.8),
-      inset 0 1px 0 rgba(255, 255, 255, 0.14),
-      0 0 42px -16px var(--neon-rim);
-    transition: box-shadow 0.3s ease, border-color 0.3s ease;
+    box-shadow: 3px 3px 0 #141514;
+    transition: box-shadow 0.2s ease, border-color 0.2s ease;
   }
 
   main.is-complete {
-    border-color: rgba(48, 209, 88, 0.22);
-    border-top-color: rgba(48, 209, 88, 0.36);
-    box-shadow:
-      0 32px 80px -12px rgba(0, 0, 0, 0.96),
-      0 12px 32px -8px rgba(0, 0, 0, 0.8),
-      inset 0 1px 0 rgba(48, 209, 88, 0.24),
-      0 0 54px -16px rgba(48, 209, 88, 0.2);
+    border-color: #141514;
+    box-shadow: 3px 3px 0 #16A34A;
   }
 
-  /* macOS Terminal Titlebar */
+  /* Editorial Titlebar */
   .titlebar {
     display: grid;
     grid-template-columns: 72px 1fr 72px;
     align-items: center;
-    height: 30px;
-    padding: 0 12px;
-    background: linear-gradient(180deg, #323236 0%, #242427 100%);
-    border-bottom: 1px solid #141416;
+    height: 34px;
+    padding: 0 14px;
+    background: #EFF3F3;
+    border-bottom: 1.5px solid #141514;
     user-select: none;
   }
 
   .traffic-lights {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
   }
 
   .tl {
-    width: 12px;
-    height: 12px;
+    width: 11px;
+    height: 11px;
     border-radius: 50%;
-    box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.35);
+    border: 1px solid #141514;
   }
 
-  .tl-close { background: #ff5f57; }
-  .tl-min   { background: #febc2e; }
-  .tl-zoom  { background: #28c840; }
+  .tl-close { background: #EC4899; }
+  .tl-min   { background: #D97706; }
+  .tl-zoom  { background: #16A34A; }
 
   .window-title {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
-    font-size: 12px;
-    font-weight: 500;
-    color: #d1d1d6;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #141514;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
   .folder-glyph {
-    color: var(--cyan);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 5px;
+    border-radius: 3px;
+    border: 1px solid #141514;
+    background: #16A34A;
+    color: #FFFFFF;
+    font-size: 10px;
     font-weight: 700;
   }
 
-  /* Pitch-Black Terminal Viewport */
   .terminal-body {
-    background: var(--term-black);
+    background: #FFFFFF;
     padding: 20px 24px 24px;
   }
 
@@ -262,10 +223,15 @@
   }
 
   .eyebrow {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--green);
-    letter-spacing: 0.02em;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #FFFFFF;
+    background: #2563EB;
+    border: 1px solid #141514;
+    border-radius: 4px;
+    padding: 2px 7px;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
   }
 
   .status-wrap {
@@ -273,27 +239,30 @@
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: var(--muted);
+    color: #555956;
     font-variant-numeric: tabular-nums;
   }
 
   .ascii-bar {
-    color: var(--green);
+    color: #16A34A;
+    font-weight: 700;
     letter-spacing: -0.02em;
   }
 
   .status-badge {
-    padding: 1px 7px;
-    border-radius: 3px;
-    border: 1px solid var(--border-bright);
-    background: var(--term-elevated);
-    color: var(--text);
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid #141514;
+    background: #141514;
+    color: #FFFFFF;
+    font-weight: 700;
+    font-size: 11px;
   }
 
   main.is-complete .status-badge {
-    color: var(--green);
-    border-color: var(--green-border);
-    background: var(--green-soft);
+    color: #FFFFFF;
+    border-color: #141514;
+    background: #16A34A;
   }
 
   h1 {
@@ -314,9 +283,10 @@
   .mockup {
     margin: 0 0 18px;
     padding: 12px 14px;
-    background: var(--term-black);
-    border: 1px solid var(--border-bright);
+    background: #EFF3F3;
+    border: 1.5px solid #141514;
     border-radius: 6px;
+    box-shadow: 2px 2px 0 #141514;
   }
 
   .mockup-top {
@@ -326,13 +296,14 @@
     gap: 8px;
     padding-bottom: 9px;
     margin-bottom: 10px;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid #CDD2D0;
     font-size: 11.5px;
-    color: var(--muted);
+    color: #555956;
   }
 
   .mockup-url {
-    color: var(--cyan);
+    color: #2563EB;
+    font-weight: 700;
   }
 
   .mockup-controls {
@@ -349,24 +320,29 @@
     gap: 6px;
     padding: 4px 10px;
     border-radius: 4px;
-    border: 1px solid var(--border-bright);
-    background: var(--term-elevated);
+    border: 1px solid #141514;
+    background: #FFFFFF;
     font-size: 12px;
-    font-weight: 500;
-    color: var(--text);
+    font-weight: 600;
+    color: #141514;
     transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
   }
 
   .mockup[data-highlight="step-2"] .mockup-btn,
   .mockup[data-step2="true"] .mockup-btn {
-    border-color: var(--green);
-    background: var(--green-soft);
-    color: var(--green);
+    border-color: #141514;
+    background: #16A34A;
+    color: #FFFFFF;
   }
 
   .pasted-pill {
-    font-size: 11.5px;
-    color: var(--green);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid #141514;
+    background: #D97706;
+    color: #FFFFFF;
     opacity: 0;
     transform: translateY(2px);
     transition: opacity 0.18s ease, transform 0.18s ease;
@@ -383,21 +359,22 @@
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: var(--muted);
+    color: #555956;
     transition: color 0.15s ease;
   }
 
   .mockup[data-highlight="step-1"] .mockup-toggle,
   .mockup[data-step1="true"] .mockup-toggle {
-    color: var(--text);
+    color: #141514;
+    font-weight: 600;
   }
 
   .switch {
     width: 30px;
     height: 16px;
     border-radius: 99px;
-    border: 1px solid var(--border-bright);
-    background: #18181b;
+    border: 1px solid #141514;
+    background: #CDD2D0;
     position: relative;
     transition: background-color 0.2s ease, border-color 0.2s ease;
   }
@@ -410,22 +387,22 @@
     width: 10px;
     height: 10px;
     border-radius: 50%;
-    background: var(--muted);
+    background: #FFFFFF;
     transition: transform 0.2s ease, background-color 0.2s ease;
   }
 
   .mockup[data-highlight="step-1"] .switch {
-    border-color: var(--green);
+    border-color: #16A34A;
   }
 
   .mockup[data-step1="true"] .switch {
-    background: var(--green);
-    border-color: var(--green);
+    background: #16A34A;
+    border-color: #141514;
   }
 
   .mockup[data-step1="true"] .switch::after {
     transform: translateX(14px);
-    background: #000000;
+    background: #FFFFFF;
   }
 
   /* Terminal Checklist */
@@ -457,7 +434,7 @@
 
   .checklist {
     display: grid;
-    gap: 6px;
+    gap: 8px;
   }
 
   .task {
@@ -466,22 +443,23 @@
     gap: 10px;
     align-items: start;
     padding: 10px 12px;
-    border: 1px solid var(--border);
+    border: 1.5px solid #141514;
     border-radius: 6px;
-    background: var(--term-black);
+    background: #EFF3F3;
+    box-shadow: 2px 2px 0 #141514;
     cursor: pointer;
     user-select: none;
-    transition: background-color 0.14s ease, border-color 0.14s ease;
+    transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   }
 
   .task:hover {
-    background: var(--term-hover);
-    border-color: var(--border-bright);
+    background: #E3E7E6;
   }
 
   .task.checked {
-    border-color: #19261d;
-    background: #040805;
+    border-color: #141514;
+    background: #FFFFFF;
+    box-shadow: 2px 2px 0 #16A34A;
   }
 
   /* Terminal-style [ ] / [x] Checkbox */
@@ -517,7 +495,7 @@
 
   .task input[type="checkbox"]:checked + .check-glyph::before {
     content: "[x]";
-    color: var(--green);
+    color: #16A34A;
   }
 
   .task-title {
@@ -529,7 +507,8 @@
   }
 
   .step-num {
-    color: var(--green);
+    color: #16A34A;
+    font-weight: 700;
     margin-right: 4px;
   }
 
@@ -563,10 +542,10 @@
     display: inline-block;
     padding: 0 6px;
     font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text);
-    background: #141417;
-    border: 1px solid #3c3c42;
+    font-weight: 700;
+    color: #141514;
+    background: #FFFFFF;
+    border: 1px solid #141514;
     border-bottom-width: 2px;
     border-radius: 4px;
   }
@@ -728,7 +707,7 @@
             <span class="task-title"><span class="step-num">3.</span>Paste the folder path</span>
             <span class="task-desc">In the folder window, press <kbd id="mod-key">Ctrl</kbd> + <kbd>V</kbd> and press <kbd id="enter-key">Enter</kbd>.</span>
             <span class="task-desc" style="margin-top:8px;">Extension folder:
-              <code id="ext-path" style="display:inline-block;margin-top:4px;padding:4px 8px;border:1px solid var(--border-bright);background:var(--term-elevated);color:var(--green);cursor:pointer;user-select:all;">%LOCALAPPDATA%\Programs\Enhanced MPV\browser-extension</code>
+              <code id="ext-path" style="display:inline-block;margin-top:4px;padding:4px 8px;border:1.5px solid #141514;border-radius:4px;box-shadow:2px 2px 0 #16A34A;background:#FFFFFF;color:#141514;font-weight:600;cursor:pointer;user-select:all;">%LOCALAPPDATA%\Programs\Enhanced MPV\browser-extension</code>
               <span id="copy-status" style="margin-left:8px;color:var(--muted);font-size:11px;">click to copy</span>
             </span>
           </span>
