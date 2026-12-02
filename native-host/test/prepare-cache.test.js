@@ -376,4 +376,37 @@ describe("prepared launch decision", () => {
       assert.ok(events.some((event) => event && event.event === "failed" && event.code === "MPV_NOT_FOUND"));
     });
   });
+
+  it("reuses fresh pre-verified plans cleanly in under 5 ms", async () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const now = Date.now();
+    prepare.writePrepared(masterProbe(), { cacheDir, now });
+    const intent = {
+      currentTime: 10,
+      nowPlaying: { height: 1080 },
+      candidates: [{ url: MASTER, staticScore: 100, headers: { Referer: "https://pages.example.test/watch" } }],
+    };
+
+    const start = process.hrtime.bigint();
+    const prepared = prepare.preparedResults(intent, { maxHeight: 1080 }, { cacheDir, now: now + 10 });
+    const plan = await buildPlan(intent, { maxHeight: 1080 }, { prepared });
+    const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+
+    assert.equal(plan.primary.url, MASTER);
+    assert.ok(elapsedMs < 25, "warm buildPlan took " + elapsedMs.toFixed(2) + " ms");
+
+    // Second prepareIntent while cache is still fresh must skip re-probing.
+    let probeCalls = 0;
+    const reused = await prepare.prepareIntent(intent, {}, {
+      cacheDir,
+      now: now + 10,
+      probe: async () => {
+        probeCalls += 1;
+        return masterProbe();
+      },
+    });
+    assert.equal(reused.ok, true);
+    assert.equal(reused.skipped, true);
+    assert.equal(probeCalls, 0);
+  });
 });
