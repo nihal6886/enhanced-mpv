@@ -2,6 +2,7 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
+const os = require("node:os");
 const path = require("node:path");
 const { buildLaunchArgs } = require("../resolve-cache");
 const { isNativeMpv, resolveYtdlFormat, publicCommand, redactStderr, loadfilePlan, resumeStart } = require("../mpv-launcher");
@@ -11,6 +12,7 @@ function launch(overrides = {}) {
     playUrl: "https://cdn.example.test/stream.m3u8",
     headersPayload: {},
     useYtdl: false,
+    cacheDir: path.join(os.tmpdir(), "enhanced-mpv-test-isolated-cache"),
     ipcPipe: "\\\\.\\pipe\\enhanced-mpv-test",
     ...overrides,
   });
