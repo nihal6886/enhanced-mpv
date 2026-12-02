@@ -1,6 +1,10 @@
 "use strict";
 
+const os = require("os");
+const path = require("path");
+
 const MAX_MESSAGE = 1024 * 1024;
+const SYNTHESIZED_MASTER_RE = /^enhanced-mpv-[A-Za-z0-9_-]+\.m3u8$/;
 
 function encodeMessage(obj) {
   const json = Buffer.from(JSON.stringify(obj), "utf8");
@@ -186,6 +190,33 @@ function sanitizeEvent(event, options = {}) {
   return out;
 }
 
+// A synthesized master is the only local-file entry a plan may carry. Accept
+// exactly `enhanced-mpv-*.m3u8` under os.tmpdir(); resolve lexically so a
+// traversal, a URL, or a lookalike path elsewhere can never pass. The resolved
+// path is never included in an error: diagnostics stay path-free.
+function synthesizedMasterPath(raw) {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value || value.length > 4096 || /[\0\r\n]/.test(value)) return "";
+  if (value.startsWith("-")) return "";
+  let resolved;
+  let tmpRoot;
+  try {
+    resolved = path.resolve(value);
+    tmpRoot = path.resolve(os.tmpdir());
+  } catch {
+    return "";
+  }
+  if (!SYNTHESIZED_MASTER_RE.test(path.basename(resolved))) return "";
+  const relative = path.relative(tmpRoot, resolved);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return "";
+  // Windows paths are case-insensitive; keep the containment check honest on
+  // both sides without rejecting a temp dir whose casing differs from Temp.
+  const fold = (item) => (process.platform === "win32" ? item.toLowerCase() : item);
+  const rootPrefix = fold(tmpRoot.endsWith(path.sep) ? tmpRoot : tmpRoot + path.sep);
+  if (!fold(resolved).startsWith(rootPrefix)) return "";
+  return resolved;
+}
+
 // Validates an inbound launchPlan message. Returns normalized intent, prefs,
 // an optional explicit ladder, and whether loopback (fixture) URLs are allowed.
 function validateLaunchPlan(msg, options = {}) {
@@ -223,9 +254,36 @@ function validateLaunchPlan(msg, options = {}) {
   // sourceUrl/audioFiles/subs/effectiveUrl here made a host-built ladder play a
   // different stream than the one that was probed.
   const entry = (raw) => {
-    if (!raw || typeof raw !== "object" || !isSafePlanUrl(raw.url, urlPolicy)) return null;
+    if (!raw || typeof raw !== "object") return null;
+    const kind = cleanText(raw.kind || "stream", 40).toLowerCase();
     const start = finite(raw.start);
     const height = finite(raw.height);
+    // A generated local master has no remote URL to validate; its only allowed
+    // path is a host-created file inside os.tmpdir(). Ignore any raw.url so a
+    // remote URL can never masquerade as the primary.
+    if (kind === "hls-synthesized") {
+      const localPath = synthesizedMasterPath(raw.localPath);
+      if (!localPath) return null;
+      // sourceUrl is the remote manifest the master wraps. It is only used for
+      // a thin retry; the planned player itself must open localPath.
+      const sourceUrl = typeof raw.sourceUrl === "string" && isSafePlanUrl(raw.sourceUrl, urlPolicy)
+        ? String(raw.sourceUrl) : "";
+      return {
+        url: localPath,
+        localPath,
+        sourceUrl,
+        effectiveUrl: "",
+        audioUrl: "",
+        audioHeaders: {},
+        kind,
+        headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+        start: start && start > 0 ? Math.min(start, 86400) : 0,
+        height: height && height > 0 ? height : 0,
+        audioFiles: [],
+        subs: [],
+      };
+    }
+    if (!isSafePlanUrl(raw.url, urlPolicy)) return null;
     const sourceUrl = typeof raw.sourceUrl === "string" && isSafePlanUrl(raw.sourceUrl, urlPolicy)
       ? String(raw.sourceUrl) : "";
     const effectiveUrl = typeof raw.effectiveUrl === "string" && isSafePlanUrl(raw.effectiveUrl, urlPolicy)
@@ -238,7 +296,7 @@ function validateLaunchPlan(msg, options = {}) {
       effectiveUrl,
       audioUrl,
       audioHeaders: cleanHeaders(raw.audioHeaders, sanitizeHeaderValue),
-      kind: cleanText(raw.kind || "stream", 40),
+      kind,
       headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
       start: start && start > 0 ? Math.min(start, 86400) : 0,
       height: height && height > 0 ? height : 0,
@@ -299,5 +357,6 @@ module.exports = {
   cleanText,
   cleanHeaders,
   sanitizeEvent,
+  synthesizedMasterPath,
   validateLaunchPlan,
 };

@@ -33,6 +33,15 @@ const DEFAULTS = {
   // Card S5: hint-driven prepare of the stream plan. false disables the
   // detached prepare worker; launches then use the 400 ms probe race again.
   prepareStreams: true,
+  // Verified-Primary Contract: probe the top candidates concurrently and only
+  // promote a stream whose manifest (and, for signed manifests, its first
+  // segment) answered. false restores the legacy blind promotion.
+  verifiedPrimary: true,
+  // Verify a signed manifest's first media segment with Range: bytes=0-0
+  // instead of fetching the playlist a second time.
+  verifySegmentFetch: true,
+  // Delete a generated local master after this long; mpv has opened it by then.
+  synthesizedMasterTtlMs: 30000,
   performanceGovernorTier: "auto",
   // Card O5-2: launcher-side demuxer readahead ramp. Off until its gate passes.
   readaheadRamp: false,

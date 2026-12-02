@@ -1,7 +1,14 @@
 "use strict";
-const { isSafeUrl, probeHeaderMap, ytdlSupported } = require("./sanitizer");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const crypto = require("crypto");
+const { isSafeUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
 
 const PROBE_TIMEOUT_MS = 1500;
+// Verified-Primary Contract: one request may never block a launch longer than
+// this. Early abort usually settles the losers far sooner.
+const VERIFY_TIMEOUT_MS = 1200;
 const RACE_BUDGET_MS = 400;
 const SCORE_GRACE_MS = 300;
 const MAX_CANDIDATES = 3;
@@ -10,21 +17,48 @@ const PROBE_RANGE_BYTES = 1024;      // first attempt: Range bytes=0-1023
 const PROBE_READ_CAP = 4096;         // never buffer more than 4 KB per probe
 const MEDIA_PLAYLIST_CAP = 65536;    // media playlists can be large; 1 KB truncates them
 const RETRY_STATUSES = new Set([400, 403, 405, 416, 501]); // Range/HEAD blocked -> plain GET
+const VERIFY_SEGMENT_RANGE = "bytes=0-0";
+const SYNTHESIZED_MASTER_TTL_MS = 30000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 function compareStrings(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
+// One request's own 1200 ms ceiling, linked to the race's shared controller so
+// the first verified candidate can cancel every slower loser still in flight.
+function linkedAbort(timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+  if (typeof timer.unref === "function") timer.unref();
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onAbort);
+  }
+  return {
+    signal: controller.signal,
+    release() {
+      clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
 // The probe must send exactly what the launcher will send. Kept as a thin
-// wrapper so a bare map and an {headers} entry behave identically.
+// wrapper so a bare map and an {headers} entry behave identically. Going
+// through launchHeaders (not a hand-rolled copy) means the probe sees the same
+// canonical, deduplicated, denied-header-filtered map mpv receives.
 function headerMap(headers) {
+  let entry = { headers: headers || {} };
   if (Array.isArray(headers)) {
     const map = {};
     for (const header of headers) if (header && header.name) map[header.name] = header.value;
-    return probeHeaderMap({ headers: map });
+    entry = { headers: map };
   }
-  return probeHeaderMap({ headers: headers || {} });
+  const out = {};
+  for (const item of launchHeaders(entry).map.values()) out[item.name] = item.value;
+  return out;
 }
 
 function urlPath(value) {
@@ -49,9 +83,8 @@ function isManifestUrl(value) { return MANIFEST_EXT_RE.test(urlPath(value)); }
 // Tokenized proxy manifests (FebBox / hls.shegu.net style) sign the URL for the
 // page's own player. Probing one can rotate or spend the signature before mpv
 // asks for it, which surfaced as a 403 on a URL that had just probed 206.
-const SIGNED_QUERY_RE = /^(?:key\d+|sign|signature|token|expires?|expiry|hdnts|policy|sig|auth|auth_key|hash)$/i;
-function isSignedManifestUrl(value) {
-  if (!/\.m3u8$/i.test(urlPath(value))) return false;
+const SIGNED_QUERY_RE = /^(?:key\d*|sign|signature|token|expires?|expiry|hdnts|policy|sig|auth|auth_key|hash)$/i;
+function hasSignedQuery(value) {
   try {
     const parsed = new URL(String(value));
     for (const name of parsed.searchParams.keys()) {
@@ -59,6 +92,22 @@ function isSignedManifestUrl(value) {
     }
   } catch { /* not a parseable URL */ }
   return false;
+}
+function isSignedManifestUrl(value) {
+  if (!/\.m3u8$/i.test(urlPath(value))) return false;
+  return hasSignedQuery(value);
+}
+
+// An extensionless proxy manifest (hls.shegu.net/m3u8_proxy/<id>/video) carries
+// the same KEY*/sign/expires query parameters without a .m3u8 path. A captured
+// HLS candidate with one of those parameters must take the segment-only path
+// too, or a plain manifest probe spends the playlist token.
+function isSignedManifestCandidateUrl(candidate) {
+  const url = candidate && candidate.url;
+  if (!url) return false;
+  if (isSignedManifestUrl(url)) return true;
+  const kind = String((candidate && candidate.kind) || "").toLowerCase();
+  return kind.startsWith("hls-") && hasSignedQuery(url);
 }
 
 // A signed manifest is only safe to hand straight to mpv when the capture also
@@ -285,6 +334,24 @@ function parseHls(text, baseUrl, meta = {}) {
   };
 }
 
+// The first real media URI in a media playlist: the first non-tag line after
+// #EXTINF. #EXT-X-MAP init segments are deliberately skipped because a ranged
+// init box proves nothing about whether the media segment can be fetched.
+function firstMediaSegmentUrl(text, baseUrl) {
+  const lines = String(text || "").split(/\r?\n/).map((line) => line.trim());
+  let afterExtinf = false;
+  for (const line of lines) {
+    if (!line) continue;
+    if (/^#EXTINF:/i.test(line)) { afterExtinf = true; continue; }
+    if (line.startsWith("#")) continue;
+    if (afterExtinf) return absoluteUrl(line, baseUrl);
+    // A malformed playlist without EXTINF: accept the first plain URI that is
+    // not an init segment, so verification never fails only on formatting.
+    if (!isInitSegmentUrl(absoluteUrl(line, baseUrl) || "")) return absoluteUrl(line, baseUrl);
+  }
+  return null;
+}
+
 function classifyBody(body, contentType) {
   const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body || "");
   const text = bytes.toString("utf8");
@@ -340,7 +407,7 @@ async function readProbeBody(response, maxBytes) {
 async function probeCandidate(candidate, options = {}) {
   const startedAt = Date.now();
   const timeoutMs = Math.min(PROBE_TIMEOUT_MS, Math.max(1, Number(options.timeoutMs) || PROBE_TIMEOUT_MS));
-  const deadline = startedAt + timeoutMs; // ONE 1500 ms ceiling across both attempts
+  const deadline = startedAt + timeoutMs; // ONE ceiling across both attempts
   const url = candidate && candidate.url;
   const fail = (reason, extra = {}) => ({ candidate, ok: false, reason, elapsedMs: Date.now() - startedAt, completedAt: Date.now(), ...extra });
   if (!isSafeUrl(url)) return fail("unsafe URL");
@@ -348,16 +415,16 @@ async function probeCandidate(candidate, options = {}) {
   if (isSegmentCandidate(candidate)) return fail("media segment");
   const fetchImpl = options.fetch || globalThis.fetch;
   const baseHeaders = headerMap(candidate.headers);
+  const manifestRequest = isManifestUrl(url);
   let lastStatus = 0;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const remaining = deadline - Date.now();
     if (attempt > 0 && remaining < 50) break;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1, remaining));
+    const link = linkedAbort(Math.max(1, remaining), options.signal);
     try {
       const headers = { ...baseHeaders };
-      if (attempt === 0 && !isManifestUrl(url)) headers.Range = `bytes=0-${PROBE_RANGE_BYTES - 1}`;
-      const response = await fetchImpl(url, { method: "GET", headers, signal: controller.signal });
+      if (attempt === 0 && !manifestRequest) headers.Range = `bytes=0-${PROBE_RANGE_BYTES - 1}`;
+      const response = await fetchImpl(url, { method: "GET", headers, signal: link.signal });
       const ttfbMs = Date.now() - startedAt;
       lastStatus = response.status;
       if (attempt === 0 && RETRY_STATUSES.has(response.status)) {
@@ -365,7 +432,10 @@ async function probeCandidate(candidate, options = {}) {
         try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
         continue;
       }
-      const { buffer, truncated } = await readProbeBody(response, PROBE_READ_CAP);
+      // A playlist must be read whole (synthesis reuses this exact body); a
+      // media file is capped so a Range-ignoring server cannot stream it all.
+      const readCap = manifestRequest ? MEDIA_PLAYLIST_CAP : PROBE_READ_CAP;
+      const { buffer, truncated } = await readProbeBody(response, readCap);
       const effectiveUrl = response.url || url; // resolve relative URIs against the FINAL URL
       const kind = classifyBody(buffer, response.headers && response.headers.get("content-type"));
       const parsed = kind === "hls" ? parseHls(buffer, effectiveUrl, { truncated }) : null;
@@ -380,6 +450,7 @@ async function probeCandidate(candidate, options = {}) {
         status: response.status,
         kind: parsed ? parsed.kind : kind,
         parsed,
+        manifestText: kind === "hls" || kind === "dash" ? buffer.toString("utf8") : "",
         headers: headersForUrl(baseHeaders, url, effectiveUrl),
         effectiveUrl,
         ttfbMs,
@@ -387,35 +458,217 @@ async function probeCandidate(candidate, options = {}) {
         completedAt: Date.now(),
       };
     } catch (error) {
-      return fail(error && error.name === "AbortError" ? "probe timeout" : "probe failed");
+      const aborted = Boolean(options.signal && options.signal.aborted);
+      return fail(aborted ? "probe aborted" : error && error.name === "AbortError" ? "probe timeout" : "probe failed");
     } finally {
-      clearTimeout(timer);
+      link.release();
     }
   }
   return fail("not playable", { status: lastStatus || undefined });
 }
 
-async function probeRace(candidates, options = {}) {
-  const selected = (Array.isArray(candidates) ? candidates : [])
-    .filter((item) => item && item.url && !isInitSegmentUrl(item.url) && !isSegmentCandidate(item))
-    .slice(0, MAX_CANDIDATES);
+// Read one manifest (or variant) with the launch headers and the 1200 ms
+// per-request ceiling. The body is returned so synthesis can reuse it instead
+// of asking the CDN for the same playlist a second time.
+async function fetchPlaylistText(url, headers, options = {}) {
+  const fetchImpl = options.fetchImpl || options.fetch || globalThis.fetch;
+  const link = linkedAbort(options.timeoutMs || VERIFY_TIMEOUT_MS, options.signal);
+  try {
+    const response = await fetchImpl(url, { method: "GET", headers, signal: link.signal });
+    if (response.status !== 200 && response.status !== 206) {
+      try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
+      return { ok: false, status: response.status };
+    }
+    const { buffer, truncated } = await readProbeBody(response, MEDIA_PLAYLIST_CAP);
+    return {
+      ok: true,
+      status: response.status,
+      buffer,
+      truncated,
+      effectiveUrl: response.url || url,
+    };
+  } finally {
+    link.release();
+  }
+}
+
+// Signed manifests are verified without spending the playlist token twice:
+// fetch the playlist text once, then prove the first media segment answers
+// with Range: bytes=0-0. The fetched text travels back to buildPlan so
+// synthesizeMaster never has to request the playlist again.
+async function verifySignedCandidate(candidate, options = {}) {
   const startedAt = Date.now();
-  const probe = options.probe || ((candidate) => probeCandidate(candidate, options));
+  const timeoutMs = Math.min(VERIFY_TIMEOUT_MS, Math.max(1, Number(options.timeoutMs) || VERIFY_TIMEOUT_MS));
+  const baseHeaders = headerMap(candidate && candidate.headers);
+  const fail = (reason, extra = {}) => ({
+    candidate, ok: false, reason, signed: true,
+    elapsedMs: Date.now() - startedAt, completedAt: Date.now(), ...extra,
+  });
+  const url = candidate && candidate.url;
+  if (!isSafeUrl(url)) return fail("unsafe URL");
+  try {
+    const manifest = await fetchPlaylistText(url, baseHeaders, { ...options, timeoutMs });
+    if (!manifest.ok) return fail("not playable", { status: manifest.status || undefined });
+    const effectiveUrl = manifest.effectiveUrl;
+    const manifestText = manifest.buffer.toString("utf8");
+    if (!/^#EXTM3U/i.test(manifestText.replace(/^\uFEFF/, "").trimStart())) {
+      return fail("not playable", { status: manifest.status });
+    }
+    const parsed = parseHls(manifestText, effectiveUrl, { truncated: manifest.truncated });
+    if (parsed.drm) {
+      return fail("DRM protected", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
+    }
+
+    // A signed master cannot expose the segment itself; fetch its first media
+    // variant once, then use that playlist's first segment for the ranged check.
+    let mediaUrl = effectiveUrl;
+    let mediaText = manifestText;
+    let mediaParsed = parsed;
+    let fetchedVariant = null;
+    if (parsed.kind === "hls-master") {
+      const variant = parsed.variants[0];
+      if (!variant || !variant.url) {
+        return fail("media segment missing", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
+      }
+      const variantBody = await fetchPlaylistText(variant.url, headersForUrl(baseHeaders, effectiveUrl, variant.url), { ...options, timeoutMs });
+      if (!variantBody.ok) {
+        return fail("not playable", { status: variantBody.status || undefined, kind: parsed.kind, parsed, manifestText, effectiveUrl });
+      }
+      mediaUrl = variantBody.effectiveUrl;
+      mediaText = variantBody.buffer.toString("utf8");
+      mediaParsed = parseHls(mediaText, mediaUrl, { truncated: variantBody.truncated });
+      if (mediaParsed.drm) {
+        return fail("DRM protected", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
+      }
+      // planEntry must reuse this parsed body: fetching the signed variant a
+      // second time would spend its token after the ranged segment check.
+      fetchedVariant = { url: variant.url, parsed: mediaParsed, effectiveUrl: mediaUrl, text: mediaText };
+    }
+
+    const segmentUrl = firstMediaSegmentUrl(mediaText, mediaUrl);
+    if (!segmentUrl) {
+      return fail("media segment missing", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
+    }
+    const segmentHeaders = {
+      ...headersForUrl(baseHeaders, mediaUrl, segmentUrl),
+      Range: VERIFY_SEGMENT_RANGE,
+    };
+    const segment = await fetchPlaylistText(segmentUrl, segmentHeaders, { ...options, timeoutMs });
+    if (!segment.ok) {
+      return fail("not playable", { status: segment.status || undefined, kind: parsed.kind, parsed, manifestText, effectiveUrl });
+    }
+    // Some CDNs answer a missing object with HTML + 200. A one-byte fetch that
+    // comes back as an HTML document is not a verified media segment.
+    const head = segment.buffer.toString("utf8").replace(/^\uFEFF/, "").trimStart().toLowerCase();
+    if (head.startsWith("<!doctype html") || head.startsWith("<html")) {
+      return fail("not playable", { status: segment.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
+    }
+    return {
+      candidate,
+      ok: true,
+      reason: "playable (segment verified)",
+      status: manifest.status,
+      segmentStatus: segment.status,
+      kind: parsed.kind,
+      parsed,
+      manifestText,
+      mediaManifestText: mediaText,
+      fetchedVariant,
+      headers: headersForUrl(baseHeaders, url, effectiveUrl),
+      effectiveUrl,
+      signed: true,
+      segmentVerified: true,
+      elapsedMs: Date.now() - startedAt,
+      completedAt: Date.now(),
+    };
+  } catch (error) {
+    const aborted = Boolean(options.signal && options.signal.aborted);
+    return fail(aborted ? "probe aborted" : error && error.name === "AbortError" ? "probe timeout" : "probe failed");
+  }
+}
+
+// The Verified-Primary Contract entry point: signed manifests get the
+// segment-only check; every other URL keeps the existing manifest/media probe.
+async function verifyCandidate(candidate, options = {}) {
+  if (typeof options.probe === "function") {
+    const result = await options.probe(candidate);
+    return { candidate, ...result, completedAt: (result && result.completedAt) || Date.now() };
+  }
+  if (isSignedManifestCandidateUrl(candidate)) return verifySignedCandidate(candidate, options);
+  return probeCandidate(candidate, {
+    ...options,
+    timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, Number(options.timeoutMs) || VERIFY_TIMEOUT_MS)),
+  });
+}
+
+function selectVerifyCandidates(candidates) {
+  const selected = [];
+  const seen = new Set();
+  for (const candidate of (Array.isArray(candidates) ? candidates : [])) {
+    if (!candidate || !candidate.url) continue;
+    if (isInitSegmentUrl(candidate.url) || isSegmentCandidate(candidate)) continue;
+    const key = ladderKey({ effectiveUrl: candidate.url });
+    if (seen.has(key)) continue;
+    seen.add(key);
+    selected.push(candidate);
+    if (selected.length >= MAX_CANDIDATES) break;
+  }
+  return selected;
+}
+
+// Runs the top three distinct candidates at once. The first success starts the
+// score-grace window; when it closes the shared AbortController cancels every
+// slower loser. A rejecting probe can never reject the race.
+async function verifyCandidates(candidates, options = {}) {
+  const selected = selectVerifyCandidates(candidates);
+  const startedAt = Date.now();
+  const controller = new AbortController();
   const results = [];
+  let aborted = false;
+  let loserTimer = null;
+  const abortLosers = () => {
+    if (aborted) return;
+    aborted = true;
+    try { controller.abort(); } catch { /* already aborted */ }
+  };
+  const noteResult = (result) => {
+    if (!result || !result.ok || aborted || loserTimer) return;
+    const grace = Number.isFinite(Number(options.scoreGraceMs))
+      ? Math.max(0, Number(options.scoreGraceMs)) : SCORE_GRACE_MS;
+    if (grace === 0) { abortLosers(); return; }
+    loserTimer = setTimeout(abortLosers, grace);
+    if (typeof loserTimer.unref === "function") loserTimer.unref();
+  };
   const tasks = selected.map((candidate) =>
     Promise.resolve()
-      .then(() => probe(candidate))
+      .then(() => verifyCandidate(candidate, { ...options, signal: controller.signal }))
       .then((result) => {
-        results.push({ ...result, candidate: (result && result.candidate) || candidate, completedAt: (result && result.completedAt) || Date.now() });
+        const normalized = {
+          ...result,
+          candidate: (result && result.candidate) || candidate,
+          completedAt: (result && result.completedAt) || Date.now(),
+        };
+        results.push(normalized);
+        noteResult(normalized);
+        return normalized;
       })
       .catch(() => {
         // A rejecting probe must never reject the race (unhandled rejection).
-        results.push({ candidate, ok: false, reason: "probe failed", elapsedMs: Date.now() - startedAt, completedAt: Date.now() });
+        const failed = { candidate, ok: false, reason: "probe failed", elapsedMs: Date.now() - startedAt, completedAt: Date.now() };
+        results.push(failed);
+        return failed;
       })
   );
-  const allDone = Promise.all(tasks);
-  const budget = Number.isFinite(Number(options.raceBudgetMs)) ? Number(options.raceBudgetMs) : RACE_BUDGET_MS;
-  await Promise.race([allDone, sleep(Math.max(1, budget))]);
+  const allDone = Promise.allSettled(tasks);
+  const budget = Number(options.raceBudgetMs);
+  if (Number.isFinite(budget) && budget > 0) {
+    // Legacy prepare-path ceiling. Production waits for allSettled because the
+    // aborted losers settle immediately after the grace window.
+    await Promise.race([allDone, sleep(Math.max(1, budget)).then(() => abortLosers())]);
+  } else {
+    await allDone;
+  }
+  if (loserTimer) clearTimeout(loserTimer);
   const valid = results.filter((result) => result.ok).sort((a, b) =>
     a.completedAt - b.completedAt ||
     (Number(b.candidate.staticScore) || 0) - (Number(a.candidate.staticScore) || 0) ||
@@ -423,7 +676,8 @@ async function probeRace(candidates, options = {}) {
   );
   if (valid.length === 0) return { winner: null, results, elapsedMs: Date.now() - startedAt };
   const first = valid[0];
-  const grace = Number.isFinite(Number(options.scoreGraceMs)) ? Number(options.scoreGraceMs) : SCORE_GRACE_MS;
+  const grace = Number.isFinite(Number(options.scoreGraceMs))
+    ? Math.max(0, Number(options.scoreGraceMs)) : SCORE_GRACE_MS;
   const graceEnd = first.completedAt + grace;
   const contenders = valid.filter((result) => result.completedAt <= graceEnd);
   const winner = contenders.reduce((best, result) => {
@@ -432,6 +686,11 @@ async function probeRace(candidates, options = {}) {
     return score > bestScore + 15 ? result : best;
   }, first);
   return { winner, results, elapsedMs: Date.now() - startedAt };
+}
+
+// Backwards-compatible name used by prepare-cache and the existing tests.
+async function probeRace(candidates, options = {}) {
+  return verifyCandidates(candidates, options);
 }
 
 // Dolby Vision profile 5 renders wrong without libplacebo; prefer a compatible
@@ -528,7 +787,13 @@ async function planEntry(result, intent, prefs, options) {
     (intent.nowPlaying && (intent.nowPlaying.height || intent.nowPlaying.videoHeight));
   const variant = parsed && parsed.kind === "hls-master" ? pickVariant(parsed.variants, currentHeight, prefs.maxHeight) : null;
   const url = variant ? variant.url : result.candidate.url;
-  const media = variant ? await readHlsMedia(url, result.headers, options) : parsed;
+  // A signed master's variant was already fetched (and its first segment
+  // checked) by verifyCandidate; reusing that body keeps the token single-use.
+  const fetchedVariant = variant && result.fetchedVariant && result.fetchedVariant.url === variant.url
+    ? result.fetchedVariant : null;
+  const media = fetchedVariant
+    ? fetchedVariant.parsed
+    : variant ? await readHlsMedia(url, result.headers, options) : parsed;
   if (media && media.drm) return null; // master was clean but the variant is encrypted
   const live = media ? media.live : null;
   const pageLive = intent.live === true ||
@@ -658,6 +923,128 @@ function splitAudioFor(winner, intent, raceResults) {
   };
 }
 
+function hlsAttribute(value, fallback = "") {
+  const clean = String(value == null ? "" : value)
+    .replace(/[\r\n]/g, " ")
+    .replace(/"/g, "'")
+    .replace(/,/g, " ")
+    .trim()
+    .slice(0, 120);
+  return clean || fallback;
+}
+
+function synthesizedRenditions(items, baseUrl, kinds) {
+  const out = [];
+  const seen = new Set();
+  for (const item of (Array.isArray(items) ? items : [])) {
+    if (!item || !item.url) continue;
+    if (kinds && !kinds.test(String(item.url).split(/[?#]/)[0])) continue;
+    const url = absoluteUrl(item.url, baseUrl);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push({
+      url,
+      language: hlsAttribute(item.language, ""),
+      name: hlsAttribute(item.name || item.label, ""),
+    });
+  }
+  return out;
+}
+
+function synthesizedMasterPath() {
+  return path.join(os.tmpdir(), "enhanced-mpv-" + crypto.randomBytes(8).toString("hex") + ".m3u8");
+}
+
+function scheduleSynthesizedMasterCleanup(localPath, ttlMs) {
+  const ttl = Number(ttlMs);
+  if (!Number.isFinite(ttl) || ttl <= 0) return;
+  const timer = setTimeout(() => {
+    try { fs.unlinkSync(localPath); } catch { /* already gone */ }
+  }, ttl);
+  if (typeof timer.unref === "function") timer.unref();
+}
+
+// No real master playlist exists, but the capture carries a video media
+// playlist plus split audio / WebVTT subtitle tracks. HLS has no other way to
+// bind those renditions to one stream, so write a small master into the OS temp
+// dir. `manifestText` is the body verifyCandidate already fetched: writing the
+// local file never makes a second HTTP request. Returns null (and leaves the
+// ladder untouched) when a real master is present or there is nothing to pair.
+function synthesizeMaster(entry, intent = {}, options = {}) {
+  if (!entry || !entry.url || !isSafeUrl(entry.url)) return null;
+  const entryKind = String(entry.kind || "").toLowerCase();
+  if (entryKind === "hls-master" || entryKind === "hls-synthesized") return null;
+  if (!/^hls-(?:media|video-only)$/.test(entryKind)) return null;
+  const manifestText = String(options.manifestText || entry.manifestText || "");
+  // A variant picked out of a real master already has one; never wrap it.
+  if (manifestText && /^#EXT-X-STREAM-INF:/im.test(manifestText)) return null;
+  if (entry.sourceUrl && entry.sourceUrl !== entry.url) return null;
+
+  const baseUrl = entry.effectiveUrl || entry.sourceUrl || entry.url;
+  const audio = synthesizedRenditions(entry.audioFiles, baseUrl);
+  // Page <track> URLs are relative to the page, HLS rendition URLs to the
+  // manifest; buildPlan already resolves both, this keeps direct callers safe.
+  const subs = synthesizedRenditions(entry.subs, intent.pageUrl || baseUrl, /\.(?:vtt|srt|ass)$/i);
+  if (!audio.length && !subs.length) return null;
+  const videoUri = absoluteUrl(entry.url, baseUrl);
+  if (!videoUri) return null;
+
+  const lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"];
+  audio.forEach((item, index) => {
+    const attrs = [
+      "TYPE=AUDIO",
+      'GROUP-ID="aud"',
+      'NAME="' + hlsAttribute(item.name, item.language || (index === 0 ? "Default" : "Audio " + (index + 1))) + '"',
+    ];
+    if (item.language) attrs.push('LANGUAGE="' + item.language + '"');
+    attrs.push("DEFAULT=" + (index === 0 ? "YES" : "NO"), "AUTOSELECT=YES", 'URI="' + item.url + '"');
+    lines.push("#EXT-X-MEDIA:" + attrs.join(","));
+  });
+  subs.forEach((item, index) => {
+    const attrs = [
+      "TYPE=SUBTITLES",
+      'GROUP-ID="subs"',
+      'NAME="' + hlsAttribute(item.name, item.language || "Subtitles " + (index + 1)) + '"',
+    ];
+    if (item.language) attrs.push('LANGUAGE="' + item.language + '"');
+    attrs.push("DEFAULT=" + (index === 0 ? "YES" : "NO"), "AUTOSELECT=YES", 'URI="' + item.url + '"');
+    lines.push("#EXT-X-MEDIA:" + attrs.join(","));
+  });
+  const bandwidth = Math.max(1, Math.round(
+    Number(entry.bandwidth) ||
+    Number(intent.bandwidth) ||
+    Number(intent.nowPlaying && intent.nowPlaying.bandwidth) ||
+    8000000
+  ));
+  const streamAttrs = ["BANDWIDTH=" + bandwidth];
+  if (audio.length) streamAttrs.push('AUDIO="aud"');
+  if (subs.length) streamAttrs.push('SUBTITLES="subs"');
+  lines.push("#EXT-X-STREAM-INF:" + streamAttrs.join(","), videoUri, "");
+
+  const localPath = synthesizedMasterPath();
+  try {
+    fs.writeFileSync(localPath, lines.join("\n"), "utf8");
+  } catch {
+    return null;
+  }
+  const ttlMs = Number.isFinite(Number(options.synthesizedMasterTtlMs))
+    ? Number(options.synthesizedMasterTtlMs) : SYNTHESIZED_MASTER_TTL_MS;
+  scheduleSynthesizedMasterCleanup(localPath, ttlMs);
+  return {
+    url: localPath,
+    localPath,
+    kind: "hls-synthesized",
+    sourceUrl: entry.sourceUrl || entry.url,
+    effectiveUrl: entry.url,
+    // Nested playlists still want the captured Referer/Origin/UA; index.js
+    // promotes these process-wide, so the master's children inherit them.
+    headers: entry.headers || {},
+    start: entry.start || null,
+    audioFiles: [],
+    subs: [],
+  };
+}
+
 // Proxy quirks can fail every probe even though the top captured manifest is
 // playable. Allow the highest-scored captured HLS manifest (>= 1000) through
 // with its captured headers rather than returning primary: null.
@@ -706,15 +1093,14 @@ function pushPageRung(entries, intent, primary) {
   });
 }
 
-// A signed manifest that already carries the browser's Origin/Referer/UA is
-// promoted exactly like the no-winner fallback: no HTTP request, mpv becomes the
-// first client to touch the token. The paired audio still comes from the
-// captured candidates, so a FebBox video-only manifest keeps its sound.
+// The Signed-HLS escape hatch: when verification is disabled by config, keep
+// the old behavior for a tokenized first candidate and promote it without any
+// request. Default-on (verifiedPrimary/verifySegmentFetch true) never gets here.
 function signedManifestResult(candidate) {
   return {
     candidate,
     ok: true,
-    reason: "signed manifest (probe skipped)",
+    reason: "signed manifest (verification disabled)",
     kind: /master/i.test(String(candidate.kind)) ? "hls-master" : "hls-media",
     parsed: null,
     headers: headerMap(candidate.headers),
@@ -726,17 +1112,22 @@ function signedManifestResult(candidate) {
   };
 }
 
+// Signed manifests are verified by default: verifyCandidate fetches the
+// playlist once and proves its first segment with Range: bytes=0-0, so mpv is
+// never the first client to touch a token whose state is unknown.
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // Prepared results (fresh prepare-cache entries) replace the probe race; they
   // are not a separate plan. Everything below builds the ladder identically.
   const prepared = Array.isArray(options.prepared) ? options.prepared.filter(Boolean) : [];
   const candidates = Array.isArray(intent.candidates) ? intent.candidates : [];
-  const skipProbe = prepared.length === 0 && isSignedManifestCandidate(candidates[0]);
+  const skipSignedProbe = prepared.length === 0 &&
+    (options.verifiedPrimary === false || options.verifySegmentFetch === false) &&
+    isSignedManifestCandidate(candidates[0]);
   const race = prepared.length
     ? { results: prepared.slice(), winner: prepared[0] }
-    : skipProbe
+    : skipSignedProbe
       ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
-      : await probeRace(intent.candidates, options);
+      : await verifyCandidates(candidates, options);
   const playable = race.results.filter((result) => result.ok && !previewGate(result, intent));
   let winner = race.winner && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {
@@ -839,6 +1230,20 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // The same last rung for a variant+master capture: the master shares the
   // variant's signature, so one dead token exhausts both manifests.
   if (options.pageRung !== false) pushPageRung(entries, intent, primary);
+  // Verified-Primary Contract: when the verified stream is only a media
+  // playlist but the capture carries split audio/subtitles, HLS has no way to
+  // bind them without a master. Write one into the OS temp dir and promote it
+  // to index 0; the verified raw media playlist stays as the first fallback.
+  if (options.verifiedPrimary !== false) {
+    const synthesized = synthesizeMaster(entries[0], intent, {
+      ...options,
+      manifestText: winner && winner.manifestText,
+    });
+    if (synthesized) {
+      entries.unshift(synthesized);
+      if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
+    }
+  }
   return {
     primary: entries[0],
     fallbacks: entries.slice(1),
@@ -852,26 +1257,33 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
 
 module.exports = {
   PROBE_TIMEOUT_MS,
+  VERIFY_TIMEOUT_MS,
   RACE_BUDGET_MS,
   SCORE_GRACE_MS,
+  SYNTHESIZED_MASTER_TTL_MS,
   headerMap,
   isInitSegmentUrl,
   isManifestUrl,
   isSignedManifestUrl,
   isSignedManifestCandidate,
+  isSignedManifestCandidateUrl,
   isSegmentUrl,
   mp4Boxes,
   initOnlyBody,
   parseAttributeList,
   parseHls,
+  firstMediaSegmentUrl,
   drmInHls,
   drmInDash,
   classifyBody,
   probeCandidate,
+  verifyCandidate,
+  verifyCandidates,
   probeRace,
   pickVariant,
   previewGate,
   readHlsMedia,
+  synthesizeMaster,
   buildPlan,
   headersForUrl,
   pickAudioRendition,

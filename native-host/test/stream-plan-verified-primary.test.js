@@ -1,0 +1,326 @@
+"use strict";
+
+// Verified-Primary Contract: concurrent early-abort verification, signed
+// manifest segment-only checks (playlist token fetched once), local master
+// synthesis, and the protocol's os.tmpdir() enforcement for that local file.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { verifyCandidate, verifyCandidates, buildPlan, synthesizeMaster } = require("../stream-plan");
+const { validateLaunchPlan } = require("../protocol");
+
+const HLS_TYPE = { "content-type": "application/vnd.apple.mpegurl" };
+const MEDIA = Buffer.from("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-0.ts\n#EXT-X-ENDLIST\n");
+const MASTER = Buffer.from("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nvideo_720.m3u8\n");
+
+function fakeResponse({ body = "", status = 200, headers = {}, url = "" } = {}) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  return {
+    status,
+    url,
+    headers: new Headers(headers),
+    body: null,
+    arrayBuffer: async () => Uint8Array.from(buf).buffer,
+  };
+}
+
+function signedVideo(overrides = {}) {
+  return {
+    url: "https://cdn.test/video.m3u8?KEY2=1796111259&sign=video",
+    kind: "hls-video-only",
+    staticScore: 3000,
+    headers: {
+      accept: "*/*",
+      Referer: "https://page.test/watch",
+      Origin: "https://page.test",
+      "User-Agent": "Mozilla/5.0 Brave/158",
+    },
+    ...overrides,
+  };
+}
+
+function signedAudio(overrides = {}) {
+  return {
+    url: "https://cdn.test/audio.m3u8?token=audio",
+    kind: "hls-audio-only",
+    staticScore: 100,
+    headers: {
+      accept: "*/*",
+      Referer: "https://page.test/watch",
+      Origin: "https://page.test",
+      "User-Agent": "Mozilla/5.0 Brave/158",
+    },
+    ...overrides,
+  };
+}
+
+test("verifyCandidates probes the top 3 distinct candidates at once and aborts slower losers", async () => {
+  const calls = [];
+  const started = [];
+  const aborted = [];
+  const fetchMock = async (url, init) => {
+    calls.push({ url, headers: init.headers });
+    started.push({ url, at: Date.now() });
+    if (url.includes("fast")) {
+      return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+    }
+    return new Promise((resolve, reject) => {
+      init.signal.addEventListener("abort", () => {
+        aborted.push(url);
+        const error = new Error("aborted");
+        error.name = "AbortError";
+        reject(error);
+      });
+    });
+  };
+  const candidates = [
+    {
+      url: "https://a.test/fast.m3u8",
+      staticScore: 10,
+      headers: {
+        Referer: "https://page.test/first",
+        referer: "https://page.test/last",
+        Cookie: "sid=1",
+        Range: "bytes=9-9",
+      },
+    },
+    // Same normalized stream as the fast candidate: it must never take a slot.
+    { url: "https://a.test/fast.m3u8#frag", staticScore: 5 },
+    { url: "https://b.test/slow.m3u8", staticScore: 20 },
+    { url: "https://c.test/slow.m3u8", staticScore: 30 },
+  ];
+  const race = await verifyCandidates(candidates, { fetch: fetchMock, scoreGraceMs: 0 });
+
+  assert.equal(race.winner.candidate.url, "https://a.test/fast.m3u8");
+  assert.equal(race.results.length, 3);
+  assert.equal(started.length, 3, "only the top three distinct candidates start");
+  assert.equal(Math.max(...started.map((item) => item.at)) - Math.min(...started.map((item) => item.at)) < 50, true,
+    "candidates must start together, not sequentially");
+  assert.deepEqual(aborted.sort(), ["https://b.test/slow.m3u8", "https://c.test/slow.m3u8"]);
+  assert.equal(race.elapsedMs < 1000, true, "early abort must finish well before the 1200 ms cap");
+
+  // Exactly the deduplicated launchHeaders(candidate) map: Range is denied,
+  // Cookie survives, and two casing variants of Referer collapse to the last.
+  assert.equal(calls[0].headers.Referer, "https://page.test/last");
+  assert.equal(calls[0].headers.referer, undefined);
+  assert.equal(calls[0].headers.Range, undefined);
+  assert.equal(calls[0].headers.Cookie, "sid=1");
+});
+
+test("signed manifest: one playlist fetch, first segment verified with Range bytes=0-0", async () => {
+  const calls = [];
+  const fetchMock = async (url, init) => {
+    calls.push({ url, headers: init.headers });
+    if (/\.m3u8/.test(url)) {
+      return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+    }
+    return fakeResponse({ status: 206, body: Buffer.from([0x47]), headers: { "content-type": "video/mp2t" }, url });
+  };
+  const result = await verifyCandidate(signedVideo(), { fetch: fetchMock });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.signed, true);
+  assert.equal(result.segmentVerified, true);
+  assert.equal(result.manifestText, MEDIA.toString("utf8"));
+  assert.equal(calls.length, 2, "manifest + segment only");
+  assert.equal(calls[0].url, "https://cdn.test/video.m3u8?KEY2=1796111259&sign=video");
+  assert.equal(calls[0].headers.Range, undefined, "a signed playlist must never get a Range request");
+  assert.equal(calls[1].url, "https://cdn.test/seg-0.ts");
+  assert.equal(calls[1].headers.Range, "bytes=0-0");
+});
+
+test("an extensionless signed HLS proxy takes the segment-only path too", async () => {
+  const calls = [];
+  const url = "https://cdn.test/m3u8_proxy/8700/video?KEY7=web_player&expires=1999999999";
+  const result = await verifyCandidate(
+    signedVideo({ url, kind: "hls-video-only" }),
+    {
+      fetch: async (requestUrl, init) => {
+        calls.push({ url: requestUrl, headers: init.headers });
+        if (requestUrl === url) return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+        return fakeResponse({ status: 206, body: Buffer.from([0x47]), headers: { "content-type": "video/mp2t" }, url });
+      },
+    }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].headers.Range, undefined);
+  assert.equal(calls[1].headers.Range, "bytes=0-0");
+});
+
+test("synthesizeMaster writes a master with absolute audio/subtitle URIs and never re-fetches", async () => {
+  const calls = [];
+  const fetchMock = async (url, init) => {
+    calls.push({ url, headers: init.headers });
+    if (url.includes("video.m3u8")) return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+    if (url.includes("audio.m3u8")) return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+    return fakeResponse({ status: 206, body: Buffer.from([0x47]), headers: { "content-type": "video/mp2t" }, url });
+  };
+  const intent = {
+    pageUrl: "https://page.test/watch",
+    currentTime: 12,
+    tracks: [{ url: "subs/en.vtt", kind: "subtitles", language: "en", label: "English" }],
+    candidates: [signedVideo(), signedAudio()],
+  };
+  const plan = await buildPlan(intent, {}, { fetch: fetchMock });
+  const localPath = plan.primary.localPath;
+  try {
+    assert.equal(plan.primary.kind, "hls-synthesized");
+    assert.equal(plan.primary.url, localPath);
+    assert.equal(path.basename(localPath).startsWith("enhanced-mpv-"), true);
+    assert.equal(path.dirname(path.resolve(localPath)), path.resolve(os.tmpdir()));
+    assert.equal(fs.existsSync(localPath), true);
+
+    // video manifest + video segment + audio manifest + audio segment. Synthesis
+    // must reuse the video manifest text instead of fetching it a second time.
+    assert.equal(calls.length, 4);
+    assert.equal(calls.filter((call) => call.url.includes("video.m3u8")).length, 1);
+    assert.equal(calls.filter((call) => call.url.includes("audio.m3u8")).length, 1);
+
+    const master = fs.readFileSync(localPath, "utf8");
+    assert.match(master, /^#EXTM3U/m);
+    assert.match(master, /#EXT-X-STREAM-INF:BANDWIDTH=\d+,AUDIO="aud",SUBTITLES="subs"/);
+    assert.match(master, /#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud"/);
+    assert.match(master, /#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs"/);
+    assert.match(master, /URI="https:\/\/cdn\.test\/audio\.m3u8\?token=audio"/);
+    assert.match(master, /URI="https:\/\/page\.test\/subs\/en\.vtt"/);
+    assert.match(master, /https:\/\/cdn\.test\/video\.m3u8\?KEY2=1796111259&sign=video/);
+    // The verified raw media playlist stays behind the synthesized master.
+    assert.equal(plan.fallbacks[0].url, signedVideo().url);
+    assert.equal(plan.primary.audioFiles.length, 0, "audio is bound by the local master");
+  } finally {
+    try { fs.unlinkSync(localPath); } catch { /* already gone */ }
+  }
+});
+
+test("a signed master's variant playlist is fetched once and reused by the planner", async () => {
+  const masterUrl = "https://cdn.test/master.m3u8?token=master";
+  const variantUrl = "https://cdn.test/video_720.m3u8?token=variant";
+  const masterBody = Buffer.from(
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nvideo_720.m3u8?token=variant\n"
+  );
+  const calls = [];
+  const plan = await buildPlan(
+    {
+      pageUrl: "https://page.test/watch",
+      currentHeight: 720,
+      candidates: [{ url: masterUrl, kind: "hls-master", staticScore: 2000, headers: { Referer: "https://page.test/" } }],
+    },
+    {},
+    {
+      fetch: async (url, init) => {
+        calls.push({ url, headers: init.headers });
+        if (url === masterUrl) return fakeResponse({ body: masterBody, headers: HLS_TYPE, url });
+        if (url === variantUrl) return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+        return fakeResponse({ status: 206, body: Buffer.from([0x47]), headers: { "content-type": "video/mp2t" }, url });
+      },
+    }
+  );
+  assert.equal(plan.primary.url, variantUrl);
+  assert.equal(plan.primary.kind, "hls-media");
+  assert.equal(calls.filter((call) => call.url === masterUrl).length, 1);
+  assert.equal(calls.filter((call) => call.url === variantUrl).length, 1, "the signed variant must not be fetched twice");
+  assert.equal(calls.filter((call) => call.url.endsWith("seg-0.ts")).length, 1);
+  assert.equal(plan.fallbacks[0].url, masterUrl);
+});
+
+test("the verification opt-out restores the old blind signed promotion", async () => {
+  const videoUrl = "https://cdn.test/video.m3u8?KEY2=1796111259&sign=video";
+  const audioUrl = "https://cdn.test/audio.m3u8?token=audio";
+  let calls = 0;
+  const plan = await buildPlan(
+    {
+      pageUrl: "https://page.test/watch",
+      candidates: [
+        signedVideo(),
+        signedAudio(),
+      ],
+    },
+    {},
+    {
+      verifiedPrimary: false,
+      verifySegmentFetch: false,
+      fetch: async () => {
+        calls += 1;
+        return fakeResponse({ status: 500, url: videoUrl });
+      },
+    }
+  );
+  assert.equal(calls, 0, "the opt-out must not touch the signed playlist");
+  assert.equal(plan.primary.kind, "hls-media");
+  assert.equal(plan.primary.url, videoUrl);
+  assert.equal(plan.primary.audioFiles.length, 1);
+  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === audioUrl), false);
+});
+
+test("synthesizeMaster resolves relative URIs, rejects a real master, and leaves video-only alone", () => {
+  const entry = {
+    url: "https://cdn.test/hls/video.m3u8",
+    kind: "hls-media",
+    effectiveUrl: "https://cdn.test/hls/video.m3u8",
+    headers: { Referer: "https://page.test/" },
+    audioFiles: [{ url: "audio/en.m3u8", language: "en", name: "English" }],
+    subs: [{ url: "subs/en.vtt", language: "en", name: "English" }],
+  };
+  const local = synthesizeMaster(entry, { pageUrl: "https://page.test/watch" }, {
+    manifestText: MEDIA.toString("utf8"),
+    synthesizedMasterTtlMs: 0,
+  });
+  try {
+    assert.notEqual(local, null);
+    const master = fs.readFileSync(local.localPath, "utf8");
+    assert.match(master, /URI="https:\/\/cdn\.test\/hls\/audio\/en\.m3u8"/);
+    assert.match(master, /URI="https:\/\/page\.test\/subs\/en\.vtt"/);
+    assert.match(master, /https:\/\/cdn\.test\/hls\/video\.m3u8/);
+  } finally {
+    if (local) { try { fs.unlinkSync(local.localPath); } catch { /* already gone */ } }
+  }
+
+  assert.equal(synthesizeMaster({ ...entry, kind: "hls-master" }, {}, { manifestText: MASTER.toString("utf8") }), null);
+  assert.equal(synthesizeMaster({ ...entry, audioFiles: [], subs: [] }, {}, { manifestText: MEDIA.toString("utf8") }), null);
+  assert.equal(synthesizeMaster(entry, {}, { manifestText: MASTER.toString("utf8") }), null,
+    "a fetched real master body must never be wrapped again");
+});
+
+test("protocol accepts hls-synthesized only inside os.tmpdir() and never leaks the path", () => {
+  const tmpRoot = path.resolve(os.tmpdir());
+  const good = path.join(tmpRoot, "enhanced-mpv-abc123.m3u8");
+  const accepted = validateLaunchPlan({
+    ladder: [{
+      url: "https://cdn.test/video.m3u8",
+      localPath: good,
+      kind: "hls-synthesized",
+      sourceUrl: "https://cdn.test/video.m3u8",
+      headers: { Referer: "https://page.test/" },
+      start: 5,
+    }],
+  });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.ladder.length, 1);
+  assert.equal(accepted.ladder[0].kind, "hls-synthesized");
+  assert.equal(accepted.ladder[0].localPath, good);
+  assert.equal(accepted.ladder[0].url, good, "the raw url must not replace the local master");
+  assert.equal(accepted.ladder[0].sourceUrl, "https://cdn.test/video.m3u8");
+  assert.equal(accepted.ladder[0].headers.Referer, "https://page.test/");
+  assert.equal(accepted.ladder[0].start, 5);
+
+  const rejected = [
+    path.join(tmpRoot, "..", "enhanced-mpv-abc123.m3u8"),
+    path.join(tmpRoot, "evil.m3u8"),
+    path.join(process.cwd(), "enhanced-mpv-abc123.m3u8"),
+    "https://cdn.test/enhanced-mpv-abc123.m3u8",
+    "enhanced-mpv-abc123.m3u8",
+  ];
+  for (const localPath of rejected) {
+    const result = validateLaunchPlan({ ladder: [{ kind: "hls-synthesized", localPath }] });
+    assert.equal(result.ok, false, String(localPath));
+    const serialized = JSON.stringify(result);
+    assert.equal(serialized.includes(tmpRoot), false);
+    assert.equal(serialized.includes("enhanced-mpv-"), false);
+    assert.equal(serialized.includes("cdn.test"), false);
+  }
+});

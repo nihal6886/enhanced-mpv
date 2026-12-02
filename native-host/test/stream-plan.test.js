@@ -2,6 +2,7 @@
 // Assumes ./sanitizer allows public https:// URLs and passes normal header values.
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("fs");
 const {
   parseAttributeList, parseHls, mp4Boxes, initOnlyBody, classifyBody,
   probeCandidate, probeRace, pickVariant, previewGate, buildPlan,
@@ -431,14 +432,21 @@ test("split hls-video-only + hls-audio-only: probed audio URL is paired onto the
         completedAt: Date.now(),
       }), raceBudgetMs: 100 }
   );
-  assert.equal(plan.primary.url, videoUrl);
-  assert.equal(plan.primary.audioFiles.length, 1);
-  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
-  assert.equal(plan.audioFiles[0].url, audioUrl);
-  assert.equal(plan.primary.audioFiles[0].headers.Referer, "https://page.test/");
-  // The raw captured video URL is the primary itself; repeating it as a rung
-  // only produced a byte-identical retry (log: rungs=0:403,1:-).
-  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), false);
+  assert.equal(plan.primary.kind, "hls-synthesized");
+  assert.equal(plan.primary.url, plan.primary.localPath);
+  assert.equal(plan.primary.audioFiles.length, 0);
+  try {
+    const master = fs.readFileSync(plan.primary.localPath, "utf8");
+    assert.match(master, /#EXT-X-MEDIA:TYPE=AUDIO/);
+    assert.ok(master.includes(audioUrl));
+    assert.ok(master.includes(videoUrl));
+  } finally {
+    try { fs.unlinkSync(plan.primary.localPath); } catch { /* already gone */ }
+  }
+  // The verified raw video media playlist is the first retry rung, and the
+  // split audio playlist is bound by the master rather than played as video.
+  assert.equal(plan.fallbacks[0].url, videoUrl);
+  assert.equal(plan.fallbacks.some((rung) => rung.url === audioUrl), false);
 });
 
 test("split hls-video-only keeps the page URL as a ytdl fallback rung", async () => {
@@ -534,11 +542,16 @@ test("hls-video-only with the paired audio on the candidate attaches it without 
         completedAt: Date.now(),
       }), raceBudgetMs: 100 }
   );
-  assert.equal(plan.primary.url, videoUrl);
-  assert.equal(plan.primary.audioFiles.length, 1);
-  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
-  assert.equal(plan.primary.audioFiles[0].headers.Origin, "https://www.febbox.com");
-  assert.equal(plan.audioFiles[0].url, audioUrl);
+  assert.equal(plan.primary.kind, "hls-synthesized");
+  try {
+    const master = fs.readFileSync(plan.primary.localPath, "utf8");
+    assert.ok(master.includes(audioUrl));
+    assert.ok(master.includes(videoUrl));
+  } finally {
+    try { fs.unlinkSync(plan.primary.localPath); } catch { /* already gone */ }
+  }
+  assert.equal(plan.fallbacks[0].url, videoUrl);
+  assert.equal(plan.primary.audioFiles.length, 0);
 });
 
 test("a split audio playlist never becomes a video rung", async () => {
@@ -560,22 +573,26 @@ test("a split audio playlist never becomes a video rung", async () => {
         completedAt: Date.now(),
       }), raceBudgetMs: 100 }
   );
-  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
-  assert.equal(plan.primary.url, videoUrl);
+  assert.equal(plan.primary.kind, "hls-synthesized");
+  try {
+    const master = fs.readFileSync(plan.primary.localPath, "utf8");
+    assert.ok(master.includes(audioUrl));
+  } finally {
+    try { fs.unlinkSync(plan.primary.localPath); } catch { /* already gone */ }
+  }
+  assert.equal(plan.fallbacks[0].url, videoUrl);
   assert.equal(plan.fallbacks.some((rung) => rung.url === audioUrl), false);
 });
-test("a signed manifest with captured browser headers skips the probe and keeps its audio", async () => {
+test("a signed manifest with captured browser headers is segment-verified and keeps its audio", async () => {
   const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k.h265.m3u8?KEY2=1796111259&KEY0=2&KEY7=web_player&KEY8=1127680&sign=abc";
   const audioUrl = "https://hls.shegu.net/m3u8_proxy/video/1/audio_128.m3u8?KEY2=1796111259&sign=def";
-  // A real webRequest capture, not the synthesized Origin/Referer/UA trio: the
-  // blind promotion above only applies to a capture that proves a request.
   const browserHeaders = {
     accept: "*/*",
     Referer: "https://www.febbox.com/share/abc",
     Origin: "https://www.febbox.com",
     "User-Agent": "Mozilla/5.0 Brave/158",
   };
-  let probeCalls = 0;
+  const calls = [];
   const plan = await buildPlan(
     {
       pageUrl: "https://www.febbox.com/share/abc",
@@ -586,15 +603,36 @@ test("a signed manifest with captured browser headers skips the probe and keeps 
       ],
     },
     {},
-    { probe: async () => { probeCalls += 1; throw new Error("signed manifest must not be probed"); }, raceBudgetMs: 100 },
+    {
+      fetch: async (url, init) => {
+        calls.push({ url, headers: init.headers });
+        if (url === videoUrl || url === audioUrl) {
+          return fakeResponse({ body: MEDIA_VOD, headers: HLS_TYPE, url });
+        }
+        return fakeResponse({ status: 206, body: Buffer.from([0x47]), headers: { "content-type": "video/mp2t" }, url });
+      },
+    },
   );
-  assert.equal(probeCalls, 0);
-  assert.equal(plan.primary.url, videoUrl);
+  // The playlist token was spent once; the segment check is ranged and the
+  // already-fetched body feeds synthesis, so the manifest is never re-requested.
+  assert.equal(calls.filter((call) => call.url === videoUrl).length, 1);
+  const manifestCalls = calls.filter((call) => call.url === videoUrl || call.url === audioUrl);
+  for (const call of manifestCalls) assert.equal(call.headers.Range, undefined);
+  const segmentCalls = calls.filter((call) => call.url.endsWith(".ts"));
+  assert.ok(segmentCalls.length >= 1);
+  for (const call of segmentCalls) assert.equal(call.headers.Range, "bytes=0-0");
+  assert.equal(plan.primary.kind, "hls-synthesized");
   assert.equal(plan.primary.start, 2589);
   assert.equal(plan.primary.headers.Origin, "https://www.febbox.com");
-  assert.equal(plan.primary.audioFiles.length, 1);
-  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
-  assert.equal(plan.fallbacks.some((rung) => rung.url === videoUrl), false);
+  try {
+    const master = fs.readFileSync(plan.primary.localPath, "utf8");
+    assert.ok(master.includes(audioUrl));
+    assert.ok(master.includes(videoUrl));
+  } finally {
+    try { fs.unlinkSync(plan.primary.localPath); } catch { /* already gone */ }
+  }
+  assert.equal(plan.primary.audioFiles.length, 0);
+  assert.equal(plan.fallbacks[0].url, videoUrl);
 });
 
 test("a signed manifest without captured browser headers is still probed", async () => {
