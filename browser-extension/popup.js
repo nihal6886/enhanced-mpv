@@ -166,7 +166,9 @@ function renderLaunchStatus(status) {
   box.hidden = false;
   const live = ["planning", "planned", "starting", "playing", "failover"].includes(status.state);
   box.classList.toggle("live", live);
+  box.classList.toggle("playing", status.state === "playing");
   box.classList.toggle("failed", status.state === "failed");
+  if ($("perfectStamp")) $("perfectStamp").hidden = status.state !== "playing";
   if ($("launchStatusText")) $("launchStatusText").textContent = launchStatusLabel(status);
   const planned = status.planned || null;
   if ($("telPlan")) {
@@ -901,6 +903,29 @@ bindList($("subs"));
         renderFrame(0);
       }
     });
+
+    // Easter egg: clicking the EM header badge cycles pop-art stickers
+    const emBadge = document.getElementById("emBadge");
+    const stickerPop = document.getElementById("stickerPop");
+    if (emBadge && stickerPop) {
+      const stickers = [
+        { text: "Perfect", variant: "perfect" },
+        { text: "OMG!", variant: "omg" },
+        { text: "Yummy", variant: "yummy" },
+        { text: "🎧", variant: "phones" },
+      ];
+      let stickerIdx = -1;
+      emBadge.addEventListener("click", function cycleSticker() {
+        stickerIdx = (stickerIdx + 1) % stickers.length;
+        const item = stickers[stickerIdx];
+        stickerPop.textContent = item.text;
+        stickerPop.dataset.variant = item.variant;
+        stickerPop.hidden = false;
+        stickerPop.style.animation = "none";
+        void stickerPop.offsetWidth;
+        stickerPop.style.animation = "";
+      });
+    }
 
     // Keyboard shortcut: Cmd/Ctrl + Enter triggers primary Launch button
     window.addEventListener("keydown", function handleKeydown(e) {

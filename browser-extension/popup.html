@@ -9,6 +9,9 @@
     :root {
   color-scheme: light;
   --empv-canvas: #EFF3F3;
+  --empv-bg-canvas: #EFF3F3;
+  --empv-bg-card: #FFFFFF;
+  --empv-ink-primary: #141514;
   --empv-surface: #FFFFFF;
   --empv-surface-elevated: #FFFFFF;
   --empv-surface-card: #FFFFFF;
@@ -20,10 +23,16 @@
   --empv-dim: #AFB2AF;
   --empv-accent: #141514;
   --empv-accent-bright: #2E302E;
-  --empv-accent-vivid: #059669;
-  --empv-info: #0369A1;
-  --empv-warning: #B45309;
-  --empv-danger: #991B1B;
+  --empv-accent-vivid: #B6E548;
+  --empv-info: #56CBEF;
+  --empv-warning: #F6D649;
+  --empv-danger: #EB4C42;
+  --empv-sticker-lime: #B6E548;
+  --empv-sticker-cyan: #56CBEF;
+  --empv-sticker-coral: #EB4C42;
+  --empv-sticker-yellow: #F6D649;
+  --empv-sticker-pink: #F478B8;
+  --empv-sticker-cream: #F5EEDB;
   --empv-border: #CDD2D0;
   --empv-outline: #141514;
   --bg-canvas: var(--empv-canvas);
@@ -56,15 +65,15 @@
   --border-subtle: rgba(20,21,20,.06);
   --border-bright: rgba(20,21,20,.24);
   --border-focus: var(--empv-outline);
-  --emerald-soft: rgba(5,150,105,.10);
-  --emerald-border: rgba(5,150,105,.32);
-  --emerald-glow: rgba(5,150,105,.18);
-  --sky-soft: rgba(3,105,161,.09);
-  --sky-border: rgba(3,105,161,.28);
-  --amber-soft: rgba(180,83,9,.10);
-  --amber-border: rgba(180,83,9,.30);
-  --rose-soft: #FEE2E2;
-  --rose-border: rgba(153,27,27,.32);
+  --emerald-soft: rgba(182,229,72,.20);
+  --emerald-border: rgba(20,21,20,.32);
+  --emerald-glow: rgba(182,229,72,.30);
+  --sky-soft: rgba(86,203,239,.20);
+  --sky-border: rgba(20,21,20,.28);
+  --amber-soft: rgba(246,214,73,.22);
+  --amber-border: rgba(20,21,20,.30);
+  --rose-soft: rgba(235,76,66,.16);
+  --rose-border: rgba(235,76,66,.40);
   --term-black: var(--empv-canvas);
   --term-elevated: var(--empv-surface-elevated);
   --term-hover: var(--empv-surface-hover);
@@ -153,13 +162,54 @@
       justify-content: center;
       padding: 1px 6px;
       border-radius: 4px;
-      border: 1px solid #141514;
-      background: #16A34A;
-      color: #FFFFFF;
+      border: 1.5px solid #141514;
+      background: #B6E548;
+      color: #141514;
       font-family: var(--term-font);
       font-size: 9px;
-      font-weight: 700;
+      font-weight: 800;
       letter-spacing: 0.04em;
+      transform: rotate(-2deg);
+      cursor: pointer;
+      user-select: none;
+      transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    .folder-glyph:hover {
+      transform: rotate(2deg) scale(1.06);
+    }
+
+    .sticker-pop {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1.5px solid #141514;
+      box-shadow: 1.5px 1.5px 0 #141514;
+      font-family: var(--term-font);
+      font-size: 9px;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      text-transform: none;
+      color: #141514;
+      background: #56CBEF;
+      transform: rotate(2deg);
+      animation: stickerPop 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    .sticker-pop[hidden] {
+      display: none;
+    }
+
+    .sticker-pop[data-variant="omg"] { background: #F6D649; transform: rotate(-2deg); }
+    .sticker-pop[data-variant="yummy"] { background: #F5EEDB; transform: rotate(1.5deg); }
+    .sticker-pop[data-variant="phones"] { background: #F478B8; transform: rotate(-1.5deg); }
+
+    @keyframes stickerPop {
+      0% { transform: scale(0.5) rotate(-8deg); opacity: 0; }
+      70% { transform: scale(1.12) rotate(3deg); opacity: 1; }
+      100% { transform: scale(1) rotate(2deg); opacity: 1; }
     }
 
     .tty-dims {
@@ -169,9 +219,9 @@
       font-weight: 700;
       color: #141514;
       padding: 1px 6px;
-      border: 1px solid #141514;
+      border: 1.5px solid #141514;
       border-radius: 4px;
-      background: #FFFFFF;
+      background: #F5EEDB;
     }
 
     .terminal-body {
@@ -231,14 +281,15 @@
       height: 18px;
       padding: 0 6px;
       border-radius: 4px;
-      border: 1px solid #141514;
-      background: #16A34A;
-      color: #FFFFFF;
+      border: 1.5px solid #141514;
+      background: #B6E548;
+      color: #141514;
       font-family: var(--term-font);
       font-size: 9.5px;
-      font-weight: 700;
+      font-weight: 800;
       letter-spacing: 0.04em;
       text-transform: uppercase;
+      transform: rotate(-1.5deg);
     }
 
     .eyebrow {
@@ -258,18 +309,19 @@
       height: 18px;
       padding: 0 6px;
       border-radius: 4px;
-      border: 1px solid #141514;
-      background: #141514;
-      color: #FFFFFF;
+      border: 1.5px solid #141514;
+      background: #F478B8;
+      color: #141514;
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 10.5px;
-      font-weight: 700;
+      font-weight: 800;
+      transform: rotate(1.5deg);
     }
 
     .terminal-body:has(#videos input) #count.badge {
-      background: #16A34A;
-      color: #FFFFFF;
+      background: #B6E548;
+      color: #141514;
     }
 
     .title-row {
@@ -352,18 +404,20 @@
       content: "HLS · DASH · MP4";
       font-family: var(--term-font);
       font-size: 9px;
-      font-weight: 700;
+      font-weight: 800;
       letter-spacing: 0.04em;
-      color: #FFFFFF;
+      color: #141514;
       padding: 1px 6px;
-      border: 1px solid #141514;
+      border: 1.5px solid #141514;
       border-radius: 4px;
-      background: #2563EB;
+      background: #56CBEF;
+      transform: rotate(-1.5deg);
     }
 
     .card + .card strong::after {
       content: "VTT · SRT · ASS";
-      background: #D97706;
+      background: #F6D649;
+      transform: rotate(1.5deg);
     }
 
     #videos.list,
@@ -379,6 +433,12 @@
 
     #videos.list.muted,
     #subs.list.muted {
+      position: relative;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
       padding: 6px 8px;
       max-height: 52px;
       background: #EFF3F3;
@@ -386,6 +446,27 @@
       border-radius: 4px;
       color: #555956;
       font-size: 11px;
+    }
+
+    #videos.list.muted::after,
+    #subs.list.muted::after {
+      content: "Ready when you hit Play";
+      flex: 0 0 auto;
+      padding: 1px 5px;
+      border-radius: 3px;
+      border: 1px solid #141514;
+      background: #F5EEDB;
+      color: #141514;
+      font-family: var(--term-font);
+      font-size: 8.5px;
+      font-weight: 700;
+      transform: rotate(-1.5deg);
+    }
+
+    #subs.list.muted::after {
+      content: "Yummy";
+      background: #F478B8;
+      transform: rotate(1.5deg);
     }
 
     #videos.list > label,
@@ -509,9 +590,9 @@
     }
 
     .quality-tag.failover {
-      background: #FEE2E2;
-      color: #991B1B;
-      border-color: #991B1B;
+      background: #EB4C42;
+      color: #141514;
+      border-color: #141514;
     }
 
     .copy-url {
@@ -540,11 +621,12 @@
 
     /* Error Box */
     #errorBox.error {
-      background: #FEE2E2;
-      border: 1px solid #991B1B;
-      border-radius: 4px;
+      background: #EB4C42;
+      border: 1.5px solid #141514;
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 #141514;
       padding: 7px 9px;
-      color: #991B1B;
+      color: #141514;
       font-size: 11px;
     }
 
@@ -553,22 +635,22 @@
     }
 
     #errorText {
-      font-weight: 600;
+      font-weight: 700;
       word-break: break-word;
     }
 
     #copyCmd {
       padding: 4px 8px;
       font-size: 10.5px;
-      background: #FFFFFF;
-      color: #991B1B;
-      border: 1px solid #991B1B;
+      background: #F5EEDB;
+      color: #141514;
+      border: 1.5px solid #141514;
       border-radius: 4px;
     }
 
     #copyCmd:hover {
-      background: #991B1B;
-      color: #FFFFFF;
+      background: #F6D649;
+      color: #141514;
     }
 
     /* Launch Progress Pipeline */
@@ -645,8 +727,8 @@
     }
 
     .launch-status.failed {
-      background: #FEE2E2;
-      border-color: #991B1B;
+      background: #EB4C42;
+      border-color: #141514;
     }
 
     .launch-status-line {
@@ -664,21 +746,40 @@
     }
 
     .launch-status.live .launch-status-dot {
-      background: #16A34A;
+      background: #B6E548;
+      border: 1px solid #141514;
     }
 
     .launch-status.failed .launch-status-dot {
-      background: #991B1B;
+      background: #141514;
     }
 
     .launch-status-text {
       font-size: 11px;
-      font-weight: 600;
+      font-weight: 700;
       color: #141514;
     }
 
     .launch-status.failed .launch-status-text {
-      color: #991B1B;
+      color: #141514;
+    }
+
+    .perfect-stamp {
+      margin-left: auto;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1.5px solid #141514;
+      background: #56CBEF;
+      color: #141514;
+      font-family: var(--term-font);
+      font-size: 9px;
+      font-weight: 800;
+      transform: rotate(-2deg);
+      animation: stickerPop 280ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    .perfect-stamp[hidden] {
+      display: none;
     }
 
     .telemetry-strip {
@@ -753,13 +854,13 @@
     }
 
     input[type="checkbox"]:checked {
-      background: #16A34A;
+      background: #B6E548;
       border-color: #141514;
     }
 
     input[type="checkbox"]:checked::before {
       transform: translateX(13px);
-      background: #FFFFFF;
+      background: #141514;
     }
 
     /* Actions & Buttons */
@@ -826,14 +927,18 @@
       background: #141514;
       color: #EFF3F3;
       border: 1.5px solid #141514;
-      box-shadow: 2px 2px 0 #16A34A;
+      box-shadow: 2px 2px 0 #B6E548;
       font-weight: 700;
       letter-spacing: 0.01em;
+      transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
     }
 
     button.primary:hover {
-      background: #262826;
+      background: #B6E548;
+      color: #141514;
       border-color: #141514;
+      box-shadow: 2px 2px 0 #141514;
+      transform: translate(-1px, -1px) rotate(-0.6deg);
     }
 
     #fallback,
@@ -873,18 +978,19 @@
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 10px;
-      font-weight: 700;
+      font-weight: 800;
       color: #141514;
       padding: 2px 8px;
       border-radius: 4px;
-      background: #FFFFFF;
-      border: 1px solid #141514;
+      background: #F5EEDB;
+      border: 1.5px solid #141514;
     }
 
     #linkStatus:has(.dot.connected) {
-      background: #16A34A;
-      color: #FFFFFF;
+      background: #B6E548;
+      color: #141514;
       border-color: #141514;
+      transform: rotate(-1deg);
     }
 
     #linkStatus.muted {
@@ -900,11 +1006,12 @@
     }
 
     .dot.connected {
-      background: #FFFFFF;
+      background: #141514;
     }
 
     .dot.offline {
-      background: #991B1B;
+      background: #EB4C42;
+      border: 1px solid #141514;
     }
 
     .shell-footer {
@@ -933,8 +1040,9 @@
   <main class="terminal-window">
     <div class="titlebar">
       <div class="window-title">
-        <span class="folder-glyph" aria-hidden="true">EM</span>
+        <span id="emBadge" class="folder-glyph" title="Click for sticker!" aria-hidden="true">EM</span>
         <span id="platformStatus">Enhanced MPV</span>
+        <span id="stickerPop" class="sticker-pop" hidden aria-hidden="true">Perfect</span>
       </div>
       <span class="tty-dims" aria-hidden="true">⌘⏎</span>
     </div>
@@ -998,6 +1106,7 @@
         <div class="launch-status-line">
           <span class="launch-status-dot" aria-hidden="true"></span>
           <span id="launchStatusText" class="launch-status-text"></span>
+          <span id="perfectStamp" class="perfect-stamp" hidden aria-hidden="true">Perfect</span>
         </div>
         <div class="telemetry-strip">
           <span>plan <b id="telPlan">–</b></span>

@@ -24,15 +24,13 @@ function chunk(type, data) {
   return Buffer.concat([len, t, data, crc]);
 }
 
-// Dark rounded square + neon green play triangle.
-// Sizes include 16, 32, 48, 256 for crisp Windows/taskbar/icon rendering.
-const NEON_GREEN_BRIGHT = [74, 222, 128];   // #4ADE80
-const NEON_GREEN_DEEP = [34, 197, 94];      // #22C55E
-const TILE = [21, 24, 30];                  // #15181E dark rounded square background
+// Die-cut sticker badge: #B6E548 acid-lime / #56CBEF cyan split with #141514 ink outline & play triangle.
+// Sizes include 16, 32, 48, 128, 256 for crisp toolbar, taskbar, and icon rendering.
+const STICKER_LIME = [182, 229, 72];    // #B6E548
+const STICKER_CYAN = [86, 203, 239];    // #56CBEF
+const INK_PRIMARY = [20, 21, 20];       // #141514
 
-function inRoundedSquare(nx, ny) {
-  const h = 0.46;
-  const r = 0.2;
+function inRoundedBox(nx, ny, h, r) {
   const ax = Math.abs(nx);
   const ay = Math.abs(ny);
   if (ax > h || ay > h) return false;
@@ -45,26 +43,19 @@ function inRoundedSquare(nx, ny) {
 }
 
 function inPlay(nx, ny) {
-  const left = -0.14;
-  const apex = 0.24;
-  const half = 0.23;
+  const left = -0.13;
+  const apex = 0.23;
+  const half = 0.22;
   if (nx < left || nx > apex) return false;
   const t = (nx - left) / (apex - left);
   return Math.abs(ny) <= half * (1 - t);
 }
 
 function sampleColor(nx, ny) {
-  if (!inRoundedSquare(nx, ny)) return null;
-  if (inPlay(nx, ny)) {
-    const t = (ny + 0.5);
-    const mix = Math.max(0, Math.min(1, t));
-    return [
-      Math.round(NEON_GREEN_BRIGHT[0] * (1 - mix) + NEON_GREEN_DEEP[0] * mix),
-      Math.round(NEON_GREEN_BRIGHT[1] * (1 - mix) + NEON_GREEN_DEEP[1] * mix),
-      Math.round(NEON_GREEN_BRIGHT[2] * (1 - mix) + NEON_GREEN_DEEP[2] * mix),
-    ];
-  }
-  return TILE;
+  if (!inRoundedBox(nx, ny, 0.46, 0.20)) return null;
+  if (!inRoundedBox(nx, ny, 0.39, 0.14)) return INK_PRIMARY;
+  if (inPlay(nx, ny)) return INK_PRIMARY;
+  return nx + ny > 0.18 ? STICKER_CYAN : STICKER_LIME;
 }
 
 // 3x3 supersampling keeps the emblem crisp and smoothly antialiased at every
@@ -141,9 +132,8 @@ function makeIco(entries) {
   return Buffer.concat([header, dir, ...images]);
 }
 
-// Inno Setup wizard bitmaps: dark studio (#0D1117) + neon green (#4ADE80)
-const DARK_STUDIO = [13, 17, 23];       // #0D1117
-const NEON_GREEN = [74, 222, 128];      // #4ADE80
+// Inno Setup wizard bitmaps: #EFF3F3 paper + #141514 ink + #B6E548 acid lime
+const PAPER_BG = [239, 243, 243];       // #EFF3F3
 
 function makeBmp(width, height, drawFn) {
   // 24-bit BMP, bottom-up, no compression
@@ -179,17 +169,19 @@ function makeBmp(width, height, drawFn) {
   return Buffer.concat([fileHeader, infoHeader, pixelData]);
 }
 
-function drawWizardBanner(x, y, w, h) {
-  // 55x164: left sidebar with vertical neon green accent line
-  if (x < 4) return NEON_GREEN; // thin left accent bar
-  return DARK_STUDIO;
+function drawWizardBanner(x) {
+  // 55x164: left sidebar with vertical acid-lime + ink accent
+  if (x < 4) return STICKER_LIME;
+  if (x === 4) return INK_PRIMARY;
+  return PAPER_BG;
 }
 
-function drawWizardSmall(x, y, w, h) {
-  // 499x314: main wizard image with dark background, neon green title area
-  if (y < 60) return DARK_STUDIO; // top title area
-  if (y === 60) return NEON_GREEN; // separator line
-  return DARK_STUDIO;
+function drawWizardSmall(x, y) {
+  // 499x314: paper background with ink separator and lime accent
+  if (y < 60) return PAPER_BG;
+  if (y === 60) return INK_PRIMARY;
+  if (y === 61) return STICKER_LIME;
+  return PAPER_BG;
 }
 
 function main() {

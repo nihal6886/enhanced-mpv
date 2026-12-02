@@ -23,10 +23,21 @@ test("shared tokens use high-contrast Paper & Ink editorial palette", () => {
   assert.equal(tokens.colors.dim, "#AFB2AF");
   assert.equal(tokens.colors.border, "#CDD2D0");
   assert.equal(tokens.colors.outline, "#141514");
-  assert.equal(tokens.colors.danger, "#991B1B");
+  assert.equal(tokens.colors.danger, "#EB4C42");
+  assert.equal(tokens.colors.stickerLime, "#B6E548");
+  assert.equal(tokens.colors.stickerCyan, "#56CBEF");
+  assert.equal(tokens.colors.stickerCoral, "#EB4C42");
+  assert.equal(tokens.colors.stickerYellow, "#F6D649");
+  assert.equal(tokens.colors.stickerPink, "#F478B8");
+  assert.equal(tokens.colors.stickerCream, "#F5EEDB");
+  assert.equal(tokens.colors.bgCanvas, "#EFF3F3");
+  assert.equal(tokens.colors.bgCard, "#FFFFFF");
+  assert.equal(tokens.colors.inkPrimary, "#141514");
 });
 
 test("CSS RGB colors convert to ASS BGR colors", () => {
   assert.equal(assBgr("#EFF3F3"), "F3F3EF");
-  assert.equal(assBgr("#991B1B"), "1B1B99");
+  assert.equal(assBgr("#B6E548"), "48E5B6");
+  assert.equal(assBgr("#56CBEF"), "EFCB56");
+  assert.equal(assBgr("#EB4C42"), "424CEB");
 });
