@@ -17,7 +17,7 @@
 
 local mp = require("mp")
 
--- Crisp 2px #141514 ink hairline directly beneath the Windows 11 DWM caption.
+-- Crisp 1px #141514 ink hairline directly beneath the Windows 11 DWM caption.
 -- Pure OSD overlay (no FFI): z=500 sits under loading-screen (z=2000),
 -- quick-subtitle-edit (z=1600) and sticker-toast (z=1500); hidden in fullscreen.
 local hairline = nil
@@ -42,10 +42,10 @@ local function hairline_update()
     hairline.z = 500
   end
   if w <= 0 then return end
--- ASS drawing coords are osd-width x osd-height space; fill y=0..2.
+-- ASS drawing coords are osd-width x osd-height space; fill y=0..1 (1 px hairline).
   hairline.data = string.format(
     "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H141514&\\1a&H00&\\p1}" ..
-    "m 0 0 l %.1f 0 l %.1f 2 l 0 2{\\p0}", w, w)
+    "m 0 0 l %.1f 0 l %.1f 1 l 0 1{\\p0}", w, w)
   hairline:update()
 end
 
