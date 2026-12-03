@@ -46,11 +46,25 @@ local KINDS = {
   success = { label = "OK", color = PALETTE.stickerLime or "48E5B6" },
   warning = { label = "WARN", color = PALETTE.warning or "49D6F6" },
   error = { label = "ERR", color = PALETTE.danger or "424CEB" },
+  testing = { label = "TEST", color = PALETTE.info or "EFCB56" },
 }
+
+-- Testing card pulse: 10 Hz for at most 1.2 s, then the label settles.
+local ANIM_FRAMES = 12
+local ANIM_INTERVAL = 0.1
+-- Widest animated label is "TEST ...\u{25b8}" (9 display cells); the pill is
+-- sized for it once so it never grows or shifts while the dots advance.
+local TESTING_PILL_CELLS = 9
+
+local function testing_label(frame)
+  local dots = (frame - 1) % 4
+  return "TEST " .. string.rep("\194\183", dots) .. (dots == 3 and "\226\150\184" or "")
+end
 
 local state = {
   overlay = nil,
   timer = nil,
+  anim_timer = nil,
 }
 
 local function escape_ass(text)
@@ -109,35 +123,27 @@ function M.hide()
     state.timer:kill()
     state.timer = nil
   end
+  if state.anim_timer then
+    state.anim_timer:kill()
+    state.anim_timer = nil
+  end
   if state.overlay then
     state.overlay:remove()
   end
 end
 
-function M.show(kind, text, seconds)
-  local msg_text = trim_text(text, 64)
-  if msg_text == "" then return end
-
-  if not state.overlay then
-    state.overlay = mp.create_osd_overlay("ass-events")
-    state.overlay.res_x = 1280
-    state.overlay.res_y = 720
-    state.overlay.z = 1500
-  end
-
-  if state.timer then
-    state.timer:kill()
-    state.timer = nil
-  end
-
-  local spec = KINDS[tostring(kind or ""):lower()] or KINDS.info
+-- Renders one card frame into the existing overlay. Called again on each
+-- animation tick, so the overlay data swap carries the same fade.
+local function render(kind, msg_text, label)
+  local spec = KINDS[kind] or KINDS.info
+  local shown = label or spec.label
   local ink = PALETTE.inkPrimary or "141514"
   local card_bg = PALETTE.canvas or "F3F3EF"
 
   local x = 24
   local y = 28
   local pad_x = 14
-  local pill_w = #spec.label * 10 + 18
+  local pill_w = (kind == "testing" and TESTING_PILL_CELLS or #spec.label) * 10 + 18
   local pill_h = 26
   local text_budget = 820 - pad_x * 2 - pill_w - 12
   local text_w = math.min(math.max(90, #msg_text * 10.2), text_budget)
@@ -157,29 +163,65 @@ function M.show(kind, text, seconds)
 
   local lines = {
     string.format(
-      "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\1a&H00&\\p1}%s{\\p0}",
+      "{\\fad(120,220)\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\1a&H00&\\p1}%s{\\p0}",
       ink, shadow_path
     ),
     string.format(
-      "{\\an7\\pos(0,0)\\bord2\\shad0\\1c&H%s&\\3c&H%s&\\1a&H00&\\3a&H00&\\p1}%s{\\p0}",
+      "{\\fad(120,220)\\an7\\pos(0,0)\\bord2\\shad0\\1c&H%s&\\3c&H%s&\\1a&H00&\\3a&H00&\\p1}%s{\\p0}",
       card_bg, ink, card_path
     ),
     string.format(
-      "{\\an7\\pos(0,0)\\bord1.5\\shad0\\1c&H%s&\\3c&H%s&\\1a&H00&\\3a&H00&\\p1}%s{\\p0}",
+      "{\\fad(120,220)\\an7\\pos(0,0)\\bord1.5\\shad0\\1c&H%s&\\3c&H%s&\\1a&H00&\\3a&H00&\\p1}%s{\\p0}",
       spec.color, ink, pill_path
     ),
     string.format(
-      "{\\an5\\pos(%.1f,%.1f)\\fn%s\\fs14\\b1\\bord0\\shad0\\1c&H%s&}%s",
-      (px1 + px2) / 2, (py1 + py2) / 2, FONT, ink, spec.label
+      "{\\fad(120,220)\\an5\\pos(%.1f,%.1f)\\fn%s\\fs14\\b1\\bord0\\shad0\\1c&H%s&}%s",
+      (px1 + px2) / 2, (py1 + py2) / 2, FONT, ink, shown
     ),
     string.format(
-      "{\\an4\\pos(%.1f,%.1f)\\fn%s\\fs19\\b1\\bord0\\shad0\\1c&H%s&}%s",
+      "{\\fad(120,220)\\an4\\pos(%.1f,%.1f)\\fn%s\\fs19\\b1\\bord0\\shad0\\1c&H%s&}%s",
       tx, ty, FONT, ink, escape_ass(msg_text)
     ),
   }
 
   state.overlay.data = table.concat(lines, "\n")
   state.overlay:update()
+end
+
+function M.show(kind, text, seconds)
+  local msg_text = trim_text(text, 64)
+  if msg_text == "" then return end
+  kind = tostring(kind or ""):lower()
+
+  if not state.overlay then
+    state.overlay = mp.create_osd_overlay("ass-events")
+    state.overlay.res_x = 1280
+    state.overlay.res_y = 720
+    state.overlay.z = 1500
+  end
+
+  if state.timer then
+    state.timer:kill()
+    state.timer = nil
+  end
+  if state.anim_timer then
+    state.anim_timer:kill()
+    state.anim_timer = nil
+  end
+
+  render(kind, msg_text)
+
+  if kind == "testing" then
+    local frame = 0
+    state.anim_timer = mp.add_periodic_timer(ANIM_INTERVAL, function()
+      frame = frame + 1
+      render(kind, msg_text, testing_label(frame))
+      if frame >= ANIM_FRAMES and state.anim_timer then
+        state.anim_timer:kill()
+        state.anim_timer = nil
+      end
+    end)
+  end
 
   local dur = tonumber(seconds) or 2.2
   if dur > 0 then

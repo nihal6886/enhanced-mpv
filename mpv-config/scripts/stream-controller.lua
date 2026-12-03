@@ -66,6 +66,15 @@ local function notify_toast(kind, text, seconds)
   end
 end
 
+-- True between a "Testing stream N/M" card and the "Stream N healthy" card,
+-- so a rung that proves out always closes the pair.
+local testing_active = false
+
+local function notify_testing(index, count)
+  testing_active = true
+  notify_toast("testing", "Testing stream " .. tostring(index) .. "/" .. tostring(count) .. "\226\128\166", 2.4)
+end
+
 -- Pipeline stages from daemon
 local PipelineStage = {
   IDLE = "IDLE",
@@ -291,7 +300,7 @@ advance_candidate = function()
   end
 
   msg.info("stream-controller: failover to candidate " .. next_idx .. "/" .. #state.candidates)
-  notify_toast("warning", "Failover: stream " .. next_idx .. "/" .. #state.candidates, 2)
+  notify_testing(next_idx, #state.candidates)
   return switch_to_candidate(next_idx, true)
 end
 
@@ -437,6 +446,10 @@ local function mark_stream_ready()
   end
   state.sniffer_state = PipelineStage.PLAYING
   state.zero_wait_ready = true
+  if testing_active then
+    testing_active = false
+    notify_toast("success", "Stream " .. tostring(state.current_idx) .. " healthy", 1.6)
+  end
   send_state_update("sniffer_state_change", { state = PipelineStage.PLAYING, zero_wait_ready = true })
 end
 
@@ -699,7 +712,7 @@ if ladder_mode then
       local ev = core.on_health_tick(input, mp.get_time())
       if ev then
         emit_host_event(ev.event, ev)
-        notify_toast("warning", "Testing stream " .. tostring(ev.to + 1) .. "/" .. tostring(input.playlist_count), 2)
+        notify_testing(ev.to + 1, input.playlist_count)
       end
     end
 
