@@ -149,6 +149,31 @@ function Set-ThumbfastPath($Dir, $Bin) {
   Write-Host "thumbfast: mpv_path=$value (network=no) in $conf"
 }
 
+# Notify Explorer and Start Menu to drop cached dark/stale icons and reload
+# the freshly stamped .ico/.exe icon immediately.
+function Invoke-ShellIconRefresh {
+  $ie4uinit = "C:\Windows\System32\ie4uinit.exe"
+  if (Test-Path $ie4uinit) {
+    try { & $ie4uinit -show 2>$null } catch { }
+  }
+  try {
+    if (-not ("EnhancedMpv.ShellIconNotify" -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace EnhancedMpv {
+  public static class ShellIconNotify {
+    [DllImport("shell32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+  }
+}
+'@ -ErrorAction Stop | Out-Null
+    }
+    [EnhancedMpv.ShellIconNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+  } catch { }
+}
+
 # Create (or refresh) the Start Menu shortcut with the custom Enhanced MPV icon
 # so the player can also be launched straight from Windows Search.
 function New-StartMenuShortcut($Bin, $Icon) {
@@ -161,9 +186,14 @@ function New-StartMenuShortcut($Bin, $Icon) {
     $lnk = $shell.CreateShortcut($linkPath)
     $lnk.TargetPath = $Bin
     $lnk.WorkingDirectory = Split-Path -Parent $Bin
-    if ($Icon -and (Test-Path $Icon)) { $lnk.IconLocation = "$Icon,0" }
+    if ($Icon -and (Test-Path $Icon)) {
+      $lnk.IconLocation = "$Icon,0"
+    } else {
+      $lnk.IconLocation = "$Bin,0"
+    }
     $lnk.Description = "Enhanced MPV"
     $lnk.Save()
+    Invoke-ShellIconRefresh
     Write-Host "Start Menu shortcut: $linkPath"
   } catch {
     Write-Warning "Could not create the Start Menu shortcut: $($_.Exception.Message)"
@@ -436,6 +466,142 @@ function New-HostCmd([string]$hostDir, [string]$indexJs, [string]$bundledNode, [
   return $hostCmd
 }
 
+# Compile a zero-window Win32 native host launcher that forwards stdin/stdout
+# directly to node.exe without spawning cmd.exe, falling back to host.cmd if
+# Add-Type is unavailable.
+function New-HostExe([string]$hostDir, [string]$indexJs, [string]$bundledNode, [string]$bundledHostExe) {
+  if (-not (Get-Command Add-Type -ErrorAction SilentlyContinue)) { return $null }
+  $nodePath = if ($bundledNode -and (Test-Path $bundledNode -PathType Leaf)) {
+    $bundledNode
+  } else {
+    $nodeCmd = Get-Command "node.exe" -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) { $nodeCmd = Get-Command "node" -ErrorAction SilentlyContinue }
+    if ($nodeCmd) { $nodeCmd.Source } else { "" }
+  }
+  $hostExe = Join-Path $hostDir "enhanced-mpv-host.exe"
+  $tmpExe = Join-Path $env:TEMP ("empv-host-" + [guid]::NewGuid().ToString() + ".exe")
+  $esc = { param([string]$s) if (-not $s) { "" } else { $s.Replace('\', '\\').Replace('"', '\"') } }
+  $cs = @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+public static class EnhancedMpvHostLauncher {
+  private static readonly string BakedNode = "__NODE_PATH__";
+  private static readonly string IndexJs = "__INDEX_JS__";
+  private static readonly string BundledHost = "__BUNDLED_HOST__";
+
+  private static string QuoteArg(string arg) {
+    if (string.IsNullOrEmpty(arg)) return "\"\"";
+    if (arg.IndexOfAny(new[] { ' ', '\t', '"' }) < 0) return arg;
+    var sb = new StringBuilder("\"");
+    int bs = 0;
+    foreach (char c in arg) {
+      if (c == '\\') {
+        bs++;
+      } else if (c == '"') {
+        sb.Append('\\', bs * 2 + 1).Append('"');
+        bs = 0;
+      } else {
+        if (bs > 0) { sb.Append('\\', bs); bs = 0; }
+        sb.Append(c);
+      }
+    }
+    if (bs > 0) sb.Append('\\', bs * 2);
+    return sb.Append('"').ToString();
+  }
+
+  private static string FindNodeOnPath() {
+    string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+    foreach (string dir in pathEnv.Split(Path.PathSeparator)) {
+      if (string.IsNullOrEmpty(dir)) continue;
+      try {
+        string candidate = Path.Combine(dir.Trim(), "node.exe");
+        if (File.Exists(candidate)) return candidate;
+      } catch { }
+    }
+    return null;
+  }
+
+  private static void Pump(Stream src, Stream dst, bool closeDst) {
+    try {
+      byte[] buf = new byte[8192];
+      int n;
+      while ((n = src.Read(buf, 0, buf.Length)) > 0) {
+        dst.Write(buf, 0, n);
+        dst.Flush();
+      }
+    } catch {
+    } finally {
+      if (closeDst) {
+        try { dst.Close(); } catch { }
+      }
+    }
+  }
+
+  public static int Main(string[] args) {
+    string fileName = null;
+    var sb = new StringBuilder();
+    if (!string.IsNullOrEmpty(BakedNode) && File.Exists(BakedNode)) {
+      fileName = BakedNode;
+    } else {
+      fileName = FindNodeOnPath();
+    }
+    if (!string.IsNullOrEmpty(fileName)) {
+      sb.Append(QuoteArg(IndexJs));
+    } else if (!string.IsNullOrEmpty(BundledHost) && File.Exists(BundledHost)) {
+      fileName = BundledHost;
+    } else {
+      Console.Error.WriteLine("Enhanced MPV host: node.exe was not found");
+      return 1;
+    }
+    foreach (string a in args) {
+      if (sb.Length > 0) sb.Append(' ');
+      sb.Append(QuoteArg(a));
+    }
+    var psi = new ProcessStartInfo {
+      FileName = fileName,
+      Arguments = sb.ToString(),
+      UseShellExecute = false,
+      CreateNoWindow = true,
+      RedirectStandardInput = true,
+      RedirectStandardOutput = true,
+      RedirectStandardError = true
+    };
+    using (var proc = Process.Start(psi)) {
+      var tIn = new Thread(() => Pump(Console.OpenStandardInput(), proc.StandardInput.BaseStream, true)) { IsBackground = true };
+      var tOut = new Thread(() => Pump(proc.StandardOutput.BaseStream, Console.OpenStandardOutput(), false)) { IsBackground = true };
+      var tErr = new Thread(() => Pump(proc.StandardError.BaseStream, Console.OpenStandardError(), false)) { IsBackground = true };
+      tIn.Start();
+      tOut.Start();
+      tErr.Start();
+      proc.WaitForExit();
+      tOut.Join(1000);
+      tErr.Join(1000);
+      return proc.ExitCode;
+    }
+  }
+}
+'@
+  $cs = $cs.Replace("__NODE_PATH__", (& $esc $nodePath))
+  $cs = $cs.Replace("__INDEX_JS__", (& $esc $indexJs))
+  $cs = $cs.Replace("__BUNDLED_HOST__", (& $esc $bundledHostExe))
+  try {
+    Add-Type -TypeDefinition $cs -OutputAssembly $tmpExe -OutputType WindowsApplication -ErrorAction Stop | Out-Null
+    if (Test-Path $hostExe) {
+      Set-ItemProperty -LiteralPath $hostExe -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+    }
+    Move-Item -LiteralPath $tmpExe -Destination $hostExe -Force
+    return $hostExe
+  } catch {
+    return $null
+  } finally {
+    if (Test-Path $tmpExe) { Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue }
+  }
+}
+
 function New-ChromeManifestJson([string]$hostPath, [string[]]$extensionIds) {
   $origins = @()
   foreach ($id in $extensionIds) {
@@ -585,7 +751,7 @@ if ($Uninstall) {
   exit 0
 }
 
-New-Item -ItemType Directory -Force -Path $MpvDir, (Join-Path $MpvDir "scripts"), (Join-Path $MpvDir "script-opts"), $UserCfg, $BackupDir | Out-Null
+New-Item -ItemType Directory -Force -Path $MpvDir, (Join-Path $MpvDir "scripts"), (Join-Path $MpvDir "scripts\script-modules"), (Join-Path $MpvDir "script-opts"), (Join-Path $MpvDir "shaders"), $UserCfg, $BackupDir | Out-Null
 
 # Release file locks before any config copy or binary stamping.
 Stop-InstalledAppProcesses
@@ -637,9 +803,22 @@ if ($WithFfmpeg -and -not (Test-Cmd "ffmpeg")) {
 if (-not (Test-Path $BundledMpvConfig -PathType Container)) {
   throw "Bundled mpv-config tree is required for an offline UI install: $BundledMpvConfig"
 }
+$IconGenNode = $null
 if (Test-Cmd "node") {
-  Write-Host "Generating browser-extension icons..."
-  node (Join-Path $Root "scripts\generate-icons.js")
+  $IconGenNode = (Get-Command "node" -ErrorAction SilentlyContinue).Source
+} else {
+  $IconGenNode = Get-BundledNodeExe $Root (Join-Path $UserCfg "native-messaging")
+}
+$RepoIco = Join-Path $Root "assets\enhanced-mpv.ico"
+$IconScript = Join-Path $Root "scripts\generate-icons.js"
+$TokensJson = Join-Path $Root "design-tokens.json"
+$IcoStale = (-not (Test-Path $RepoIco -PathType Leaf)) -or
+  ((Test-Path $IconScript) -and ((Get-Item $RepoIco).LastWriteTimeUtc -lt (Get-Item $IconScript).LastWriteTimeUtc)) -or
+  ((Test-Path $TokensJson) -and ((Get-Item $RepoIco).LastWriteTimeUtc -lt (Get-Item $TokensJson).LastWriteTimeUtc))
+if ($IconGenNode) {
+  if ($IcoStale) { Write-Host "Regenerating stale enhanced-mpv.ico and extension icons..." }
+  else { Write-Host "Generating browser-extension icons..." }
+  & $IconGenNode $IconScript
 }
 $managedFiles = @(Get-ChildItem $BundledMpvConfig -File -Recurse | ForEach-Object {
   $_.FullName.Substring($BundledMpvConfig.Length + 1)
@@ -685,20 +864,40 @@ function Stamp-EnhancedMpvIcon {
   New-Item -ItemType Directory -Force -Path $EnhancedMpvDir | Out-Null
   $EnhancedMpvExe = Join-Path $EnhancedMpvDir "enhanced-mpv.exe"
 
-  # -Force re-stamps from upstream mpv.exe; otherwise use the resolved binary
-  # (which is the pre-stamped player for a self-contained release).
-  if (-not $SourceMpvExe -and $Force) {
-    foreach ($upstream in @(
-        (Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.com")
-      )) {
-      if (Test-Path $upstream -PathType Leaf) { $SourceMpvExe = $upstream; break }
+  # Always prefer stamping from an upstream vanilla mpv binary when present so
+  # old embedded icon resources are replaced cleanly; otherwise fall back to $MpvBin.
+  $bundledReleaseMpv = Join-Path $Root "enhanced-mpv.exe"
+  if (-not $SourceMpvExe -and (Test-Path $bundledReleaseMpv -PathType Leaf)) {
+    $SourceMpvExe = $bundledReleaseMpv
+  }
+  if (-not $SourceMpvExe) {
+    $upstreamCandidates = @(
+      (Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.exe"),
+      (Join-Path $env:LOCALAPPDATA "Programs\mpv\mpv.com"),
+      "C:\Program Files\mpv\mpv.exe",
+      "C:\mpv\mpv.exe"
+    )
+    foreach ($cmdName in @("mpv.exe", "mpv.com")) {
+      $cmdObj = Get-Command $cmdName -ErrorAction SilentlyContinue
+      if ($cmdObj -and $cmdObj.Source -notmatch "(?i)EnhancedMPV") {
+        $upstreamCandidates += $cmdObj.Source
+      }
+    }
+    $wingetPkgs = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
+    foreach ($pkg in @(Get-ChildItem $wingetPkgs -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "(?i)^shinchiro\.mpv_" })) {
+      $found = Get-ChildItem $pkg.FullName -Filter "mpv.exe" -File -Recurse -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+      if ($found) { $upstreamCandidates += $found.FullName }
+    }
+    foreach ($upstream in $upstreamCandidates) {
+      if ($upstream -and (Test-Path $upstream -PathType Leaf)) { $SourceMpvExe = $upstream; break }
     }
   }
   if (-not $SourceMpvExe) { $SourceMpvExe = $MpvBin }
   if (-not $SourceMpvExe -or -not (Test-Path $SourceMpvExe -PathType Leaf)) {
     Write-Warning "No mpv binary found; enhanced-mpv.exe was not installed."
-    return
+    return $null
   }
 
   $rceditCache = Join-Path $EnhancedMpvDir "rcedit-x64.exe"
@@ -727,10 +926,10 @@ function Stamp-EnhancedMpvIcon {
     Copy-Item -LiteralPath $SourceMpvExe -Destination $tmpCopy -Force
     Set-ItemProperty -LiteralPath $tmpCopy -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
     if ($rcedit -and (Test-Path $iconPath)) {
-      & $rcedit $tmpCopy --set-icon $iconPath
+      & $rcedit $tmpCopy --set-icon $iconPath | Out-Null
       if ($LASTEXITCODE -ne 0) {
         Write-Warning "rcedit failed (exit code $LASTEXITCODE); the player will be copied without a stamped icon."
-        return
+        return $null
       }
     }
     if (Test-Path $EnhancedMpvExe) {
@@ -738,15 +937,13 @@ function Stamp-EnhancedMpvIcon {
     }
     Move-Item -LiteralPath $tmpCopy -Destination $EnhancedMpvExe -Force
     Write-Host "Installed stamped player: $EnhancedMpvExe"
-    $ie4uinit = "C:\Windows\System32\ie4uinit.exe"
-    if ($rcedit -and (Test-Path $ie4uinit)) {
-      try { & $ie4uinit -show 2>$null } catch { }
-    }
+    Invoke-ShellIconRefresh
+    return $EnhancedMpvExe
   } finally {
     if (Test-Path $tmpCopy) { Remove-Item -LiteralPath $tmpCopy -Force -ErrorAction SilentlyContinue }
   }
 }
-Stamp-EnhancedMpvIcon
+$StampedMpvExe = Stamp-EnhancedMpvIcon
 
 # Pin the resolved mpv binary into thumbfast and disable remote thumbnails so
 # local files get instant previews while remote streams never spawn a subprocess.
@@ -794,7 +991,8 @@ if (Test-Path $MpvConf) {
 }
 
 # Start Menu shortcut so Enhanced MPV can be launched straight from Windows Search.
-New-StartMenuShortcut $MpvBin $MpvIco
+$ShortcutBin = if ($StampedMpvExe -and (Test-Path $StampedMpvExe -PathType Leaf)) { $StampedMpvExe } else { $MpvBin }
+New-StartMenuShortcut $ShortcutBin $MpvIco
 
 if (-not (Test-Path (Join-Path $UserCfg "config.json"))) {
   Copy-Item (Join-Path $Root "native-host\default-config.json") (Join-Path $UserCfg "config.json")
@@ -840,14 +1038,22 @@ $IndexJs = Join-Path $Root "native-host\index.js"
 if (-not (Test-Path $IndexJs -PathType Leaf)) { throw "Native host entry point is missing: $IndexJs" }
 $BundledNode = Get-BundledNodeExe $Root $NmDir
 $HostCmd = New-HostCmd $NmDir $IndexJs $BundledNode $BundledHostExe
+$HostExe = New-HostExe $NmDir $IndexJs $BundledNode $BundledHostExe
 if ($BundledNode) { Write-Host "Host launcher uses bundled node: $BundledNode" }
 else { Write-Host "Host launcher uses node from PATH." }
-$HostEsc = $HostCmd.Replace("\", "\\")
+$HostPath = if ($HostExe) {
+  Write-Host "Using zero-window native host launcher: $HostExe"
+  $HostExe
+} else {
+  Write-Warning "Add-Type unavailable or failed; falling back to $HostCmd"
+  $HostCmd
+}
+$HostEsc = $HostPath.Replace("\", "\\")
 
 $manifests = Get-NativeHostManifestPaths $NmDir $HostName
 $ChromeManifest = $manifests.Chrome
 # ConvertTo-Json escapes the path itself; the raw path is needed here.
-[System.IO.File]::WriteAllText($ChromeManifest, (New-ChromeManifestJson $HostCmd $ExtensionIds), $Utf8NoBom)
+[System.IO.File]::WriteAllText($ChromeManifest, (New-ChromeManifestJson $HostPath $ExtensionIds), $Utf8NoBom)
 $FfTemplate = Get-Content (Join-Path $Root "native-host\manifests\firefox.json") -Raw
 $FfJson = $FfTemplate.Replace("HOST_PATH", $HostEsc)
 $FfManifest = $manifests.Firefox

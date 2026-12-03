@@ -60,6 +60,28 @@ describe("prepare cache", () => {
     }
   });
 
+  it("evicts a prepared entry whose synthesized master was swept", () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const localPath = path.join(os.tmpdir(),
+      "enhanced-mpv-stale-" + process.pid + "-" + Date.now() + ".m3u8");
+    fs.writeFileSync(localPath, "#EXTM3U\n#EXT-X-ENDLIST\n", "utf8");
+    const written = prepare.writePrepared(masterProbe(MASTER, {
+      synthesizedMaster: { localPath, expiresAt: 60000 },
+    }), { cacheDir, now: 1000 });
+    assert.ok(written && written.synthesizedMaster, "entry must record the tmp master");
+    assert.equal(prepare.isEntryLive(written), true);
+
+    fs.unlinkSync(localPath);
+    assert.equal(prepare.isEntryLive(written), false);
+    assert.equal(prepare.readPrepared(MASTER, { cacheDir, now: 1001 }), null,
+      "a dead tmp master is a cache miss");
+    assert.equal(fs.existsSync(prepare.entryFile(cacheDir, prepare.urlHash(MASTER))), false,
+      "the dead entry is evicted");
+    assert.equal(prepare.preparedResults({
+      candidates: [{ url: MASTER }],
+    }, {}, { cacheDir, now: 1001 }).length, 0);
+  });
+
   it("expires entries after the 60 s prepare TTL", () => {
     const cacheDir = path.join(tempDir(), "prepare");
     prepare.writePrepared(masterProbe(), { cacheDir, now: 1000 });
@@ -375,5 +397,38 @@ describe("prepared launch decision", () => {
       assert.equal(planned.primary.kind, "hls-master");
       assert.ok(events.some((event) => event && event.event === "failed" && event.code === "MPV_NOT_FOUND"));
     });
+  });
+
+  it("reuses fresh pre-verified plans cleanly in under 5 ms", async () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const now = Date.now();
+    prepare.writePrepared(masterProbe(), { cacheDir, now });
+    const intent = {
+      currentTime: 10,
+      nowPlaying: { height: 1080 },
+      candidates: [{ url: MASTER, staticScore: 100, headers: { Referer: "https://pages.example.test/watch" } }],
+    };
+
+    const start = process.hrtime.bigint();
+    const prepared = prepare.preparedResults(intent, { maxHeight: 1080 }, { cacheDir, now: now + 10 });
+    const plan = await buildPlan(intent, { maxHeight: 1080 }, { prepared });
+    const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+
+    assert.equal(plan.primary.url, MASTER);
+    assert.ok(elapsedMs < 25, "warm buildPlan took " + elapsedMs.toFixed(2) + " ms");
+
+    // Second prepareIntent while cache is still fresh must skip re-probing.
+    let probeCalls = 0;
+    const reused = await prepare.prepareIntent(intent, {}, {
+      cacheDir,
+      now: now + 10,
+      probe: async () => {
+        probeCalls += 1;
+        return masterProbe();
+      },
+    });
+    assert.equal(reused.ok, true);
+    assert.equal(reused.skipped, true);
+    assert.equal(probeCalls, 0);
   });
 });

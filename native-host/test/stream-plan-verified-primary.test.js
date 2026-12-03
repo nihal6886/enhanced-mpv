@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { verifyCandidate, verifyCandidates, buildPlan, synthesizeMaster } = require("../stream-plan");
+const { VERIFY_TIMEOUT_MS, verifyCandidate, verifyCandidates, buildPlan, synthesizeMaster } = require("../stream-plan");
 const { validateLaunchPlan } = require("../protocol");
 
 const HLS_TYPE = { "content-type": "application/vnd.apple.mpegurl" };
@@ -323,4 +323,51 @@ test("protocol accepts hls-synthesized only inside os.tmpdir() and never leaks t
     assert.equal(serialized.includes("enhanced-mpv-"), false);
     assert.equal(serialized.includes("cdn.test"), false);
   }
+});
+
+test("VERIFY_TIMEOUT_MS is 1000 and verifyCandidates short-circuits grace when no higher score is pending", async () => {
+  assert.equal(VERIFY_TIMEOUT_MS, 1000);
+
+  const abortedShortCircuit = [];
+  const shortRace = await verifyCandidates(
+    [
+      { url: "https://a.test/top.m3u8", staticScore: 200 },
+      { url: "https://b.test/lower.m3u8", staticScore: 50 },
+    ],
+    {
+      scoreGraceMs: 300,
+      fetch: async (url, init) => {
+        if (url.includes("top")) return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () => {
+            abortedShortCircuit.push(url);
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            reject(error);
+          });
+        });
+      },
+    }
+  );
+  assert.equal(shortRace.winner.candidate.url, "https://a.test/top.m3u8");
+  assert.deepEqual(abortedShortCircuit, ["https://b.test/lower.m3u8"]);
+  assert.equal(shortRace.elapsedMs < 150, true, "must not wait 300ms grace when no higher-scored candidate is pending");
+
+  // When a higher-scored candidate is still in flight, scoreGraceMs still waits for it.
+  const delayedRace = await verifyCandidates(
+    [
+      { url: "https://a.test/lower-fast.m3u8", staticScore: 50 },
+      { url: "https://b.test/higher-slow.m3u8", staticScore: 200 },
+    ],
+    {
+      scoreGraceMs: 250,
+      fetch: async (url) => {
+        if (url.includes("higher-slow")) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+      },
+    }
+  );
+  assert.equal(delayedRace.winner.candidate.url, "https://b.test/higher-slow.m3u8");
 });

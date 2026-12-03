@@ -9,7 +9,7 @@ const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol
 const PROBE_TIMEOUT_MS = 1500;
 // Verified-Primary Contract: one request may never block a launch longer than
 // this. Early abort usually settles the losers far sooner.
-const VERIFY_TIMEOUT_MS = 1200;
+const VERIFY_TIMEOUT_MS = 1000;
 const RACE_BUDGET_MS = 400;
 const SCORE_GRACE_MS = 300;
 const MAX_CANDIDATES = 3;
@@ -26,12 +26,14 @@ function sleep(ms) {
 }
 function compareStrings(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
-// One request's own 1200 ms ceiling, linked to the race's shared controller so
+// One request's own 1000 ms ceiling, linked to the race's shared controller so
 // the first verified candidate can cancel every slower loser still in flight.
+// The timer is live in-flight work: it keeps Node alive until release() clears
+// it in the probe's finally block. Unref'ing it let a pending probe time out
+// only after the test runner had already declared the event loop empty.
 function linkedAbort(timeoutMs, externalSignal) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
-  if (typeof timer.unref === "function") timer.unref();
   const onAbort = () => controller.abort();
   if (externalSignal) {
     if (externalSignal.aborted) controller.abort();
@@ -54,7 +56,11 @@ function headerMap(headers) {
   let entry = { headers: headers || {} };
   if (Array.isArray(headers)) {
     const map = {};
-    for (const header of headers) if (header && header.name) map[header.name] = header.value;
+    // Match launchHeaders/sanitizer.js: a blank value is not a header. Sending
+    // "Cookie: \"\"" makes some CDNs return 400 where mpv's own request succeeds.
+    for (const header of headers) {
+      if (header && header.name && header.value) map[header.name] = header.value;
+    }
     entry = { headers: map };
   }
   const out = {};
@@ -663,17 +669,47 @@ async function verifyCandidates(candidates, options = {}) {
     aborted = true;
     try { controller.abort(); } catch { /* already aborted */ }
   };
-  const noteResult = (result) => {
+  const pending = new Set(selected.map((_, idx) => idx));
+  let bestVerified = null;
+  const pickBetter = (a, b) => {
+    if (!a) return b;
+    const scoreA = Number(a.candidate && a.candidate.staticScore) || 0;
+    const scoreB = Number(b.candidate && b.candidate.staticScore) || 0;
+    return scoreB > scoreA + 15 ? b : a;
+  };
+  const hasHigherPendingCandidate = (winnerResult) => {
+    const winnerScore = Number(winnerResult && winnerResult.candidate && winnerResult.candidate.staticScore) || 0;
+    for (const idx of pending) {
+      const candidate = selected[idx];
+      if (!candidate || isAudioOnlyResult(candidate)) continue;
+      if ((Number(candidate.staticScore) || 0) > winnerScore) return true;
+    }
+    return false;
+  };
+  const noteResult = (idx, result) => {
+    pending.delete(idx);
     // Split audio probes are verified for pairing only and must never abort
     // a slower video candidate or steal the race winner slot.
-    if (!result || !result.ok || isAudioOnlyResult(result) || aborted || loserTimer) return;
+    if (result && result.ok && !isAudioOnlyResult(result)) {
+      bestVerified = pickBetter(bestVerified, result);
+    }
+    if (!bestVerified || aborted) return;
     const grace = Number.isFinite(Number(options.scoreGraceMs))
       ? Math.max(0, Number(options.scoreGraceMs)) : SCORE_GRACE_MS;
-    if (grace === 0) { abortLosers(); return; }
-    loserTimer = setTimeout(abortLosers, grace);
-    if (typeof loserTimer.unref === "function") loserTimer.unref();
+    if (grace === 0 || !hasHigherPendingCandidate(bestVerified)) {
+      if (loserTimer) {
+        clearTimeout(loserTimer);
+        loserTimer = null;
+      }
+      abortLosers();
+      return;
+    }
+    if (!loserTimer) {
+      // The grace window is still pending work; it is always cleared below.
+      loserTimer = setTimeout(abortLosers, grace);
+    }
   };
-  const tasks = selected.map((candidate) =>
+  const tasks = selected.map((candidate, idx) =>
     Promise.resolve()
       .then(() => verifyCandidate(candidate, { ...options, signal: controller.signal }))
       .then((result) => {
@@ -683,13 +719,14 @@ async function verifyCandidates(candidates, options = {}) {
           completedAt: (result && result.completedAt) || Date.now(),
         };
         results.push(normalized);
-        noteResult(normalized);
+        noteResult(idx, normalized);
         return normalized;
       })
       .catch(() => {
         // A rejecting probe must never reject the race (unhandled rejection).
         const failed = { candidate, ok: false, reason: "probe failed", elapsedMs: Date.now() - startedAt, completedAt: Date.now() };
         results.push(failed);
+        noteResult(idx, failed);
         return failed;
       })
   );

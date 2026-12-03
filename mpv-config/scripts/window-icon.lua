@@ -300,6 +300,9 @@ local function do_apply()
   pcall(function()
     user32.SetWindowTextW(ffi.cast("void*", hwnd), wide(title_text()))
   end)
+  -- A recreated window is a new HWND: the one-shot DWM flag from the old
+  -- window must not skip the caption/border repaint.
+  if revealed_hwnd ~= hwnd then dwm_applied = false end
   -- Apply DWM theme (fails silently on older Windows)
   pcall(apply_dwm_theme, hwnd)
   if revealed_hwnd ~= hwnd then
@@ -337,6 +340,49 @@ mp.register_event("vo-configured", reapply)
 mp.observe_property("media-title", "string", reapply)
 mp.observe_property("window-id", "number", reapply)
 mp.observe_property("idle-active", "bool", reapply)
+
+-- Ink frame: while a video is actually on screen, repaint the mpv background
+-- #141514 so the video-margin-ratio inset reads as a bold ink mat beneath the
+-- #EFF3F3 DWM caption. Idle / no-file returns to alabaster. Fullscreen drops
+-- the inset entirely (pure video, no frame). loading-screen.lua (z=2000 ASS
+-- canvas) covers the ink during buffering, so the flip is never a flash.
+local INK_BACKGROUND = "#141514"
+local PAPER_BACKGROUND = "#EFF3F3"
+local FRAME_MARGINS = {
+  ["video-margin-ratio-top"] = 0.012,
+  ["video-margin-ratio-bottom"] = 0.012,
+  ["video-margin-ratio-left"] = 0.008,
+  ["video-margin-ratio-right"] = 0.008,
+}
+local ink_active = nil
+local ink_fullscreen = nil
+
+local function update_ink_frame(active, fs)
+  local ok = pcall(function()
+    mp.set_property("background-color", active and INK_BACKGROUND or PAPER_BACKGROUND)
+    for name, ratio in pairs(FRAME_MARGINS) do
+      mp.set_property(name, fs and 0 or ratio)
+    end
+  end)
+  if ok then
+    ink_active = active
+    ink_fullscreen = fs
+  end
+end
+
+local function sync_ink_frame()
+  local path = mp.get_property("path")
+  local active = path ~= nil and path ~= "" and not mp.get_property_bool("eof-reached")
+  local fs = mp.get_property_bool("fullscreen")
+  if active == ink_active and fs == ink_fullscreen then return end
+  update_ink_frame(active, fs)
+end
+
+mp.observe_property("fullscreen", "bool", sync_ink_frame)
+mp.observe_property("path", "string", sync_ink_frame)
+mp.observe_property("idle-active", "bool", sync_ink_frame)
+mp.observe_property("eof-reached", "bool", sync_ink_frame)
+mp.add_timeout(0, sync_ink_frame)
 
 -- Apply after native mpv has created its window and media title.
 for _, delay in ipairs({ 0.05, 0.15, 0.5, 1.2, 2.5 }) do

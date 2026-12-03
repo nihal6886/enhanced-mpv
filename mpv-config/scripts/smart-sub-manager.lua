@@ -129,8 +129,30 @@ local function api_key()
   return opts.opensubtitles_api_key
 end
 
-local function toast(text, seconds)
-  mp.osd_message(text, seconds or 2)
+local function load_sticker_toast()
+  local ok, mod = pcall(require, "sticker-toast")
+  if ok and mod then return mod end
+  local ok_exp, expanded = pcall(mp.command_native, {
+    "expand-path", "~~/scripts/script-modules/?.lua",
+  })
+  if ok_exp and type(expanded) == "string" and expanded ~= "" then
+    if not package.path:find(expanded, 1, true) then
+      package.path = package.path .. ";" .. expanded
+    end
+    local ok_req, req = pcall(require, "sticker-toast")
+    if ok_req and req then return req end
+  end
+  return nil
+end
+
+local sticker_toast = load_sticker_toast()
+
+local function toast(text, seconds, kind)
+  if sticker_toast then
+    sticker_toast.toast(text, seconds or 2, kind)
+  else
+    mp.osd_message(text, seconds or 2)
+  end
 end
 
 local function platform_name()

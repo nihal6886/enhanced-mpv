@@ -71,6 +71,10 @@ describe("native messaging registration", () => {
     assert.match(installPs1, /function New-ChromeManifestJson/);
     assert.match(installPs1, /Get-PublishedExtensionIds \(Join-Path \$Root "native-host\\manifests\\chrome\.json"\)/);
     assert.match(installPs1, /New-HostCmd \$NmDir \$IndexJs \$BundledNode \$BundledHostExe/);
+    assert.match(installPs1, /New-HostExe \$NmDir \$IndexJs \$BundledNode \$BundledHostExe/);
+    assert.match(installPs1, /CreateNoWindow\s*=\s*true/);
+    assert.match(installPs1, /ie4uinit\.exe/);
+    assert.match(installPs1, /SHChangeNotify/);
     assert.match(installPs1, /where node 2\^>nul/);
     assert.doesNotMatch(installPs1, /enhanced-mpv-host\.bat/);
   });

@@ -65,7 +65,38 @@
   // gstatic.com .js response scoring 830 as "progressive" because only MIME
   // families were inspected. Gate by both MIME and a conservative extension
   // list; text/html keeps its legacy reason for the extension's policy table.
-  const NON_MEDIA_EXT_RE = /\.(?:js|mjs|css|html|svg|png|jpg|woff2)(?:$|[?#])/i;
+  const NON_MEDIA_EXT_RE = /\.(?:js|mjs|css|html|svg|png|jpe?g|webp|gif|ico|json|woff2?|ttf|map)(?:$|[?#])/i;
+  const NON_MEDIA_HOST_RE = /(?:^|\.)(?:gstatic\.com|googleapis\.com|doubleclick\.net|google-analytics\.com)$/i;
+  const NON_MEDIA_PATH_RE = /\/(?:img|images|emoji|lottie|avatars|thumbnails|sprites)\//i;
+  const REJECTED_SCHEME_RE = /^(?:data|blob|chrome-extension|moz-extension|chrome|edge|about|view-source|javascript|filesystem):/i;
+
+  // The extension, popup diagnostics and the native-host regression tests all
+  // classify junk through this one function. Query strings are ignored, so a
+  // signed manifest such as master.m3u8?token=... stays real media while
+  // app.js?v=1 is still a script.
+  function isRejectedSchemeUrl(value) {
+    return REJECTED_SCHEME_RE.test(String(value || "").trim());
+  }
+
+  function isNonMediaAssetUrl(value) {
+    const raw = String(value || "").trim();
+    if (!raw || isRejectedSchemeUrl(raw)) return true;
+    let hostname = "";
+    try {
+      hostname = new URL(raw).hostname.toLowerCase();
+    } catch {
+      const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(raw);
+      hostname = match ? match[1].toLowerCase() : "";
+    }
+    if (hostname && NON_MEDIA_HOST_RE.test(hostname)) return true;
+    const path = pathOf(raw);
+    return NON_MEDIA_PATH_RE.test(path) || NON_MEDIA_EXT_RE.test(path);
+  }
+
+  function isMediaManifestUrl(value) {
+    return /\.(?:m3u8|mpd)$/i.test(pathOf(value));
+  }
+
   function nonMediaReason(item) {
     const candidate = item || {};
     const type = String(candidate.contentType || candidate.mimeType || candidate.responseType || "").toLowerCase();
@@ -318,5 +349,9 @@
     return ranked;
   }
 
-  return Object.freeze({ STREAM_SCORE_CONFIG, isInitSegment, isSegmentUrl, classifyKind, scoreCandidate, scoreCandidates });
+  return Object.freeze({
+    STREAM_SCORE_CONFIG, isInitSegment, isSegmentUrl, classifyKind,
+    isRejectedSchemeUrl, isNonMediaAssetUrl, isMediaManifestUrl,
+    scoreCandidate, scoreCandidates,
+  });
 });

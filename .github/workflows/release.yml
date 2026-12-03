@@ -21,6 +21,9 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Design token parity
+        run: node scripts/build-tokens.js --check
+
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --no-progress -y

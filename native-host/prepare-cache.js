@@ -64,6 +64,25 @@ function preparedSynthesizedPath(entry, now) {
   return fs.existsSync(safe) ? safe : "";
 }
 
+// A cached entry whose synthesized master was swept out of os.tmpdir() is a
+// miss, not a playable hit: buildPlan would otherwise prefer a local file mpv
+// can no longer open. An entry without a synthesized master is always live.
+function isEntryLive(entry, fsImpl = fs) {
+  const record = entry && entry.synthesizedMaster;
+  if (!record) return true;
+  const safe = synthesizedMasterPath(record.localPath);
+  if (!safe) return false;
+  try {
+    return Boolean(fsImpl && typeof fsImpl.existsSync === "function" && fsImpl.existsSync(safe));
+  } catch {
+    return false;
+  }
+}
+
+function deletePreparedEntry(cacheDir, url) {
+  try { fs.unlinkSync(entryFile(cacheDir, urlHash(url))); } catch { /* already gone */ }
+}
+
 function verdictFor(result) {
   if (!result) return "failed";
   if (result.ok) return "playable";
@@ -159,6 +178,11 @@ function readPrepared(url, options = {}) {
     removeSynthesizedMaster(entry);
     return null;
   }
+  if (!isEntryLive(entry)) {
+    removeSynthesizedMaster(entry);
+    deletePreparedEntry(cacheDir, url);
+    return null;
+  }
   return entry;
 }
 
@@ -197,14 +221,16 @@ function preparedResults(intent = {}, prefs = {}, options = {}) {
   const candidates = (Array.isArray(intent.candidates) ? intent.candidates : [])
     .filter((candidate) => candidate && typeof candidate.url === "string" && candidate.url)
     .slice(0, MAX_PREPARED);
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const readOptions = options.now === now ? options : { ...options, now };
   const currentHeight = Number(intent.currentHeight) || Number(intent.nowPlaying && intent.nowPlaying.height) || 0;
   const results = [];
   for (const candidate of candidates) {
-    const entry = readPrepared(candidate.url, options);
+    const entry = readPrepared(candidate.url, readOptions);
     if (!entry || entry.verdict !== "playable") continue;
     if (tooShortPreview(entry, intent)) continue;
     const master = entry.kind === "hls-master" && Array.isArray(entry.variants) && entry.variants.length > 0;
-    const synthesizedLocalPath = preparedSynthesizedPath(entry, Number.isFinite(options.now) ? options.now : Date.now());
+    const synthesizedLocalPath = preparedSynthesizedPath(entry, now);
     results.push({
       candidate,
       ok: true,
@@ -216,6 +242,7 @@ function preparedResults(intent = {}, prefs = {}, options = {}) {
       effectiveUrl: candidate.url,
       status: 200,
       prepared: true,
+      completedAt: Number(entry.createdAt) || now,
       // A master plays as-is: mpv picks the variant, capped by cached metadata.
       hlsBitrate: master ? hlsBitrateCap(entry.variants, currentHeight, prefs.maxHeight) : 0,
       ...(synthesizedLocalPath ? { synthesizedLocalPath } : {}),
@@ -272,6 +299,13 @@ async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
     return { ok: true, prepared: 0, skipped: true, reason: "signed manifest (probe skipped)" };
   }
   const startedAt = Date.now();
+  const now = Number.isFinite(options.now) ? options.now : startedAt;
+  if (options.forceRefresh !== true && probeable.every((candidate) => {
+    const cached = readPrepared(candidate.url, { ...options, now });
+    return cached && cached.verdict === "playable";
+  })) {
+    return { ok: true, prepared: 0, skipped: true, reused: probeable.length, elapsedMs: Date.now() - startedAt };
+  }
   const budget = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : PREPARE_TIMEOUT_MS;
   const race = await (options.probeRace || verifyCandidates)(probeable, {
     ...(options.probe ? { probe: options.probe } : {}),
@@ -279,7 +313,6 @@ async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
     timeoutMs: budget,
     raceBudgetMs: budget,
   });
-  const now = Number.isFinite(options.now) ? options.now : Date.now();
   const ttlMs = synthesizedTtl(options);
   let synthesized = 0;
   for (const result of race.results) {
@@ -398,6 +431,7 @@ module.exports = {
   urlHash,
   entryFile,
   entryFromProbe,
+  isEntryLive,
   writePrepared,
   readPrepared,
   isPreparedFresh,

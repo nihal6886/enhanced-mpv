@@ -115,7 +115,7 @@ button {
 }
 button.primary {
   background: var(--accent);
-  color: #0D1117;
+  color: var(--empv-canvas);
   border-color: transparent;
   font-weight: 650;
 }
@@ -157,7 +157,7 @@ label { display: block; margin: 10px 0 4px; font-size: 13px; }
 .badge {
   display: inline-block;
   background: var(--accent);
-  color: #0D1117;
+  color: var(--empv-canvas);
   border-radius: 999px;
   padding: 1px 8px;
   font-size: 11px;

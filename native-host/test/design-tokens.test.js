@@ -41,3 +41,18 @@ test("CSS RGB colors convert to ASS BGR colors", () => {
   assert.equal(assBgr("#56CBEF"), "EFCB56");
   assert.equal(assBgr("#EB4C42"), "424CEB");
 });
+
+test("extension and onboarding CSS use ink/paper tokens outside the generated root", () => {
+  const files = [
+    "browser-extension/theme.css",
+    "browser-extension/popup.html",
+    "browser-extension/options.html",
+    "installer/onboarding/index.html",
+  ];
+  const literal = /#(?:FFFFFF|141514|0D1117)\b/i;
+  for (const file of files) {
+    const source = fs.readFileSync(path.resolve(__dirname, "../..", file), "utf8");
+    const body = source.replace(/:root\s*\{[^}]*\}/s, "");
+    assert.doesNotMatch(body, literal, file + " must reference ink/paper tokens");
+  }
+});

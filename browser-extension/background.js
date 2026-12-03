@@ -18,6 +18,24 @@ const SUB_RE = /\.(vtt|srt|ass|ssa|dfxp|ttml)(?:$|[?#])/i;
 const CHUNK_RE = /\.(ts|m4s|cmfv|cmfa)(?:$|[?#])/i;
 const AD_RE = /(doubleclick|googlesyndication|adservice|adsystem|pagead|prebid|ads\d*\.|\/ads\/|analytics|tracking|pixel)/i;
 const PIXEL_RE = /(1x1|pixel|spacer|transparent\.gif)/i;
+// One classifier for popup diagnostics, background capture and the Node tests.
+// The shared scorer owns the host/path/extension rules; keep a conservative
+// fallback for harnesses that load this file without preloading the scorer.
+const JUNK_SCHEME_RE = /^(?:data|blob|chrome-extension|moz-extension|chrome|edge|about|view-source|javascript|filesystem):/i;
+function isRejectedSchemeUrl(value) {
+  if (sharedStreamScore && typeof sharedStreamScore.isRejectedSchemeUrl === "function") {
+    return sharedStreamScore.isRejectedSchemeUrl(value);
+  }
+  return JUNK_SCHEME_RE.test(String(value || "").trim());
+}
+function isNonMediaAssetUrl(value) {
+  if (sharedStreamScore && typeof sharedStreamScore.isNonMediaAssetUrl === "function") {
+    return sharedStreamScore.isNonMediaAssetUrl(value);
+  }
+  const raw = String(value || "").trim();
+  if (!raw || isRejectedSchemeUrl(raw)) return true;
+  return /\.(?:js|mjs|css|html|svg|png|jpe?g|webp|gif|ico|json|woff2?|ttf|map)(?:$|[?#])/i.test(raw);
+}
 const SEGMENT_HOST_RE = /(googlevideo\.com|\.m4s$|\.ts$)/i;
 const AUDIO_PLAYLIST_RE = /(?:^|\/)audio(?:[_\-.]|\/|$)|audio_only|audio-only|mp4a|aac|channels=|type=audio/i;
 const PROXY_VIDEO_RE = /m3u8_proxy\/video\//i;
@@ -179,7 +197,10 @@ function classifyStreamCandidate(url, responseHeaders = {}) {
   const lower = value.toLowerCase();
   const contentType = headerValue(responseHeaders, "content-type").toLowerCase();
   const acceptRanges = headerValue(responseHeaders, "accept-ranges").toLowerCase();
-  if (!value || /^data:/i.test(value) || AD_RE.test(value) || PIXEL_RE.test(value)) return "junk";
+  if (!value || isRejectedSchemeUrl(value) || AD_RE.test(value) || PIXEL_RE.test(value) || isNonMediaAssetUrl(value)) {
+    return "junk";
+  }
+  if (/^(?:image\/|font\/|text\/(?:css|javascript|html)|application\/(?:x-)?javascript|application\/json)/i.test(contentType)) return "junk";
   if (isInitSegment(value)) return "segment-init";
   if (CHUNK_RE.test(value) || /(?:seg(?:ment)?|chunk|frag)[_-]?\d+/i.test(lower)) return "segment";
   if (/text\/vtt|application\/(?:ttml|x-subrip)|subtitle/i.test(contentType) || SUB_RE.test(value)) return "subtitle";
@@ -1505,15 +1526,14 @@ async function enhanceScoresWithLiveness(candidates, _tabId) {
 
 function isJunkVideo(url, details) {
   if (!url) return true;
-  if (AD_RE.test(url) || PIXEL_RE.test(url)) return true;
+  if (isRejectedSchemeUrl(url) || AD_RE.test(url) || PIXEL_RE.test(url) || isNonMediaAssetUrl(url)) return true;
   if (isInitSegment(url)) return true;
   const trustedYoutubeMedia = details &&
     (details.source === "youtube-extracted" || details.type === "youtube-extracted") && isYoutubeMediaUrl(url);
   if (SEGMENT_HOST_RE.test(url) && !/\.m3u8/i.test(url) && !trustedYoutubeMedia) return true;
   if (CHUNK_RE.test(url) && !VIDEO_RE.test(url)) return true;
   if (/\.ts(?:$|[?#])/i.test(url) && !/\.m3u8/i.test(url)) return true;
-  if (details && details.type === "image") return true;
-  if (details && details.type === "ping") return true;
+  if (details && /^(?:image|font|stylesheet|script|ping)$/i.test(String(details.type || ""))) return true;
   return false;
 }
 
@@ -1648,6 +1668,7 @@ function addVideo(tabId, url, extra) {
       time: Date.now(),
     });
   const { score, kind, audioUrl, reasons = [] } = streamScore;
+  if (kind === "junk") return;
 
   if (kind === "hls-audio-only") {
     upsert(state.audioStreams, {

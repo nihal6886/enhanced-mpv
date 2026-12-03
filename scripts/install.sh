@@ -143,11 +143,18 @@ copy_our_config() {
     backup_file "$MPV_DIR/$f"
     cp -f "$ROOT/mpv-config/$f" "$MPV_DIR/$f"
   done
-  for f in window-icon.lua enhanced-mpv.lua smart-sub-manager.lua loading-screen.lua player-menus.lua; do
-    cp -f "$ROOT/mpv-config/scripts/$f" "$MPV_DIR/scripts/$f"
+  for f in window-icon.lua enhanced-mpv.lua smart-sub-manager.lua quick-subtitle-edit.lua loading-screen.lua player-menus.lua stream-controller.lua performance-governor.lua dev-tools.lua; do
+    if [ -f "$ROOT/mpv-config/scripts/$f" ]; then
+      cp -f "$ROOT/mpv-config/scripts/$f" "$MPV_DIR/scripts/$f"
+    fi
   done
   mkdir -p "$MPV_DIR/scripts/script-modules"
   cp -f "$ROOT/mpv-config/scripts/script-modules/"*.lua "$MPV_DIR/scripts/script-modules/"
+  # Anime4K GLSL shaders -> $MPV_DIR/shaders
+  if [ -d "$ROOT/mpv-config/shaders" ]; then
+    mkdir -p "$MPV_DIR/shaders"
+    cp -f "$ROOT/mpv-config/shaders/"*.glsl "$MPV_DIR/shaders/"
+  fi
   # Sticker overlay assets (raw BGRA) -> $MPV_DIR/assets
   if [ -d "$ROOT/mpv-config/assets" ]; then
     mkdir -p "$MPV_DIR/assets"
@@ -246,9 +253,11 @@ uninstall() {
     rm -f "$dir/$HOST_NAME.json"
   done < <(chrome_manifest_dirs)
   rm -f "$(firefox_manifest_dir)/$HOST_NAME.json"
-  for f in window-icon.lua enhanced-mpv.lua smart-sub-manager.lua loading-screen.lua player-menus.lua; do
+  for f in window-icon.lua enhanced-mpv.lua smart-sub-manager.lua quick-subtitle-edit.lua loading-screen.lua player-menus.lua stream-controller.lua performance-governor.lua dev-tools.lua; do
     rm -f "$MPV_DIR/scripts/$f"
   done
+  rm -f "$MPV_DIR/scripts/script-modules/sticker-toast.lua"
+  rm -rf "$MPV_DIR/shaders"
   local latest
   latest="$(ls -1dt "$BACKUP_DIR"/* 2>/dev/null | head -n 1 || true)"
   if [[ -n "$latest" ]]; then
