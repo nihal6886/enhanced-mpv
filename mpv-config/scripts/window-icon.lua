@@ -42,7 +42,7 @@ local function hairline_update()
     hairline.z = 500
   end
   if w <= 0 then return end
-  -- ASS drawing coords are osd-width x osd-height space; fill y=0..2.
+-- ASS drawing coords are osd-width x osd-height space; fill y=0..2.
   hairline.data = string.format(
     "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H141514&\\1a&H00&\\p1}" ..
     "m 0 0 l %.1f 0 l %.1f 2 l 0 2{\\p0}", w, w)
