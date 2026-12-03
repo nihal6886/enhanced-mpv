@@ -28,10 +28,12 @@ function compareStrings(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
 // One request's own 1000 ms ceiling, linked to the race's shared controller so
 // the first verified candidate can cancel every slower loser still in flight.
+// The timer is live in-flight work: it keeps Node alive until release() clears
+// it in the probe's finally block. Unref'ing it let a pending probe time out
+// only after the test runner had already declared the event loop empty.
 function linkedAbort(timeoutMs, externalSignal) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
-  if (typeof timer.unref === "function") timer.unref();
   const onAbort = () => controller.abort();
   if (externalSignal) {
     if (externalSignal.aborted) controller.abort();
@@ -699,8 +701,8 @@ async function verifyCandidates(candidates, options = {}) {
       return;
     }
     if (!loserTimer) {
+      // The grace window is still pending work; it is always cleared below.
       loserTimer = setTimeout(abortLosers, grace);
-      if (typeof loserTimer.unref === "function") loserTimer.unref();
     }
   };
   const tasks = selected.map((candidate, idx) =>
