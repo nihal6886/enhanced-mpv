@@ -21,10 +21,11 @@ function contentScriptFiles(manifest, file) {
   return entries;
 }
 
-function loadBackground({ sendMessageImpl, tab } = {}) {
+function loadBackground({ sendMessageImpl, executeScriptImpl, tab } = {}) {
   const actionClickListeners = [];
   const windowCreateCalls = [];
   const tabMessages = [];
+  const executedScripts = [];
   const noop = () => {};
   const emptyListener = { addListener: noop };
   const getURL = (rel) => `chrome-extension://${EXTENSION_ID}/${rel}`;
@@ -79,7 +80,13 @@ function loadBackground({ sendMessageImpl, tab } = {}) {
     },
     cookies: { getAll: async () => [] },
     notifications: { create: async () => {} },
-    scripting: { executeScript: async () => [] },
+    scripting: {
+      executeScript: async (opts) => {
+        executedScripts.push(opts);
+        if (typeof executeScriptImpl === "function") return executeScriptImpl(opts);
+        return [];
+      },
+    },
   };
 
   const sandbox = {
@@ -101,7 +108,7 @@ function loadBackground({ sendMessageImpl, tab } = {}) {
     { filename: "background.js" },
   );
 
-  return { actionClickListeners, windowCreateCalls, tabMessages, getURL };
+  return { actionClickListeners, windowCreateCalls, tabMessages, executedScripts, getURL };
 }
 
 // Objects created inside the vm context have a different realm's prototypes, so
@@ -158,6 +165,7 @@ test("action.onClicked falls back to an extension popup window on restricted pag
   await settle();
 
   assert.equal(harness.tabMessages.length, 1);
+  assert.equal(harness.executedScripts.length, 0, "browser-owned pages cannot host a content script");
   assert.equal(harness.windowCreateCalls.length, 1);
   assert.deepEqual(plain(harness.windowCreateCalls[0]), {
     url: harness.getURL("popup.html"),
@@ -165,6 +173,27 @@ test("action.onClicked falls back to an extension popup window on restricted pag
     width: 420,
     height: 620,
   });
+});
+
+test("action.onClicked injects the popover script into an already-open tab and retries", async () => {
+  let injected = false;
+  const harness = loadBackground({
+    sendMessageImpl: async () => {
+      if (!injected) throw new Error("Could not establish connection. Receiving end does not exist.");
+      return { ok: true };
+    },
+    executeScriptImpl: async () => {
+      injected = true;
+      return [{ result: undefined }];
+    },
+  });
+
+  harness.actionClickListeners[0]({ id: 42, url: "https://www.youtube.com/watch?v=abc" });
+  await settle();
+
+  assert.deepEqual(plain(harness.executedScripts), [{ target: { tabId: 42 }, files: ["content-popover.js"] }]);
+  assert.equal(harness.tabMessages.length, 2, "the toggle is retried after injection");
+  assert.equal(harness.windowCreateCalls.length, 0, "a web page must never open an OS popup window");
 });
 
 test("action.onClicked falls back when the active tab has no addressable id", async () => {

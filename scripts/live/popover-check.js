@@ -370,7 +370,9 @@ async function main() {
       height: "576px",
       position: "relative",
       "overflow-x": "hidden",
-      "background-color": "rgb(239, 243, 243)",
+      // The card itself stays transparent so no grey OS/window fill shows
+      // through the 16px rounded corners; the iframe carries the opaque fill.
+      "background-color": "rgba(0, 0, 0, 0)",
     };
     for (const [prop, expected] of Object.entries(styleChecks)) {
       const actual = cardStyle[prop];
@@ -383,8 +385,43 @@ async function main() {
       const frameStyle = toStyleMap((await page.send("CSS.getComputedStyleForNode", { nodeId: frameNode.nodeId })).computedStyle);
       record("iframe fills the card at 400x572 with a 14px radius and no border",
         frameStyle.width === "400px" && frameStyle.height === "572px" &&
-        frameStyle["border-top-left-radius"] === "14px" && frameStyle["border-top-width"] === "0px",
-        `w=${frameStyle.width} h=${frameStyle.height} r=${frameStyle["border-top-left-radius"]} border=${frameStyle["border-top-width"]}`);
+        frameStyle["border-top-left-radius"] === "14px" && frameStyle["border-top-width"] === "0px" &&
+        frameStyle["background-color"] === "rgb(239, 243, 243)",
+        `w=${frameStyle.width} h=${frameStyle.height} r=${frameStyle["border-top-left-radius"]} border=${frameStyle["border-top-width"]} bg=${frameStyle["background-color"]}`);
+
+      // Regression guard for the collapsed body: popup.html used to set
+      // height:100% on html/body, which shrank the document to a sliver.
+      // A chrome-extension frame is an out-of-process target, not a child frame
+      // of the page, so measure its document through its own CDP session.
+      const frameTarget = (await listTargets())
+        .find((target) => String(target.url).includes("/popup.html"));
+      if (frameTarget && frameTarget.webSocketDebuggerUrl) {
+        const frameSession = await connect(frameTarget.webSocketDebuggerUrl);
+        try {
+          const measured = (await frameSession.send("Runtime.evaluate", {
+            returnByValue: true,
+            expression: `(() => {
+              const body = document.body;
+              const html = document.documentElement;
+              const shell = document.querySelector(".terminal-window");
+              return {
+                viewport: window.innerHeight,
+                bodyHeight: Math.round(body.getBoundingClientRect().height),
+                bodyWidth: Math.round(body.getBoundingClientRect().width),
+                shellHeight: shell ? Math.round(shell.getBoundingClientRect().height) : 0,
+                scrollHeight: Math.round(Math.max(body.scrollHeight, html.scrollHeight)),
+              };
+            })()`,
+          })).result.value;
+          record("popup.html fills the 572px iframe instead of collapsing to a sliver",
+            measured.bodyHeight >= 400 && measured.bodyWidth >= 400 && measured.scrollHeight > 400,
+            JSON.stringify(measured));
+        } finally {
+          frameSession.close();
+        }
+      } else {
+        record("popup.html fills the 572px iframe instead of collapsing to a sliver", false, "no popup.html frame target");
+      }
     }
 
     await evalPage(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
@@ -498,6 +535,33 @@ async function main() {
     record("fallback window loads popup.html",
       Boolean(popupTarget) && afterTargets.length > beforeTargetCount,
       popupTarget ? popupTarget.url : "no popup.html target");
+
+    // The original screenshot showed popup.html as a 28px sliver in its own
+    // window; measure the real document box in that standalone popup target.
+    if (popupTarget && popupTarget.webSocketDebuggerUrl) {
+      const popupSession = await connect(popupTarget.webSocketDebuggerUrl);
+      try {
+        const box = (await popupSession.send("Runtime.evaluate", {
+          returnByValue: true,
+          expression: `(() => {
+            const body = document.body;
+            const shell = document.querySelector(".terminal-window");
+            return {
+              viewport: { w: window.innerWidth, h: window.innerHeight },
+              bodyHeight: Math.round(body.getBoundingClientRect().height),
+              bodyWidth: Math.round(body.getBoundingClientRect().width),
+              shellHeight: shell ? Math.round(shell.getBoundingClientRect().height) : 0,
+              scrollHeight: Math.round(document.documentElement.scrollHeight),
+            };
+          })()`,
+        })).result.value;
+        record("standalone popup window keeps its natural height",
+          box.bodyHeight > 400 && box.shellHeight > 400 && box.bodyHeight <= box.viewport.h + 1,
+          JSON.stringify(box));
+      } finally {
+        popupSession.close();
+      }
+    }
 
     page.close();
     worker.close();

@@ -50,7 +50,7 @@
       "  border: 2px solid #141514;",
       "  box-shadow: 4px 4px 0 #141514;",
       "  overflow: hidden;",
-      "  background: #EFF3F3;",
+      "  background: transparent;",
       "  opacity: 0;",
       "  transform: translateY(-6px) scale(0.97);",
       "  transform-origin: top right;",
