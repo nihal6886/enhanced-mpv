@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const shared = require("../../browser-extension/shared/stream-score.js");
 
 function loadBackground() {
   const listeners = {};
@@ -112,5 +113,38 @@ describe("site-agnostic non-media junk filter", () => {
     bg.addVideo(tabId, realStream, { type: "m3u8" });
     assert.equal(bg.getState(tabId).videos.length, 1);
     assert.equal(bg.getState(tabId).videos[0].url, realStream);
+  });
+
+  it("rejects junk schemes and queried scripts but keeps signed manifests", () => {
+    const { bg } = loadBackground();
+    const tabId = 42;
+    bg.getState(tabId).page.url = "https://example.test/watch";
+
+    const junk = [
+      "chrome-extension://abcdefghijklmnop/player.js",
+      "moz-extension://abcdefghijklmnop/player.js",
+      "view-source:https://example.test/watch",
+      "blob:https://example.test/6f7e6d5c",
+      "data:video/mp4;base64,AAAA",
+      "https://cdn.example.test/app.js?v=1",
+      "https://cdn.example.test/styles/theme.css?v=2",
+      "https://cdn.example.test/fonts/ui.woff2#v3",
+      "https://cdn.example.test/manifest.json?build=7",
+    ];
+    for (const url of junk) {
+      assert.equal(shared.isNonMediaAssetUrl(url), true, "shared classifier: " + url);
+      assert.equal(bg.isNonMediaAssetUrl(url), true, "background classifier: " + url);
+      assert.equal(bg.classifyStreamCandidate(url), "junk", "classification: " + url);
+      bg.addVideo(tabId, url, { type: "progressive" });
+    }
+    assert.equal(bg.getState(tabId).videos.length, 0, "junk never reaches candidates");
+
+    const signed = "https://cdn.example.test/hls/master.m3u8?token=SECRET&expires=4102444800";
+    assert.equal(shared.isMediaManifestUrl(signed), true);
+    assert.equal(bg.isNonMediaAssetUrl(signed), false);
+    assert.equal(bg.classifyStreamCandidate(signed), "hls");
+    bg.addVideo(tabId, signed, { type: "m3u8" });
+    assert.equal(bg.getState(tabId).videos.length, 1);
+    assert.equal(bg.getState(tabId).videos[0].url, signed);
   });
 });

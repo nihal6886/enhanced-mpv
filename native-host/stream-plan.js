@@ -56,7 +56,11 @@ function headerMap(headers) {
   let entry = { headers: headers || {} };
   if (Array.isArray(headers)) {
     const map = {};
-    for (const header of headers) if (header && header.name) map[header.name] = header.value;
+    // Match launchHeaders/sanitizer.js: a blank value is not a header. Sending
+    // "Cookie: \"\"" makes some CDNs return 400 where mpv's own request succeeds.
+    for (const header of headers) {
+      if (header && header.name && header.value) map[header.name] = header.value;
+    }
     entry = { headers: map };
   }
   const out = {};

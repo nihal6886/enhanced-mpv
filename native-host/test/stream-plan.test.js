@@ -271,6 +271,19 @@ test("probe timeout returns a reason, not a throw", async () => {
   assert.equal(result.reason, "probe timeout");
 });
 
+test("headerMap drops blank names and values like the launch sanitizer", () => {
+  const map = headerMap([
+    { name: "Cookie", value: "" },
+    { name: "", value: "orphan" },
+    { name: "Referer", value: "https://page.example/" },
+    { name: "Accept-Language", value: "en" },
+  ]);
+  assert.equal(map.Cookie, undefined, "empty Cookie must not be sent");
+  assert.equal(map.orphan, undefined, "a blank name must be dropped");
+  assert.equal(map.Referer, "https://page.example/");
+  assert.equal(map["Accept-Language"], "en");
+});
+
 test("headersForUrl strips secrets only across origins", () => {
   const h = { Referer: "https://p/", Cookie: "a=1", Authorization: "Bearer x" };
   assert.deepEqual(headersForUrl(h, "https://a/x", "https://a/y"), h);
