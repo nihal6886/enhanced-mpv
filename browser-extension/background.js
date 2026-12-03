@@ -3409,6 +3409,12 @@ async function injectTabContentScripts(tabId) {
       files: ["content.js"],
     });
   } catch { /* restricted pages and browser-owned tabs cannot be injected */ }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content-popover.js"],
+    });
+  } catch { /* restricted pages and browser-owned tabs cannot be injected */ }
 }
 
 async function injectOpenTabs() {
@@ -3518,8 +3524,46 @@ async function launch(tab, url, action, extra) {
   return { payload, result };
 }
 
+async function togglePopoverForTab(tab) {
+  const fallbackPopup = () => {
+    if (chrome.windows && typeof chrome.windows.create === "function") {
+      return chrome.windows.create({
+        url: chrome.runtime.getURL("popup.html"),
+        type: "popup",
+        width: 420,
+        height: 620,
+      });
+    }
+    return null;
+  };
+  if (!tab || !Number.isInteger(tab.id) || tab.id < 0) {
+    return fallbackPopup();
+  }
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: "toggle-popover" });
+    return { ok: true, mode: "popover" };
+  } catch {
+    return fallbackPopup();
+  }
+}
+
+if (chrome.action && chrome.action.onClicked) {
+  chrome.action.onClicked.addListener((tab) => {
+    void togglePopoverForTab(tab);
+  });
+}
+
 if (chrome.commands && chrome.commands.onCommand) {
   chrome.commands.onCommand.addListener(async (command) => {
+    if (command === "toggle-popover") {
+      try {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        await togglePopoverForTab(tabs[0]);
+      } catch (err) {
+        bgLog("toggle-popover failed: " + String((err && err.message) || err));
+      }
+      return;
+    }
     if (command !== "launch-active") return;
     try {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });

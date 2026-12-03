@@ -694,6 +694,9 @@ async function go(action, explicitUrl, forcePageUrl = false) {
       setStep(progressEl, 3, "done");
 
       await new Promise(r => setTimeout(r, 100));
+      if (window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
+        window.parent.postMessage({ type: "enhanced-mpv:close-popover" }, "*");
+      }
     }
   } catch (error) {
     out = { result: { ok: false, error: error && error.message ? error.message : String(error) } };
@@ -930,8 +933,14 @@ bindList($("subs"));
       });
     }
 
-    // Keyboard shortcut: Cmd/Ctrl + Enter triggers primary Launch button
+    // Keyboard shortcut: Escape closes embedded popover; Cmd/Ctrl + Enter triggers primary Launch button
     window.addEventListener("keydown", function handleKeydown(e) {
+      if (e.key === "Escape" && window.parent && window.parent !== window &&
+          typeof window.parent.postMessage === "function") {
+        e.preventDefault();
+        window.parent.postMessage({ type: "enhanced-mpv:close-popover" }, "*");
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         const playBtn = document.getElementById("play");
         if (playBtn && !playBtn.disabled) {

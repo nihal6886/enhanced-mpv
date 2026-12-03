@@ -6,7 +6,6 @@
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtl0Nv7MUKdQ58oqypJrF2UY00bMbAlMrFpfMEnwaOjgZlFdKjogakUdzHfbsnpyBiWipl5pSFzelc7E4w6PiO6IT8ESMD1jGAaQQDnPTMAQ/hVFcxrcvOPsKp7fZzimS8ra0qz1hFoG3SPH15RjqyrMmILrF42Li6yreHu7vV+52fKGPgXqwwZk1CNit8UukAc8SlBqwopTElud83LVyzzAnNRCAAxYcr4VxBjRAwH9S+36SdTIMwQblpXVjbiMlAJkOn+nmSrkicFEuqxHbydp/WeENuVAmNJXCX2wOftNubwPgUIRzrNcCxqgDqQ0UpSmZPKvD/yt9tPPSs/8cBwIDAQAB",
   "action": {
     "default_title": "Enhanced MPV",
-    "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
@@ -29,6 +28,12 @@
         "default": "Alt+M"
       },
       "description": "Launch the active video in Enhanced MPV"
+    },
+    "toggle-popover": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "Toggle the Enhanced MPV floating popover"
     }
   },
   "options_ui": {
@@ -85,6 +90,27 @@
       "run_at": "document_idle",
       "all_frames": true,
       "match_about_blank": true
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content-popover.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "popup.html",
+        "icons/stickers/*.png"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
     }
   ],
   "browser_specific_settings": {
