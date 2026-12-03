@@ -29,19 +29,30 @@ function readJson(file) {
 // Icon PNGs are generated at install time and gitignored, so a clean CI
 // checkout has none and every manifest icon would fail requireFile. Materialize
 // just the missing icon sizes; everything else must already be in the tree.
+// Track what this run synthesized so a failed write names the actual remedy.
+const synthesized = new Set();
 function ensureIcon(rel) {
   const file = path.join(extDir, rel);
-  if (fs.existsSync(file)) return;
+  if (fs.existsSync(file)) return true;
   const match = /^icons[\\/]icon(\d+)\.png$/i.exec(String(rel));
-  if (!match) return;
+  if (!match) return false;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, makePng(Number(match[1])));
-  } catch { /* requireFile below reports the missing icon */ }
+    synthesized.add(rel);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function requireFile(rel, why) {
-  if (!fs.existsSync(path.join(extDir, rel))) problems.push(why + ": missing " + rel);
+  if (fs.existsSync(path.join(extDir, rel))) return;
+  if (why === "icon" && !synthesized.has(rel)) {
+    problems.push("missing generated asset: " + rel + " — run npm run generate-icons");
+    return;
+  }
+  problems.push(why + ": missing " + rel);
 }
 
 const manifest = readJson(path.join(extDir, "manifest.json"));
