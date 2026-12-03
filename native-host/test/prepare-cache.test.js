@@ -411,11 +411,16 @@ describe("prepared launch decision", () => {
 
     const start = process.hrtime.bigint();
     const prepared = prepare.preparedResults(intent, { maxHeight: 1080 }, { cacheDir, now: now + 10 });
-    const plan = await buildPlan(intent, { maxHeight: 1080 }, { prepared });
+    let planProbeCalls = 0;
+    const plan = await buildPlan(intent, { maxHeight: 1080 }, {
+      prepared,
+      probe: async () => { planProbeCalls += 1; return masterProbe(); },
+    });
     const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
 
     assert.equal(plan.primary.url, MASTER);
     assert.ok(elapsedMs < 25, "warm buildPlan took " + elapsedMs.toFixed(2) + " ms");
+    assert.equal(planProbeCalls, 0, "a warm prepared entry must not spend a network probe");
 
     // Second prepareIntent while cache is still fresh must skip re-probing.
     let probeCalls = 0;

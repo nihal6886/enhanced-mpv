@@ -1551,7 +1551,9 @@ async function probeLivenessParallel(candidates) {
 
 async function enhanceScoresWithLiveness(candidates, _tabId) {
   const probes = candidates
-    .filter(c => c && c.url && !skipPreLaunchProbe(c) && (c.kind === "hls-master" || c.kind === "hls-video-only" || c.kind === "dash" || c.kind === "progressive" || c.url.includes(".m3u8") || c.url.includes(".mpd") || c.url.includes(".mp4") || c.url.includes(".mkv") || c.url.includes(".webm")))
+    // A verified rung already proved playable during verify; probing it again
+    // is one more round trip on the cold click path.
+    .filter(c => c && c.url && c.verified !== true && !skipPreLaunchProbe(c) && (c.kind === "hls-master" || c.kind === "hls-video-only" || c.kind === "dash" || c.kind === "progressive" || c.url.includes(".m3u8") || c.url.includes(".mpd") || c.url.includes(".mp4") || c.url.includes(".mkv") || c.url.includes(".webm")))
     .slice(0, 12);
   if (!probes.length) return candidates;
 

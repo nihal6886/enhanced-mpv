@@ -918,6 +918,21 @@ async function waitForPlanFileLoaded(target, deps = {}) {
   }
 }
 
+// JSON-IPC writes are independently framed, so independent sub-add calls can
+// overlap. Four at a time keeps the pipe busy without flooding mpv.
+async function mapPool(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const k = next++;
+      out[k] = await fn(items[k], k);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
 // Planned launches load a ladder over IPC, so --sub-file cannot be used. Fetch
 // each validated subtitle with the page headers, convert it to UTF-8 SRT and
 // attach the local file with sub-add. Header values never enter a log or event.
@@ -932,6 +947,9 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
       await ipcSend(["script-message-to", "smart_sub_manager", "set-sub-pref",
         String(preferred.language).slice(0, 20)], target, 500).catch(() => {});
     }
+    // Materialize first (one fetch per sub), then attach every file through a
+    // small pool: N subs cost ceil(N/4) round trips, not N serial awaits.
+    const pending = [];
     for (const sub of subs) {
       if (!sub || !sub.url) continue;
       // Subtitle fetches use the page headers plus the subtitle's own; one map.
@@ -939,13 +957,15 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
         subtitles: [sub],
         headers: { ...((msg && msg.headers) || {}), ...((sub && sub.headers) || {}) },
       });
-      for (const file of files) {
-        try {
-          await ipcSend(["sub-add", file, "auto", sub.language || "und", sub.label || "Web subtitle"], target, 900);
-          attached.push(file);
-        } catch { /* a missing sub must not stop playback */ }
-      }
+      for (const file of files) pending.push({ file, sub });
     }
+    await mapPool(pending, 4, async (item) => {
+      try {
+        await ipcSend(["sub-add", item.file, "auto", item.sub.language || "und",
+          item.sub.label || "Web subtitle"], target, 900);
+        attached.push(item.file);
+      } catch { /* a missing sub must not stop playback */ }
+    });
     // "auto" only selects a track when nothing else is selected yet, and the
     // track list can settle after the add; pick the preferred attached track
     // explicitly when nothing was selected.
@@ -1836,6 +1856,7 @@ module.exports = {
   planLaunchArgs,
   planPrimaryArgs,
   seekPlannedHlsStart,
+  attachPlannedSubtitles,
   attachAudioToPlayer,
   registerSynthesizedMasterCleanup,
   releaseSynthesizedMasters,
