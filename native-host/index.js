@@ -1543,13 +1543,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   // Split audio (FebBox-style external HLS audio playlist) is attached in the
   // background once the video frame is up: a slow or rejected audio manifest
-  // must never delay or fail the video start.
+  // must never delay or fail the video start. The attach runs against one
+  // overall deadline derived from the file count (per-file IPC timeout is 900 ms),
+  // so N files cannot each burn the full first-frame wait.
   if (!embeddedTracks && plan.primary.audioFiles && plan.primary.audioFiles.length) {
     (async () => {
       try {
         const waitMs = Number.isFinite(Number(deps.audioWaitMs))
           ? Math.max(0, Number(deps.audioWaitMs)) : PLAN_AUDIO_WAIT_MS;
         await Promise.race([firstFrameSeen, sleepUnref(waitMs)]);
+        const audioDeadlineMs = Math.max(PLAN_AUDIO_WAIT_MS, 900 * plan.primary.audioFiles.length + 300);
         const attached = await Promise.race([
           attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
             ...deps,
@@ -1559,10 +1562,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
               appendLaunchLog("[" + new Date().toISOString() + "] planned split audio failed: " + reason);
             },
           }),
-          sleepUnref(waitMs).then(() => []),
+          sleepUnref(Math.max(waitMs, audioDeadlineMs)).then(() => []),
         ]);
         if (attached.length) {
           appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + attached.length);
+        } else if (plan.primary.audioFiles.length) {
+          // Zero attachments after a non-empty audioFiles is a real failure the
+          // player must hear about: badge it instead of failing silently.
+          captureLogLine("planned split audio attach skipped: no audio attached");
+          appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attach skipped");
         }
       } catch { /* a missing audio track must not touch playback */ }
     })();

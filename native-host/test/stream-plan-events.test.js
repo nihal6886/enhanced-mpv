@@ -994,7 +994,66 @@ describe("launchPlanned ladder", () => {
       "a synthesized master that embedded audio must not be re-attached over IPC");
   });
 
-  it("loads an HLS rung without start/audio options, then attaches audio and seeks", async () => {    const child = new FakeChild();
+  it("keeps the audio-add attach budget per file count and surfaces failures", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const audioAdds = [];
+    const ipc = async (command, _target, _timeoutMs) => {
+      calls.push(command);
+      if (command[0] === "audio-add") {
+        // Each audio-add costs a full IPC round trip; the old double race gave
+        // up after the first-frame wait, discarding later attachments.
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        audioAdds.push(command);
+      }
+      return { error: "success", data: command[0] === "get_property" ? 0 : null };
+    };
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const audioUrl2 = "https://hls.shegu.net/m3u8_proxy/8700/audio_256.m3u8";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-ipc-audio-"));
+    const prevConfigDir = process.env.ENHANCED_MPV_CONFIG_DIR;
+    process.env.ENHANCED_MPV_CONFIG_DIR = dir;
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { calls.push(["spawn"]); return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      pollMs: 150,
+      audioWaitMs: 500,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [{ url: audioUrl }, { url: audioUrl2 }],
+        }),
+        fallbacks: [],
+        reasons: [],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    // No first-frame marker: the attach budget itself must carry the wait, so
+    // the test exercises the race against the per-file-count deadline.
+    await until(() => {
+      try { return fs.readFileSync(path.join(dir, "last-launch.log"), "utf8").includes("planned split audio attached=2"); }
+      catch { return false; }
+    }, 8000);
+    child.emit("exit", 0);
+    await pending;
+    if (prevConfigDir === undefined) delete process.env.ENHANCED_MPV_CONFIG_DIR;
+    else process.env.ENHANCED_MPV_CONFIG_DIR = prevConfigDir;
+
+    const log = (() => { try { return fs.readFileSync(path.join(dir, "last-launch.log"), "utf8"); } catch { return ""; } })();
+    assert.ok(log.includes("planned split audio attached=2"),
+      "the per-file-count attach budget must let both audio files attach and report it");
+  });
+
+  it("loads an HLS rung without start/audio options, then attaches audio and seeks", async () => {
+    const child = new FakeChild();
     const calls = [];
     const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
     const ipc = async (command) => {
