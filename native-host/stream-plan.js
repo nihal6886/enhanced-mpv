@@ -871,7 +871,21 @@ async function planEntry(result, intent, prefs, options) {
     // A warm result has no parsed manifest, so the split audio sibling comes
     // from the captured candidates. Dropping it made a cache-warm FebBox launch
     // play video with no sound while the cold click had audio.
-    const preparedAudio = splitAudioFor(result, intent, []);
+    let preparedAudio = splitAudioFor(result, intent, intent.candidates || []);
+    // Cold-path parity: the capture may carry the pair directly on the video
+    // candidate without the audio ever appearing as its own candidate.
+    if (!preparedAudio && result.candidate && result.candidate.audioUrl &&
+        isSafeUrl(String(result.candidate.audioUrl))) {
+      const headers = Object.keys(result.candidate.audioHeaders || {}).length
+        ? result.candidate.audioHeaders
+        : result.candidate.headers;
+      preparedAudio = {
+        url: String(result.candidate.audioUrl),
+        language: "",
+        name: "",
+        headers: headerMap(headers),
+      };
+    }
     return {
       url: result.candidate.url,
       sourceUrl: result.candidate.url,
@@ -1011,8 +1025,16 @@ function failedProbeUrls(raceResults) {
 }
 
 function splitAudioFor(winner, intent, raceResults) {
-  if (!winner || !winner.candidate ||
-      String(winner.candidate.kind || "").toLowerCase() !== "hls-video-only") return null;
+  if (!winner || !winner.candidate) return null;
+  const winnerKind = String(winner.candidate.kind || "").toLowerCase();
+  const winnerAudioUrl = winner.candidate.audioUrl;
+  const winnerHasAudio = Boolean(winnerAudioUrl && isSafeUrl(String(winnerAudioUrl)));
+  // A video-only (or bare media) candidate is pair-able, and so is any candidate
+  // that carries its audio sibling directly in audioUrl. The kind alone cannot
+  // tell a muxed master (embeds audio, no pair needed) from a video-only ladder
+  // rung that lost its audio track, so the explicit audioUrl wins when present.
+  const winnerCanPair = /^hls-(?:video-only|media)$/i.test(winnerKind) || winnerHasAudio;
+  if (!winnerCanPair) return null;
   const results = Array.isArray(raceResults) ? raceResults : [];
   const failed = failedProbeUrls(results);
   const probed = results.find((result) => result && result.ok && result.candidate &&
@@ -1029,13 +1051,33 @@ function splitAudioFor(winner, intent, raceResults) {
   const captured = ((intent && intent.candidates) || []).find((candidate) => candidate &&
     String(candidate.kind || "").toLowerCase() === "hls-audio-only" &&
     candidate.url && isSafeUrl(candidate.url) && !failed.has(String(candidate.url)));
-  if (!captured) return null;
-  return {
-    url: captured.url,
-    language: captured.language || "",
-    name: captured.name || "",
-    headers: headerMap(captured.headers),
-  };
+  if (captured) {
+    return {
+      url: captured.url,
+      language: captured.language || "",
+      name: captured.name || "",
+      headers: headerMap(captured.headers),
+    };
+  }
+  // The video candidate may carry its pair directly (FebBox-style capture where
+  // the audio playlist never became its own candidate). Same-origin headers are
+  // kept; cross-origin ones are already sanitized by headerMap/headersForUrl.
+  if (winnerHasAudio) {
+    const audioUrl = String(winnerAudioUrl);
+    if (!failed.has(audioUrl)) {
+      const audioHeaders = winner.candidate.audioHeaders &&
+        Object.keys(winner.candidate.audioHeaders).length
+        ? winner.candidate.audioHeaders
+        : winner.candidate.headers;
+      return {
+        url: audioUrl,
+        language: "",
+        name: "",
+        headers: headerMap(audioHeaders),
+      };
+    }
+  }
+  return null;
 }
 
 function hlsAttribute(value, fallback = "") {
