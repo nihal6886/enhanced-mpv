@@ -333,7 +333,7 @@ async function closeHiddenPlayer(state, deps = {}) {
   const alive = deps.isProcessAlive || isProcessAlive;
   for (let attempt = 0; attempt < 5; attempt++) {
     if (!alive(state.pid)) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await sleepUnref(100);
   }
   try {
     if (isWindows()) {
@@ -738,7 +738,7 @@ async function seekPlannedHlsStart(entry, target, deps = {}) {
     }
     if (Number.isFinite(duration) && duration > 0) break;
     if (Date.now() >= deadline) return { sought: false, reason: "duration-unknown" };
-    await sleep(pollMs);
+    await sleepUnref(pollMs);
   }
   if (start >= duration) return { sought: false, reason: "past-end", duration };
   try {
@@ -863,7 +863,10 @@ function planPrimaryArgs(entry, cfg = null, promote = [], promotedValues = null)
 
 async function waitForPlanIpc(target, deps = {}) {
   const ipcSend = deps.sendIpc || sendIpc;
-  const deadline = Date.now() + PLAN_IPC_TIMEOUT_MS;
+  const waitMs = Number.isFinite(Number(deps.ipcWaitMs))
+    ? Math.max(0, Number(deps.ipcWaitMs)) : PLAN_IPC_TIMEOUT_MS;
+  const pollMs = Math.max(10, Number(deps.pollMs) || 150);
+  const deadline = Date.now() + waitMs;
   let lastError = null;
   while (Date.now() < deadline) {
     try {
@@ -871,7 +874,9 @@ async function waitForPlanIpc(target, deps = {}) {
       return;
     } catch (error) {
       lastError = error;
-      await sleep(150);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleepUnref(Math.min(pollMs, remaining));
     }
   }
   throw lastError || new Error("mpv IPC did not become ready");
@@ -1012,7 +1017,7 @@ async function holdFallbackPlayer(fallback, deps = {}) {
   if (!fallback || fallback.ok !== true || !Number.isInteger(pid) || pid <= 0) return;
   const alive = deps.isProcessAlive || isProcessAlive;
   const pollMs = Math.max(20, Number(deps.fallbackPollMs) || 1000);
-  while (alive(pid)) await sleep(pollMs);
+  while (alive(pid)) await sleepUnref(pollMs);
 }
 
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
@@ -1663,6 +1668,7 @@ function runRelayDaemonConfig() {
           process.exit(0);
         }
       }, 30000);
+      if (typeof keepAlive.unref === "function") keepAlive.unref();
       const shutdown = () => { clearInterval(keepAlive); process.exit(0); };
       process.on("SIGTERM", shutdown);
       process.on("SIGINT", shutdown);
@@ -1702,7 +1708,8 @@ function startClipboardWatch() {
       }
     });
   };
-  setInterval(tick, 2500);
+  const timer = setInterval(tick, 2500);
+  if (typeof timer.unref === "function") timer.unref();
 }
 
 function main() {
