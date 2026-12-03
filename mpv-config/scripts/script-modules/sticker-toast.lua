@@ -96,6 +96,7 @@ function M.classify(text)
     return "warning"
   end
   if low:find("loaded", 1, true) or low:find("re%-timed") or
+     low:find("retimed", 1, true) or
      low:find("saved", 1, true) or low:find("attached", 1, true) or
      low:find("ok:", 1, true) or low:find("ready", 1, true) then
     return "success"
@@ -114,7 +115,7 @@ function M.hide()
 end
 
 function M.show(kind, text, seconds)
-  local msg_text = trim_text(text, 74)
+  local msg_text = trim_text(text, 64)
   if msg_text == "" then return end
 
   if not state.overlay then
@@ -134,12 +135,13 @@ function M.show(kind, text, seconds)
   local card_bg = PALETTE.canvas or "F3F3EF"
 
   local x = 24
-  local y = 24
+  local y = 28
   local pad_x = 14
   local pill_w = #spec.label * 10 + 18
   local pill_h = 26
-  local text_w = math.max(90, #msg_text * 10.2)
-  local card_w = math.min(820, math.max(200, pad_x + pill_w + 12 + text_w + pad_x))
+  local text_budget = 820 - pad_x * 2 - pill_w - 12
+  local text_w = math.min(math.max(90, #msg_text * 10.2), text_budget)
+  local card_w = math.min(820, pad_x + pill_w + 12 + text_w + pad_x)
   local card_h = 46
 
   local px1 = x + pad_x

@@ -275,8 +275,8 @@ local function render()
   local bg = PALETTE.canvas or "F3F3EF"
   local card = PALETTE.surfaceCard or "FFFFFF"
   local lime = PALETTE.stickerLime or "48E5B6"
-  local cyan = PALETTE.info or "EFCB56"
-  local yellow = PALETTE.warning or "49D6F6"
+  local mode_timing = PALETTE.warning or "49D6F6"   -- ASS-BGR #F6D649 yellow
+  local mode_text   = PALETTE.info or "EFCB56"      -- ASS-BGR #56CBEF cyan
   local muted = PALETTE.textSecondary or "565955"
 
   local x = 180
@@ -298,7 +298,7 @@ local function render()
   local after = state.text:sub(state.cursor + 1)
   local display_text = escape_ass(before) .. "{\\1c&H" .. lime .. "&}|{\\1c&H" .. ink .. "&}" .. escape_ass(after)
 
-  local mode_bg = state.mode == "timing" and yellow or cyan
+  local mode_bg = state.mode == "timing" and mode_timing or mode_text
   local mode_label = state.mode == "timing" and "TIMING MODE" or "TEXT MODE"
 
   local ass = {
