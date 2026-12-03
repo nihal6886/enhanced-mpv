@@ -914,8 +914,87 @@ describe("launchPlanned ladder", () => {
     "audio must be attached after the video itself started loading");
   });
 
-  it("loads an HLS rung without start/audio options, then attaches audio and seeks", async () => {
+  it("re-attaches split audio over IPC when a synthesized master did not embed it", async () => {
     const child = new FakeChild();
+    const calls = [];
+    const ipc = async (command) => { calls.push(command); return { error: "success", data: command[0] === "get_property" ? 0 : null }; };
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { calls.push(["spawn"]); return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      pollMs: 150,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-synthesized",
+          localPath: "http://127.0.0.1:9000/video.m3u8",
+          sourceUrl: "https://cdn.example.test/video.m3u8",
+          embeddedAudioUrls: [],
+          audioFiles: [{ url: audioUrl }],
+        }),
+        fallbacks: [],
+        reasons: [],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "spawn"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":700}\n'));
+    await until(() => calls.some((command) => command[0] === "audio-add"));
+    child.emit("exit", 0);
+    await pending;
+
+    assert.deepEqual(calls.find((command) => command[0] === "audio-add"), ["audio-add", audioUrl, "select"],
+      "a synthesized master without embedded audio must get the IPC audio-add repair");
+  });
+
+  it("skips the audio-add repair for a synthesized master that embedded audio", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const ipc = async (command) => { calls.push(command); return { error: "success", data: command[0] === "get_property" ? 0 : null }; };
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { calls.push(["spawn"]); return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      pollMs: 150,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-synthesized",
+          localPath: "http://127.0.0.1:9000/video.m3u8",
+          sourceUrl: "https://cdn.example.test/video.m3u8",
+          embeddedAudioUrls: [audioUrl],
+          audioFiles: [],
+        }),
+        fallbacks: [],
+        reasons: [],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "spawn"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":700}\n'));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    child.emit("exit", 0);
+    await pending;
+
+    assert.equal(calls.some((command) => command[0] === "audio-add"), false,
+      "a synthesized master that embedded audio must not be re-attached over IPC");
+  });
+
+  it("loads an HLS rung without start/audio options, then attaches audio and seeks", async () => {    const child = new FakeChild();
     const calls = [];
     const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
     const ipc = async (command) => {

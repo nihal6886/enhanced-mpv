@@ -855,6 +855,10 @@ async function planEntry(result, intent, prefs, options) {
     const preparedSynthesized = options.verifiedPrimary !== false && result.synthesizedLocalPath
       ? safeSynthesizedMasterPath(result.synthesizedLocalPath) : "";
     if (preparedSynthesized) {
+      const embeddedAudioUrls = (result.synthesizedMaster && Array.isArray(result.synthesizedMaster.audioUrls) && result.synthesizedMaster.audioUrls.length > 0)
+        ? result.synthesizedMaster.audioUrls
+        : [];
+      const embeddedAudio = Boolean(result.synthesizedMaster && result.synthesizedMaster.embeddedAudio === true);
       return {
         url: preparedSynthesized,
         localPath: preparedSynthesized,
@@ -864,6 +868,8 @@ async function planEntry(result, intent, prefs, options) {
         start: result.live || !(preparedTime > 0) ? null : preparedTime,
         subs: [],
         audioFiles: [],
+        embeddedAudioUrls,
+        embeddedAudio,
         effectiveUrl: result.effectiveUrl || result.candidate.url,
         hlsBitrate: result.hlsBitrate || 0,
       };
@@ -1227,6 +1233,11 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
     start: entry.start || null,
     audioFiles: [],
     subs: [],
+    // What the written master actually embedded. The host trusts the kind alone
+    // only when this list is non-empty; a video-only master must still be
+    // repaired over IPC instead of launching silent.
+    embeddedAudioUrls: audio.map((item) => item.url),
+    embeddedSubUrls: subs.map((item) => item.url),
   };
 }
 
@@ -1354,7 +1365,12 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   const primary = entries[0];
   // A synthesized master already embeds the split audio; attaching it again
   // over IPC would open the same playlist twice and select a duplicate track.
-  if (primary.kind !== "hls-synthesized") {
+  // Only trust that when the master actually embedded the audio. A synthesized
+  // master whose embedding lacked audio (video-only master) still gets the
+  // paired audio re-attached over IPC instead of launching silent.
+  const synthesizedEmbedded = Array.isArray(primary.embeddedAudioUrls) && primary.embeddedAudioUrls.length > 0
+    || primary.embeddedAudio === true;
+  if (primary.kind !== "hls-synthesized" || !synthesizedEmbedded) {
     const splitAudio = splitAudioFor(winner, intent, race.results);
     if (splitAudio && !(primary.audioFiles || []).some((audio) => audio && audio.url === splitAudio.url)) {
       primary.audioFiles = [...(primary.audioFiles || []), splitAudio];

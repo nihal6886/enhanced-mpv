@@ -1505,10 +1505,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   // HLS start and subtitles are best effort and must never delay or fail the
   // launch: they run behind "started" and only log when they cannot be done.
-  // A synthesized master already embeds its split audio and subtitle
-  // renditions. Re-adding them over IPC opens the same playlists a second time
-  // and can select a duplicate track, so both attach paths stay off.
-  const embeddedTracks = isSynthesizedEntry(plan.primary);
+  // A synthesized master that actually embedded its split audio and subtitle
+  // renditions needs no IPC re-attach (re-adding would open the same playlists a
+  // second time and select a duplicate track). A synthesized master whose
+  // recorded embedding lacked audio is NOT trusted: it gets the audio-add repair
+  // pass over IPC like a plain split-audio entry.
+  const embeddedTracks = isSynthesizedEntry(plan.primary) &&
+    ((plan.primary.embeddedAudioUrls || []).length > 0 || !(plan.primary.audioFiles || []).length);
   let loadFailure = null;
   void (async () => {
     try {

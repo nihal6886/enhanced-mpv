@@ -261,6 +261,67 @@ describe("prepare cache", () => {
     });
   });
 
+  it("worker embeds candidate.audioUrl into the synthesized master and caches the verdict", async () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const video = "https://cdn.example.test/hls/v1080/index.m3u8?sig=SECRETTOKEN";
+    const audio = "https://cdn.example.test/hls/audio/index.m3u8?sig=SECRETTOKEN";
+    const result = await prepare.prepareIntent({
+      candidates: [{
+        url: video,
+        kind: "hls-video-only",
+        headers: { Referer: "https://page.example.test/" },
+        audioUrl: audio,
+        audioHeaders: { Referer: "https://page.example.test/" },
+      }],
+      subs: [],
+    }, {}, {
+      cacheDir,
+      synthesizedMasterTtlMs: 30000,
+      probe: async (candidate) => ({
+        candidate,
+        ok: true,
+        reason: "playable",
+        status: 200,
+        kind: "hls-video-only",
+        parsed: { kind: "hls-media", variants: [], duration: 900, live: false },
+        elapsedMs: 1,
+      }),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.synthesized, 1);
+    const cached = prepare.readPrepared(video, { cacheDir });
+    assert.ok(cached && cached.synthesizedMaster, "a video with candidate.audioUrl must get a master");
+    assert.equal(Boolean(cached.synthesizedMaster.embeddedAudio), true);
+    const masterText = fs.readFileSync(cached.synthesizedMaster.localPath, "utf8");
+    assert.ok(masterText.includes(audio), "the worker-written master must embed the paired audio");
+    fs.unlinkSync(cached.synthesizedMaster.localPath);
+  });
+
+  it("worker writes no synthesized master when there is no audio to embed", async () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const video = "https://cdn.example.test/hls/v1080/index.m3u8?sig=SECRETTOKEN";
+    const result = await prepare.prepareIntent({
+      candidates: [{ url: video, kind: "hls-video-only" }],
+      subs: [],
+    }, {}, {
+      cacheDir,
+      synthesizedMasterTtlMs: 30000,
+      probe: async (candidate) => ({
+        candidate,
+        ok: true,
+        reason: "playable",
+        status: 200,
+        kind: "hls-video-only",
+        parsed: { kind: "hls-media", variants: [], duration: 900, live: false },
+        elapsedMs: 1,
+      }),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.synthesized, 0);
+    const cached = prepare.readPrepared(video, { cacheDir });
+    assert.equal(Boolean(cached && cached.synthesizedMaster), false, "nothing to embed means no master");
+  });
+
   it("worker honors planOptions from the hover payload", async () => {
     const cacheDir = path.join(tempDir(), "prepare");
     const video = "https://cdn.example.test/hls/v1080/index.m3u8?sig=SECRETTOKEN";

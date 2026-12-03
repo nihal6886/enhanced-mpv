@@ -123,7 +123,14 @@ function entryFromProbe(result, options = {}) {
     drm: Boolean((result && result.drm) || (parsed && parsed.drm)),
     elapsedMs: Math.max(0, Number(result && result.elapsedMs) || 0),
     ...(synthesizedPath && synthesizedExpiresAt > 0
-      ? { synthesizedMaster: { localPath: synthesizedPath, expiresAt: synthesizedExpiresAt } }
+      ? { synthesizedMaster: {
+        localPath: synthesizedPath,
+        expiresAt: synthesizedExpiresAt,
+        // URL-free embedding verdict: did the worker-written master embed audio?
+        embeddedAudio: Array.isArray(synthesized && synthesized.audioUrls)
+          ? Boolean(synthesized.audioUrls.length)
+          : Boolean(synthesized && synthesized.localPath),
+      } }
       : {}),
   };
 }
@@ -245,7 +252,7 @@ function preparedResults(intent = {}, prefs = {}, options = {}) {
       completedAt: Number(entry.createdAt) || now,
       // A master plays as-is: mpv picks the variant, capped by cached metadata.
       hlsBitrate: master ? hlsBitrateCap(entry.variants, currentHeight, prefs.maxHeight) : 0,
-      ...(synthesizedLocalPath ? { synthesizedLocalPath } : {}),
+      ...(synthesizedLocalPath ? { synthesizedLocalPath, synthesizedMaster: entry.synthesizedMaster || null } : {}),
     });
   }
   return results;
@@ -318,7 +325,13 @@ async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
   for (const result of race.results) {
     const master = synthesizePreparedMaster(result, intent, race.results, options);
     if (master) {
-      result.synthesizedMaster = { localPath: master.localPath, expiresAt: now + ttlMs };
+      result.synthesizedMaster = {
+        localPath: master.localPath,
+        expiresAt: now + ttlMs,
+        ...(Array.isArray(master.embeddedAudioUrls) && master.embeddedAudioUrls.length
+          ? { audioUrls: master.embeddedAudioUrls }
+          : {}),
+      };
       synthesized += 1;
     }
   }
