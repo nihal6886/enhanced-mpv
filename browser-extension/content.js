@@ -431,6 +431,20 @@ document.addEventListener(HOOK_MEDIA, (event) => {
   }));
 });
 
+// media-hook.js patches history in the MAIN world and echoes route changes on
+// window; only the top frame may speak for the tab.
+window.addEventListener("empv-route", (event) => {
+  if (window !== window.top) return;
+  let url = "";
+  try { url = String((event.detail && event.detail.url) || ""); } catch { return; }
+  if (!url) return;
+  takeoverRestore = [];
+  clearTimeout(speculativeTimer);
+  speculativeTimer = null;
+  safeRuntimeSendMessage({ type: "spaNavigate", url });
+  scheduleSpeculativeScan();
+});
+
 if (document.visibilityState === "visible") post();
 const obs = new MutationObserver(() => {
   if (document.visibilityState === "visible") post();

@@ -205,4 +205,14 @@
       respond({ id: req.id, paused });
     }
   });
+
+  // SPA route changes never emit a tab URL update, so bridge history changes to
+  // the isolated world (which cannot patch page history itself).
+  for (const fn of ["pushState", "replaceState"]) {
+    const orig = history[fn];
+    history[fn] = function (...args) { const r = orig.apply(this, args);
+      dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } })); return r; };
+  }
+  addEventListener("popstate", () => dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } })));
+  addEventListener("hashchange", () => dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } })));
 })();

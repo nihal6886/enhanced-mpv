@@ -403,6 +403,42 @@ function getState(tabId) {
   return tabState.get(tabId);
 }
 
+function safeOrigin(url) {
+  try { return new URL(url).origin; } catch { return ""; }
+}
+
+function sameOrigin(origin, url) {
+  return origin !== "" && safeOrigin(url) === origin;
+}
+
+// Telemetry (nowPlaying/lastLaunch) survives a same-origin route change for as
+// long as the popup would still consider it "the launch from this tab".
+const LAUNCH_TELEMETRY_TTL_MS = 90_000;
+function resetTabState(tabId, { preserveTelemetry = null } = {}) {
+  const prev = tabState.get(tabId);
+  const fresh = emptyState();
+  if (prev && preserveTelemetry) {
+    const launched = prev.lastLaunch;
+    const launchedAt = launched ? Number(launched.at || launched.time || 0) : 0;
+    const keepLive = launched && (Date.now() - launchedAt) < LAUNCH_TELEMETRY_TTL_MS &&
+      sameOrigin(preserveTelemetry.origin, prev.page && prev.page.url);
+    if (keepLive) {
+      fresh.nowPlaying = prev.nowPlaying;
+      fresh.lastLaunch = launched;
+      fresh.page.url = preserveTelemetry.url || prev.page.url;
+    }
+  }
+  tabState.set(tabId, fresh);
+  // Shared cleanup parity with tabs.onRemoved (lines 3547-3564):
+  liveTraffic.delete(tabId); chunkManifestMap.delete(tabId); clearPrepareHint(tabId);
+  for (const [k] of manifestResolution) if (k.startsWith(tabId + "|")) manifestResolution.delete(k);
+  for (const [k] of preResolveInFlight) if (k.startsWith(tabId + "|")) preResolveInFlight.delete(k);
+  for (const k of [...audioProbeDone]) if (k.startsWith(tabId + "|")) audioProbeDone.delete(k);
+  for (const [k] of audioRecoveryInFlight) if (k.startsWith(tabId + "|")) audioRecoveryInFlight.delete(k);
+  persist(tabId);
+  return fresh;
+}
+
 function captureRequestHeaders(requestHeaders) {
   const captured = {};
   for (const header of requestHeaders || []) {
@@ -2095,6 +2131,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true });
       return;
     }
+    if (msg.type === "spaNavigate") {
+      const state = getState(tabId);
+      const url = String(msg.url || "");
+      if (url && url !== state.page.url) {
+        resetTabState(tabId, { reason: "spa-route", preserveTelemetry: { url, origin: safeOrigin(url) } });
+        void maybePrewarmYoutubeUrl(url);
+      }
+      sendResponse({ ok: true }); return;
+    }
     if (msg.type === "autoPrewarm") {
       sendResponse({ ok: true });
       return;
@@ -3605,10 +3650,18 @@ async function maybePrewarmYoutubeUrl(url) {
   }
 }
 
+function isRealNavigation(tabId, change) {
+  if (change.status === "loading" && change.url) return true;
+  return change.status === "complete" && change.favIconUrl === undefined &&
+    Boolean(change.url) && change.url !== getState(tabId).page.url;
+}
+
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
-  if (change.status === "loading" && change.url) {
-    tabState.set(tabId, emptyState());
-    persist(tabId);
+  if (isRealNavigation(tabId, change)) {
+    resetTabState(tabId, {
+      reason: "full-navigation",
+      preserveTelemetry: { url: change.url, origin: safeOrigin(change.url) }
+    });
   }
   const tabUrl = (change && change.url) || (tab && tab.url) || "";
   if (tabUrl) {
