@@ -16,6 +16,8 @@ const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov)(?:$|[?#])/i;
 const AUDIO_RE = /\.(aac|m4a)(?:$|[?#])/i;
 const SUB_RE = /\.(vtt|srt|ass|ssa|dfxp|ttml)(?:$|[?#])/i;
 const CHUNK_RE = /\.(ts|m4s|cmfv|cmfa)(?:$|[?#])/i;
+// Extensionless HLS proxies (site-specific but already captured here) still pass.
+const CAPTURE_HINT_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov|aac|m4a|vtt|srt|ass|ssa|dfxp|ttml|ts|m4s|cmfv|cmfa)(?:$|[?#.])|m3u8_proxy\/(?:audio|video)\//i;
 const AD_RE = /(doubleclick|googlesyndication|adservice|adsystem|pagead|prebid|ads\d*\.|\/ads\/|analytics|tracking|pixel)/i;
 const PIXEL_RE = /(1x1|pixel|spacer|transparent\.gif)/i;
 // One classifier for popup diagnostics, background capture and the Node tests.
@@ -119,6 +121,18 @@ const liveTraffic = new Map();
 const liveBoostTimers = new Map();
 const chunkManifestMap = new Map();
 
+const persistTimers = new Map();
+function schedulePersist(tabId) {
+  if (persistTimers.has(tabId)) return;
+  persistTimers.set(tabId, setTimeout(() => { persistTimers.delete(tabId); persist(tabId); }, 250));
+}
+function flushPersist(tabId) {
+  if (!persistTimers.has(tabId)) return;
+  clearTimeout(persistTimers.get(tabId));
+  persistTimers.delete(tabId);
+  persist(tabId);
+}
+
 const MAX_STREAMS_PER_TAB = 50;
 const MAX_CANDIDATES_PER_TAB = 50;
 // Restored chrome.storage.session tab state older than this is discarded.
@@ -221,6 +235,13 @@ function segmentDirectory(url) {
   } catch {
     return "";
   }
+}
+
+function looksLikeSegmentPath(tabId, url) {
+  const directory = segmentDirectory(url);
+  if (!directory) return false;
+  const state = tabState.get(tabId);
+  return Boolean(state && state.segmentEvidence && state.segmentEvidence.has(directory));
 }
 
 function isSegmentRequest(url, metadata = {}) {
@@ -435,6 +456,7 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   for (const [k] of preResolveInFlight) if (k.startsWith(tabId + "|")) preResolveInFlight.delete(k);
   for (const k of [...audioProbeDone]) if (k.startsWith(tabId + "|")) audioProbeDone.delete(k);
   for (const [k] of audioRecoveryInFlight) if (k.startsWith(tabId + "|")) audioRecoveryInFlight.delete(k);
+  clearTimeout(persistTimers.get(tabId)); persistTimers.delete(tabId);
   persist(tabId);
   return fresh;
 }
@@ -1972,6 +1994,7 @@ function updateBadge(tabId) {
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
+    if (!CAPTURE_HINT_RE.test(details.url) && !looksLikeSegmentPath(details.tabId, details.url)) return;
     const url = details.url;
     const state = getState(details.tabId);
     const requestHeaders = state.requestHeaders.get(url) || {};
@@ -1987,7 +2010,7 @@ chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
     captureRequestMetadata(details.tabId, details);
-    persist(details.tabId);
+    schedulePersist(details.tabId);
   },
   { urls: ["<all_urls>"] },
   ["requestHeaders", "extraHeaders"]
@@ -1996,6 +2019,7 @@ chrome.webRequest.onBeforeRequest.addListener(
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
+    if (!CAPTURE_HINT_RE.test(details.url) && !looksLikeSegmentPath(details.tabId, details.url)) return;
     const response = captureResponseMetadata(details);
     const headers = response.headers;
     const url = details.url;
@@ -2236,6 +2260,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (payload.action === "play" || payload.action === "queue") {
+        if (sender.tab && Number.isInteger(sender.tab.id)) flushPersist(sender.tab.id);
         sendResponse(await nativeSend(buildThinLaunchMessage(payload)));
         return;
       }
@@ -3486,6 +3511,7 @@ function redactPayload(payload) {
 
 async function launch(tab, url, action, extra) {
   await sessionRestorePromise;
+  if (tab && Number.isInteger(tab.id)) flushPersist(tab.id);
   const takeover = action === "play" && tab && Number.isInteger(tab.id)
     ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
     : Promise.resolve(null);

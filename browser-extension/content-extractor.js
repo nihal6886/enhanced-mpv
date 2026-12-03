@@ -431,12 +431,52 @@ function hookYoutubePlayerApi() {
   }
 }
 
+const EXTRACTION_IDLE_GRACE_MS = 15000;
+const extractionStartedAt = Date.now();
+let extractTimer = null;
+let extractObserver = null;
+
 function schedulePeriodicExtraction() {
-  setInterval(() => {
+  if (extractTimer) return;
+  extractTimer = setInterval(() => {
     if (window.location.hostname.includes("youtube.com") || window.location.hostname.includes("youtu.be")) {
       extractAndForward();
     }
   }, 2000);
+}
+
+function stopIdleExtraction() {
+  if (extractTimer) {
+    clearInterval(extractTimer);
+    extractTimer = null;
+  }
+  if (extractObserver) {
+    extractObserver.disconnect();
+    extractObserver = null;
+  }
+}
+
+function observeDomForExtraction() {
+  if (extractObserver || !document.documentElement) return;
+  extractObserver = new MutationObserver(() => {
+    extractAndForward();
+  });
+  extractObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
+}
+
+// Ad/tracking iframes and idle tabs must not keep a 2 s loop and a subtree
+// observer alive. Stop both once the frame is hidden with no media present.
+function pauseExtractionIfIdle() {
+  if (document.visibilityState !== "hidden") return;
+  if (Date.now() - extractionStartedAt < EXTRACTION_IDLE_GRACE_MS) return;
+  if (document.querySelector("video, audio")) return;
+  stopIdleExtraction();
+}
+
+function resumeExtraction() {
+  schedulePeriodicExtraction();
+  observeDomForExtraction();
+  extractAndForward();
 }
 
 function init() {
@@ -457,10 +497,13 @@ function init() {
   window.addEventListener("yt-navigate-finish", extractAndForward);
   window.addEventListener("spfnavigate", extractAndForward);
 
-  const observer = new MutationObserver(() => {
-    extractAndForward();
+  observeDomForExtraction();
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") resumeExtraction();
+    else pauseExtractionIfIdle();
   });
-  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
+  setTimeout(pauseExtractionIfIdle, EXTRACTION_IDLE_GRACE_MS);
 }
 
 try {

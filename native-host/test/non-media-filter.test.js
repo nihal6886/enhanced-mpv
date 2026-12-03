@@ -147,4 +147,20 @@ describe("site-agnostic non-media junk filter", () => {
     assert.equal(bg.getState(tabId).videos.length, 1);
     assert.equal(bg.getState(tabId).videos[0].url, signed);
   });
+
+  it("a non-media request never reads or mutates tab state", () => {
+    const { bg, listeners } = loadBackground();
+    const tabId = 43;
+    let stateReads = 0;
+    const realGetState = bg.getState;
+    bg.getState = (id) => { stateReads++; return realGetState(id); };
+
+    const asset = "https://cdn.example/img/avatar.png";
+    listeners.beforeRequest({ tabId, url: asset, frameId: 0 });
+    listeners.headersReceived({ tabId, url: asset, frameId: 0, statusCode: 200, responseHeaders: [] });
+    assert.equal(stateReads, 0, "non-media requests must be gated before state is touched");
+
+    listeners.beforeRequest({ tabId, url: "https://cdn.example/streams/master.m3u8", frameId: 0 });
+    assert.ok(stateReads > 0, "media requests must still reach the state path");
+  });
 });

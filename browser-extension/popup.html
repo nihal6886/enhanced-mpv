@@ -450,15 +450,21 @@
       flex: 0 0 auto;
       width: 18px;
       height: 18px;
-      background: url("icons/stickers/sticker-05.png") center / contain no-repeat;
+      background-image: var(--empv-sticker-05-url, none);
+      background-position: center;
+      background-size: contain;
+      background-repeat: no-repeat;
       transform: rotate(-4deg);
       transition: transform 160ms cubic-bezier(0.34, 1.56, 0.64, 1);
     }
 
     #subs.list.muted::after {
-      background-image: url("icons/stickers/sticker-09.png");
+      background-image: var(--empv-sticker-09-url, none);
       transform: rotate(4deg);
     }
+
+    .lazy-sticker-05 { background-image: var(--empv-sticker-05-url); }
+    .lazy-sticker-09 { background-image: var(--empv-sticker-09-url); }
 
     #videos.list.muted:hover::after,
     #subs.list.muted:hover::after {
@@ -1058,7 +1064,7 @@
       <div class="window-title">
         <span id="emBadge" class="folder-glyph" title="Click for sticker!" aria-hidden="true">EM</span>
         <span id="platformStatus">Enhanced MPV</span>
-        <img id="stickerPop" class="sticker-sprite-pop" src="icons/stickers/sticker-04.png" alt="" hidden aria-hidden="true" />
+        <img id="stickerPop" class="sticker-sprite-pop" data-src="icons/stickers/sticker-04.png" alt="" hidden aria-hidden="true" />
       </div>
       <span class="tty-dims" aria-hidden="true">⌘⏎</span>
     </div>
@@ -1122,7 +1128,7 @@
         <div class="launch-status-line">
           <span class="launch-status-dot" aria-hidden="true"></span>
           <span id="launchStatusText" class="launch-status-text"></span>
-          <img id="perfectStamp" class="perfect-stamp-img" src="icons/stickers/sticker-04.png" alt="Perfect" hidden aria-hidden="true" />
+          <img id="perfectStamp" class="perfect-stamp-img" data-src="icons/stickers/sticker-04.png" alt="Perfect" hidden aria-hidden="true" />
         </div>
         <div class="telemetry-strip">
           <span>plan <b id="telPlan">–</b></span>

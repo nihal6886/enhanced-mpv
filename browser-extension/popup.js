@@ -74,11 +74,26 @@ const COPY_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="
   + '<rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/>'
   + '<path d="M3.5 10.5V3.5a1 1 0 0 1 1-1h7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
 
+const LAZY_STICKERS = {
+  videos: { variable: "--empv-sticker-05-url", cls: "lazy-sticker-05", src: "icons/stickers/sticker-05.png" },
+  subs: { variable: "--empv-sticker-09-url", cls: "lazy-sticker-09", src: "icons/stickers/sticker-09.png" },
+};
+
+function hydrateLazySticker(el) {
+  const spec = LAZY_STICKERS[el.id];
+  if (!spec || !el.classList || el.classList.contains(spec.cls)) return;
+  if (el.style && typeof el.style.setProperty === "function") {
+    el.style.setProperty(spec.variable, 'url("' + spec.src + '")');
+  }
+  el.classList.add(spec.cls);
+}
+
 function renderList(el, items, empty) {
   if (!el) return;
   if (!items || items.length === 0) {
     el.textContent = empty;
     el.classList.add("muted");
+    hydrateLazySticker(el);
     return;
   }
   el.classList.remove("muted");
@@ -168,7 +183,12 @@ function renderLaunchStatus(status) {
   box.classList.toggle("live", live);
   box.classList.toggle("playing", status.state === "playing");
   box.classList.toggle("failed", status.state === "failed");
-  if ($("perfectStamp")) $("perfectStamp").hidden = status.state !== "playing";
+  const stamp = $("perfectStamp");
+  if (stamp) {
+    const show = status.state === "playing";
+    if (show && !stamp.src && stamp.dataset && stamp.dataset.src) stamp.src = stamp.dataset.src;
+    stamp.hidden = !show;
+  }
   if ($("launchStatusText")) $("launchStatusText").textContent = launchStatusLabel(status);
   const planned = status.planned || null;
   if ($("telPlan")) {
