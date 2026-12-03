@@ -336,14 +336,22 @@
     .signal-bars i {
       display: block;
       width: 2px;
+      height: 10px;
       background: var(--empv-ink-primary);
       border-radius: 1px;
+      transform-origin: bottom center;
+      animation: signalPulse 1.2s ease-in-out infinite;
     }
 
-    .signal-bars i:nth-child(1) { height: 4px; opacity: 0.45; }
-    .signal-bars i:nth-child(2) { height: 7px; opacity: 0.7; }
-    .signal-bars i:nth-child(3) { height: 5px; opacity: 0.55; }
-    .signal-bars i:nth-child(4) { height: 10px; opacity: 1; }
+    .signal-bars i:nth-child(1) { transform: scaleY(0.4); opacity: 0.45; animation-delay: 0s; }
+    .signal-bars i:nth-child(2) { transform: scaleY(0.7); opacity: 0.7; animation-delay: 0.2s; }
+    .signal-bars i:nth-child(3) { transform: scaleY(0.5); opacity: 0.55; animation-delay: 0.4s; }
+    .signal-bars i:nth-child(4) { transform: scaleY(1); opacity: 1; animation-delay: 0.6s; }
+
+    @keyframes signalPulse {
+      0%, 100% { transform: scaleY(0.35); opacity: 0.45; }
+      50% { transform: scaleY(1); opacity: 1; }
+    }
 
     .muted {
       color: var(--empv-text-secondary);
@@ -835,12 +843,11 @@
       -webkit-appearance: none;
       box-sizing: border-box;
       position: relative;
-      display: inline-flex;
-      align-items: center;
+      display: inline-block;
       flex: 0 0 40px;
       width: 40px;
       height: 22px;
-      padding: 2px;
+      padding: 0;
       margin: 0;
       border-radius: 999px;
       background: var(--empv-border);
@@ -851,12 +858,15 @@
 
     input[type="checkbox"]::before {
       content: "";
-      display: block;
-      width: 15px;
-      height: 15px;
+      position: absolute;
+      top: 50%;
+      left: 3px;
+      width: 14px;
+      height: 14px;
       border-radius: 50%;
       background: var(--empv-bg-card);
-      transition: transform 140ms ease, background-color 140ms ease;
+      transform: translateY(-50%);
+      transition: left 140ms ease, background-color 140ms ease;
     }
 
     input[type="checkbox"]:checked {
@@ -865,7 +875,7 @@
     }
 
     input[type="checkbox"]:checked::before {
-      transform: translateX(18px);
+      left: calc(100% - 17px);
       background: var(--empv-ink-primary);
     }
 
