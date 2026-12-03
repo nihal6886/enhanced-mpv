@@ -21,8 +21,13 @@ const RETRY_STATUSES = new Set([400, 403, 405, 416, 501]); // Range/HEAD blocked
 const VERIFY_SEGMENT_RANGE = "bytes=0-0";
 const SYNTHESIZED_MASTER_TTL_MS = 30000;
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// A race-budget deadline is not in-flight work: abortLosers() cancels the
+// probes when it fires, so the deadline must not keep the host alive on its own.
+function sleepUnref(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, Math.max(0, ms));
+    if (timer.unref) timer.unref();
+  });
 }
 function compareStrings(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
@@ -735,7 +740,7 @@ async function verifyCandidates(candidates, options = {}) {
   if (Number.isFinite(budget) && budget > 0) {
     // Legacy prepare-path ceiling. Production waits for allSettled because the
     // aborted losers settle immediately after the grace window.
-    await Promise.race([allDone, sleep(Math.max(1, budget)).then(() => abortLosers())]);
+    await Promise.race([allDone, sleepUnref(Math.max(1, budget)).then(() => abortLosers())]);
   } else {
     await allDone;
   }

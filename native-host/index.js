@@ -629,10 +629,6 @@ function synthesizedMasterPathsForPlan(plan) {
     .filter(Boolean);
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 // A pending deadline must never keep the host process (and the launch port)
 // alive on its own.
 function sleepUnref(ms) {
@@ -728,6 +724,7 @@ async function seekPlannedHlsStart(entry, target, deps = {}) {
     ? Math.max(0, Number(deps.hlsDurationWaitMs)) : PLAN_HLS_DURATION_TIMEOUT_MS;
   const pollMs = Math.max(10, Number(deps.hlsDurationPollMs) || PLAN_HLS_DURATION_POLL_MS);
   const deadline = Date.now() + waitMs;
+  let wait = Math.min(75, pollMs);
   let duration = 0;
   for (;;) {
     try {
@@ -738,7 +735,8 @@ async function seekPlannedHlsStart(entry, target, deps = {}) {
     }
     if (Number.isFinite(duration) && duration > 0) break;
     if (Date.now() >= deadline) return { sought: false, reason: "duration-unknown" };
-    await sleepUnref(pollMs);
+    await sleepUnref(wait);
+    wait = Math.min(wait * 2, 300);
   }
   if (start >= duration) return { sought: false, reason: "past-end", duration };
   try {
@@ -865,8 +863,9 @@ async function waitForPlanIpc(target, deps = {}) {
   const ipcSend = deps.sendIpc || sendIpc;
   const waitMs = Number.isFinite(Number(deps.ipcWaitMs))
     ? Math.max(0, Number(deps.ipcWaitMs)) : PLAN_IPC_TIMEOUT_MS;
-  const pollMs = Math.max(10, Number(deps.pollMs) || 150);
+  const pollMs = Math.max(10, Number(deps.pollMs) || 75);
   const deadline = Date.now() + waitMs;
+  let wait = Math.min(75, pollMs);
   let lastError = null;
   while (Date.now() < deadline) {
     try {
@@ -876,7 +875,8 @@ async function waitForPlanIpc(target, deps = {}) {
       lastError = error;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
-      await sleepUnref(Math.min(pollMs, remaining));
+      await sleepUnref(Math.min(wait, remaining));
+      wait = Math.min(wait * 2, 300);
     }
   }
   throw lastError || new Error("mpv IPC did not become ready");
@@ -894,6 +894,7 @@ async function waitForPlanFileLoaded(target, deps = {}) {
     ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS;
   const pollMs = Math.max(10, Number(deps.fileLoadedPollMs) || PLAN_FILE_LOADED_POLL_MS);
   const deadline = Date.now() + waitMs;
+  let wait = Math.min(75, pollMs);
   for (;;) {
     try {
       const reply = await ipcSend(["get_property", "file-loaded"], target, 500);
@@ -904,7 +905,8 @@ async function waitForPlanFileLoaded(target, deps = {}) {
       return false;
     }
     if (Date.now() >= deadline) return false;
-    await sleep(pollMs);
+    await sleepUnref(wait);
+    wait = Math.min(wait * 2, 300);
   }
 }
 
@@ -1255,12 +1257,23 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     .filter((rung) => rung && rung.url)
     .flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
   // A planned launch is the only player the user asked for: retire every
-  // recorded player before spawning so two windows can never coexist.
-  await players.withLock(registryFile, async () => {
+  // recorded player so two windows can never coexist. By default the retire
+  // runs while the replacement spawns, so the user does not wait out the
+  // taskkill/timeout with a dead screen; `retireBeforeSpawn` restores the old
+  // serial order for callers that need the old window gone first.
+  const retirePlayers = () => players.withLock(registryFile, async () => {
     const registry = players.readRegistry(registryFile);
-    await players.retireAll(registry, deps);
+    // The record for this launch can already be on disk if it won the lock
+    // while the retire was waiting: never kill the window we just spawned.
+    await players.retireAll(registry, { ...deps, keepIds: [...(deps.keepIds || []), plannedId] });
     players.writeRegistry(registryFile, registry);
   }, deps);
+  let retireTask = null;
+  if (cfg.retireBeforeSpawn === true) {
+    await retirePlayers();
+  } else {
+    retireTask = retirePlayers();
+  }
   let child;
   try {
     child = (deps.spawn || spawn)(mpvBin, [...args, ...ladderArgs], {
@@ -1270,10 +1283,20 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       env: { ...process.env, ENHANCED_MPV_LADDER: "1" },
     });
   } catch (error) {
+    if (retireTask) void retireTask.catch(() => {});
     releaseSynthesized();
     send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
     return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
   }
+  // mpv can print its first marker while the registry lock or the retired
+  // player's timeout is still pending. Buffer both pipes before the first
+  // await; the real handlers replay the buffer once they exist.
+  const earlyStdout = [];
+  const earlyStderr = [];
+  const earlyStdoutSink = (chunk) => earlyStdout.push(chunk);
+  const earlyStderrSink = (chunk) => earlyStderr.push(chunk);
+  if (child.stdout) child.stdout.on("data", earlyStdoutSink);
+  if (child.stderr) child.stderr.on("data", earlyStderrSink);
   if (Number.isInteger(child.pid) && child.pid > 0) {
     await players.withLock(registryFile, async () => {
       const registry = players.readRegistry(registryFile);
@@ -1288,6 +1311,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       players.writeRegistry(registryFile, registry);
     }, deps);
   }
+  if (retireTask) await retireTask.catch(() => {});
   // If the host dies mid-session (MV3 worker death, port closed), the planned
   // window must not survive it. Exit handlers may only run synchronous work.
   const killOnHostExit = () => {
@@ -1404,7 +1428,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   };
 
   if (child.stdout) {
-    child.stdout.on("data", (chunk) => {
+    if (typeof child.stdout.removeListener === "function") child.stdout.removeListener("data", earlyStdoutSink);
+    const handleStdout = (chunk) => {
       stdoutBuffer += chunk.toString("utf8");
       let index = stdoutBuffer.indexOf("\n");
       while (index !== -1) {
@@ -1417,19 +1442,24 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         }
         index = stdoutBuffer.indexOf("\n");
       }
-    });
+    };
+    for (const chunk of earlyStdout) handleStdout(chunk);
+    child.stdout.on("data", handleStdout);
   }
   if (child.stderr) {
+    if (typeof child.stderr.removeListener === "function") child.stderr.removeListener("data", earlyStderrSink);
     if (child.stderr.setEncoding) child.stderr.setEncoding("utf8");
     let pending = "";
-    child.stderr.on("data", (chunk) => {
+    const handleStderr = (chunk) => {
       pending += chunk.toString("utf8");
       const lines = pending.split(/\r?\n/);
       pending = lines.pop() || "";
       for (const line of lines) {
         captureLogLine(line);
       }
-    });
+    };
+    for (const chunk of earlyStderr) handleStderr(chunk);
+    child.stderr.on("data", handleStderr);
   }
 
   const exited = new Promise((resolve) => child.once("exit", (code) => {
@@ -1507,8 +1537,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     })();
   }
 
-  const pollMs = Math.max(150, Number(deps.pollMs) || 400);
+  const pollMs = Math.max(75, Number(deps.pollMs) || 250);
   let quitSent = false;
+  // A failover can leave mpv idle for one poll between rungs. With the faster
+  // poll a single idle sample would quit into a rung that is still loading, so
+  // confirm idle on a second consecutive poll before sending quit.
+  let idleStreak = 0;
   const poll = setInterval(async () => {
     try {
       const ipcSend = deps.sendIpc || sendIpc;
@@ -1527,8 +1561,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           Date.now() - lastProgressAt >= graceMs) {
         const idleReply = await ipcSend(["get_property", "idle-active"], ipcPipe, 500);
         if (idleReply && idleReply.data === true) {
-          quitSent = true;
-          await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
+          idleStreak += 1;
+          if (idleStreak >= 2) {
+            quitSent = true;
+            await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
+          }
+        } else {
+          idleStreak = 0;
         }
       }
     } catch { /* mpv is exiting */ }

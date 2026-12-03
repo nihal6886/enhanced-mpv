@@ -1,0 +1,183 @@
+"use strict";
+
+// Click-path latency regression locks (Commit 4, F9-F12):
+//  1. launch() must await sessionRestorePromise BEFORE any content-script
+//     probe (the probe's getVideoState depends on the state the restore
+//     installs; awaiting it later was a stale-state race).
+//  2. buildPayload must serve repeat cookie lookups from the 5 s cookieTtlCache
+//     instead of calling chrome.cookies.getAll (getDomainCookies) per build.
+//
+// Harness style mirrors extension-thin-host.test.js: background.js is executed
+// in a vm sandbox with a minimal chrome stub. A Date subclass provides the
+// fake clock so the cookie TTL can be expired deterministically.
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const COOKIE_TTL_MS = 5000; // mirrors COOKIE_CACHE_TTL_MS in background.js
+
+function createBackgroundHarness({ deferSessionRestore = false } = {}) {
+  const code = fs.readFileSync(
+    path.join(__dirname, "..", "..", "browser-extension", "background.js"), "utf8");
+
+  const clock = { now: Date.now() };
+  class FakeDate extends Date {
+    static now() { return clock.now; }
+  }
+
+  const tabMessages = [];
+  const cookieGetAllCalls = [];
+  const nativeCalls = [];
+
+  const noop = () => {};
+  const emptyListener = { addListener: noop };
+
+  let resolveSessionGet = null;
+  const sessionGetResult = deferSessionRestore
+    ? new Promise((resolve) => { resolveSessionGet = resolve; })
+    : Promise.resolve({});
+
+  const chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      lastError: null,
+      onMessage: emptyListener,
+      onInstalled: emptyListener,
+      onStartup: emptyListener,
+      sendMessage: async () => ({ ok: true }),
+      sendNativeMessage: (_host, payload, cb) => {
+        nativeCalls.push(payload);
+        const reply = { ok: true, error: null, code: "OK", pid: 4242 };
+        if (typeof cb === "function") { cb(reply); return undefined; }
+        return Promise.resolve(reply);
+      },
+      connectNative: () => {
+        const listeners = [];
+        return {
+          onMessage: { addListener: (fn) => listeners.push(fn) },
+          onDisconnect: { addListener: noop },
+          postMessage: () => {
+            setTimeout(() => {
+              for (const fn of listeners) {
+                fn({ event: "planned", primary: null, fallbackCount: 0, reasons: [] });
+                fn({ event: "started", pid: 4242 });
+              }
+            }, 0);
+          },
+          disconnect: noop,
+        };
+      },
+    },
+    webRequest: {
+      onBeforeRequest: emptyListener,
+      onBeforeSendHeaders: emptyListener,
+      onHeadersReceived: emptyListener,
+    },
+    contextMenus: { onClicked: emptyListener, removeAll: noop, create: noop },
+    commands: { onCommand: emptyListener },
+    tabs: {
+      onRemoved: emptyListener,
+      onUpdated: emptyListener,
+      query: async () => [],
+      get: async () => null,
+      sendMessage: async (tabId, msg) => {
+        tabMessages.push({ tabId, msg });
+        if (msg && msg.type === "getVideoState") {
+          return { videos: [{ url: "https://cdn.example.com/v.mp4", currentTime: 5, duration: 30 }] };
+        }
+        return null;
+      },
+    },
+    action: {
+      onClicked: emptyListener,
+      setBadgeBackgroundColor: noop,
+      setBadgeTextColor: noop,
+      setBadgeText: noop,
+    },
+    storage: {
+      session: {
+        get: () => sessionGetResult,
+        set: async () => {},
+        remove: async () => {},
+      },
+      local: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+      sync: { get: async () => ({ extension: { videoQuality: "best" } }) },
+    },
+    cookies: {
+      getAll: async ({ url }) => {
+        cookieGetAllCalls.push(url);
+        return [{ name: "sid", value: "abc123" }];
+      },
+    },
+    notifications: { create: async () => {} },
+    scripting: { executeScript: async () => [] },
+  };
+
+  const sandbox = {
+    chrome,
+    navigator: { userAgent: "test-agent" },
+    URL,
+    Date: FakeDate,
+    AbortController,
+    AbortSignal,
+    fetch: async () => { throw new Error("Unexpected fetch in click-latency test"); },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console: { log: noop, warn: noop, error: noop },
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox, { filename: "background.js" });
+
+  return { bg: sandbox, clock, tabMessages, cookieGetAllCalls, nativeCalls, resolveSessionGet };
+}
+
+describe("click-path latency regression locks", () => {
+  it("launch() awaits sessionRestorePromise before any content-script probe", async () => {
+    const h = createBackgroundHarness({ deferSessionRestore: true });
+    const tab = { id: 7, url: "https://example.com/watch", title: "Test" };
+
+    const launched = h.bg.launch(tab, tab.url, "play", {});
+    // While the session restore is pending, launch() must be parked at its
+    // first statement: no TAKEOVER_PAUSE and no getVideoState probe may run.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(h.tabMessages.length, 0,
+      "launch() must not touch the tab before sessionRestorePromise resolves");
+
+    h.resolveSessionGet({});
+    const out = await launched;
+
+    const types = h.tabMessages.map((entry) => entry.msg && entry.msg.type);
+    assert.ok(types.includes("TAKEOVER_PAUSE"), "takeover must fire once restore has resolved");
+    assert.ok(types.includes("getVideoState"), "content-script probe must run after restore resolves");
+    assert.equal(out.result.ok, true, `launch should succeed, got ${out.result && out.result.error}`);
+  });
+
+  it("getDomainCookies is called <= 3 times per buildPayload with a warm TTL cache", async () => {
+    const h = createBackgroundHarness();
+    const tab = { id: 8, url: "https://example.com/watch?v=1", title: "Test" };
+
+    // Cold cache: the page-URL lookup is the single getDomainCookies call.
+    await h.bg.buildPayload(tab, tab.url, { action: "play" });
+    assert.equal(h.cookieGetAllCalls.length, 1,
+      "cold cache: exactly one cookie lookup for the page URL");
+
+    // Warm TTL cache: repeat builds for the same page must not look up again.
+    await h.bg.buildPayload(tab, tab.url, { action: "play" });
+    await h.bg.buildPayload(tab, tab.url, { action: "play" });
+    assert.ok(h.cookieGetAllCalls.length <= 3,
+      `getDomainCookies ran ${h.cookieGetAllCalls.length} times across 3 builds, expected <= 3`);
+    assert.equal(h.cookieGetAllCalls.length, 1,
+      "warm cache must serve repeat builds without another chrome.cookies.getAll");
+
+    // Advance the fake clock past the TTL: the next build re-fetches exactly once.
+    h.clock.now += COOKIE_TTL_MS + 1;
+    await h.bg.buildPayload(tab, tab.url, { action: "play" });
+    assert.equal(h.cookieGetAllCalls.length, 2, "an expired TTL entry must re-fetch exactly once");
+  });
+});

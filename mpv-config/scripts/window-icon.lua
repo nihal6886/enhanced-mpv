@@ -17,6 +17,42 @@
 
 local mp = require("mp")
 
+-- Crisp 2px #141514 ink hairline directly beneath the Windows 11 DWM caption.
+-- Pure OSD overlay (no FFI): z=500 sits under loading-screen (z=2000),
+-- quick-subtitle-edit (z=1600) and sticker-toast (z=1500); hidden in fullscreen.
+local hairline = nil
+local hairline_fs = nil
+local hairline_w = nil
+
+local function hairline_update()
+  local fs = mp.get_property_bool("fullscreen", false)
+  local w = mp.get_property_number("osd-width") or 0
+  if hairline and fs == hairline_fs and w == hairline_w then return end
+  hairline_fs = fs
+  hairline_w = w
+  if fs then
+    if hairline then
+      hairline.data = ""
+      hairline:update()
+    end
+    return
+  end
+  if not hairline then
+    hairline = mp.create_osd_overlay("ass-events")
+    hairline.z = 500
+  end
+  if w <= 0 then return end
+  -- ASS drawing coords are osd-width x osd-height space; fill y=0..2.
+  hairline.data = string.format(
+    "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H141514&\\1a&H00&\\p1}" ..
+    "m 0 0 l %.1f 0 l %.1f 2 l 0 2{\\p0}", w, w)
+  hairline:update()
+end
+
+mp.observe_property("osd-width", "number", hairline_update)
+mp.observe_property("fullscreen", "bool", hairline_update)
+mp.add_timeout(0, hairline_update)
+
 -- No FFI (plain Lua / Lua 5.2+) or not Windows: do nothing at all.
 local has_ffi, ffi = pcall(require, "ffi")
 if not has_ffi or not ffi then return end
@@ -305,6 +341,8 @@ local function do_apply()
   if revealed_hwnd ~= hwnd then dwm_applied = false end
   -- Apply DWM theme (fails silently on older Windows)
   pcall(apply_dwm_theme, hwnd)
+  -- Repaint the titlebar hairline after a window re-creation.
+  pcall(hairline_update)
   if revealed_hwnd ~= hwnd then
     reveal_window(hwnd)
   end
@@ -338,51 +376,15 @@ mp.register_event("video-reconfig", reapply)
 mp.register_event("start-file", reapply)
 mp.register_event("vo-configured", reapply)
 mp.observe_property("media-title", "string", reapply)
-mp.observe_property("window-id", "number", reapply)
+mp.observe_property("window-id", "number", function()
+  dwm_applied = false
+  reapply()
+end)
+mp.observe_property("fullscreen", "bool", function()
+  dwm_applied = false
+  reapply()
+end)
 mp.observe_property("idle-active", "bool", reapply)
-
--- Ink frame: while a video is actually on screen, repaint the mpv background
--- #141514 so the video-margin-ratio inset reads as a bold ink mat beneath the
--- #EFF3F3 DWM caption. Idle / no-file returns to alabaster. Fullscreen drops
--- the inset entirely (pure video, no frame). loading-screen.lua (z=2000 ASS
--- canvas) covers the ink during buffering, so the flip is never a flash.
-local INK_BACKGROUND = "#141514"
-local PAPER_BACKGROUND = "#EFF3F3"
-local FRAME_MARGINS = {
-  ["video-margin-ratio-top"] = 0.012,
-  ["video-margin-ratio-bottom"] = 0.012,
-  ["video-margin-ratio-left"] = 0.008,
-  ["video-margin-ratio-right"] = 0.008,
-}
-local ink_active = nil
-local ink_fullscreen = nil
-
-local function update_ink_frame(active, fs)
-  local ok = pcall(function()
-    mp.set_property("background-color", active and INK_BACKGROUND or PAPER_BACKGROUND)
-    for name, ratio in pairs(FRAME_MARGINS) do
-      mp.set_property(name, fs and 0 or ratio)
-    end
-  end)
-  if ok then
-    ink_active = active
-    ink_fullscreen = fs
-  end
-end
-
-local function sync_ink_frame()
-  local path = mp.get_property("path")
-  local active = path ~= nil and path ~= "" and not mp.get_property_bool("eof-reached")
-  local fs = mp.get_property_bool("fullscreen")
-  if active == ink_active and fs == ink_fullscreen then return end
-  update_ink_frame(active, fs)
-end
-
-mp.observe_property("fullscreen", "bool", sync_ink_frame)
-mp.observe_property("path", "string", sync_ink_frame)
-mp.observe_property("idle-active", "bool", sync_ink_frame)
-mp.observe_property("eof-reached", "bool", sync_ink_frame)
-mp.add_timeout(0, sync_ink_frame)
 
 -- Apply after native mpv has created its window and media title.
 for _, delay in ipairs({ 0.05, 0.15, 0.5, 1.2, 2.5 }) do

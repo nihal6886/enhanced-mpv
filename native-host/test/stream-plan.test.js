@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
+const path = require("path");
 const {
   parseAttributeList, parseHls, mp4Boxes, initOnlyBody, classifyBody,
   probeCandidate, probeRace, pickVariant, previewGate, buildPlan,
@@ -685,4 +686,33 @@ test("a backfilled signed manifest is not promoted blind over a real capture", (
   assert.equal(isSignedManifestCandidate({ url, headers: backfilled }), false);
   assert.equal(isSignedManifestCandidate({ url, headers: { ...backfilled, accept: "*/*" } }), true);
   assert.equal(isSignedManifestCandidate({ url: "https://cdn.test/video.m3u8?sign=abc", headers: backfilled }), false);
+});
+
+// ---------- linkedAbort unref fixtures ----------
+// The linkedAbort timer is live in-flight work and must stay ref'd so a pending
+// probe remains real work until release() clears it. Unref'ing it let probes
+// time out only after the test runner had already declared the event loop
+// empty ("Promise resolution is still pending", cancelled tests). Lock both
+// the source shape (scoped to the function body; sleepUnref legitimately
+// unrefs elsewhere in this file) and the observable settle behavior.
+test("linkedAbort keeps its abort timer ref'd (never unref'd)", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "stream-plan.js"), "utf8");
+  const start = source.indexOf("function linkedAbort");
+  assert.ok(start > 0, "linkedAbort must exist in stream-plan.js");
+  const nextFn = source.indexOf("\nfunction ", start + 1);
+  const body = source.slice(start, nextFn > start ? nextFn : start + 1600);
+  assert.match(body, /setTimeout\(/, "linkedAbort must arm an abort timer");
+  assert.ok(!/\bunref\b/.test(body), "linkedAbort's abort timer must NOT be unref'd");
+});
+
+test("a hanging probe settles as 'probe timeout' instead of a pending handle", async () => {
+  const hangingFetch = (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+  });
+  const result = await probeCandidate(
+    { url: "https://cdn.test/hanging-video" },
+    { fetch: hangingFetch, timeoutMs: 25 }
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "probe timeout");
 });
