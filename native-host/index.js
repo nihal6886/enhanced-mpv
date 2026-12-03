@@ -333,7 +333,7 @@ async function closeHiddenPlayer(state, deps = {}) {
   const alive = deps.isProcessAlive || isProcessAlive;
   for (let attempt = 0; attempt < 5; attempt++) {
     if (!alive(state.pid)) return;
-    await sleepUnref(100);
+    await sleep(100);
   }
   try {
     if (isWindows()) {
@@ -638,6 +638,14 @@ function sleepUnref(ms) {
   });
 }
 
+// Polls that a caller awaits are in-flight work: they must keep the event loop
+// alive until they settle. Unref'ing these waits let Node drain the loop while
+// a launch (or its test) was still awaiting the poll, which surfaced as
+// "Promise resolution is still pending" and cancelled tests on Node 20 CI.
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
 // mpv stderr can contain signed URLs and header values. Keep only the error
 // text that explains a failed load, with credentials and URLs removed.
 function redactMpvStderr(text) {
@@ -735,7 +743,7 @@ async function seekPlannedHlsStart(entry, target, deps = {}) {
     }
     if (Number.isFinite(duration) && duration > 0) break;
     if (Date.now() >= deadline) return { sought: false, reason: "duration-unknown" };
-    await sleepUnref(wait);
+    await sleep(wait);
     wait = Math.min(wait * 2, 300);
   }
   if (start >= duration) return { sought: false, reason: "past-end", duration };
@@ -875,7 +883,7 @@ async function waitForPlanIpc(target, deps = {}) {
       lastError = error;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
-      await sleepUnref(Math.min(wait, remaining));
+      await sleep(Math.min(wait, remaining));
       wait = Math.min(wait * 2, 300);
     }
   }
@@ -905,7 +913,7 @@ async function waitForPlanFileLoaded(target, deps = {}) {
       return false;
     }
     if (Date.now() >= deadline) return false;
-    await sleepUnref(wait);
+    await sleep(wait);
     wait = Math.min(wait * 2, 300);
   }
 }
@@ -1110,7 +1118,7 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
   }
   const waitMs = Number.isFinite(Number(timeoutMs))
     ? Math.max(0, Number(timeoutMs)) : PLAN_RETIRE_TIMEOUT_MS;
-  await Promise.race([exited || Promise.resolve(), sleepUnref(waitMs)]);
+  await Promise.race([exited || Promise.resolve(), sleep(waitMs)]);
 }
 
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
@@ -1583,8 +1591,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   let stallTimer = null;
   const stalled = new Promise((resolve) => {
     if (!(stallMs > 0)) return;
+    // Awaited deadline: the race caller needs the loop alive until it settles.
     stallTimer = setTimeout(() => resolve(STALL), stallMs);
-    if (stallTimer.unref) stallTimer.unref();
   });
   let code = await Promise.race([exited, stalled]);
   if (code === STALL && firstFrameMs !== null) {

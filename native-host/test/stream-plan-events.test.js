@@ -1,8 +1,9 @@
 "use strict";
 
-const { describe, it } = require("node:test");
+const { describe, it, test } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
@@ -1306,4 +1307,33 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
   });
+});
+
+// The launch polls below are awaited work. They must wait on the ref'd sleep():
+// an unref'd timer lets the event loop drain while the caller still awaits the
+// poll, which surfaced on Node 20 CI as "Promise resolution is still pending"
+// and cancelled every remaining test in this file.
+test("awaited launch polls use the ref'd sleep, not sleepUnref", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
+  const body = (name) => {
+    const start = source.indexOf("function " + name);
+    assert.ok(start > 0, name + " must exist in index.js");
+    const ends = [source.indexOf("\nasync function ", start + 1), source.indexOf("\nfunction ", start + 1)]
+      .filter((index) => index > start);
+    return source.slice(start, ends.length ? Math.min(...ends) : start + 2000);
+  };
+  for (const name of ["closeHiddenPlayer", "seekPlannedHlsStart", "waitForPlanIpc",
+    "waitForPlanFileLoaded", "retirePlannedChild"]) {
+    const fn = body(name);
+    assert.match(fn, /\bsleep\(/, name + " must wait on the ref'd sleep()");
+    assert.ok(!/sleepUnref\(/.test(fn),
+      name + " must not use sleepUnref: the loop could drain while a caller awaits it");
+  }
+});
+
+test("the no-frame stall deadline keeps the loop alive (not unref'd)", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
+  assert.match(source, /stallTimer = setTimeout\(\(\) => resolve\(STALL\), stallMs\);/);
+  assert.ok(!/stallTimer\.unref/.test(source),
+    "the awaited stall deadline must not be unref'd");
 });
