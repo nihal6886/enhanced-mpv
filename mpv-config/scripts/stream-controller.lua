@@ -654,6 +654,61 @@ if ladder_mode then
       core.on_position(value)
     end)
 
+    -- Health ticks catch a rung that loads but is broken in flight (no decoded
+    -- video, or an idle cache while not paused). Those never emit end-file, so
+    -- the end-file path alone would stall on a dead rung forever.
+    local health_timer = nil
+    local health_baseline = nil
+
+    local function stop_health_timer()
+      if health_timer then
+        health_timer:kill()
+        health_timer = nil
+      end
+    end
+
+    local function health_input()
+      local tracks = mp.get_property_native("track-list") or {}
+      local video_expected = false
+      for _, track in ipairs(tracks) do
+        if track and track.type == "video" then
+          video_expected = true
+          break
+        end
+      end
+      return {
+        video_expected = video_expected,
+        width = mp.get_property_number("width") or 0,
+        decoded_vf = mp.get_property_number("decoded-video-frames") or 0,
+        cache_idle = mp.get_property_bool("cache-idle") or false,
+        paused = mp.get_property_bool("pause") or false,
+        playlist_count = mp.get_property_number("playlist-count") or 0,
+      }
+    end
+
+    local function health_tick()
+      local input = health_input()
+      if core.first_frame and input.decoded_vf > 0 then
+        if health_baseline == nil then
+          health_baseline = input.decoded_vf
+        elseif input.decoded_vf > health_baseline then
+          stop_health_timer()
+          return
+        end
+      end
+      local ev = core.on_health_tick(input, mp.get_time())
+      if ev then
+        emit_host_event(ev.event, ev)
+        notify_toast("warning", "Testing stream " .. tostring(ev.to + 1) .. "/" .. tostring(input.playlist_count), 2)
+      end
+    end
+
+    local function start_health_timer()
+      stop_health_timer()
+      health_baseline = nil
+      health_timer = mp.add_periodic_timer(0.5, health_tick)
+    end
+
     mp.register_event("file-loaded", function(event)
       local entry_id = event and event.playlist_entry_id or nil
       local position = mp.get_property_number("playlist-pos")
@@ -662,9 +717,11 @@ if ladder_mode then
       if seek_to then
         mp.commandv("seek", string.format("%.3f", seek_to), "absolute")
       end
+      start_health_timer()
     end)
 
     mp.register_event("end-file", function(reason)
+      stop_health_timer()
       local event = core.on_end_file(reason, mp.get_property_number("playlist-count") or 0)
       if event then emit_host_event(event.event, event) end
     end)

@@ -76,6 +76,39 @@ check("error cause", d.ended_cause(2, false, false) == "error")
 check("eof cause", d.ended_cause(0, false, false) == "eof")
 check("host-lost cause overrides exit code", d.ended_cause(0, true, false) == "host-lost")
 
+-- Health ticks: a rung that loads but never decodes video fails after 2.5 s, once.
+local h = core.create()
+h.on_file_loaded(1)
+local stalled = { video_expected = true, width = 1280, decoded_vf = 0, cache_idle = false, paused = false,
+  playlist_count = 3 }
+check("health: under 2.5 s returns nil", h.on_health_tick(stalled, 10.0) == nil)
+check("health: still under 2.5 s", h.on_health_tick(stalled, 12.0) == nil)
+local hev = h.on_health_tick(stalled, 12.5)
+check("health: 2.5 s emits one failover", hev ~= nil and hev.event == "failover" and hev.reason == "health"
+  and hev.from == 0 and hev.to == 1)
+check("health: second tick on the same rung is nil", h.on_health_tick(stalled, 13.0) == nil)
+
+-- Healthy decoded-frame growth clears the stall clock; the next stall restarts it.
+local m = core.create()
+m.on_file_loaded(1)
+m.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0, playlist_count = 3 }, 0)
+check("health: growth clears stall", m.on_health_tick({ video_expected = true, width = 1920, decoded_vf = 30,
+  playlist_count = 3 }, 1.0) == nil)
+check("health: cleared stall needs another 2.5 s", m.on_health_tick({ video_expected = true, width = 0,
+  decoded_vf = 0, playlist_count = 3 }, 1.5) == nil)
+local mev = m.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0, playlist_count = 3 }, 4.0)
+check("health: stall after growth fails over", mev ~= nil and mev.reason == "health")
+
+-- The last entry has nowhere to go; a paused cache-idle rung is not a stall.
+local l = core.create()
+l.on_file_loaded(3)
+check("health: last entry returns nil", l.on_health_tick({ video_expected = true, decoded_vf = 0,
+  playlist_count = 3 }, 3.0) == nil)
+local ci = core.create()
+ci.on_file_loaded(1)
+check("health: cache idle while paused is fine", ci.on_health_tick({ cache_idle = true, paused = true,
+  playlist_count = 3 }, 0) == nil)
+
 if failed > 0 then os.exit(1) end
 print("all core checks passed")
 `;

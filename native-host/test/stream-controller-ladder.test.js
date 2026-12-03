@@ -52,3 +52,18 @@ test("ended events carry an explicit cause", () => {
   assert.match(host, /send\("ended", \{ cause: "quit", thin: true \}\)/,
     "a detached fallback is a quit, labelled as a thin retry");
 });
+
+test("a health failover marker has the shape the host parser expects", () => {
+  assert.match(core, /function self\.on_health_tick\(t, now\)/, "core must expose on_health_tick");
+  assert.match(core, /reason = "health"/, "health failovers must be labelled");
+  assert.match(script, /core\.on_health_tick\(/, "stream-controller must drive health ticks");
+  assert.match(script, /emit_host_event\(ev\.event, ev\)/, "health events must use the shared marker writer");
+  assert.match(script, /io\.stdout:write\("ENHANCED_EVENT " \.\. json/, "markers use the stdout prefix");
+  assert.match(host, /const PLAN_EVENT_PREFIX = "ENHANCED_EVENT "/);
+  assert.match(host, /marker\.event === "failover"/);
+  assert.match(host, /emitFailover\(marker\.from, marker\.to, marker\.reason, marker\.position\)/,
+    "the host must consume from/to/reason/position");
+  for (const key of ["from", "to", "reason", "position"]) {
+    assert.ok(core.includes(key + " = "), "failover marker must carry " + key);
+  }
+});

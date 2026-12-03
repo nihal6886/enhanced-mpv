@@ -121,6 +121,23 @@ function M.create()
     return "eof"
   end
 
+  -- Health rules mirror the end-file rules: one failover per rung, never after
+  -- a normal eof, never on the last entry.
+  function self.on_health_tick(t, now)
+    if self.first_frame and (t.decoded_vf or 0) > 0 then self._stall_since = nil; return nil end
+    local bad = (t.video_expected and ((t.width or 0) <= 0 or (t.decoded_vf or 0) == 0))
+      or (t.cache_idle and not t.paused)
+    if not bad then self._stall_since = nil; return nil end
+    self._stall_since = self._stall_since or now
+    if now - self._stall_since < 2.5 then return nil end
+    local from = self.entry_id and (self.entry_id - 1) or nil
+    if not from or self.failed_from[from] then return nil end
+    if from + 1 >= (t.playlist_count or 0) then return nil end
+    self.failed_from[from] = true
+    return { event = "failover", from = from, to = from + 1,
+             reason = "health", position = self.position or 0 }
+  end
+
   return self
 end
 
