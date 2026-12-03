@@ -66,12 +66,10 @@ if (manifest) {
     ensureIcon(rel);
     requireFile(rel, "action icon");
   }
-  if (!manifest.action) {
-    problems.push("manifest.json: action is required");
-  } else if (manifest.action.default_popup) {
-    requireFile(manifest.action.default_popup, "popup");
+  if (!manifest.action || !manifest.action.default_popup) {
+    problems.push("manifest.json: action.default_popup is required");
   } else {
-    requireFile("popup.html", "popup");
+    requireFile(manifest.action.default_popup, "popup");
   }
   for (const entry of manifest.web_accessible_resources || []) {
     for (const rel of entry.resources || []) {

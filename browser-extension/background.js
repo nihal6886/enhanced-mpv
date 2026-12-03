@@ -3409,12 +3409,6 @@ async function injectTabContentScripts(tabId) {
       files: ["content.js"],
     });
   } catch { /* restricted pages and browser-owned tabs cannot be injected */ }
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ["content-popover.js"],
-    });
-  } catch { /* restricted pages and browser-owned tabs cannot be injected */ }
 }
 
 async function injectOpenTabs() {
@@ -3524,75 +3518,8 @@ async function launch(tab, url, action, extra) {
   return { payload, result };
 }
 
-async function togglePopoverForTab(tab) {
-  const fallbackPopup = () => {
-    if (chrome.windows && typeof chrome.windows.create === "function") {
-      return chrome.windows.create({
-        url: chrome.runtime.getURL("popup.html"),
-        type: "popup",
-        width: 420,
-        height: 620,
-      });
-    }
-    return null;
-  };
-  if (!tab || !Number.isInteger(tab.id) || tab.id < 0) {
-    return fallbackPopup();
-  }
-  try {
-    await chrome.tabs.sendMessage(tab.id, { type: "toggle-popover" });
-    return { ok: true, mode: "popover" };
-  } catch { /* tabs opened before the extension loaded have no content script yet */ }
-  // Long-lived tabs (an already-open YouTube page) never got the content script
-  // from the manifest, so inject it once and retry before giving up on the page.
-  if (!isRestrictedPopoverTab(tab) && await injectPopoverContentScript(tab.id)) {
-    try {
-      await chrome.tabs.sendMessage(tab.id, { type: "toggle-popover" });
-      return { ok: true, mode: "popover-injected" };
-    } catch { /* script injected but not listening: fall through to a window */ }
-  }
-  return fallbackPopup();
-}
-
-// Browser-owned surfaces (chrome://, brave://, devtools://, other extensions)
-// can never host a content script, so they go straight to the popup window.
-const POPOVER_HOSTABLE_URL = /^(?:https?|file):/i;
-
-function isRestrictedPopoverTab(tab) {
-  const url = tab && typeof tab.url === "string" ? tab.url.trim() : "";
-  if (!url) return false;
-  if (url.startsWith(chrome.runtime.getURL(""))) return true;
-  return !POPOVER_HOSTABLE_URL.test(url);
-}
-
-async function injectPopoverContentScript(tabId) {
-  if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") return false;
-  try {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ["content-popover.js"] });
-    return true;
-  } catch (err) {
-    bgLog("popover inject failed: " + String((err && err.message) || err));
-    return false;
-  }
-}
-
-if (chrome.action && chrome.action.onClicked) {
-  chrome.action.onClicked.addListener((tab) => {
-    void togglePopoverForTab(tab);
-  });
-}
-
 if (chrome.commands && chrome.commands.onCommand) {
   chrome.commands.onCommand.addListener(async (command) => {
-    if (command === "toggle-popover") {
-      try {
-        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-        await togglePopoverForTab(tabs[0]);
-      } catch (err) {
-        bgLog("toggle-popover failed: " + String((err && err.message) || err));
-      }
-      return;
-    }
     if (command !== "launch-active") return;
     try {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
