@@ -2341,6 +2341,25 @@ async function getDomainCookies(url) {
   }
 }
 
+const COOKIE_CACHE_TTL_MS = 5000;
+const cookieTtlCache = new Map(); // href -> { at, value: Promise<string> }
+async function cookiesForUrl(targetUrl) {
+  const parsed = parseHttpUrl(targetUrl);
+  if (!parsed) return "";
+  const href = parsed.href;
+  const now = Date.now();
+  const cached = cookieTtlCache.get(href);
+  if (cached && now - cached.at < COOKIE_CACHE_TTL_MS) return cached.value;
+  const value = getDomainCookies(href);
+  cookieTtlCache.set(href, { at: now, value });
+  try {
+    return await value;
+  } catch (err) {
+    cookieTtlCache.delete(href);
+    throw err;
+  }
+}
+
 function bestAudioForVideo(state, video, selectedTrack) {
   const frameId = video && video.frameId;
   const pool = [
@@ -2450,14 +2469,7 @@ async function buildPayload(tab, url, extra) {
   const state = tab ? getState(tab.id) : emptyState();
   const pageUrl = (tab && tab.url) || url;
   let cookies = state.cookies || "";
-  if (!cookies) {
-    try {
-      const list = await chrome.cookies.getAll({ url: pageUrl });
-      cookies = list.map((c) => c.name + "=" + c.value).join("; ");
-    } catch {
-      cookies = "";
-    }
-  }
+  if (!cookies) cookies = await cookiesForUrl(pageUrl);
   // The payload keeps the requested candidate so its audio language and
   // start time survive. launchPlanDispatch switches a YouTube watch page to the
   // ytdl page URL at launch time, where captionTracks exist.
@@ -2570,23 +2582,15 @@ async function buildPayload(tab, url, extra) {
 
   // Merge per-URL cookies onto every candidate and its paired audio track so
   // top-page cookies never bleed onto cross-origin media or audio requests.
-  const cookieCache = new Map();
-  const cookiesForUrl = async (targetUrl) => {
-    const parsed = parseHttpUrl(targetUrl);
-    if (!parsed) return "";
-    if (!cookieCache.has(parsed.href)) {
-      cookieCache.set(parsed.href, await getDomainCookies(parsed.href));
-    }
-    return cookieCache.get(parsed.href);
-  };
   const withCookie = (map, cookie) => {
     const out = { ...(map || {}) };
     if (cookie && !Object.keys(out).some((key) => key.toLowerCase() === "cookie")) out.Cookie = cookie;
     return out;
   };
-  const enrichedCandidates = await Promise.all(candidates.map(async (c) => {
-    const urlCookies = c.cookies || await cookiesForUrl(c.url);
-    const audioCookies = c.audioUrl ? await cookiesForUrl(c.audioUrl) : "";
+  const enrichedCandidates = await Promise.all(candidates.map(async (c, index) => {
+    const lookupCookies = index < 3;
+    const urlCookies = c.cookies || (lookupCookies ? await cookiesForUrl(c.url) : "");
+    const audioCookies = c.audioUrl && lookupCookies ? await cookiesForUrl(c.audioUrl) : "";
     return {
       ...c,
       headers: withCookie(c.headers, urlCookies),
@@ -3436,16 +3440,22 @@ function redactPayload(payload) {
 }
 
 async function launch(tab, url, action, extra) {
+  await sessionRestorePromise;
   const takeover = action === "play" && tab && Number.isInteger(tab.id)
     ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
     : Promise.resolve(null);
   let startTime = extra && extra.startTime;
   let duration = extra && extra.duration;
   let startTimeSource = extra && extra.startTimeSource;
-  if (startTime == null && (!extra || extra.start == null) && !startTimeSource &&
-      tab && Number.isInteger(tab.id) && tab.id >= 0) {
-    try {
-      const videoState = await getTabVideoState(tab.id).catch(() => null);
+  const probeStart = startTime == null && (!extra || extra.start == null) && !startTimeSource &&
+    tab && Number.isInteger(tab.id) && tab.id >= 0;
+  const videoStateTask = probeStart
+    ? getTabVideoState(tab.id).catch(() => null)
+    : Promise.resolve(null);
+  let payload;
+  try {
+    const [videoState] = await Promise.all([videoStateTask, takeover]);
+    if (probeStart) {
       const videos = Array.isArray(videoState && videoState.videos) ? videoState.videos : [];
       const activeVideo = videos
         .filter((v) => v && !v.ended && Number.isFinite(Number(v.currentTime)) && Number(v.currentTime) > 0)
@@ -3455,11 +3465,7 @@ async function launch(tab, url, action, extra) {
         duration = Number(activeVideo.duration) || 0;
         startTimeSource = "getVideoState";
       }
-    } catch { /* content script unavailable */ }
-  }
-  let payload;
-  try {
-    await sessionRestorePromise;
+    }
     payload = await buildPayload(tab, url, {
       action,
       candidate: extra && extra.candidate,

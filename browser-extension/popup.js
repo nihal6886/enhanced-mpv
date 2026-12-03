@@ -227,6 +227,8 @@ function needsAudioScan(state) {
   return state.videos.some((v) => /m3u8_proxy\/video\//i.test(v.url || "") && v.kind === "hls-video-only" && !v.audioUrl);
 }
 
+let lastState = null;
+
 function applyPopupState(state) {
   const videos = (state && Array.isArray(state.videos)) ? state.videos : [];
   const subs = (state && Array.isArray(state.subs)) ? state.subs : [];
@@ -244,6 +246,7 @@ async function load() {
       const rescanned = await chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url });
       if (rescanned) state = rescanned;
     }
+    lastState = state;
     applyPopupState(state);
     if (tab.id != null) {
       chrome.runtime.sendMessage({ type: "REQUEST_TAB_SCAN", tabId: tab.id })
@@ -251,8 +254,12 @@ async function load() {
           if (!scanned || !Array.isArray(scanned.videos)) return;
           if (needsAudioScan(scanned)) {
             return chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url })
-              .then((rescanned) => applyPopupState(rescanned || scanned));
+              .then((rescanned) => {
+                lastState = rescanned || scanned;
+                applyPopupState(lastState);
+              });
           }
+          lastState = scanned;
           applyPopupState(scanned);
           return null;
         })
@@ -521,7 +528,7 @@ function resetLaunchProgress(progressEl, primaryActions) {
 
 async function selectedStream(tabOverride = null) {
   const tab = tabOverride || await activeTab();
-  const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
+  const state = lastState || await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
   const radio = document.querySelector("input[name=stream]:checked");
   const idx = radio ? Number(radio.value) : 0;
   const candidate = state && state.videos && state.videos[idx] || null;
@@ -688,12 +695,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
       // Step 3: Opening Enhanced MPV
       setStep(progressEl, 2, "done");
       setStep(progressEl, 3, "active");
-
-      // Brief delay to show completion, then close
-      await new Promise(r => setTimeout(r, 200));
       setStep(progressEl, 3, "done");
-
-      await new Promise(r => setTimeout(r, 100));
     }
   } catch (error) {
     out = { result: { ok: false, error: error && error.message ? error.message : String(error) } };
