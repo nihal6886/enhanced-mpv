@@ -8,7 +8,7 @@ const https = require("https");
 const http = require("http");
 const { spawnSync } = require("child_process");
 
-const { convertSubtitle } = require("./vtt-converter");
+const { convertSubtitle, isStoryboardVtt } = require("./vtt-converter");
 const { tempSubDir, ensureDir, configDir } = require("./config");
 const {
   isSafeUrl,
@@ -182,6 +182,9 @@ async function materializeSubtitles(payload) {
     try {
       const buf = await downloadBuffer(sub.url, headers, 10000);
       const text = buf.toString("utf8");
+      // Storyboard/sprite VTT would otherwise be written as a subtitle and
+      // attached; it is only thumbnails.
+      if (isStoryboardVtt(text)) return null;
       const converted = convertSubtitle(text, sub.url);
       const lang = langFromSub(sub, i);
       const dest = path.join(dir, "web-" + crypto.randomUUID() + "." + lang + ".srt");

@@ -2,7 +2,7 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { vttToSrt, ttmlToSrt, convertSubtitle, toSrtTime, stripTags } = require("../vtt-converter");
+const { vttToSrt, ttmlToSrt, convertSubtitle, isStoryboardVtt, toSrtTime, stripTags } = require("../vtt-converter");
 
 describe("VTT to SRT", () => {
   it("converts timestamps and strips tags", () => {
@@ -87,5 +87,19 @@ Tom &amp; Jerry &#39;quoted&#39; &#x2192; arrow &lt;tag&gt;
   it("maps cue times", () => {
     assert.equal(toSrtTime("1:02:03.4"), "01:02:03,400");
     assert.equal(stripTags("a<br/>b"), "a\nb");
+  });
+
+  it("detects YouTube sb2 storyboard VTT", () => {
+    const sb2 = `WEBVTT
+Kind: captions
+Language: en
+Track: storyboard
+
+00:00:00.000 --> 00:00:05.000
+https://i.ytimg.com/sb/abc/storyboard3_L0/M0.jpg?sigh=abc#xywh=0,0,160,90
+`;
+    assert.equal(isStoryboardVtt(sb2), true);
+    assert.equal(isStoryboardVtt("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n"), false);
+    assert.equal(isStoryboardVtt("not a vtt #xywh=0,0,1,1"), false);
   });
 });

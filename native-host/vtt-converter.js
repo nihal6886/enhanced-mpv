@@ -124,6 +124,15 @@ function ttmlTime(raw) {
   return toSrtTime(String(sec));
 }
 
+// WebVTT storyboard/sprite tracks (YouTube sb2) are image thumbnails, not
+// dialogue: their cues carry #xywh= fragments, or the header names a storyboard.
+function isStoryboardVtt(text) {
+  const src = String(text || "");
+  if (!/^WEBVTT/m.test(src)) return false;
+  if (/#xywh=/.test(src)) return true;
+  return /^Track:.*storyboard/im.test(src);
+}
+
 function convertSubtitle(text, url) {
   const lower = (url || "").toLowerCase();
   if (lower.includes(".dfxp") || lower.includes("ttml") || /<tt[\s>]/i.test(text)) {
@@ -139,6 +148,7 @@ module.exports = {
   vttToSrt,
   ttmlToSrt,
   convertSubtitle,
+  isStoryboardVtt,
   toSrtTime,
   stripTags,
   looksLikeVtt,

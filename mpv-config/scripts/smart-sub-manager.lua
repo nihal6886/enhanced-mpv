@@ -753,6 +753,22 @@ mp.register_script_message("set-sub-pref", function(lang)
   web_sub_pref = tostring(lang or ""):lower():match("%a+") or ""
 end)
 
+local function load_sub_evaluator()
+  local ok, mod = pcall(require, "sub-evaluator")
+  if ok and mod then return mod end
+  local ok_exp, expanded = pcall(mp.command_native, {
+    "expand-path", "~~/scripts/script-modules/?.lua",
+  })
+  if ok_exp and type(expanded) == "string" and expanded ~= "" then
+    if not package.path:find(expanded, 1, true) then
+      package.path = package.path .. ";" .. expanded
+    end
+    local ok_req, req = pcall(require, "sub-evaluator")
+    if ok_req and req then return req end
+  end
+  return nil
+end
+
 local function auto_select_web_subtitle()
   if mp.get_time() > auto_select_deadline then return end
   local sid = mp.get_property_native("sid")
@@ -760,17 +776,92 @@ local function auto_select_web_subtitle()
   local wanted = {}
   if web_sub_pref ~= "" then wanted[#wanted + 1] = web_sub_pref end
   for _, lang in ipairs(preferred_langs()) do wanted[#wanted + 1] = lang end
-  local best
+
+  local evaluator = load_sub_evaluator()
+  local candidates = {}
   for _, t in ipairs(mp.get_property_native("track-list") or {}) do
-    if t.type == "sub" and t.external then
+    if t.type == "sub" and t.external and t.id then
+      local url = t.external_filename or t.src or ""
+      if not (evaluator and evaluator.rejects(url, t.title)) then
+        candidates[#candidates + 1] = t
+      end
+      if #candidates >= 3 then break end
+    end
+  end
+  if #candidates == 0 then return end
+
+  if not evaluator then
+    -- Module missing: keep the original first-match behaviour.
+    local best
+    for _, t in ipairs(candidates) do
       if lang_matches(t.lang, wanted) then best = t; break end
       if not best then best = t end
     end
+    if best and best.id then mp.set_property_number("sid", tonumber(best.id) or 0) end
+    auto_select_deadline = 0
+    return
   end
-  if best and best.id then
-    mp.set_property_number("sid", tonumber(best.id) or 0)
+
+  local audio_lang = current_audio_lang()
+  local results = {}
+  local stopped = false
+
+  local function finish()
+    if stopped then return end
+    stopped = true
+    local best, best_score
+    for i, t in ipairs(candidates) do
+      local score = evaluator.score(t, results[i] or {}, wanted, audio_lang)
+      if best == nil or score > best_score then
+        best, best_score = t, score
+      end
+    end
+    if best and best.id then
+      mp.set_property_number("sid", tonumber(best.id) or 0)
+      toast("Subtitles: " .. tostring(best.title or best.lang or "web"), 2)
+      toast("Clean dialogue track selected", 2, "success")
+    end
     auto_select_deadline = 0
   end
+
+  -- Score up to 3 candidates, 300 ms each, in track order. Ties stay with the
+  -- earlier track because only a strict ">" replaces the incumbent.
+  local function next_candidate(index)
+    if stopped then return end
+    if index > #candidates then finish(); return end
+    if mp.get_time() > auto_select_deadline then
+      stopped = true
+      mp.set_property("sid", sid or "no")
+      return
+    end
+    local track = candidates[index]
+    local observations = {}
+    local function observe(_, value)
+      observations[#observations + 1] = tostring(value or "")
+    end
+    mp.observe_property("sub-text", "string", observe)
+    mp.set_property_number("sid", tonumber(track.id) or 0)
+    mp.add_timeout(0.3, function()
+      mp.unobserve_property(observe)
+      local total, spoken, chars, sprite_hits = 0, 0, 0, 0
+      for _, text in ipairs(observations) do
+        total = total + 1
+        if text ~= "" then
+          spoken = spoken + 1
+          chars = chars + #text
+        end
+        if evaluator.is_sprite_text(text) then sprite_hits = sprite_hits + 1 end
+      end
+      if total == 0 then total = 1 end
+      results[index] = {
+        coverage = spoken / total,
+        chars_per_sec = chars / 0.3,
+        sprite_hits = sprite_hits,
+      }
+      next_candidate(index + 1)
+    end)
+  end
+  next_candidate(1)
 end
 
 local function on_file_loaded()
