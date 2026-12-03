@@ -60,6 +60,28 @@ describe("prepare cache", () => {
     }
   });
 
+  it("evicts a prepared entry whose synthesized master was swept", () => {
+    const cacheDir = path.join(tempDir(), "prepare");
+    const localPath = path.join(os.tmpdir(),
+      "enhanced-mpv-stale-" + process.pid + "-" + Date.now() + ".m3u8");
+    fs.writeFileSync(localPath, "#EXTM3U\n#EXT-X-ENDLIST\n", "utf8");
+    const written = prepare.writePrepared(masterProbe(MASTER, {
+      synthesizedMaster: { localPath, expiresAt: 60000 },
+    }), { cacheDir, now: 1000 });
+    assert.ok(written && written.synthesizedMaster, "entry must record the tmp master");
+    assert.equal(prepare.isEntryLive(written), true);
+
+    fs.unlinkSync(localPath);
+    assert.equal(prepare.isEntryLive(written), false);
+    assert.equal(prepare.readPrepared(MASTER, { cacheDir, now: 1001 }), null,
+      "a dead tmp master is a cache miss");
+    assert.equal(fs.existsSync(prepare.entryFile(cacheDir, prepare.urlHash(MASTER))), false,
+      "the dead entry is evicted");
+    assert.equal(prepare.preparedResults({
+      candidates: [{ url: MASTER }],
+    }, {}, { cacheDir, now: 1001 }).length, 0);
+  });
+
   it("expires entries after the 60 s prepare TTL", () => {
     const cacheDir = path.join(tempDir(), "prepare");
     prepare.writePrepared(masterProbe(), { cacheDir, now: 1000 });

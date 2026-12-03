@@ -64,6 +64,25 @@ function preparedSynthesizedPath(entry, now) {
   return fs.existsSync(safe) ? safe : "";
 }
 
+// A cached entry whose synthesized master was swept out of os.tmpdir() is a
+// miss, not a playable hit: buildPlan would otherwise prefer a local file mpv
+// can no longer open. An entry without a synthesized master is always live.
+function isEntryLive(entry, fsImpl = fs) {
+  const record = entry && entry.synthesizedMaster;
+  if (!record) return true;
+  const safe = synthesizedMasterPath(record.localPath);
+  if (!safe) return false;
+  try {
+    return Boolean(fsImpl && typeof fsImpl.existsSync === "function" && fsImpl.existsSync(safe));
+  } catch {
+    return false;
+  }
+}
+
+function deletePreparedEntry(cacheDir, url) {
+  try { fs.unlinkSync(entryFile(cacheDir, urlHash(url))); } catch { /* already gone */ }
+}
+
 function verdictFor(result) {
   if (!result) return "failed";
   if (result.ok) return "playable";
@@ -157,6 +176,11 @@ function readPrepared(url, options = {}) {
   if (!entry || typeof entry !== "object") return null;
   if (!(Number(entry.expiresAt) > now)) {
     removeSynthesizedMaster(entry);
+    return null;
+  }
+  if (!isEntryLive(entry)) {
+    removeSynthesizedMaster(entry);
+    deletePreparedEntry(cacheDir, url);
     return null;
   }
   return entry;
@@ -407,6 +431,7 @@ module.exports = {
   urlHash,
   entryFile,
   entryFromProbe,
+  isEntryLive,
   writePrepared,
   readPrepared,
   isPreparedFresh,
