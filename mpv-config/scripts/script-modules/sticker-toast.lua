@@ -10,7 +10,7 @@ local M = {}
 local function load_tokens()
   local ok, tokens = pcall(require, "design-tokens")
   if ok and type(tokens) == "table" and tokens.ass then
-    return tokens.ass
+    return tokens
   end
   local ok_exp, mod_dir = pcall(mp.command_native, {
     "expand-path", "~~/scripts/script-modules/?.lua",
@@ -21,20 +21,25 @@ local function load_tokens()
     end
     local ok2, tokens2 = pcall(require, "design-tokens")
     if ok2 and type(tokens2) == "table" and tokens2.ass then
-      return tokens2.ass
+      return tokens2
     end
   end
   return {
-    canvas = "F3F3EF",
-    inkPrimary = "141514",
-    info = "EFCB56",
-    stickerLime = "48E5B6",
-    warning = "49D6F6",
-    danger = "424CEB",
+    ass = {
+      canvas = "F3F3EF",
+      inkPrimary = "141514",
+      info = "EFCB56",
+      stickerLime = "48E5B6",
+      warning = "49D6F6",
+      danger = "424CEB",
+    },
+    font = { ass = "Arial" },
   }
 end
 
-local PALETTE = load_tokens()
+local TOKENS = load_tokens()
+local PALETTE = TOKENS.ass or {}
+local FONT = (TOKENS.font and TOKENS.font.ass) or "Arial"
 
 local KINDS = {
   info = { label = "INFO", color = PALETTE.info or "EFCB56" },
@@ -162,12 +167,12 @@ function M.show(kind, text, seconds)
       spec.color, ink, pill_path
     ),
     string.format(
-      "{\\an5\\pos(%.1f,%.1f)\\fnArial\\fs14\\b1\\bord0\\shad0\\1c&H%s&}%s",
-      (px1 + px2) / 2, (py1 + py2) / 2, ink, spec.label
+      "{\\an5\\pos(%.1f,%.1f)\\fn%s\\fs14\\b1\\bord0\\shad0\\1c&H%s&}%s",
+      (px1 + px2) / 2, (py1 + py2) / 2, FONT, ink, spec.label
     ),
     string.format(
-      "{\\an4\\pos(%.1f,%.1f)\\fnArial\\fs19\\b1\\bord0\\shad0\\1c&H%s&}%s",
-      tx, ty, ink, escape_ass(msg_text)
+      "{\\an4\\pos(%.1f,%.1f)\\fn%s\\fs19\\b1\\bord0\\shad0\\1c&H%s&}%s",
+      tx, ty, FONT, ink, escape_ass(msg_text)
     ),
   }
 

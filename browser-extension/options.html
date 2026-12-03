@@ -32,7 +32,7 @@
       align-items: center;
       justify-content: flex-start;
       background-color: #EFF3F3;
-      color: #141514;
+      color: var(--empv-ink-primary);
       font-family: var(--ui-font);
       font-size: 13px;
       line-height: 1.5;
@@ -42,10 +42,10 @@
     main.terminal-window {
       width: 100%;
       max-width: 720px;
-      background: #FFFFFF;
-      border: 1.5px solid #141514;
+      background: var(--empv-bg-card);
+      border: 1.5px solid var(--empv-ink-primary);
       border-radius: 8px;
-      box-shadow: 2px 2px 0 #141514;
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
       overflow: hidden;
     }
 
@@ -55,7 +55,7 @@
       justify-content: space-between;
       padding: 10px 18px;
       background: #EFF3F3;
-      border-bottom: 1.5px solid #141514;
+      border-bottom: 1.5px solid var(--empv-ink-primary);
     }
 
     .window-title {
@@ -66,7 +66,7 @@
       font-weight: 700;
       letter-spacing: 0.06em;
       text-transform: uppercase;
-      color: #141514;
+      color: var(--empv-ink-primary);
     }
 
     .folder-glyph {
@@ -75,9 +75,9 @@
       justify-content: center;
       padding: 2px 7px;
       border-radius: 4px;
-      border: 1.5px solid #141514;
+      border: 1.5px solid var(--empv-ink-primary);
       background: #B6E548;
-      color: #141514;
+      color: var(--empv-ink-primary);
       font-family: var(--term-font);
       font-size: 10px;
       font-weight: 800;
@@ -92,7 +92,7 @@
 
     .term-header {
       padding-bottom: 14px;
-      border-bottom: 1.5px solid #141514;
+      border-bottom: 1.5px solid var(--empv-ink-primary);
     }
 
     .header-meta {
@@ -117,9 +117,9 @@
       font-variant-numeric: tabular-nums;
       font-size: 10.5px;
       font-weight: 800;
-      color: #141514;
+      color: var(--empv-ink-primary);
       background: #56CBEF;
-      border: 1.5px solid #141514;
+      border: 1.5px solid var(--empv-ink-primary);
       border-radius: 4px;
       padding: 2px 8px;
     }
@@ -133,7 +133,7 @@
       font-size: 20px;
       font-weight: 700;
       letter-spacing: -0.02em;
-      color: #141514;
+      color: var(--empv-ink-primary);
     }
 
     h2 {
@@ -161,7 +161,7 @@
       border-radius: 3px;
       background: #EFF3F3;
       border: 1px solid #CDD2D0;
-      color: #141514;
+      color: var(--empv-ink-primary);
     }
 
     .status-bar {
@@ -171,9 +171,9 @@
       margin-top: 10px;
       padding: 7px 10px;
       background: #EFF3F3;
-      border: 1.5px solid #141514;
+      border: 1.5px solid var(--empv-ink-primary);
       border-radius: 6px;
-      box-shadow: 2px 2px 0 #141514;
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
       min-height: 32px;
     }
 
@@ -184,9 +184,9 @@
       text-transform: uppercase;
       padding: 1px 6px;
       border-radius: 4px;
-      border: 1.5px solid #141514;
+      border: 1.5px solid var(--empv-ink-primary);
       background: #B6E548;
-      color: #141514;
+      color: var(--empv-ink-primary);
     }
 
     .status-stamp-img {
@@ -206,7 +206,7 @@
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 11.5px;
-      color: #141514;
+      color: var(--empv-ink-primary);
     }
 
     #status.muted {
@@ -224,17 +224,17 @@
       flex-direction: column;
       gap: 5px;
       margin: 0;
-      padding: 10px 12px;
+      padding: 8px 12px;
       background: #EFF3F3;
-      border: 1.5px solid #141514;
+      border: 1.5px solid var(--empv-ink-primary);
       border-radius: 6px;
-      box-shadow: 2px 2px 0 #141514;
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
     }
 
     .field-card > span {
       font-size: 12px;
       font-weight: 600;
-      color: #141514;
+      color: var(--empv-ink-primary);
     }
 
     input:not([type="checkbox"]),
@@ -244,8 +244,8 @@
       padding: 8px 10px;
       border-radius: 4px;
       border: 1px solid #CDD2D0;
-      background: #FFFFFF;
-      color: #141514;
+      background: var(--empv-bg-card);
+      color: var(--empv-ink-primary);
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 12px;
@@ -261,7 +261,7 @@
     select:focus,
     textarea:focus {
       outline: none;
-      border-color: #141514;
+      border-color: var(--empv-ink-primary);
     }
 
     textarea {
@@ -277,15 +277,15 @@
       gap: 12px;
       min-height: 42px;
       margin: 0;
-      padding: 10px 12px;
-      background: #FFFFFF;
-      border: 1.5px solid #141514;
+      padding: 8px 12px;
+      background: var(--empv-bg-card);
+      border: 1.5px solid var(--empv-ink-primary);
       border-radius: 6px;
-      box-shadow: 2px 2px 0 #141514;
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
       cursor: pointer;
       font-size: 12.5px;
       font-weight: 500;
-      color: #141514;
+      color: var(--empv-ink-primary);
     }
 
     .checkbox-row:hover {
@@ -306,7 +306,7 @@
       margin: 0;
       border-radius: 999px;
       background: #CDD2D0;
-      border: 1.5px solid #141514;
+      border: 1.5px solid var(--empv-ink-primary);
       cursor: pointer;
       transition: background-color 140ms ease, border-color 140ms ease;
     }
@@ -317,18 +317,18 @@
       width: 15px;
       height: 15px;
       border-radius: 50%;
-      background: #FFFFFF;
+      background: var(--empv-bg-card);
       transition: transform 140ms ease, background-color 140ms ease;
     }
 
     input[type="checkbox"]:checked {
       background: #B6E548;
-      border-color: #141514;
+      border-color: var(--empv-ink-primary);
     }
 
     input[type="checkbox"]:checked::before {
       transform: translateX(18px);
-      background: #141514;
+      background: var(--empv-ink-primary);
     }
 
     .section-note {
@@ -346,9 +346,9 @@
       height: 34px;
       padding: 0 14px;
       border-radius: 5px;
-      border: 1.5px solid #141514;
-      background: #FFFFFF;
-      color: #141514;
+      border: 1.5px solid var(--empv-ink-primary);
+      background: var(--empv-bg-card);
+      color: var(--empv-ink-primary);
       font-family: var(--ui-font);
       font-size: 12px;
       font-weight: 600;
@@ -364,14 +364,14 @@
     input:focus-visible,
     select:focus-visible,
     textarea:focus-visible {
-      outline: 2px solid #141514;
+      outline: 2px solid var(--empv-ink-primary);
       outline-offset: 1px;
     }
 
     button.primary {
-      background: #141514;
+      background: var(--empv-ink-primary);
       color: #EFF3F3;
-      border: 1.5px solid #141514;
+      border: 1.5px solid var(--empv-ink-primary);
       box-shadow: 2px 2px 0 #B6E548;
       font-weight: 700;
       transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
@@ -379,24 +379,24 @@
 
     button.primary:hover {
       background: #B6E548;
-      color: #141514;
-      border-color: #141514;
-      box-shadow: 2px 2px 0 #141514;
+      color: var(--empv-ink-primary);
+      border-color: var(--empv-ink-primary);
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
       transform: translate(-1px, -1px);
     }
 
     #doctorOut.card {
       margin: 0;
-      padding: 10px 12px;
+      padding: 8px 12px;
       background: #EFF3F3;
-      border: 1.5px solid #141514;
+      border: 1.5px solid var(--empv-ink-primary);
       border-radius: 6px;
-      box-shadow: 2px 2px 0 #141514;
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 11.5px;
       line-height: 1.45;
-      color: #141514;
+      color: var(--empv-ink-primary);
       white-space: pre-wrap;
       word-break: break-word;
     }

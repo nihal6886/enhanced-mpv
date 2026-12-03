@@ -123,7 +123,7 @@
       linear-gradient(to bottom, rgba(20, 21, 20, 0.05) 1px, transparent 1px);
     background-size: 28px 28px, 28px 28px;
     background-position: center center, center center;
-    color: #141514;
+    color: var(--empv-ink-primary);
     font-family: var(--term-font);
     font-size: 13px;
     line-height: 1.55;
@@ -138,16 +138,16 @@
     z-index: 1;
     width: 100%;
     max-width: 660px;
-    background: #FFFFFF;
-    border: 1.5px solid #141514;
+    background: var(--empv-bg-card);
+    border: 1.5px solid var(--empv-ink-primary);
     border-radius: 8px;
     overflow: hidden;
-    box-shadow: 3px 3px 0 #141514;
+    box-shadow: 3px 3px 0 var(--empv-ink-primary);
     transition: box-shadow 0.2s ease, border-color 0.2s ease;
   }
 
   main.is-complete {
-    border-color: #141514;
+    border-color: var(--empv-ink-primary);
     box-shadow: 3px 3px 0 #B6E548;
   }
 
@@ -159,7 +159,7 @@
     height: 34px;
     padding: 0 14px;
     background: #EFF3F3;
-    border-bottom: 1.5px solid #141514;
+    border-bottom: 1.5px solid var(--empv-ink-primary);
     user-select: none;
   }
 
@@ -173,7 +173,7 @@
     width: 11px;
     height: 11px;
     border-radius: 50%;
-    border: 1px solid #141514;
+    border: 1px solid var(--empv-ink-primary);
   }
 
   .tl-close { background: #EB4C42; }
@@ -187,7 +187,7 @@
     gap: 6px;
     font-size: 11.5px;
     font-weight: 700;
-    color: #141514;
+    color: var(--empv-ink-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -199,16 +199,16 @@
     justify-content: center;
     padding: 0 5px;
     border-radius: 3px;
-    border: 1.5px solid #141514;
+    border: 1.5px solid var(--empv-ink-primary);
     background: #B6E548;
-    color: #141514;
+    color: var(--empv-ink-primary);
     font-size: 10px;
     font-weight: 800;
     transform: rotate(-2deg);
   }
 
   .terminal-body {
-    background: #FFFFFF;
+    background: var(--empv-bg-card);
     padding: 20px 24px 24px;
   }
 
@@ -235,9 +235,9 @@
   .eyebrow {
     font-size: 10.5px;
     font-weight: 800;
-    color: #141514;
+    color: var(--empv-ink-primary);
     background: #56CBEF;
-    border: 1.5px solid #141514;
+    border: 1.5px solid var(--empv-ink-primary);
     border-radius: 4px;
     padding: 2px 7px;
     letter-spacing: 0.03em;
@@ -255,7 +255,7 @@
   }
 
   .ascii-bar {
-    color: #141514;
+    color: var(--empv-ink-primary);
     font-weight: 700;
     letter-spacing: -0.02em;
   }
@@ -263,9 +263,9 @@
   .status-badge {
     padding: 2px 8px;
     border-radius: 4px;
-    border: 1.5px solid #141514;
+    border: 1.5px solid var(--empv-ink-primary);
     background: #F478B8;
-    color: #141514;
+    color: var(--empv-ink-primary);
     font-weight: 800;
     font-size: 11px;
     transform: rotate(1.5deg);
@@ -284,8 +284,8 @@
   }
 
   main.is-complete .status-badge {
-    color: #141514;
-    border-color: #141514;
+    color: var(--empv-ink-primary);
+    border-color: var(--empv-ink-primary);
     background: #B6E548;
   }
 
@@ -305,12 +305,12 @@
 
   /* Interactive chrome://extensions Terminal Mockup Bar */
   .mockup {
-    margin: 0 0 18px;
-    padding: 12px 14px;
+    margin: 0 0 16px;
+    padding: 8px 12px;
     background: #EFF3F3;
-    border: 1.5px solid #141514;
+    border: 1.5px solid var(--empv-ink-primary);
     border-radius: 6px;
-    box-shadow: 2px 2px 0 #141514;
+    box-shadow: 2px 2px 0 var(--empv-ink-primary);
   }
 
   .mockup-top {
@@ -326,9 +326,9 @@
   }
 
   .mockup-url {
-    color: #141514;
+    color: var(--empv-ink-primary);
     background: #F5EEDB;
-    border: 1px solid #141514;
+    border: 1px solid var(--empv-ink-primary);
     border-radius: 3px;
     padding: 1px 6px;
     font-weight: 700;
@@ -348,19 +348,19 @@
     gap: 6px;
     padding: 4px 10px;
     border-radius: 4px;
-    border: 1.5px solid #141514;
-    background: #FFFFFF;
+    border: 1.5px solid var(--empv-ink-primary);
+    background: var(--empv-bg-card);
     font-size: 12px;
     font-weight: 700;
-    color: #141514;
+    color: var(--empv-ink-primary);
     transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
   }
 
   .mockup[data-highlight="step-2"] .mockup-btn,
   .mockup[data-step2="true"] .mockup-btn {
-    border-color: #141514;
+    border-color: var(--empv-ink-primary);
     background: #B6E548;
-    color: #141514;
+    color: var(--empv-ink-primary);
   }
 
   .pasted-pill {
@@ -368,9 +368,9 @@
     font-weight: 800;
     padding: 2px 7px;
     border-radius: 4px;
-    border: 1.5px solid #141514;
+    border: 1.5px solid var(--empv-ink-primary);
     background: #F6D649;
-    color: #141514;
+    color: var(--empv-ink-primary);
     transform: rotate(-1.5deg);
     opacity: 0;
     transition: opacity 0.18s ease, transform 0.18s ease;
@@ -393,7 +393,7 @@
 
   .mockup[data-highlight="step-1"] .mockup-toggle,
   .mockup[data-step1="true"] .mockup-toggle {
-    color: #141514;
+    color: var(--empv-ink-primary);
     font-weight: 700;
   }
 
@@ -401,7 +401,7 @@
     width: 30px;
     height: 16px;
     border-radius: 99px;
-    border: 1.5px solid #141514;
+    border: 1.5px solid var(--empv-ink-primary);
     background: #CDD2D0;
     position: relative;
     transition: background-color 0.2s ease, border-color 0.2s ease;
@@ -415,22 +415,22 @@
     width: 10px;
     height: 10px;
     border-radius: 50%;
-    background: #FFFFFF;
+    background: var(--empv-bg-card);
     transition: transform 0.2s ease, background-color 0.2s ease;
   }
 
   .mockup[data-highlight="step-1"] .switch {
-    border-color: #141514;
+    border-color: var(--empv-ink-primary);
   }
 
   .mockup[data-step1="true"] .switch {
     background: #B6E548;
-    border-color: #141514;
+    border-color: var(--empv-ink-primary);
   }
 
   .mockup[data-step1="true"] .switch::after {
     transform: translateX(13px);
-    background: #141514;
+    background: var(--empv-ink-primary);
   }
 
   /* Terminal Checklist */
@@ -470,11 +470,11 @@
     grid-template-columns: 28px 1fr;
     gap: 10px;
     align-items: start;
-    padding: 10px 12px;
-    border: 1.5px solid #141514;
+    padding: 8px 12px;
+    border: 1.5px solid var(--empv-ink-primary);
     border-radius: 6px;
     background: #EFF3F3;
-    box-shadow: 2px 2px 0 #141514;
+    box-shadow: 2px 2px 0 var(--empv-ink-primary);
     cursor: pointer;
     user-select: none;
     transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
@@ -485,8 +485,8 @@
   }
 
   .task.checked {
-    border-color: #141514;
-    background: #FFFFFF;
+    border-color: var(--empv-ink-primary);
+    background: var(--empv-bg-card);
     box-shadow: 2px 2px 0 #B6E548;
   }
 
@@ -523,7 +523,7 @@
 
   .task input[type="checkbox"]:checked + .check-glyph::before {
     content: "[x]";
-    color: #141514;
+    color: var(--empv-ink-primary);
     background: #B6E548;
     padding: 0 2px;
     border-radius: 2px;
@@ -538,11 +538,11 @@
   }
 
   .step-num {
-    color: #141514;
+    color: var(--empv-ink-primary);
     background: #F6D649;
     padding: 0 4px;
     border-radius: 3px;
-    border: 1px solid #141514;
+    border: 1px solid var(--empv-ink-primary);
     font-weight: 800;
     margin-right: 6px;
   }
@@ -578,9 +578,9 @@
     padding: 0 6px;
     font-size: 11.5px;
     font-weight: 700;
-    color: #141514;
-    background: #FFFFFF;
-    border: 1px solid #141514;
+    color: var(--empv-ink-primary);
+    background: var(--empv-bg-card);
+    border: 1px solid var(--empv-ink-primary);
     border-bottom-width: 2px;
     border-radius: 4px;
   }
@@ -743,7 +743,7 @@
             <span class="task-title"><span class="step-num">3.</span>Paste the folder path</span>
             <span class="task-desc">In the folder window, press <kbd id="mod-key">Ctrl</kbd> + <kbd>V</kbd> and press <kbd id="enter-key">Enter</kbd>.</span>
             <span class="task-desc" style="margin-top:8px;">Extension folder:
-              <code id="ext-path" style="display:inline-block;margin-top:4px;padding:4px 8px;border:1.5px solid #141514;border-radius:4px;box-shadow:2px 2px 0 #B6E548;background:#F5EEDB;color:#141514;font-weight:700;cursor:pointer;user-select:all;">%LOCALAPPDATA%\Programs\Enhanced MPV\browser-extension</code>
+              <code id="ext-path" style="display:inline-block;margin-top:4px;padding:4px 8px;border:1.5px solid var(--empv-ink-primary);border-radius:4px;box-shadow:2px 2px 0 #B6E548;background:#F5EEDB;color:var(--empv-ink-primary);font-weight:700;cursor:pointer;user-select:all;">%LOCALAPPDATA%\Programs\Enhanced MPV\browser-extension</code>
               <span id="copy-status" style="margin-left:8px;color:var(--muted);font-size:11px;">click to copy</span>
             </span>
           </span>
