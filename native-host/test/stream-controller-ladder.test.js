@@ -67,3 +67,18 @@ test("a health failover marker has the shape the host parser expects", () => {
     assert.ok(core.includes(key + " = "), "failover marker must carry " + key);
   }
 });
+
+test("health ticks read properties mpv actually has", () => {
+  // mpv 0.42 has no decoded-video-frames or cache-idle property. Reading them
+  // returns nil, which made decoded_vf look like a permanent zero and failed
+  // over healthy rungs; guard the real property names.
+  assert.equal(script.includes('"decoded-video-frames"'), false,
+    "decoded-video-frames does not exist in mpv 0.42");
+  assert.equal(script.includes('"cache-idle"'), false, "cache-idle does not exist in mpv 0.42");
+  assert.match(script, /video-frame-info\/picture-type/, "a displayed frame must be detected");
+  assert.match(script, /paused-for-cache/, "cache underrun must use the real property");
+  assert.match(script, /video_expected = true/,
+    "every ladder rung is a video rung, even when track-list is empty");
+  assert.match(script, /stop_health_timer\(\)/,
+    "the health timer must stop once a real frame is displayed");
+});

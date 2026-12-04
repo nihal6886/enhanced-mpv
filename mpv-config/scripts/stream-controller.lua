@@ -671,7 +671,6 @@ if ladder_mode then
     -- video, or an idle cache while not paused). Those never emit end-file, so
     -- the end-file path alone would stall on a dead rung forever.
     local health_timer = nil
-    local health_baseline = nil
 
     local function stop_health_timer()
       if health_timer then
@@ -680,20 +679,21 @@ if ladder_mode then
       end
     end
 
+    -- mpv 0.42 has no decoded-video-frames or cache-idle property; reading an
+    -- unknown property only logs an error and returns nil. picture-type is the
+    -- real "a frame is on screen" signal, and paused-for-cache is the real
+    -- demuxer/network underrun state.
     local function health_input()
-      local tracks = mp.get_property_native("track-list") or {}
-      local video_expected = false
-      for _, track in ipairs(tracks) do
-        if track and track.type == "video" then
-          video_expected = true
-          break
-        end
-      end
+      local width = mp.get_property_number("width") or 0
+      local picture = mp.get_property("video-frame-info/picture-type")
+      local decoded = (width > 0 and picture ~= nil and picture ~= "") and 1 or 0
       return {
-        video_expected = video_expected,
-        width = mp.get_property_number("width") or 0,
-        decoded_vf = mp.get_property_number("decoded-video-frames") or 0,
-        cache_idle = mp.get_property_bool("cache-idle") or false,
+        -- buildPlan never promotes an audio-only playlist, so every ladder rung
+        -- is expected to carry video even while track-list is still empty.
+        video_expected = true,
+        width = width,
+        decoded_vf = decoded,
+        cache_idle = mp.get_property_bool("paused-for-cache") or false,
         paused = mp.get_property_bool("pause") or false,
         playlist_count = mp.get_property_number("playlist-count") or 0,
       }
@@ -701,13 +701,12 @@ if ladder_mode then
 
     local function health_tick()
       local input = health_input()
+      -- A displayed frame means this rung survived startup. The core has no
+      -- post-first-frame rules, so stop polling instead of reading properties
+      -- for the rest of playback.
       if core.first_frame and input.decoded_vf > 0 then
-        if health_baseline == nil then
-          health_baseline = input.decoded_vf
-        elseif input.decoded_vf > health_baseline then
-          stop_health_timer()
-          return
-        end
+        stop_health_timer()
+        return
       end
       local ev = core.on_health_tick(input, mp.get_time())
       if ev then
@@ -718,7 +717,6 @@ if ladder_mode then
 
     local function start_health_timer()
       stop_health_timer()
-      health_baseline = nil
       health_timer = mp.add_periodic_timer(0.5, health_tick)
     end
 

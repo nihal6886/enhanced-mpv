@@ -109,6 +109,16 @@ ci.on_file_loaded(1)
 check("health: cache idle while paused is fine", ci.on_health_tick({ cache_idle = true, paused = true,
   playlist_count = 3 }, 0) == nil)
 
+-- Cache underrun while playing is a stall; 2.5 s of it fails the rung once.
+local cu = core.create()
+cu.on_file_loaded(1)
+check("health: cache underrun starts the clock", cu.on_health_tick({ cache_idle = true, paused = false,
+  playlist_count = 3 }, 0) == nil)
+local cuev = cu.on_health_tick({ cache_idle = true, paused = false, playlist_count = 3 }, 2.5)
+check("health: cache underrun fails over", cuev ~= nil and cuev.reason == "health")
+check("health: cache underrun fails over once", cu.on_health_tick({ cache_idle = true, paused = false,
+  playlist_count = 3 }, 5.0) == nil)
+
 if failed > 0 then os.exit(1) end
 print("all core checks passed")
 `;
