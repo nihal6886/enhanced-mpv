@@ -601,11 +601,14 @@ describe("launchPlanned ladder", () => {
     const child = new FakeChild(9182);
     const emitted = [];
     const ipcCalls = [];
-    const startedAt = Date.now();
+    let ipcAtStarted = null;
     const pending = launchPlanned({
       allowLoopback: true,
       ladder: [entry("http://127.0.0.1:9000/live.m3u8", { kind: "hls-media", start: 30 })],
-    }, (event) => emitted.push(event), {
+    }, (event) => {
+      if (event.event === "started" && ipcAtStarted === null) ipcAtStarted = ipcCalls.length;
+      emitted.push(event);
+    }, {
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => child,
       // Never answers: an mpv that is alive but not talking must not hold the
@@ -620,7 +623,9 @@ describe("launchPlanned ladder", () => {
       launchThin: async () => ({ ok: false, error: "no page URL", code: "BAD_URL" }),
     });
     await until(() => emitted.some((event) => event.event === "started"));
-    assert.ok(Date.now() - startedAt < 50, "started must not wait on the seek or the IPC probe");
+    // A wall-clock budget flakes when the runner is loaded. At the moment
+    // "started" is emitted, no IPC probe or HLS seek may have been made yet.
+    assert.equal(ipcAtStarted, 0, "started must not wait on the seek or the IPC probe");
     assert.equal(emitted.find((event) => event.event === "started").pid, 9182);
     assert.equal(ipcCalls.some((command) => command[0] === "get_property" && command[1] === "duration"),
       false, "no seek may be attempted before started");
