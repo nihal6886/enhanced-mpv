@@ -69,9 +69,11 @@ end
 -- True between a "Testing stream N/M" card and the "Stream N healthy" card,
 -- so a rung that proves out always closes the pair.
 local testing_active = false
+local testing_index = nil
 
 local function notify_testing(index, count)
   testing_active = true
+  testing_index = index
   notify_toast("testing", "Testing stream " .. tostring(index) .. "/" .. tostring(count) .. "\226\128\166", 2.4)
 end
 
@@ -448,7 +450,9 @@ local function mark_stream_ready()
   state.zero_wait_ready = true
   if testing_active then
     testing_active = false
-    notify_toast("success", "Stream " .. tostring(state.current_idx) .. " healthy", 1.6)
+    local idx = testing_index or state.current_idx
+    testing_index = nil
+    notify_toast("success", "Stream " .. tostring(idx) .. " healthy", 1.6)
   end
   send_state_update("sniffer_state_change", { state = PipelineStage.PLAYING, zero_wait_ready = true })
 end

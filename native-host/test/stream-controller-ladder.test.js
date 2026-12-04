@@ -82,3 +82,14 @@ test("health ticks read properties mpv actually has", () => {
   assert.match(script, /stop_health_timer\(\)/,
     "the health timer must stop once a real frame is displayed");
 });
+
+test("the healthy toast names the rung that was under test", () => {
+  // ladder launches do not update state.current_idx, so the success toast must
+  // use the index remembered by notify_testing().
+  assert.match(script, /local testing_index = nil/, "the tested rung must be tracked");
+  assert.match(script, /testing_index = index/, "notify_testing must remember its rung");
+  assert.match(script, /local idx = testing_index or state\.current_idx/,
+    "the success toast must prefer the tested rung");
+  assert.match(script, /"Stream " \.\. tostring\(idx\) \.\. " healthy"/,
+    "the success toast must print the tested rung");
+});
