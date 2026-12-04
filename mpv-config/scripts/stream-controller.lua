@@ -111,6 +111,7 @@ local state = {
   relay_stats = {},
   prewarm_ms = 0,
   launch_ms = 0,
+  pending_audio_url = nil,
 }
 
 local function send_state_update(event, data)
@@ -247,10 +248,15 @@ local function switch_to_candidate(idx, preserve_time)
     opts["http-header-fields"] = hdrs
   end
 
+  -- Per-file audio-files options do not reliably initialise the nested HLS
+  -- demuxer in mpv 0.42 (the host removed the same path). Keep the list clear
+  -- and let the file-loaded handler attach the sibling with audio-add.
   mp.commandv("change-list", "audio-files", "clr", "")
   if cand.audioUrl and cand.audioUrl ~= "" then
     mp.commandv("change-list", "demuxer-lavf-o", "append", "allowed_extensions=ALL")
-    opts["audio-files-append"] = cand.audioUrl
+    state.pending_audio_url = cand.audioUrl
+  else
+    state.pending_audio_url = nil
   end
 
   state.current_idx = idx
@@ -396,6 +402,7 @@ end
 mp.register_event("file-loaded", function()
   local loadedPath = mp.get_property("path") or ""
   if is_idle_or_dummy_source(loadedPath) then
+    state.pending_audio_url = nil
     disarm_failover()
     state.current_url = ""
     state.video_width, state.video_height = 0, 0
@@ -432,6 +439,21 @@ mp.register_event("file-loaded", function()
   arm_failover()
   update_loading_screen("BUFFERING...")
   send_state_update("file_loaded", { url = path, index = state.current_idx, total = #state.candidates })
+
+  -- Split audio is attached after the video file is loaded. Passing it as a
+  -- per-file audio-files option did not reliably initialise the nested HLS
+  -- demuxer in mpv 0.42, so use audio-add once and never let a bad audio
+  -- playlist disturb the video rung.
+  local pending_audio = state.pending_audio_url
+  state.pending_audio_url = nil
+  if pending_audio and pending_audio ~= "" then
+    mp.add_timeout(0, function()
+      local ok, err = pcall(mp.commandv, "audio-add", pending_audio, "select")
+      if not ok then
+        msg.warn("stream-controller: audio-add failed: " .. tostring(err))
+      end
+    end)
+  end
 end)
 
 -- Track video-out-params to disarm failover when real frame arrives
