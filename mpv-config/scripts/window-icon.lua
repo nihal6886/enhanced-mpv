@@ -8,7 +8,7 @@
   Native mpv owns the window directly; this script applies the custom icon and
   reinforces the Enhanced MPV title on startup and when the media title changes.
   On Windows 11, applies DWM alabaster paper titlebar (#EFF3F3) with ink text
-  (#141514) and thin 1px ink border (#141514) via DwmSetWindowAttribute.
+  (#141514) and a 1px black outer window rim (#000000) via DwmSetWindowAttribute.
 
   Windows only. On macOS / Linux, or on any Lua build without LuaJIT FFI, the
   script returns immediately and has zero effect. Every native call is wrapped in
@@ -306,7 +306,8 @@ local function apply_icon(hwnd, path)
   end
 end
 
--- Apply DWM alabaster paper titlebar (#EFF3F3) and ink border/text (#141514)
+-- Apply DWM alabaster paper titlebar (#EFF3F3), ink text (#141514) and the
+-- 1px black outer window rim (#000000) that matches the OSD hairline.
 local function apply_dwm_theme(hwnd)
   if dwm_applied or not loaded_dwmapi then return end
   local h = ffi.cast("void*", hwnd)
@@ -325,8 +326,9 @@ local function apply_dwm_theme(hwnd)
   pcall(function()
     dwmapi.DwmSetWindowAttribute(h, DWMWA_TEXT_COLOR, text_color, 4)
   end)
-  -- 1px window border color: #141514 (ink) -> 0x00141514 in COLORREF
-  local border_color = ffi.new("unsigned int[1]", 0x00141514)
+  -- 1px outer window rim: #000000 -> 0x00000000 in COLORREF. This matches the
+  -- black OSD hairline so all four window edges read as one uniform border.
+  local border_color = ffi.new("unsigned int[1]", 0x00000000)
   pcall(function()
     dwmapi.DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, border_color, 4)
   end)
