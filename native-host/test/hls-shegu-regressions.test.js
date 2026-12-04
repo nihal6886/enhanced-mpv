@@ -318,6 +318,70 @@ describe("hls.shegu.net end-to-end regressions", () => {
     assert.equal(String(cand.audioHeaders.Cookie || "").includes("feb_sess"), false, "page cookies must not leak onto cross-origin audio");
   });
 
+  it("keeps a split-audio pair when a video-only manifest is promoted to hls-master", async () => {
+    const { bg, listeners } = createHarness();
+    const tabId = 94;
+    const videoUrl = "https://cdn.example.test/show/master.m3u8";
+    const variantUrl = "https://cdn.example.test/show/variant.m3u8";
+    const audioUrl = "https://cdn.example.test/show/audio.m3u8";
+    const headers = {
+      Referer: "https://player.example.test/embed/1",
+      Origin: "https://player.example.test",
+      "User-Agent": "Mozilla/5.0 TestBrowser/158",
+    };
+    const MASTER = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n" +
+      variantUrl + "\n";
+    const VARIANT = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    const response = (body, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers({ "content-type": "application/vnd.apple.mpegurl" }),
+      body: null,
+      text: async () => body,
+    });
+    bg.fetch = async (url) => {
+      if (url === videoUrl) return response(MASTER);
+      if (url === variantUrl) return response(VARIANT);
+      return response("", 206);
+    };
+
+    const state = bg.getState(tabId);
+    state.requestHeaders.set(videoUrl, headers);
+    bg.addVideo(tabId, videoUrl, { classification: "hls", headers, frameId: 5 });
+    bg.addAudioStream(tabId, audioUrl, { frameId: 5, headers });
+    assert.equal(bg.getState(tabId).videos[0].audioUrl, audioUrl, "capture must pair the audio sibling");
+
+    listeners.headersReceived({
+      tabId,
+      url: videoUrl,
+      frameId: 5,
+      statusCode: 200,
+      responseHeaders: [{ name: "content-type", value: "application/vnd.apple.mpegurl" }],
+    });
+
+    let video = null;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      video = bg.getState(tabId).videos.find((v) => v.url.split("?")[0] === videoUrl);
+      if (video && video.kind === "hls-master" && video.manifestInfo) break;
+    }
+    assert.ok(video, "the captured video must remain in state");
+    assert.equal(video.kind, "hls-master");
+    assert.equal(video.manifestInfo.isMuxed, false);
+    assert.equal(video.manifestInfo.hasAudio, false);
+    assert.equal(video.audioUrl, audioUrl, "video-only master promotion must keep the pair");
+
+    const payload = await bg.buildPayload(
+      { id: tabId, url: "https://www.febbox.com/share/fixture", title: "Test" },
+      videoUrl,
+      { action: "play" },
+    );
+    const candidate = payload.candidates.find((c) => c.url === videoUrl);
+    assert.ok(candidate, "the promoted master candidate must be in the payload");
+    assert.equal(candidate.audioUrl, audioUrl);
+    assert.equal(candidate.audioHeaders.Referer, headers.Referer);
+  });
+
   it("does not fabricate an unverified siblingAudioUrl for signed video_4k_hdr manifests", async () => {
     const { bg } = createHarness({
       executeScript: async () => [{ frameId: 5, result: [] }],

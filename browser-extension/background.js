@@ -1196,9 +1196,22 @@ function rekindleAudioPairing(tabId, url) {
   const idx = state.videos.findIndex(v => v.url.split("?")[0] === url.split("?")[0]);
   if (idx < 0) return;
   const v = state.videos[idx];
-  if (v.playUrl || v.kind === "hls-master") return;
-  const { score, kind, audioUrl } = scoreStreamCandidate(v.url, v.headers, tabId, state.videos, state.audioStreams, v.frameId);
-  state.videos[idx] = { ...v, score, kind, audioUrl };
+  const info = v.manifestInfo || {};
+  // A verified muxed master already carries audio. A video-only master is a
+  // split-audio pair target just like an hls-video-only rung, and promotion to
+  // hls-master must not drop its sibling. Keep the promoted kind so the next
+  // verification pass does not demote the manifest again.
+  const masterNeedsAudio = v.kind === "hls-master" && info.isMuxed !== true && info.hasAudio !== true;
+  if (v.kind === "hls-master") {
+    if (!masterNeedsAudio) return;
+  } else if (v.playUrl) {
+    return;
+  }
+  const scored = scoreStreamCandidate(v.url, v.headers, tabId, state.videos, state.audioStreams, v.frameId);
+  const audioUrl = scored.audioUrl || v.audioUrl || null;
+  state.videos[idx] = v.kind === "hls-master"
+    ? { ...v, audioUrl }
+    : { ...v, score: scored.score, kind: scored.kind, audioUrl };
   state.videos.sort((a, b) => b.score - a.score);
   persist(tabId);
 }
@@ -1262,6 +1275,7 @@ function promoteToMaster(tabId, videoUrl, masterUrl, text, headers) {
   const idx = state.videos.findIndex(v => v.url.split("?")[0] === videoUrl.split("?")[0]);
   if (idx < 0) return false;
   const manifestInfo = parseManifestInfo(text, masterUrl);
+  const previousAudioUrl = state.videos[idx].audioUrl || null;
     state.videos[idx] = {
       ...state.videos[idx],
       url: videoUrl,
@@ -1272,7 +1286,7 @@ function promoteToMaster(tabId, videoUrl, masterUrl, text, headers) {
       isMuxedMaster: manifestInfo.isMuxed,
       relayReady: true,
       manifestInfo,
-      audioUrl: null,
+      audioUrl: manifestInfo.isMuxed === true ? null : previousAudioUrl,
       score: Math.max(state.videos[idx].score || 0, manifestInfo.isMuxed ? SCORE_MUXED_MASTER : SCORE_HLS_MASTER),
     headers: { ...(state.videos[idx].headers || {}), ...(headers || {}) },
   };
@@ -2045,20 +2059,22 @@ chrome.webRequest.onHeadersReceived.addListener(
             const videoIdx = state.videos.findIndex(v => v.url.split("?")[0] === url.split("?")[0]);
             if (videoIdx >= 0) {
               const isMaster = !!(result.manifestInfo && result.manifestInfo.isMaster);
+              const isMuxed = !!(result.manifestInfo && result.manifestInfo.isMuxed === true);
+              const previous = state.videos[videoIdx];
               state.videos[videoIdx] = {
-                ...state.videos[videoIdx],
-                url: isMaster ? state.videos[videoIdx].url : result.url,
+                ...previous,
+                url: isMaster ? previous.url : result.url,
                 ...(isMaster ? {
                   kind: "hls-master",
                   isVerifiedMaster: true,
                   isMuxedMaster: result.manifestInfo.isMuxed,
-                  audioUrl: null,
-                  score: Math.max(state.videos[videoIdx].score || 0, result.manifestInfo.isMuxed ? SCORE_MUXED_MASTER : SCORE_HLS_MASTER),
+                  audioUrl: isMuxed ? null : (previous.audioUrl || null),
+                  score: Math.max(previous.score || 0, result.manifestInfo.isMuxed ? SCORE_MUXED_MASTER : SCORE_HLS_MASTER),
                 } : {}),
                 verified: true,
                 relayReady: true,
                 manifestInfo: result.manifestInfo,
-                headers: requestHeaderMap({ ...state.videos[videoIdx].headers, ...result.headers }),
+                headers: requestHeaderMap({ ...previous.headers, ...result.headers }),
               };
               state.videos.sort((a, b) => b.score - a.score);
               persist(details.tabId);
@@ -2066,12 +2082,11 @@ chrome.webRequest.onHeadersReceived.addListener(
           }
           const info = result && result.manifestInfo;
           if (info && !info.isMaster) demoteRootManifestCandidate(details.tabId, url);
-          if (info && !info.isMaster && !info.hasAudio) {
+          if (info && !info.hasAudio) {
             const entry = state.videos.find(v => v.url.split("?")[0] === url.split("?")[0]);
+            rekindleAudioPairing(details.tabId, url);
             if ((state.audioStreams || []).length === 0) {
               void ensureAudioRecovery(details.tabId, url, (entry && entry.headers) || {}, entry && entry.frameId);
-            } else if (entry && !entry.audioUrl) {
-              rekindleAudioPairing(details.tabId, url);
             }
           }
         }).catch(() => {
@@ -2456,8 +2471,11 @@ function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
   if (!video || !video.url) return null;
   const headers = video.headers || {};
   const info = video.manifestInfo || null;
-  const needsSeparateAudio = video.kind !== "hls-master" &&
-    (video.kind === "hls-video-only" || video.isVideoOnly === true || isVideoOnlyVideo(video));
+  const masterNeedsAudio = video.kind === "hls-master" && info &&
+    info.isMuxed !== true && info.hasAudio !== true;
+  const needsSeparateAudio = masterNeedsAudio ||
+    (video.kind !== "hls-master" &&
+      (video.kind === "hls-video-only" || video.isVideoOnly === true || isVideoOnlyVideo(video)));
   const activeTrack = normalizeAudioTrack(selectedAudioTrack) || (state.page && state.page.selectedAudioTrack);
   const bestAudio = needsSeparateAudio &&
     (!video.audioUrl || (video.type === "youtube-extracted" && activeTrack))
@@ -2515,9 +2533,13 @@ function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrac
   // planner with no audio candidate to pair and the planned launch played
   // silently. Keep it right behind the video, where the probe race and
   // splitAudioFor can see it.
-  const selectedNeedsAudio = selectedVideo.type !== "youtube-extracted" &&
-    (selectedVideo.kind === "hls-video-only" ||
-      selectedVideo.isVideoOnly === true || isVideoOnlyVideo(selectedVideo));
+  const selectedInfo = selectedVideo.manifestInfo || null;
+  const selectedMasterNeedsAudio = selectedVideo.kind === "hls-master" && selectedInfo &&
+    selectedInfo.isMuxed !== true && selectedInfo.hasAudio !== true;
+  const selectedNeedsAudio = selectedMasterNeedsAudio ||
+    (selectedVideo.type !== "youtube-extracted" &&
+      (selectedVideo.kind === "hls-video-only" ||
+        selectedVideo.isVideoOnly === true || isVideoOnlyVideo(selectedVideo)));
   const audioPool = selectedNeedsAudio
     ? [...(state.audioStreams || []), ...videos.filter((v) => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url))]
     : [];
@@ -2595,9 +2617,12 @@ async function buildPayload(tab, url, extra) {
   let audioUrl = selectedVideo?.audioUrl || null;
   let audioHeaders = null;
 
+  const masterNeedsAudio = selectedVideo?.kind === "hls-master" && manifestInfo &&
+    manifestInfo.isMuxed !== true && manifestInfo.hasAudio !== true;
   const needsSeparateAudio = Boolean(selectedVideo) &&
-    selectedVideo.kind !== "hls-master" && !(isVerifiedMaster && masterHasAudio) &&
-    (selectedVideo.isVideoOnly === true || selectedVideo.kind === "hls-video-only" || isVideoOnlyVideo(selectedVideo));
+    (masterNeedsAudio ||
+      (selectedVideo.kind !== "hls-master" && !(isVerifiedMaster && masterHasAudio) &&
+        (selectedVideo.isVideoOnly === true || selectedVideo.kind === "hls-video-only" || isVideoOnlyVideo(selectedVideo))));
   if (!needsSeparateAudio) {
     audioUrl = null;
   } else if (!audioUrl) {
