@@ -1551,9 +1551,9 @@ async function probeLivenessParallel(candidates) {
 
 async function enhanceScoresWithLiveness(candidates, _tabId) {
   const probes = candidates
-    // A verified rung already proved playable during verify; probing it again
-    // is one more round trip on the cold click path.
-    .filter(c => c && c.url && c.verified !== true && !skipPreLaunchProbe(c) && (c.kind === "hls-master" || c.kind === "hls-video-only" || c.kind === "dash" || c.kind === "progressive" || c.url.includes(".m3u8") || c.url.includes(".mpd") || c.url.includes(".mp4") || c.url.includes(".mkv") || c.url.includes(".webm")))
+    // skipPreLaunchProbe covers both signed manifests and rungs verify already
+    // proved playable, so neither spends another round trip on the click path.
+    .filter(c => c && c.url && !skipPreLaunchProbe(c) && (c.kind === "hls-master" || c.kind === "hls-video-only" || c.kind === "dash" || c.kind === "progressive" || c.url.includes(".m3u8") || c.url.includes(".mpd") || c.url.includes(".mp4") || c.url.includes(".mkv") || c.url.includes(".webm")))
     .slice(0, 12);
   if (!probes.length) return candidates;
 
@@ -2793,6 +2793,10 @@ function observedResponseStatus(candidate) {
 }
 
 function skipPreLaunchProbe(candidate) {
+  // A verified rung already passed a liveness/playability probe (or came from
+  // the page's live player). Probing it again on the click path is one more
+  // round trip before mpv can start, so treat it like a signed manifest.
+  if (candidate && candidate.verified === true) return true;
   if (!candidate || !isSignedStreamUrl(candidate.url) || !hasCapturedBrowserHeaders(candidate)) return false;
   // Never promote a backfilled, never-answered candidate blind: that is how a
   // stale sign got handed to mpv and came back 403 in about two seconds.

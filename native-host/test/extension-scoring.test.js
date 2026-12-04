@@ -413,6 +413,13 @@ describe("extension capture: a backfilled re-scan never hides the real webReques
     assert.equal(bg.skipPreLaunchProbe({ url: SIGNED, headers: BACKFILLED, response: { status: 200 } }), true);
   });
 
+  it("skips every probe for a rung that is already verified", () => {
+    // PERF-3: click-time freshness and liveness probes must not spend another
+    // round trip on a rung verify already proved playable.
+    assert.equal(bg.skipPreLaunchProbe({ url: "https://cdn.example.test/a.m3u8", headers: {}, verified: true }), true);
+    assert.equal(bg.skipPreLaunchProbe({ url: SIGNED, headers: REAL_HEADERS, verified: true }), true);
+  });
+
   it("reads FebBox KEY2 as an epoch expiry and ignores KEY7/KEY8 version ids", () => {
     const parts = bg.diagnosticUrlParts(SIGNED);
     // A vm sandbox returns its own Array, so compare the values, not the realm.
