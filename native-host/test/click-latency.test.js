@@ -183,16 +183,19 @@ describe("click-path latency regression locks", () => {
   });
 
   it("attaches six subtitles in two pool rounds instead of six serial round trips", async () => {
-    const starts = [];
+    let started = 0;
     let inFlight = 0;
     let peak = 0;
-    // Fake pipe: every sub-add takes 15 ms, and the fake records concurrency.
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    // Fake pipe: every sub-add blocks until release(), so the pool fills its
+    // lanes deterministically instead of relying on 15 ms timer gaps.
     const ipc = async (cmd) => {
       if (cmd[0] !== "sub-add") return { data: "no" };
       inFlight += 1;
+      started += 1;
       if (inFlight > peak) peak = inFlight;
-      starts.push(Date.now());
-      await new Promise((resolve) => setTimeout(resolve, 15));
+      await gate;
       inFlight -= 1;
       return { data: "success" };
     };
@@ -204,14 +207,19 @@ describe("click-path latency regression locks", () => {
     const materialize = async ({ subtitles }) => [
       `/tmp/${subtitles[0].url.split("/").pop()}.srt`,
     ];
-    const attached = await attachPlannedSubtitles({ headers: {} }, subs, { write() {} },
+    const pending = attachPlannedSubtitles({ headers: {} }, subs, { write() {} },
       { sendIpc: ipc, materializeSubtitles: materialize });
 
-    assert.equal(attached.length, 6, "every materialized subtitle must attach");
+    // Give the pool a few turns to fill. A serial loop would only start one.
+    for (let i = 0; i < 20 && started < 4; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
     assert.equal(peak, 4, "the pool must keep four sub-add calls in flight");
-    // Group start timestamps into waves: six items at four per wave is two.
-    const sorted = [...starts].sort((a, b) => a - b);
-    const waves = sorted.filter((t, i) => i === 0 || t - sorted[i - 1] > 5).length;
-    assert.ok(waves <= 2, `six subtitles took ${waves} sequential rounds, expected <= 2`);
+    assert.equal(started, 4, "four attachments must start before the first completes");
+
+    release();
+    const attached = await pending;
+    assert.equal(attached.length, 6, "every materialized subtitle must attach");
+    assert.equal(started, 6, "the remaining two attachments must run after a lane frees");
   });
 });
