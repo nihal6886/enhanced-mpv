@@ -82,6 +82,7 @@ Done. Open any video page and click the extension icon.
 - **Dynamic window resizing** that matches the aspect ratio of any format, including 9:16 vertical video.
 - **Timestamp resume**, so you continue exactly where you left off in the browser.
 - **Foreground focus**: Win32 FFI (`ShowWindow`, `BringWindowToTop`, `AttachThreadInput` + `SetForegroundWindow`) makes the player pop in front of the browser on launch.
+- **Crisp window chrome**: the generated `assets/enhanced-mpv.ico` keeps a 1 px border through 64 px and at most 2 px at 128/256 px, so toolbar and taskbar icons no longer look heavy. A token-driven 1 px separator marks the titlebar/tab bar and video boundary and is hidden in fullscreen. Tune `colors.chromeSeparator` / `strokeWidth.chromeSeparator` in `shared/tokens.json` (set the width to `0` to disable) and run `npm run tokens:build`.
 - **Centered loading overlay**: a 60 fps `#4ADE80` pulse ring with the title above it, rendered on the first tick and faded out over 150 ms once a real frame arrives.
 
 ### Instant manual launch
@@ -281,7 +282,7 @@ A deterministic scorer replaces ad-hoc URL sorting: `scoreStreamCandidate()` run
 | **Video-only sub-playlists** (non-master `.m3u8`) | +500 | `hls-video-only` | Auto-paired with the highest-bitrate audio sub-playlist on the same tab |
 | **Audio-only sub-playlists** (`/audio/`, `mp4a`, `TYPE=AUDIO`) | +100 | `hls-audio-only` | Never played alone; paired with video |
 
-**Audio pairing for split HLS and DASH.** A video-only sub-playlist is paired with the highest-bitrate audio-only sub-playlist on the same tab. The audio inherits the video session's `Cookie`, `Referer`, `Origin`, and `User-Agent`. If the audio is protected, the native host starts an authenticated **localhost HLS relay** ([`stream-relay.js`](https://github.com/nihal6886/enhanced-mpv/blob/main/native-host/stream-relay.js)) and passes `--audio-file=<relayedAudioUrl>` to mpv for lockstep A/V playback.
+**Audio pairing for split HLS and DASH.** A video-only sub-playlist is paired with the highest-bitrate audio-only sub-playlist on the same tab. The pairing survives manifest verification, promotion to `hls-master`, and demotion, so both cold and cache-warm launches keep their sibling. The audio inherits the video session's `Cookie`, `Referer`, `Origin`, and `User-Agent`. If the audio is protected, the native host starts an authenticated **localhost HLS relay** ([`stream-relay.js`](https://github.com/nihal6886/enhanced-mpv/blob/main/native-host/stream-relay.js)) and passes `--audio-file=<relayedAudioUrl>` to mpv for lockstep A/V playback. On a rung switch, `stream-controller.lua` attaches the paired audio with `audio-add` after `file-loaded` instead of the unreliable per-file `audio-files-append` option.
 
 **Per-request header preservation.** The extension captures the exact inner-iframe `Referer`, `Origin`, `Cookie`, and `User-Agent` through `webRequest.onBeforeSendHeaders` with `extraHeaders`, using `details.initiator` and `documentUrl` as fallbacks. Iframe embeds keep their own headers and are never overwritten by the parent tab URL. See [`background.js:368-396`](https://github.com/nihal6886/enhanced-mpv/blob/main/browser-extension/background.js#L368-L396).
 
@@ -401,7 +402,7 @@ After install, the onboarding page (`installer/onboarding/index.html`) opens wit
 | No ModernZ UI | The installer must download ModernZ (with thumbfast and mpv-sub-select) into `~/.config/mpv/scripts` (`%APPDATA%\mpv` on Windows). Re-run `scripts/install.ps1` or `scripts/install.sh` |
 | IPC queue does nothing | The first window must be an Enhanced MPV instance. `doctor` shows `ipc (live)` while playing |
 | Auto-sync fails | Run `pip install ffsubsync` or install `alass`. Works for local files with external subtitles only |
-| Split HLS has no audio | The engine auto-pairs video-only with audio-only sub-playlists. Check relay logs in `last-launch.log` |
+| Split HLS has no audio | Cold and cache-warm launches now keep the paired `audioUrl`, and rung switches attach it with `audio-add`. Check `last-launch.log` for `planned split audio attached=` and confirm the player's audio-track list |
 
 ### Diagnostic logs
 

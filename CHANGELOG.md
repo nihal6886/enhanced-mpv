@@ -1,6 +1,17 @@
 # Changelog
 
-## 1.4.0 — 2026-12-03
+## 1.4.1 — 2026-12-04
+
+### Fixed
+
+- Split-audio HLS now keeps its paired `audioUrl` on cold and cache-warm launches, through manifest verification, promotion to `hls-master`, and demotion. Later ladder rungs attach the pair with `audio-add` after `file-loaded`; the unreliable `audio-files-append` path is gone, and attach failures are surfaced with a bounded budget.
+- Regenerated `assets/enhanced-mpv.ico` with a proportional, clamped border: 1 px through 64 px and at most 2 px at 128/256 px. Removed the secondary render-time stroke so the titlebar and taskbar icon no longer look doubled.
+
+### Added
+
+- Added a token-driven 1 px separator between the titlebar/tab bar and the video viewport. It is drawn once at the top of the windowed OSD, divided by `display-hidpi-scale` to stay one physical pixel at 100–150% DPI, and hidden in fullscreen. Tune `colors.chromeSeparator` / `strokeWidth.chromeSeparator` in `shared/tokens.json`, then run `npm run tokens:build`.
+
+## 1.4.0 – 2026-12-03
 
 - Fixed stream-plan probe cancellation and background launch waits that could outlive the test runner; evicted prepared entries whose synthesized temp master was swept.
 - Dropped blank captured header values before probing and moved junk-scheme/host/path/extension rules into one shared classifier used by background capture, popup diagnostics and tests. Signed manifests still pass.
