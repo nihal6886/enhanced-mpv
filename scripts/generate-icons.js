@@ -43,6 +43,17 @@ function inRoundedBox(nx, ny, h, r) {
   return dx * dx + dy * dy <= r * r;
 }
 
+const BADGE_HALF = 0.46;
+const BADGE_RADIUS = 0.20;
+
+// One physical device pixel is the target hairline at toolbar/taskbar sizes.
+// Math.round(64 * 0.025) would be 2, so clamp through 64px explicitly and cap
+// the installer canvases at 2px instead of the old proportional ~18px ring.
+function borderWidthFor(size) {
+  const scaled = Math.max(1, Math.round(size * 0.025));
+  return size <= 64 ? 1 : Math.min(2, scaled);
+}
+
 function inPlay(nx, ny) {
   const left = -0.13;
   const apex = 0.23;
@@ -52,9 +63,11 @@ function inPlay(nx, ny) {
   return Math.abs(ny) <= half * (1 - t);
 }
 
-function sampleColor(nx, ny) {
-  if (!inRoundedBox(nx, ny, 0.46, 0.20)) return null;
-  if (!inRoundedBox(nx, ny, 0.39, 0.14)) return INK_PRIMARY;
+function sampleColor(nx, ny, borderNorm) {
+  if (!inRoundedBox(nx, ny, BADGE_HALF, BADGE_RADIUS)) return null;
+  const innerHalf = BADGE_HALF - borderNorm;
+  const innerRadius = Math.max(0.02, BADGE_RADIUS - borderNorm);
+  if (!inRoundedBox(nx, ny, innerHalf, innerRadius)) return INK_PRIMARY;
   if (inPlay(nx, ny)) return INK_PRIMARY;
   return nx + ny > 0.18 ? STICKER_CYAN : STICKER_LIME;
 }
@@ -63,6 +76,7 @@ function sampleColor(nx, ny) {
 // size, from the 16px taskbar glyph up to the 256px installer icon.
 function makePng(size) {
   const SS = 3;
+  const borderNorm = borderWidthFor(size) / size;
   const raw = [];
   for (let y = 0; y < size; y++) {
     raw.push(0);
@@ -75,7 +89,7 @@ function makePng(size) {
         for (let sx = 0; sx < SS; sx++) {
           const nx = (x + (sx + 0.5) / SS) / size - 0.5;
           const ny = (y + (sy + 0.5) / SS) / size - 0.5;
-          const c = sampleColor(nx, ny);
+          const c = sampleColor(nx, ny, borderNorm);
           if (c) {
             r += c[0] * 255;
             g += c[1] * 255;
@@ -217,4 +231,4 @@ function main() {
 // materializes only the missing ones instead of failing on a fresh clone.
 if (require.main === module) main();
 
-module.exports = { makePng };
+module.exports = { makePng, borderWidthFor };
