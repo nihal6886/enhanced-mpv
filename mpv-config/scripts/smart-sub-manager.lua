@@ -835,16 +835,15 @@ local function auto_select_web_subtitle()
       return
     end
     local track = candidates[index]
-    local observations = {}
-    local function observe(_, value)
-      observations[#observations + 1] = tostring(value or "")
-    end
-    mp.observe_property("sub-text", "string", observe)
-    mp.set_property_number("sid", tonumber(track.id) or 0)
-    mp.add_timeout(0.3, function()
-      mp.unobserve_property(observe)
+    local samples = {}
+    local function sample(i)
+      samples[i] = mp.get_property("sub-text") or ""
+      if i < 3 then
+        mp.add_timeout(0.1, function() sample(i + 1) end)
+        return
+      end
       local total, spoken, chars, sprite_hits = 0, 0, 0, 0
-      for _, text in ipairs(observations) do
+      for _, text in ipairs(samples) do
         total = total + 1
         if text ~= "" then
           spoken = spoken + 1
@@ -859,7 +858,12 @@ local function auto_select_web_subtitle()
         sprite_hits = sprite_hits,
       }
       next_candidate(index + 1)
-    end)
+    end
+    mp.set_property_number("sid", tonumber(track.id) or 0)
+    -- Three 100 ms polls fill the 300 ms budget per candidate. Listening for
+    -- sub-text change events alone often yields zero samples when a cue does
+    -- not change during the window, which would score language only.
+    mp.add_timeout(0.1, function() sample(1) end)
   end
   next_candidate(1)
 end
