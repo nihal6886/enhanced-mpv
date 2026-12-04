@@ -43,6 +43,7 @@ function generatedRoot(tokens) {
     "--empv-sticker-cream": c.stickerCream,
     "--empv-border": c.border,
     "--empv-outline": c.outline,
+    "--empv-chrome-separator": c.chromeSeparator,
     "--bg-canvas": "var(--empv-canvas)", "--bg": "var(--empv-canvas)",
     "--bg-elev": "var(--empv-surface-elevated)", "--surface-base": "var(--empv-surface)",
     "--surface-elevated": "var(--empv-surface-elevated)", "--surface-card": "var(--empv-surface-card)",
@@ -75,6 +76,7 @@ function generatedRoot(tokens) {
     "--empv-space-lg": tokens.spacing.lg + "px", "--empv-space-xl": tokens.spacing.xl + "px",
     "--empv-stroke-thin": tokens.strokeWidth.thin + "px", "--empv-stroke-icon": tokens.strokeWidth.icon + "px",
     "--empv-stroke-strong": tokens.strokeWidth.strong + "px",
+    "--empv-stroke-chrome-separator": tokens.strokeWidth.chromeSeparator + "px",
   };
   return ":root {\n  color-scheme: light;\n" + Object.entries(aliases)
     .map(([name, value]) => "  " + name + ": " + value + ";")
@@ -99,6 +101,9 @@ function expectedOutputs() {
     "  ass = {",
     ...Object.entries(tokens.colors).map(([key, value]) => "    " + key + ' = "' + assBgr(value) + '",'),
     "  },",
+    "  stroke = {",
+    ...Object.entries(tokens.strokeWidth).map(([key, value]) => "    " + key + " = " + value + ","),
+    "  },",
     "  radius = { window = " + tokens.radii.window + ", panel = " + tokens.radii.panel + ", item = " + tokens.radii.item + " },",
     "  font = {",
     "    ui = " + JSON.stringify(tokens.fonts.ui) + ",",
@@ -113,6 +118,7 @@ function expectedOutputs() {
     ...Object.entries(tokens.colors).map(([key, value]) => "#define Empv" + key[0].toUpperCase() + key.slice(1) + ' "$' + withoutHash(value) + '"'),
     "#define EmpvRadiusWindow " + tokens.radii.window,
     "#define EmpvRadiusPanel " + tokens.radii.panel,
+    "#define EmpvStrokeChromeSeparator " + tokens.strokeWidth.chromeSeparator,
     "; EMPV GENERATED TOKENS END",
   ].join("\n");
   let setup = fs.readFileSync(path.join(ROOT, "installer", "setup.iss"), "utf8");

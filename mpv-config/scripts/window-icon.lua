@@ -18,8 +18,9 @@
 local mp = require("mp")
 
 -- Design tokens live beside the script in script-modules. Load them with a
--- fallback so the hairline still paints if the modules are not on package.path
--- yet (plain mpv --no-config, early script startup).
+-- fallback so a plain mpv launch without the generated module still applies the
+-- native icon/titlebar; the separator is only drawn when the token module is
+-- available and never falls back to a raw hex literal.
 local function load_tokens()
   local ok, tokens = pcall(require, "design-tokens")
   if ok and type(tokens) == "table" and tokens.ass then return tokens end
@@ -33,26 +34,29 @@ local function load_tokens()
     local ok2, tokens2 = pcall(require, "design-tokens")
     if ok2 and type(tokens2) == "table" and tokens2.ass then return tokens2 end
   end
-  return { ass = { chromeSeparator = "141514" }, stroke = { chromeSeparator = 1 } }
+  return nil
 end
 
 local TOKENS = load_tokens()
 
 local function separator_color()
-  local ass = TOKENS and TOKENS.ass or {}
-  return ass.chromeSeparator or "141514"
+  local ass = TOKENS and TOKENS.ass or nil
+  local color = ass and ass.chromeSeparator or nil
+  if type(color) ~= "string" or color == "" then return nil end
+  return color
 end
 
 local function separator_thickness()
-  local stroke = TOKENS and TOKENS.stroke or {}
-  local value = tonumber(stroke.chromeSeparator) or 1
-  if value <= 0 then return 1 end
+  local stroke = TOKENS and TOKENS.stroke or nil
+  local value = stroke and tonumber(stroke.chromeSeparator) or nil
+  if not value or value <= 0 then return nil end
   return value
 end
 
--- Crisp 1-device-pixel ink hairline directly beneath the Windows 11 DWM caption.
+-- Crisp 1-device-pixel separator directly beneath the window chrome.
 -- Pure OSD overlay (no FFI): z=500 sits under loading-screen (z=2000),
--- quick-subtitle-edit (z=1600) and sticker-toast (z=1500); hidden in fullscreen.
+-- quick-subtitle-edit (z=1600), sticker-toast (z=1500) and uosc; hidden in
+-- fullscreen.
 local hairline = nil
 local hairline_fs = nil
 local hairline_w = nil
@@ -78,7 +82,8 @@ local function hairline_update()
     hairline = mp.create_osd_overlay("ass-events")
     hairline.z = 500
   end
-  if w <= 0 then return end
+  local color = separator_color()
+  if w <= 0 or not color or not separator_thickness() then return end
   -- ASS drawing coords are osd-width x osd-height space. Divide the token
   -- thickness by display-hidpi-scale so the line stays exactly one physical
   -- device pixel at 100%, 125% and 150% scaling.
@@ -86,7 +91,7 @@ local function hairline_update()
   hairline.data = string.format(
     "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\1a&H00&\\p1}" ..
     "m 0 0 l %.1f 0 l %.1f %.4f l 0 %.4f{\\p0}",
-    separator_color(), w, w, thickness, thickness)
+    color, w, w, thickness, thickness)
   hairline:update()
 end
 

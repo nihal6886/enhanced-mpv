@@ -47,8 +47,10 @@
 #define EmpvStickerCream "$F5EEDB"
 #define EmpvBorder "$CDD2D0"
 #define EmpvOutline "$141514"
+#define EmpvChromeSeparator "$000000"
 #define EmpvRadiusWindow 16
 #define EmpvRadiusPanel 12
+#define EmpvStrokeChromeSeparator 1
 ; EMPV GENERATED TOKENS END
 
 [Setup]

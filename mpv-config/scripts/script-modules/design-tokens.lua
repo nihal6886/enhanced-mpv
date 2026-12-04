@@ -28,6 +28,7 @@ return {
     stickerCream = "F5EEDB",
     border = "CDD2D0",
     outline = "141514",
+    chromeSeparator = "000000",
   },
   ass = {
     canvas = "F3F3EF",
@@ -57,6 +58,13 @@ return {
     stickerCream = "DBEEF5",
     border = "D0D2CD",
     outline = "141514",
+    chromeSeparator = "000000",
+  },
+  stroke = {
+    thin = 1,
+    icon = 1.4,
+    strong = 2,
+    chromeSeparator = 1,
   },
   radius = { window = 16, panel = 12, item = 8 },
   font = {

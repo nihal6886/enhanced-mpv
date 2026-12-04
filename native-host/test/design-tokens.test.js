@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { buildTokens, assBgr } = require("../../scripts/build-tokens");
+const { buildTokens, assBgr, expectedOutputs } = require("../../scripts/build-tokens");
 
 test("generated design token files match shared source", () => {
   assert.doesNotThrow(() => buildTokens(true));
@@ -33,6 +33,24 @@ test("shared tokens use high-contrast Paper & Ink editorial palette", () => {
   assert.equal(tokens.colors.bgCanvas, "#EFF3F3");
   assert.equal(tokens.colors.bgCard, "#FFFFFF");
   assert.equal(tokens.colors.inkPrimary, "#141514");
+  assert.equal(tokens.colors.chromeSeparator, "#000000");
+  assert.equal(tokens.strokeWidth.chromeSeparator, 1);
+});
+
+test("chrome separator token is emitted by every generated consumer", () => {
+  const outputs = expectedOutputs();
+  for (const [file, content] of outputs) {
+    if (file.endsWith(".lua")) {
+      assert.match(content, /chromeSeparator = "000000"/, file + " must expose the ASS separator color");
+      assert.match(content, /chromeSeparator = 1/, file + " must expose the separator stroke width");
+    } else if (file.endsWith("setup.iss")) {
+      assert.match(content, /#define EmpvChromeSeparator "\$000000"/, file + " must expose the separator color");
+      assert.match(content, /#define EmpvStrokeChromeSeparator 1/, file + " must expose the separator width");
+    } else {
+      assert.match(content, /--empv-chrome-separator: #000000;/, file + " must expose the separator color");
+      assert.match(content, /--empv-stroke-chrome-separator: 1px;/, file + " must expose the separator width");
+    }
+  }
 });
 
 test("CSS RGB colors convert to ASS BGR colors", () => {
