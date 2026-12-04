@@ -13,7 +13,8 @@ test("window-icon.lua: hairline overlay precedes FFI gate and hides in fullscree
   const ffiGate = icon.indexOf("jit.os ==");
   assert.ok(icon.indexOf('hairline.z = 500') > 0);
   assert.ok(icon.indexOf("create_osd_overlay") < ffiGate, "hairline must run on non-Windows too");
-  assert.match(icon, /\\1c&H141514&/);
+  assert.match(icon, /\\1c&H%s&/);
+  assert.match(icon, /chromeSeparator/);
   assert.match(icon, /hairline:update\(\)/);
 });
 test("ink frame palette stays coherent: mpv.conf, window-icon, tokens", () => {

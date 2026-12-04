@@ -17,19 +17,56 @@
 
 local mp = require("mp")
 
--- Crisp 1px #141514 ink hairline directly beneath the Windows 11 DWM caption.
+-- Design tokens live beside the script in script-modules. Load them with a
+-- fallback so the hairline still paints if the modules are not on package.path
+-- yet (plain mpv --no-config, early script startup).
+local function load_tokens()
+  local ok, tokens = pcall(require, "design-tokens")
+  if ok and type(tokens) == "table" and tokens.ass then return tokens end
+  local ok_exp, mod_dir = pcall(mp.command_native, {
+    "expand-path", "~~/scripts/script-modules/?.lua",
+  })
+  if ok_exp and type(mod_dir) == "string" and mod_dir ~= "" then
+    if not package.path:find(mod_dir, 1, true) then
+      package.path = package.path .. ";" .. mod_dir
+    end
+    local ok2, tokens2 = pcall(require, "design-tokens")
+    if ok2 and type(tokens2) == "table" and tokens2.ass then return tokens2 end
+  end
+  return { ass = { chromeSeparator = "141514" }, stroke = { chromeSeparator = 1 } }
+end
+
+local TOKENS = load_tokens()
+
+local function separator_color()
+  local ass = TOKENS and TOKENS.ass or {}
+  return ass.chromeSeparator or "141514"
+end
+
+local function separator_thickness()
+  local stroke = TOKENS and TOKENS.stroke or {}
+  local value = tonumber(stroke.chromeSeparator) or 1
+  if value <= 0 then return 1 end
+  return value
+end
+
+-- Crisp 1-device-pixel ink hairline directly beneath the Windows 11 DWM caption.
 -- Pure OSD overlay (no FFI): z=500 sits under loading-screen (z=2000),
 -- quick-subtitle-edit (z=1600) and sticker-toast (z=1500); hidden in fullscreen.
 local hairline = nil
 local hairline_fs = nil
 local hairline_w = nil
+local hairline_scale = nil
 
 local function hairline_update()
   local fs = mp.get_property_bool("fullscreen", false)
   local w = mp.get_property_number("osd-width") or 0
-  if hairline and fs == hairline_fs and w == hairline_w then return end
+  local scale = mp.get_property_number("display-hidpi-scale", 1)
+  if not scale or scale <= 0 then scale = 1 end
+  if hairline and fs == hairline_fs and w == hairline_w and scale == hairline_scale then return end
   hairline_fs = fs
   hairline_w = w
+  hairline_scale = scale
   if fs then
     if hairline then
       hairline.data = ""
@@ -42,15 +79,20 @@ local function hairline_update()
     hairline.z = 500
   end
   if w <= 0 then return end
--- ASS drawing coords are osd-width x osd-height space; fill y=0..1 (1 px hairline).
+  -- ASS drawing coords are osd-width x osd-height space. Divide the token
+  -- thickness by display-hidpi-scale so the line stays exactly one physical
+  -- device pixel at 100%, 125% and 150% scaling.
+  local thickness = separator_thickness() / scale
   hairline.data = string.format(
-    "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H141514&\\1a&H00&\\p1}" ..
-    "m 0 0 l %.1f 0 l %.1f 1 l 0 1{\\p0}", w, w)
+    "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\1a&H00&\\p1}" ..
+    "m 0 0 l %.1f 0 l %.1f %.4f l 0 %.4f{\\p0}",
+    separator_color(), w, w, thickness, thickness)
   hairline:update()
 end
 
 mp.observe_property("osd-width", "number", hairline_update)
 mp.observe_property("fullscreen", "bool", hairline_update)
+mp.observe_property("display-hidpi-scale", "number", hairline_update)
 mp.add_timeout(0, hairline_update)
 
 -- No FFI (plain Lua / Lua 5.2+) or not Windows: do nothing at all.
