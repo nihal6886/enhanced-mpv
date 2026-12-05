@@ -8,7 +8,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 
-const { verifyCandidates, splitAudioFor, buildPlan, isSignedManifestCandidate } = require("../stream-plan");
+const { verifyCandidates, splitAudioFor, buildPlan, probeCandidate,
+  isSignedManifestCandidate } = require("../stream-plan");
 
 const VIDEO_URL = "https://cdn.example.test/hls/v1080/index.m3u8";
 const AUDIO_URL = "https://cdn.example.test/hls/audio/index.m3u8";
@@ -122,4 +123,93 @@ test("buildPlan synthesizes a master that embeds the paired audio when the audio
       try { fs.unlinkSync(localPath); } catch { /* already gone */ }
     }
   }
+});
+
+function mp4Box(type, payload) {
+  const body = Buffer.alloc(8 + payload.length);
+  body.writeUInt32BE(8 + payload.length, 0);
+  body.write(type, 4, "ascii");
+  payload.copy(body, 8);
+  return body;
+}
+
+// ftyp + moov with no mdat: an init-only body unless the response proves it is
+// a whole file that simply keeps its moov before the media data.
+const AUDIO_TRACK = Buffer.concat([
+  mp4Box("ftyp", Buffer.from("M4A isomM4A ")),
+  mp4Box("moov", Buffer.alloc(4096, 0)),
+]);
+
+test("probeCandidate accepts a split .m4a whose moov fills the probe window", async () => {
+  const result = await probeCandidate({ url: AUDIO_URL, kind: "audio", headers: { ...HEADERS } }, {
+    fetch: async (url) => fakeResponse({ status: 206, body: AUDIO_TRACK, headers: { "content-type": "audio/mp4", "content-range": "bytes 0-4095/5242880" }, url }),
+  });
+  assert.equal(result.ok, true, `a large split audio track is not an init segment (${result.reason})`);
+  assert.equal(result.kind, "mp4");
+});
+
+test("probeCandidate still rejects a standalone init segment with no length", async () => {
+  const result = await probeCandidate({ url: AUDIO_URL, kind: "audio", headers: { ...HEADERS } }, {
+    fetch: async (url) => fakeResponse({ body: AUDIO_TRACK, headers: { "content-type": "audio/mp4" }, url }),
+  });
+  assert.equal(result.ok, false, "an init-only body with no total length is still not playable");
+  assert.equal(result.reason, "init segment (no mdat)");
+});
+
+test("splitAudioFor pairs a progressive winner with a captured audio track", () => {
+  const videoUrl = "https://cdn.example.test/movie/video.mp4";
+  const audioUrl = "https://cdn.example.test/movie/audio.m4a";
+  const foreignAudio = "https://other.example.test/movie/audio.m4a";
+  const winner = {
+    candidate: { url: videoUrl, kind: "progressive", headers: { ...HEADERS } },
+    ok: true,
+    effectiveUrl: videoUrl,
+  };
+  const split = splitAudioFor(winner, {
+    audioLang: "en",
+    candidates: [
+      { url: videoUrl, kind: "progressive", headers: { ...HEADERS } },
+      { url: foreignAudio, kind: "audio", language: "en", headers: { ...HEADERS } },
+      { url: audioUrl, kind: "audio", language: "en", headers: { ...HEADERS } },
+    ],
+  }, [winner]);
+  assert.ok(split, "a progressive winner must pair a captured audio track");
+  assert.equal(split.url, audioUrl, "the winner's own host wins over a foreign track");
+  assert.equal(split.language, "en");
+});
+
+test("buildPlan pairs a DASH primary with its audio track on the first pass", async () => {
+  const dashUrl = "https://cdn.example.test/dash/video.mpd";
+  const dashAudioUrl = "https://cdn.example.test/dash/audio.m4a";
+  const MPD = Buffer.from('<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"></MPD>');
+  const plan = await buildPlan(
+    {
+      pageUrl: "https://page.example.test/watch",
+      candidates: [
+        { url: dashUrl, kind: "dash", staticScore: 3000, headers: { ...HEADERS } },
+        { url: dashAudioUrl, kind: "audio", staticScore: 100, headers: { ...HEADERS } },
+      ],
+    },
+    {},
+    {
+      scoreGraceMs: 0,
+      pageRung: false,
+      fetch: async (url) => {
+        if (url === dashUrl) {
+          return fakeResponse({ body: MPD, headers: { "content-type": "application/dash+xml" }, url });
+        }
+        return fakeResponse({
+          status: 206,
+          body: AUDIO_TRACK,
+          headers: { "content-type": "audio/mp4", "content-range": "bytes 0-4095/5242880" },
+          url,
+        });
+      },
+    }
+  );
+  assert.ok(plan.primary, "a DASH primary must survive planning");
+  assert.equal(plan.primary.kind, "dash");
+  assert.ok((plan.primary.audioFiles || []).some((file) => file.url === dashAudioUrl),
+    "the DASH primary must carry its split audio on the first pass");
+  assert.ok((plan.audioFiles || []).some((file) => file.url === dashAudioUrl));
 });

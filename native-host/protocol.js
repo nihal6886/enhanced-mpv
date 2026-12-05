@@ -305,6 +305,11 @@ function validateLaunchPlan(msg, options = {}) {
       audioHeaders: cleanHeaders(raw.audioHeaders, sanitizeHeaderValue),
       kind,
       title: cleanText(raw.title, 300),
+      // Split-audio pairing prefers the page's active language and a same-name
+      // track, so a candidate keeps both across the protocol boundary.
+      language: cleanText(raw.language, 40),
+      name: cleanText(raw.name, 120),
+      isVideoOnly: raw.isVideoOnly === true,
       headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
       start: start && start > 0 ? Math.min(start, 86400) : 0,
       height: height && height > 0 ? height : 0,

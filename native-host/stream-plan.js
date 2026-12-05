@@ -665,9 +665,11 @@ function selectVerifyCandidates(candidates) {
   return selected;
 }
 
+// Split audio is not always an HLS rendition: a DASH capture can carry a plain
+// "audio" track (.m4a / audio-only .mp4) that needs the same pairing treatment.
 function isAudioOnlyResult(result) {
   const kind = String((result && ((result.candidate && result.candidate.kind) || result.kind)) || "").toLowerCase();
-  return kind === "hls-audio-only";
+  return kind === "hls-audio-only" || kind === "audio";
 }
 
 // Runs the top three distinct candidates at once. The first success starts the
@@ -1074,6 +1076,38 @@ function failedProbeUrls(raceResults) {
   return failed;
 }
 
+function isAudioOnlyCandidate(candidate) {
+  const kind = String((candidate && candidate.kind) || "").toLowerCase();
+  return kind === "hls-audio-only" || kind === "audio";
+}
+
+function sameOriginHost(a, b) {
+  try {
+    return Boolean(a && b) && new URL(a).host === new URL(b).host;
+  } catch {
+    return false;
+  }
+}
+
+// Two audio candidates can both be playable (a DASH audio adaptation and the
+// page's own .m4a). Prefer the one on the winner's host and the track the page
+// is playing before falling back to the first candidate.
+function audioPairScore(url, language, winnerUrl, wantedLanguage) {
+  let score = 0;
+  if (sameOriginHost(url, winnerUrl)) score += 20;
+  const languageKey = String(language || "").toLowerCase().split(/[-_]/)[0];
+  const wantedKey = String(wantedLanguage || "").toLowerCase().split(/[-_]/)[0];
+  if (languageKey && wantedKey && languageKey === wantedKey) score += 10;
+  return score;
+}
+
+function wantedAudioLanguage(intent) {
+  if (!intent) return "";
+  return String(intent.audioLang ||
+    (intent.selectedAudioTrack && intent.selectedAudioTrack.language) ||
+    (intent.nowPlaying && intent.nowPlaying.audioLang) || "");
+}
+
 function splitAudioFor(winner, intent, raceResults, options = {}) {
   if (!winner || !winner.candidate) return null;
   const winnerKind = String(winner.candidate.kind || "").toLowerCase();
@@ -1083,7 +1117,10 @@ function splitAudioFor(winner, intent, raceResults, options = {}) {
   // that carries its audio sibling directly in audioUrl. The kind alone cannot
   // tell a muxed master (embeds audio, no pair needed) from a video-only ladder
   // rung that lost its audio track, so the explicit audioUrl wins when present.
-  const winnerCanPair = /^hls-(?:video-only|media)$/i.test(winnerKind) || winnerHasAudio;
+  // DASH (.mpd) and progressive (.mp4) winners ship their sound as a separate
+  // track just like an HLS video-only rung, so they are pair targets too.
+  const winnerCanPair = /^(?:hls-(?:video-only|media)|dash|progressive|mp4|stream)$/i.test(winnerKind) ||
+    winnerHasAudio;
   if (!winnerCanPair) return null;
   const results = Array.isArray(raceResults) ? raceResults : [];
   const failed = failedProbeUrls(results);
@@ -1093,20 +1130,30 @@ function splitAudioFor(winner, intent, raceResults, options = {}) {
   // captured audio and let the player's supervisor fail a silent rung over
   // instead of launching video with no sound.
   const allowFailed = options.allowFailedProbeAudio === true;
-  const probed = results.find((result) => result && result.ok && result.candidate &&
-    String(result.candidate.kind || "").toLowerCase() === "hls-audio-only");
+  const wantedLanguage = wantedAudioLanguage(intent);
+  const winnerUrl = winner.effectiveUrl || winner.candidate.url || "";
+  const probed = results
+    .filter((result) => result && result.ok && result.candidate && isAudioOnlyResult(result))
+    .map((result) => ({
+      result,
+      url: result.effectiveUrl || result.candidate.url,
+      language: result.candidate.language || "",
+    }))
+    .sort((a, b) => audioPairScore(b.url, b.language, winnerUrl, wantedLanguage) -
+      audioPairScore(a.url, a.language, winnerUrl, wantedLanguage))[0];
   if (probed) {
-    const url = probed.effectiveUrl || probed.candidate.url;
     return {
-      url,
-      language: probed.candidate.language || "",
-      name: probed.candidate.name || "",
-      headers: headersForUrl(probed.headers || {}, probed.candidate.url, url),
+      url: probed.url,
+      language: probed.language,
+      name: probed.result.candidate.name || "",
+      headers: headersForUrl(probed.result.headers || {}, probed.result.candidate.url, probed.url),
     };
   }
-  const captured = ((intent && intent.candidates) || []).find((candidate) => candidate &&
-    String(candidate.kind || "").toLowerCase() === "hls-audio-only" &&
-    candidate.url && isSafeUrl(candidate.url) && (allowFailed || !failed.has(String(candidate.url))));
+  const captured = ((intent && intent.candidates) || [])
+    .filter((candidate) => candidate && isAudioOnlyCandidate(candidate) &&
+      candidate.url && isSafeUrl(candidate.url) && (allowFailed || !failed.has(String(candidate.url))))
+    .sort((a, b) => audioPairScore(b.url, b.language, winnerUrl, wantedLanguage) -
+      audioPairScore(a.url, a.language, winnerUrl, wantedLanguage))[0];
   if (captured) {
     return {
       url: captured.url,
