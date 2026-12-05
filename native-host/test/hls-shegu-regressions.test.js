@@ -713,4 +713,66 @@ describe("hls.shegu.net end-to-end regressions", () => {
     assert.equal(requestNode.origin, "https://embed.example.test");
     assert.equal(requestNode.parentFrameId, 0);
   });
+
+  it("waits a bounded 300 ms for a first-click audio pairing when the pool is empty", async () => {
+    const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k_hdr.m3u8";
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/audio/1/video_4k_hdr.m3u8";
+    // Recovery finds the audio sibling 120 ms after the click: inside the
+    // window, but far enough that a fire-and-forget recovery would miss it.
+    const { bg } = createHarness({
+      executeScript: () => new Promise((resolve) => setTimeout(() => resolve([]), 120)),
+    });
+    const tabId = 122;
+    const state = bg.getState(tabId);
+    state.page.url = "https://www.febbox.com/share/fixture";
+    state.videos = [{
+      url: videoUrl,
+      kind: "hls-video-only",
+      score: 900,
+      time: Date.now(),
+      headers: { Referer: "https://player.febbox.test/embed/1" },
+      frameId: 5,
+    }];
+    state.audioStreams = [];
+
+    const payload = await bg.buildPayload(
+      { id: tabId, url: "https://www.febbox.com/share/fixture", title: "First click" },
+      videoUrl,
+      { action: "play" },
+    );
+
+    assert.equal(payload.audioUrl, audioUrl,
+      "the first click must carry the audio sibling recovered inside the 300 ms window");
+  });
+
+  it("does not hold a first click longer than 300 ms when audio recovery hangs", async () => {
+    const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k_hdr.m3u8";
+    const { bg } = createHarness({
+      // A frame that never answers: the click must not wait for it.
+      executeScript: () => new Promise(() => {}),
+    });
+    const tabId = 123;
+    const state = bg.getState(tabId);
+    state.page.url = "https://www.febbox.com/share/fixture";
+    state.videos = [{
+      url: videoUrl,
+      kind: "hls-video-only",
+      score: 900,
+      time: Date.now(),
+      headers: { Referer: "https://player.febbox.test/embed/1" },
+      frameId: 5,
+    }];
+    state.audioStreams = [];
+
+    const startedAt = Date.now();
+    const payload = await bg.buildPayload(
+      { id: tabId, url: "https://www.febbox.com/share/fixture", title: "Hung recovery" },
+      videoUrl,
+      { action: "play" },
+    );
+    const elapsed = Date.now() - startedAt;
+
+    assert.ok(elapsed < 1500, `a hung audio recovery must not stall the click (took ${elapsed} ms)`);
+    assert.equal(payload.url, videoUrl);
+  });
 });

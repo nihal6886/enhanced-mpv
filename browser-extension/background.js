@@ -3045,12 +3045,23 @@ async function buildPayload(tab, url, extra) {
       throw new Error("YouTube reported multiple audio languages but the active language could not be identified.");
     }
   } else if (selectedVideo && isVideoOnlyVideo(selectedVideo) && !selectedVideo.audioUrl) {
-    const bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+    let bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+    if (!bestAudio) {
+      const tabId = tab ? tab.id : -1;
+      const recovery = ensureAudioRecovery(tabId, selectedVideo.url, selectedVideo.headers || {}, selectedVideo.frameId);
+      if (!(state.audioStreams || []).length) {
+        // The video-only winner and its audio sibling are usually captured at
+        // the same moment, so a bounded 300 ms wait pairs them on the first
+        // click instead of launching a silent rung. A slower recovery still
+        // runs in the background and the click is never held longer than this.
+        await Promise.race([recovery, new Promise((resolve) => setTimeout(resolve, 300))]);
+        bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+      } else {
+        void recovery.catch(() => {});
+      }
+    }
     if (bestAudio) {
       selectedVideo = { ...selectedVideo, audioUrl: bestAudio.url, audioHeaders: bestAudio.headers || {} };
-    } else {
-      const tabId = tab ? tab.id : -1;
-      void ensureAudioRecovery(tabId, selectedVideo.url, selectedVideo.headers || {}, selectedVideo.frameId);
     }
   }
 
@@ -3506,6 +3517,10 @@ async function retryWithLiveCandidate(payload) {
     action: "play",
     url: live.url,
     liveRetry: true,
+    // The retry must keep the launch's identity: a plan message keeps its title
+    // on intent.title, and the live candidate may not carry an audioUrl yet.
+    title: source.title || (source.intent && source.intent.title) || "",
+    audioUrl: next.audioUrl || source.audioUrl || "",
     candidates: [next, ...currentList.filter((item) => item && item.url && item.url !== next.url)],
   });
 }
