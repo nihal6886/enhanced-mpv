@@ -19,6 +19,7 @@ const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
 const resolveCache = require("./resolve-cache");
 const prepareCache = require("./prepare-cache");
+const { openIpcSession } = require("./ipc-batch");
 
 const HOST_NAME = "com.enhanced.mpv.host";
 
@@ -884,7 +885,10 @@ function planPrimaryArgs(entry, cfg = null, promote = [], promotedValues = null)
 }
 
 async function waitForPlanIpc(target, deps = {}) {
-  const ipcSend = deps.sendIpc || sendIpc;
+  const injected = deps.ipcSession && typeof deps.ipcSession.send === "function"
+    ? (command, _target, timeoutMs) => deps.ipcSession.send(command, timeoutMs)
+    : null;
+  const ipcSend = deps.sendIpc || injected || sendIpc;
   const waitMs = Number.isFinite(Number(deps.ipcWaitMs))
     ? Math.max(0, Number(deps.ipcWaitMs)) : PLAN_IPC_TIMEOUT_MS;
   const pollMs = Math.max(10, Number(deps.pollMs) || 75);
@@ -1535,6 +1539,39 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // extension kept the launch in "starting".
   send("started", { pid: child.pid || null, thin: false });
 
+  // One persistent IPC socket for every attach command. The old one-shot
+  // sendIpc stays the fallback when a test injects deps.sendIpc, the session is
+  // explicitly disabled, or the pipe cannot be opened.
+  const openSession = deps.openIpcSession || openIpcSession;
+  let plannedSession = deps.ipcSession || null;
+  let plannedSessionPromise = null;
+  const getPlannedSession = () => {
+    if (deps.sendIpc || deps.ipcSession === false) return Promise.resolve(null);
+    if (plannedSession) return Promise.resolve(plannedSession);
+    if (!plannedSessionPromise) {
+      plannedSessionPromise = Promise.resolve()
+        .then(() => openSession(ipcPipe, deps.ipcBatch || {}))
+        .then((session) => {
+          plannedSession = session;
+          return session;
+        })
+        .catch(() => null);
+    }
+    return plannedSessionPromise;
+  };
+  const attachDepsForSession = async () => {
+    const session = await getPlannedSession();
+    if (!session) return deps;
+    return {
+      ...deps,
+      ipcSession: session,
+      sendIpc: (command, _target, timeoutMs) => session.send(command, timeoutMs),
+    };
+  };
+  exited.then(() => {
+    if (plannedSession) plannedSession.close();
+  });
+
   // HLS start and subtitles are best effort and must never delay or fail the
   // launch: they run behind "started" and only log when they cannot be done.
   // A synthesized master that actually embedded its split audio and subtitle
@@ -1548,10 +1585,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   void (async () => {
     try {
       await waitForPlanIpc(ipcPipe, deps);
+      const attachDeps = await attachDepsForSession();
+      const session = attachDeps.ipcSession || null;
       // HLS start is applied here, after the manifest duration is known,
       // instead of in the loadfile options (see planEntryOptions).
       const startSeconds = planEntryStartSeconds(plan.primary);
-      const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);
+      const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, attachDeps);
       if (hlsSeek.sought) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" + String(startSeconds));
       } else if (startSeconds > 0 && hlsSeek.reason === "duration-unknown") {
@@ -1562,9 +1601,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       // Raw .vtt/.srt/.ass sidecars are never embedded in a synthesized master,
       // so they attach whenever plan.subs is non-empty, even when the master
       // already carries its audio.
+      const fileLoadedWaitMs = Number.isFinite(Number(deps.fileLoadedWaitMs))
+        ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS;
       const attached = Array.isArray(plan.subs) && plan.subs.length
-        ? await waitForPlanFileLoaded(ipcPipe, deps)
-          .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps))
+        ? await (session
+          ? session.waitForFileLoadedEvent(fileLoadedWaitMs)
+          : waitForPlanFileLoaded(ipcPipe, attachDeps))
+          .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, attachDeps))
         : [];
       if (attached.length) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
@@ -1597,9 +1640,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           return;
         }
         const audioDeadlineMs = Math.max(PLAN_AUDIO_WAIT_MS, 900 * plan.primary.audioFiles.length + 300);
+        const audioDeps = await attachDepsForSession();
         const attached = await Promise.race([
           attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
-            ...deps,
+            ...audioDeps,
             onAudioError: (error) => {
               const reason = redactMpvStderr(String((error && error.message) || error));
               captureLogLine("audio-add failed: " + reason);

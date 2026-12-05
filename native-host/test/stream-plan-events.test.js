@@ -656,8 +656,64 @@ describe("launchPlanned ladder", () => {
     assert.equal(result.events.length, 5);
   });
 
-  it("emits started before any blocking HLS seek or IPC wait", async () => {
-    const child = new FakeChild(9182);
+  it("routes planned seeks and subtitle attaches through one IPC session", async () => {
+    const child = new FakeChild(7731);
+    const calls = [];
+    const session = {
+      calls,
+      closed: false,
+      send(command) {
+        calls.push(command);
+        if (command[0] === "get_property" && command[1] === "duration") {
+          return Promise.resolve({ error: "success", data: 3600 });
+        }
+        if (command[0] === "get_property" && command[1] === "sid") {
+          return Promise.resolve({ error: "success", data: "no" });
+        }
+        if (command[0] === "get_property" && command[1] === "track-list") {
+          return Promise.resolve({ error: "success", data: [{ type: "sub", external: true, id: 3, lang: "en" }] });
+        }
+        return Promise.resolve({ error: "success", data: command[0] === "get_property" ? false : null });
+      },
+      async waitForFileLoadedEvent() { calls.push(["wait-file-loaded"]); return true; },
+      close() { this.closed = true; },
+    };
+    const subUrl = "https://cdn.example.test/en.vtt";
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: {
+        candidates: [{ url: "http://127.0.0.1:9000/live.m3u8", kind: "hls-media" }],
+        subs: [{ url: subUrl, language: "en", label: "English", headers: {} }],
+      },
+    }, () => {}, {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      ipcSession: session,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      fileLoadedWaitMs: 50,
+      pollMs: 150,
+      noFrameTimeoutMs: 2000,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      materializeSubtitles: async () => ["C:/tmp/web-en.srt"],
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/live.m3u8", { kind: "hls-media", start: 42 }),
+        fallbacks: [],
+        subs: [{ url: subUrl, language: "en", label: "English", headers: {} }],
+      }),
+    });
+
+    await until(() => calls.some((command) => command[0] === "sub-add"));
+    child.emit("exit", 0);
+    await pending;
+    assert.equal(calls.filter((command) => command[0] === "seek").length, 1);
+    assert.equal(calls.some((command) => command[0] === "wait-file-loaded"), true);
+    assert.equal(session.closed, true, "the session is closed with the player");
+  });
+
+  it("emits started before any blocking HLS seek or IPC wait", async () => {    const child = new FakeChild(9182);
     const emitted = [];
     const ipcCalls = [];
     let ipcAtStarted = null;
