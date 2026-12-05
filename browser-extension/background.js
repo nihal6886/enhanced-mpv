@@ -1153,10 +1153,22 @@ function pairAllVideoOnly(tabId) {
   if (tabId == null || tabId < 0) return;
   const state = getState(tabId);
   for (const v of state.videos) {
-    if ((v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url)) && !v.playUrl) {
+    if (needsAudioPairing(v)) {
       rekindleAudioPairing(tabId, v.url);
     }
   }
+}
+
+// Whether a captured video candidate is still waiting for its split audio.
+// playUrl only proves that the manifest resolved, not that it carries sound, so
+// a promoted video-only hls-master stays a pair target: guarding on !playUrl
+// made late-arriving hls-audio-only captures skip it forever.
+function needsAudioPairing(v) {
+  if (!v || typeof v.url !== "string" || !v.url) return false;
+  const info = v.manifestInfo || {};
+  if (v.kind === "hls-master") return info.isMuxed !== true && info.hasAudio !== true;
+  if (!(v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url))) return false;
+  return !v.audioUrl && !v.playUrl;
 }
 
 function maybeHotAttachAudio(tabId) {
@@ -1239,9 +1251,14 @@ function parentMasterCandidates(videoUrl) {
 }
 
 function manifestFetchHeaders(headers) {
-  const h = { "User-Agent": (headers && headers.userAgent) || navigator.userAgent };
-  if (headers && headers.referer) h.Referer = headers.referer;
-  if (headers && headers.origin) h.Origin = headers.origin;
+  // webRequest captures lowercase every header name, so read both shapes:
+  // `headers.userAgent` alone silently fell back to the browser default UA.
+  const src = headers || {};
+  const h = { "User-Agent": src.userAgent || src["user-agent"] || navigator.userAgent };
+  const referer = src.referer || src.Referer;
+  const origin = src.origin || src.Origin;
+  if (referer) h.Referer = referer;
+  if (origin) h.Origin = origin;
   return h;
 }
 
@@ -1758,7 +1775,7 @@ function addVideo(tabId, url, extra) {
     capCandidates(state);
     state.audioStreams.sort((a, b) => b.score - a.score);
     for (const v of state.videos) {
-      if ((v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url)) && !v.audioUrl && !v.playUrl) {
+      if (needsAudioPairing(v)) {
         rekindleAudioPairing(tabId, v.url);
       }
     }
@@ -1842,6 +1859,9 @@ async function resolveAndVerifyM3U8(tabId, url, headers) {
   if (manifestResolution.has(key)) {
     return manifestResolution.get(key);
   }
+  // webRequest captures lowercase every header name, so `headers.userAgent`
+  // parsed as the browser default long after the real UA had been dropped.
+  const userAgent = (headers && (headers.userAgent || headers["user-agent"])) || navigator.userAgent;
 
   const promise = (async () => {
     const targetHeaders = { ...headers };
@@ -1855,7 +1875,7 @@ async function resolveAndVerifyM3U8(tabId, url, headers) {
         headers: {
           "Referer": headers.referer || "",
           "Origin": headers.origin || "",
-          "User-Agent": headers.userAgent || navigator.userAgent,
+          "User-Agent": userAgent,
           "Cookie": headers.cookie || "",
         },
         signal: controller.signal,
@@ -1882,7 +1902,7 @@ async function resolveAndVerifyM3U8(tabId, url, headers) {
             headers: {
               "Referer": headers.referer || "",
               "Origin": headers.origin || "",
-              "User-Agent": headers.userAgent || navigator.userAgent,
+              "User-Agent": userAgent,
               "Cookie": headers.cookie || "",
             },
             signal: AbortSignal.timeout(MANIFEST_PROBE_TIMEOUT_MS),
@@ -1906,7 +1926,7 @@ async function resolveAndVerifyM3U8(tabId, url, headers) {
                     headers: {
                       "Referer": headers.referer || "",
                       "Origin": headers.origin || "",
-                      "User-Agent": headers.userAgent || navigator.userAgent,
+                      "User-Agent": userAgent,
                       "Cookie": headers.cookie || "",
                     },
                     signal: AbortSignal.timeout(MANIFEST_PROBE_TIMEOUT_MS),
@@ -1939,7 +1959,7 @@ async function resolveAndVerifyM3U8(tabId, url, headers) {
                 headers: {
                   "Referer": headers.referer || "",
                   "Origin": headers.origin || "",
-                  "User-Agent": headers.userAgent || navigator.userAgent,
+                  "User-Agent": userAgent,
                   "Cookie": headers.cookie || "",
                 },
                 signal: AbortSignal.timeout(MANIFEST_PROBE_TIMEOUT_MS),
@@ -2044,7 +2064,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     recordSegmentEvidence(details.tabId, url, { requestHeaders, responseHeaders: headers }, details.frameId);
     if (["hls", "dash", "progressive", "audio"].includes(classification)) {
       addVideo(details.tabId, url, { ...details, classification, response, responseHeaders: headers, headers: requestHeaders });
-      if (classification === "hls" && details.tabId > 0) {
+      if (classification === "hls" && details.tabId > 0 && !skipPreLaunchProbe({ url, headers: requestHeaders, response })) {
         const state = getState(details.tabId);
         const requestHeaders = state.requestHeaders.get(url) || {};
         const pageUrl = state.page.url || url;
@@ -2052,7 +2072,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         resolveAndVerifyM3U8(details.tabId, url, {
           referer: requestHeaders.referer || pageUrl,
           origin,
-          userAgent: requestHeaders.userAgent || navigator.userAgent,
+          userAgent: requestHeaders["user-agent"] || requestHeaders.userAgent || navigator.userAgent,
           cookie: requestHeaders.cookie || state.cookies,
         }).then((result) => {
           if (result && result.verified) {
@@ -2684,8 +2704,14 @@ async function buildPayload(tab, url, extra) {
     if (cookie && !Object.keys(out).some((key) => key.toLowerCase() === "cookie")) out.Cookie = cookie;
     return out;
   };
-  const enrichedCandidates = await Promise.all(candidates.map(async (c, index) => {
-    const lookupCookies = index < 3;
+  // Cookie lookups are budgeted per *display video* candidate (the top three)
+  // plus the split-audio tracks that pair with them. Counting raw array
+  // positions let two audio entries occupy slots 1-2 and starved every
+  // fallback rung of its origin cookies.
+  let cookieVideoSlots = 0;
+  const enrichedCandidates = await Promise.all(candidates.map(async (c) => {
+    const audioOnly = String(c.kind || "").toLowerCase() === "hls-audio-only";
+    const lookupCookies = audioOnly ? cookieVideoSlots < 3 : cookieVideoSlots++ < 3;
     const urlCookies = c.cookies || (lookupCookies ? await cookiesForUrl(c.url) : "");
     const audioCookies = c.audioUrl && lookupCookies ? await cookiesForUrl(c.audioUrl) : "";
     return {
