@@ -30,7 +30,21 @@ jobs:
       - name: Generate extension icons (gitignored on clean clones)
         run: node scripts/generate-icons.js
 
+      # Lua unit tests (sub-evaluator, stream-controller-core, performance-governor,
+      # sticker-toast) run real Lua through a LUA_BIN interpreter and SKIP without
+      # one, so both interpreters must be installed before "Unit tests". LuaJIT is
+      # what mpv itself embeds, so it is the honest interpreter for these tests.
+      - name: Install luacheck and luajit (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lua-check luajit
+
+      - name: Install luacheck and luajit (macOS)
+        if: runner.os == 'macOS'
+        run: brew install luacheck luajit
+
       - name: Unit tests
+        env:
+          LUA_BIN: ${{ runner.os != 'Windows' && 'luajit' || '' }}
         run: npm test
 
       - name: ESLint
@@ -39,17 +53,9 @@ jobs:
       - name: Manifest lint
         run: npm run lint:manifest
 
-      - name: Install luacheck (Ubuntu)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y lua-check
-
       - name: Luacheck (Ubuntu)
         if: runner.os == 'Linux'
         run: npm run lint:lua
-
-      - name: Install luacheck (macOS)
-        if: runner.os == 'macOS'
-        run: brew install luacheck
 
       - name: Luacheck (macOS)
         if: runner.os == 'macOS'

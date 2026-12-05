@@ -6,6 +6,31 @@
   root.EnhancedMpvStreamScore = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis === "undefined" ? this : globalThis, function makeStreamScore() {
+  // One taxonomy for every consumer: require() in Node, the importScripts-
+  // preloaded global in the worker. Absence is not fatal (an older worker or a
+  // bare harness), it only disables the extra ad gates.
+  function loadTaxonomy() {
+    try {
+      if (typeof module !== "undefined" && module.exports && typeof require === "function") {
+        return require("./player-taxonomy.js");
+      }
+    } catch { /* fall back to the preloaded global */ }
+    return typeof globalThis !== "undefined" ? globalThis.EnhancedMpvTaxonomy || null : null;
+  }
+  const taxonomy = loadTaxonomy();
+
+  // Offline-calibrated deltas are optional and additive around the frozen
+  // baseline: the default module carries none, so nothing changes out of the box.
+  function loadCalibrated() {
+    try {
+      if (typeof module !== "undefined" && module.exports && typeof require === "function") {
+        return require("./calibrated-weights.js");
+      }
+    } catch { /* fall back to the preloaded global */ }
+    return typeof globalThis !== "undefined" ? globalThis.EnhancedMpvCalibratedWeights || null : null;
+  }
+  const calibratedWeights = loadCalibrated();
+
   const STREAM_SCORE_CONFIG = Object.freeze({
     gates: Object.freeze({
       minVodDurationRatio: 0.2,
@@ -26,6 +51,21 @@
     fastTtfbMs: 300,
     lowBandwidth: 300000,
   });
+
+  // Only keys the baseline actually scores are merged; an unknown calibrated
+  // feature name is inert instead of inventing a scoring term.
+  function effectiveWeights(config, options) {
+    const base = config.weights;
+    if (options && options.useCalibrated === false) return base;
+    const deltas = calibratedWeights && calibratedWeights.weights;
+    if (!deltas || typeof deltas !== "object") return base;
+    const keys = Object.keys(deltas).filter((key) =>
+      Number.isFinite(Number(deltas[key])) && Object.prototype.hasOwnProperty.call(base, key));
+    if (!keys.length) return base;
+    const merged = { ...base };
+    for (const key of keys) merged[key] = Number(base[key]) + Number(deltas[key]);
+    return merged;
+  }
 
   function number(value) { return Number.isFinite(Number(value)) ? Number(value) : 0; }
   function compareStrings(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
@@ -234,7 +274,7 @@
 
   function scoreCandidate(candidate, nowPlaying = {}, _prefs = {}, siteMemory = {}, options = {}) {
     const config = options.config || STREAM_SCORE_CONFIG;
-    const weights = config.weights;
+    const weights = effectiveWeights(config, options);
     const nowMs = number(options.nowMs) || Date.now();
     const item = candidate || {};
     const url = String(item.url || "");
@@ -260,6 +300,11 @@
     if (number(item.status) >= 400 || number(probe.status) >= 400) return gate("gate: HTTP 4xx/5xx");
     if (expiredSignedUrl(url, nowMs, config.gates.minEpochSeconds)) return gate("gate: expired signed URL");
     if (/(doubleclick|googlesyndication|adservice|adsystem|pagead|prebid|analytics|tracking|pixel|\/ads\/)/i.test(lowerUrl)) return gate("gate: ad or tracker");
+    // VAST/VMAP/IMA tags, tracking beacons, ad-pod-only playlists and a short
+    // bumper on a long page are ads; a mid-roll pod inside a real feature is
+    // only tagged (hasAdPods) and never gated.
+    const adSignals = taxonomy ? taxonomy.detectAdSignals(item, nowPlaying) : null;
+    if (adSignals && adSignals.isAd) return gate(adSignals.reason || "gate: ad or tracker");
     if (/\.ism(?:\/|$|[?#])/i.test(url) && !config.gates.supportedSmoothStreaming) return gate("gate: unsupported Smooth Streaming");
     if (!nowPlaying.live && pageDuration > config.gates.minVodDurationSeconds && duration > 0 && duration < pageDuration * config.gates.minVodDurationRatio) {
       return gate("gate: short VOD preview");

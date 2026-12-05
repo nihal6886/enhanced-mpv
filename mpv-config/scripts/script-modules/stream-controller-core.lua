@@ -28,6 +28,11 @@ local function to_number(value)
   return n
 end
 
+-- A rung that has not reached file-loaded inside this window is treated as a
+-- dead manifest open: libavformat's own timeout plus reconnect can block far
+-- longer than the 2.5 s post-load stall rule would ever allow.
+local PRE_LOAD_STALL_SECONDS = 5.5
+
 -- One failover per rung, never from the last entry: the same rule the end-file
 -- path follows, shared by the video and the audio supervision.
 local function fail_rung(self, t, reason)
@@ -66,7 +71,27 @@ function M.create()
     -- periodic health tick can stop polling.
     watch_done = false,
     audio_repair_sent = false,
+    -- Set by start-file and cleared by file-loaded: a rung whose manifest never
+    -- opens never reaches file-loaded, so the stall clock must start earlier.
+    loading_started_at = nil,
+    file_loaded = false,
   }
+
+  -- start-file: the rung has begun opening, so a manifest that never completes
+  -- can be failed over after PRE_LOAD_STALL_SECONDS instead of waiting for the
+  -- host's no-frame ceiling. entry_id is optional so a caller without
+  -- playlist-pos can still arm the clock.
+  function self.on_start_file(now, entry_id)
+    local id = to_number(entry_id)
+    if id and id > 0 then
+      self.entry_id = id
+    end
+    self.file_loaded = false
+    self.first_frame = false
+    self._stall_since = nil
+    self._silent_since = nil
+    self.loading_started_at = to_number(now) or 0
+  end
 
   -- time-pos only feeds the resume position and first-frame reporting.
   function self.on_position(value)
@@ -84,6 +109,8 @@ function M.create()
     if id and id > 0 then
       self.entry_id = id
     end
+    self.file_loaded = true
+    self.loading_started_at = nil
     self.position = 0
     self.first_frame = false
     self.av_state = "VIDEO_WAIT"
@@ -206,6 +233,22 @@ function M.create()
   function self.on_health_tick(t, now)
     t = t or {}
     local at = to_number(now) or 0
+    -- Before file-loaded there is no width, picture or cache yet: only the
+    -- open itself can be judged, and the post-load rules must stay silent so a
+    -- 5 s manifest open does not look like a 2.5 s stall or a silent rung.
+    if not self.file_loaded and self.loading_started_at ~= nil then
+      -- start-file carries no entry id; a clockwise first rung is entry 1.
+      if not self.entry_id then self.entry_id = 1 end
+      if at - self.loading_started_at >= PRE_LOAD_STALL_SECONDS then
+        local event = fail_rung(self, t, "pre-load-stall")
+        if event then
+          self.loading_started_at = nil
+          self.watch_done = false
+          return event
+        end
+      end
+      return nil
+    end
     -- Once a frame is displayed the video side is settled for this rung; a
     -- paused rung has no decoded frames by definition, which is user intent and
     -- must neither start nor accumulate a stall.

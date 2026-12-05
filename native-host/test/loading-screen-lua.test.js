@@ -74,6 +74,36 @@ test("loading-screen keeps the reference layout: clean minimal canvas and 2-digi
   assert.doesNotMatch(source, /%%/);
 });
 
+test("stage telemetry moves from the canvas pill into the window titlebar", () => {
+  // The dark ASS pill painted on the #EFF3F3 canvas is gone: the pill colours,
+  // font and draw call must not come back, or the loader paints text twice.
+  assert.doesNotMatch(source, /STAGE_INK_ASS/);
+  assert.doesNotMatch(source, /STAGE_LIME_ASS/);
+  assert.doesNotMatch(source, /STAGE_FONT/);
+  assert.doesNotMatch(source, /draw_stage_badge/);
+  // …and the same three stages are reported through mpv's window title.
+  const core = fs.readFileSync(
+    path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
+  assert.match(core, /function M\.stage_title\(raw_status, file_loaded, tracks_ready\)/,
+    "stage_title mirrors stage_label for titlebar callers");
+  assert.match(core, /function M\.stage_label\(raw_status, file_loaded, tracks_ready\)/,
+    "stage_label stays intact for existing callers");
+  assert.match(source, /mp\.set_property\("title",/);
+  assert.match(source, /local function resolve_base_title\(\)/);
+  assert.match(source, /function restore_titlebar\(\)/);
+  // The title is refreshed every tick and on every status message...
+  assert.match(source, /render_sticker_overlays\(active, #active\)\r?\n {4}update_titlebar_stage\(\)/);
+  assert.match(source, /raw_stage_status = tostring\(status or ""\)\r?\n {4}update_titlebar_stage\(\)/);
+  // ...and put back on every reveal/teardown path.
+  const cleanupBody = source.slice(source.indexOf("local function cleanup()"),
+    source.indexOf("local function on_end_file"));
+  assert.match(cleanupBody, /restore_titlebar\(\)/, "cleanup restores the title");
+  const frameBody = source.slice(source.indexOf("local function frame_arrived()"),
+    source.indexOf("local function remove_overlay"));
+  assert.match(frameBody, /fade_started = mp\.get_time\(\)\r?\n {8}restore_titlebar\(\)/,
+    "reaching a real frame restores the title immediately");
+});
+
 test("loading-screen has bounded liveness and a portable frame fallback", () => {
   assert.match(source, /max_visible = 20/, "ceiling defaults to 20 s and is configurable via script-opts");
   assert.match(source, /now >= max_visible_deadline/, "ceiling must fade even when readiness gates are unmet");
@@ -318,4 +348,24 @@ test("odometer paints two-tone clipped digits directly on the canvas", () => {
   assert.match(source, /local strips = \{/);
   assert.match(source, /\\clip\(/);
   assert.match(source, /\\fn%s/); // COUNTER_FONT = Goga
+});
+
+test("every CORE.* helper the loader calls exists in loading-screen-core.lua", () => {
+  // The loader requires this module at startup; a missing field would crash
+  // the first tick with "attempt to call a field (a nil value)" instead of
+  // painting the overlay, so the two files must stay API-compatible.
+  const core = fs.readFileSync(
+    path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
+  const used = new Set([...source.matchAll(/CORE\.([a-z_0-9]+)/g)].map((m) => m[1]));
+  assert.ok(used.size > 0, "the loader must reference CORE helpers");
+  for (const name of used) {
+    assert.match(core, new RegExp(`function M\\.${name}\\b`),
+      `loading-screen-core.lua must define M.${name} (used as CORE.${name})`);
+  }
+  // The pointer-velocity and micro-stage helpers are called every tick; pin
+  // them explicitly so a rename on either side is caught even if the loader
+  // stopped matching the generic pattern.
+  for (const name of ["smooth_velocity", "predict_target", "stage_title"]) {
+    assert.ok(used.has(name), `loading-screen.lua must still call CORE.${name}`);
+  }
 });

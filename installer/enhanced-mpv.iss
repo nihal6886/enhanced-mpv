@@ -11,7 +11,7 @@
 ; ============================================================================
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.0"
+  #define MyAppVersion "1.5.0"
 #endif
 #define Stage "..\dist\EnhancedMPV"
 #define HostName "com.enhanced.mpv.host"

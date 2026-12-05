@@ -21,6 +21,36 @@ const resolveCache = require("./resolve-cache");
 const prepareCache = require("./prepare-cache");
 const { openIpcSession } = require("./ipc-batch");
 const strategyRouter = require("./origin-strategy");
+const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
+
+// Bounded, anonymized launch telemetry: feature vectors and outcomes only. No
+// URL, header, cookie or token is ever written; the offline calibrator reads it.
+const MAX_TELEMETRY_RECORDS = 2000;
+const TELEMETRY_FILE = "launch-telemetry.jsonl";
+
+function launchTelemetryPath(deps = {}) {
+  if (typeof deps.telemetryPath === "string" && deps.telemetryPath) return deps.telemetryPath;
+  if (deps.writeTelemetry !== true) return "";
+  return path.join((deps.configDir || configDir)(), TELEMETRY_FILE);
+}
+
+function appendLaunchTelemetry(record, deps = {}) {
+  const target = launchTelemetryPath(deps);
+  if (!target || !record || typeof record !== "object") return null;
+  try {
+    ensureDir(path.dirname(target));
+    fs.appendFileSync(target, JSON.stringify(record) + "\n", { encoding: "utf8", mode: 0o600 });
+    const text = fs.readFileSync(target, "utf8");
+    const lines = text.split("\n").filter(Boolean);
+    if (lines.length > MAX_TELEMETRY_RECORDS) {
+      fs.writeFileSync(target, lines.slice(-MAX_TELEMETRY_RECORDS).join("\n") + "\n",
+        { encoding: "utf8", mode: 0o600 });
+    }
+  } catch {
+    // Telemetry is an optimization; it must never change a launch result.
+  }
+  return target;
+}
 
 const HOST_NAME = "com.enhanced.mpv.host";
 
@@ -237,6 +267,15 @@ async function handle(msg, deps = {}) {
       return resolveCache.prewarm(msg.url || msg.videoId, msg);
     case "prepare":
       return prepareStreams(msg, deps);
+    case "invalidatePrepare": {
+      // The extension dropped this page (reload, cross-origin hop, player
+      // closed). Prepared entries for its now-stale manifests must go too.
+      const invalidated = (deps.prepareCache || prepareCache).invalidatePrepared(
+        Array.isArray(msg.urls) ? msg.urls : [],
+        deps.cacheDir ? { cacheDir: deps.cacheDir } : {},
+      );
+      return { ok: true, error: null, code: "OK", invalidated, command: [] };
+    }
     case "launch":
       return launchThin(msg);
     case "launchPlan":
@@ -391,6 +430,10 @@ async function launchThin(msg, deps = {}) {
   try {
     const cacheOptions = { ...(deps.cacheOptions || {}) };
     if (cacheOptions.ytdlpUnpackedDir === undefined) cacheOptions.ytdlpUnpackedDir = cfg.ytdlpUnpackedDir;
+    // A click that lands while a prewarm worker is still running must not
+    // inherit the worker's full 20 s in-flight wait: 1.5 s is enough for a
+    // resolve that is already nearly done, and a cold click spawns immediately.
+    if (cacheOptions.inFlightWaitMs === undefined) cacheOptions.inFlightWaitMs = 1500;
     resolved = await cacheResolver(msg, cacheOptions);
   } catch {
     resolved = {
@@ -415,14 +458,32 @@ async function launchThin(msg, deps = {}) {
     ? msg.subtitles
     : (Array.isArray(resolved.subtitles) ? resolved.subtitles : []);
   let subtitleFiles = [];
+  let subtitlePromise = null;
   if (pendingSubtitles.length) {
-    try {
-      subtitleFiles = await (deps.materializeSubtitles || materializeSubtitles)({
+    // Fetching sidecars normally takes a few dozen ms, but a slow host must not
+    // hold the window back: after 350 ms the player spawns without --sub-file
+    // and the files are sub-add'ed over IPC once they exist.
+    subtitlePromise = Promise.resolve()
+      .then(() => (deps.materializeSubtitles || materializeSubtitles)({
         subtitles: pendingSubtitles,
         headers: msg.headers,
-      }) || [];
-    } catch {
-      subtitleFiles = [];
+      }))
+      .then((files) => (Array.isArray(files) ? files : []))
+      .catch(() => []);
+    const raced = await Promise.race([subtitlePromise, sleepUnref(350).then(() => null)]);
+    if (raced === null) {
+      void (async () => {
+        try {
+          const files = await subtitlePromise;
+          if (!files.length) return;
+          await waitForPlanIpc(ipcPipe, { ...deps, ipcWaitMs: 2500 });
+          await attachSubtitleFiles(files, ipcPipe, deps);
+        } catch {
+          // Late subtitles are a nicety; playback already started without them.
+        }
+      })();
+    } else {
+      subtitleFiles = raced;
     }
   }
 
@@ -471,7 +532,15 @@ async function launchThin(msg, deps = {}) {
               await raisePlayerWindow(recorded.pipe, deps);
               players.updateLaunch(registry, recorded.id, { pageUrl: pageUrlForState(msg.url) });
               players.writeRegistry(registryFile, registry);
-              await attachSubtitleFiles(subtitleFiles, recorded.pipe, deps);
+              if (subtitleFiles.length) {
+                await attachSubtitleFiles(subtitleFiles, recorded.pipe, deps);
+              } else if (subtitlePromise) {
+                // Same deferral as a fresh spawn, but on the reused player's pipe.
+                const reusePipe = recorded.pipe;
+                void subtitlePromise
+                  .then((files) => (files.length ? attachSubtitleFiles(files, reusePipe, deps) : null))
+                  .catch(() => {});
+              }
             }
             return {
               ok: true,
@@ -498,8 +567,10 @@ async function launchThin(msg, deps = {}) {
     }
 
     // Retire every recorded player this launch is not deliberately keeping.
-    // launchMode "new" keeps the existing window by design.
-    await players.retireAll(registry, {
+    // launchMode "new" keeps the existing window by design. The retire runs
+    // beside the spawn (and is awaited right after it) so the user does not wait
+    // out a taskkill timeout on a dead screen.
+    const retireTask = players.retireAll(registry, {
       ...deps,
       keepIds: newWindow ? registry.launches.map((entry) => entry.id) : [],
     });
@@ -507,6 +578,7 @@ async function launchThin(msg, deps = {}) {
     const mpvFinder = deps.findMpv || findMpv;
     const mpvBin = mpvFinder();
     if (!mpvBin) {
+      await retireTask.catch(() => {});
       players.writeRegistry(registryFile, registry);
       return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", command: [] };
     }
@@ -521,6 +593,7 @@ async function launchThin(msg, deps = {}) {
         env: process.env,
       });
     } catch (err) {
+      await retireTask.catch(() => {});
       players.writeRegistry(registryFile, registry);
       return {
         ok: false,
@@ -530,6 +603,7 @@ async function launchThin(msg, deps = {}) {
         command: publicCommand(mpvBin, args),
       };
     }
+    await retireTask.catch(() => {});
     if (typeof child.unref === "function") {
       child.unref();
     }
@@ -575,7 +649,7 @@ const PLAN_STDERR_MAX_LINES = 8;
 const PLAN_AUDIO_WAIT_MS = 5000;
 // A plan player that is alive but never renders a frame must not hold the
 // launch port open; after this deadline the host retries via launchThin.
-const PLAN_NO_FRAME_TIMEOUT_MS = 20000;
+const PLAN_NO_FRAME_TIMEOUT_MS = 12000;
 // Before the thin fallback spawns, the planned player is killed and given this
 // long to actually exit, so its force-window=immediate window cannot linger
 // beside the new player (FebBox left pid 13384 dark on screen).
@@ -1027,13 +1101,50 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
 // paired audio playlist over the same IPC pipe, the way sub-add attaches subs.
 // URLs are validated first and never logged; the global header flags already
 // installed by planLaunchArgs cover these nested audio requests too.
+// With a persistent IPC session the planned-audio hint and every audio-add ride
+// in ONE pipelined batchSend write; without one, the same commands fall back to
+// serial one-shot IPC round-trips in the same order.
 async function attachPlannedAudio(audioFiles, target, deps = {}) {
   if (!Array.isArray(audioFiles) || !audioFiles.length) return [];
+  const wanted = audioFiles
+    .map((audio) => audio && audio.url)
+    .filter((url) => url && isSafeUrl(url));
+  if (!wanted.length) return [];
+  const hintUrl = deps.plannedAudioHint && isSafeUrl(deps.plannedAudioHint)
+    ? deps.plannedAudioHint : wanted[0];
+  if (deps.ipcSession && typeof deps.ipcSession.batchSend === "function") {
+    let replies;
+    try {
+      replies = await deps.ipcSession.batchSend([
+        ["script-message-to", "stream_controller", "planned-audio", hintUrl],
+        ...wanted.map((url) => ["audio-add", url, "select"]),
+      ], 900);
+    } catch (error) {
+      // Report the reason (redacted, never the URL) into launch diagnostics: a
+      // silent failure here is exactly the "video with no sound" symptom.
+      if (typeof deps.onAudioError === "function") deps.onAudioError(error);
+      return [];
+    }
+    const attached = [];
+    wanted.forEach((url, index) => {
+      // batchSend restores the caller's order; index 0 is the hint reply.
+      const reply = Array.isArray(replies) ? replies[index + 1] : null;
+      if (reply && reply.error && reply.error !== "success") {
+        if (typeof deps.onAudioError === "function") {
+          deps.onAudioError(new Error(String(reply.error)));
+        }
+      } else {
+        attached.push(url);
+      }
+    });
+    return attached;
+  }
   const ipcSend = deps.sendIpc || sendIpc;
+  try {
+    await ipcSend(["script-message-to", "stream_controller", "planned-audio", hintUrl], target, 400);
+  } catch { /* the hint is best effort and must never block the attach */ }
   const attached = [];
-  for (const audio of audioFiles) {
-    const url = audio && audio.url;
-    if (!url || !isSafeUrl(url)) continue;
+  for (const url of wanted) {
     try {
       await ipcSend(["audio-add", url, "select"], target, 900);
       attached.push(url);
@@ -1133,16 +1244,32 @@ function prepareStreams(msg, deps = {}) {
 // click's page URL from the intent is what the thin fallback launches.
 function thinFallbackMessage(msg, validated, plan) {
   if (msg && isSafeUrl(msg.url)) return msg;
+  const pageUrl = validated && validated.intent && validated.intent.pageUrl;
+  // A fallback launch must keep the launch's identity. The plan keeps the page
+  // title on the intent, so without this copy the retry showed the raw .m3u8 in
+  // the titlebar; the paired split-audio playlist travels too, or the retry
+  // plays a silent rung.
+  const fallbackTitle = sanitizeTitle((msg && msg.title) ||
+    (validated && validated.intent && validated.intent.title) ||
+    (plan && plan.primary && plan.primary.title) || "");
+  const primaryAudio = plan && plan.primary && Array.isArray(plan.primary.audioFiles)
+    ? plan.primary.audioFiles[0] : null;
+  const fallbackAudio = (msg && isSafeUrl(msg.audioUrl))
+    ? msg.audioUrl
+    : (primaryAudio && isSafeUrl(primaryAudio.url) ? primaryAudio.url : "");
+  const fallbackExtras = {
+    ...(fallbackTitle ? { title: fallbackTitle } : {}),
+    ...(fallbackAudio ? { audioUrl: fallbackAudio } : {}),
+    ...(primaryAudio && primaryAudio.headers ? { audioHeaders: primaryAudio.headers } : {}),
+  };
   // With no top-level URL, retry the original manifest rather than only the
   // page: launchThin owns header handling and its own HLS/yt-dlp heuristics.
   const rawUrl = plan && plan.primary && (plan.primary.sourceUrl || plan.primary.url);
   if (rawUrl && isSafeUrl(rawUrl)) {
-    const pageUrl = validated && validated.intent && validated.intent.pageUrl;
-    return { ...(msg || {}), action: "launch", url: rawUrl, pageUrl };
+    return { ...(msg || {}), action: "launch", url: rawUrl, pageUrl, ...fallbackExtras };
   }
-  const pageUrl = validated && validated.intent && validated.intent.pageUrl;
   if (pageUrl && isSafeUrl(pageUrl)) {
-    return { ...(msg || {}), action: "launch", url: pageUrl, pageUrl };
+    return { ...(msg || {}), action: "launch", url: pageUrl, pageUrl, ...fallbackExtras };
   }
   // Last rung: the top captured stream URL (highest static score) is still a
   // playable target even when neither the click payload nor the page URL is
@@ -1152,7 +1279,7 @@ function thinFallbackMessage(msg, validated, plan) {
     .filter((candidate) => candidate && isSafeUrl(candidate.url))
     .sort((a, b) => (Number(b.staticScore) || 0) - (Number(a.staticScore) || 0))[0];
   if (top) {
-    return { ...(msg || {}), action: "launch", url: top.url, pageUrl };
+    return { ...(msg || {}), action: "launch", url: top.url, pageUrl, ...fallbackExtras };
   }
   return null;
 }
@@ -1298,17 +1425,60 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       strategyOutcome = null;
     }
   }
-  const recordStrategyOutcome = (firstFrame, firstFrameMs, audioOk) => {
-    if (!strategyOutcome || typeof strategy.recordOutcome !== "function") return;
+  const telemetryFeatures = () => {
+    const primary = (plan && plan.primary) || {};
+    let cdnArchetype = "";
     try {
-      strategy.recordOutcome(strategyOutcome.hostname, strategyOutcome.arm, {
-        firstFrame,
-        firstFrameMs,
-        audioOk,
-      });
+      cdnArchetype = taxonomy.classifyCdnArchetype(
+        primary.effectiveUrl || primary.sourceUrl || primary.url || "",
+        primary.headers || {},
+        primary.manifestText || "",
+      ).cdn;
     } catch {
-      // Memory is an optimization; never let it change a launch result.
+      cdnArchetype = "";
     }
+    return {
+      cdnArchetype: String(cdnArchetype || "").slice(0, 40),
+      playerArchetype: String((validated.intent && validated.intent.playerArchetype) || "unknown").slice(0, 40),
+      targetHeight: Math.max(0, Math.round(Number(validated.prefs && validated.prefs.maxHeight) || 0)),
+    };
+  };
+  // One outcome per launch: the bandit learns from it and the bounded telemetry
+  // log keeps the anonymized feature vector for offline weight calibration.
+  const recordStrategyOutcome = (firstFrame, firstFrameMs, audioOk) => {
+    const features = telemetryFeatures();
+    const failoverCount = failoverTargets.size;
+    const actualHeight = Number(observed.height) || 0;
+    const record = {
+      at: Date.now(),
+      firstFrame: firstFrame === true,
+      firstFrameMs: Number.isFinite(Number(firstFrameMs)) ? Math.max(0, Math.min(60000, Math.round(Number(firstFrameMs)))) : 0,
+      audioOk: audioOk !== false,
+      failoverCount,
+      actualHeight,
+      targetHeight: features.targetHeight,
+      heightRatio: features.targetHeight > 0 ? Math.round(Math.min(1, actualHeight / features.targetHeight) * 1000) / 1000 : 0,
+      cdnArchetype: features.cdnArchetype,
+      playerArchetype: features.playerArchetype,
+      arm: strategyOutcome ? strategyOutcome.arm : "",
+    };
+    if (strategyOutcome && strategy.recordOutcome && typeof strategy.recordOutcome === "function") {
+      try {
+        strategy.recordOutcome(strategyOutcome.hostname, strategyOutcome.arm, {
+          firstFrame,
+          firstFrameMs,
+          audioOk,
+          failoverCount,
+          actualHeight,
+          targetHeight: features.targetHeight,
+          cdnArchetype: features.cdnArchetype,
+          playerArchetype: features.playerArchetype,
+        });
+      } catch {
+        // Memory is an optimization; never let it change a launch result.
+      }
+    }
+    appendLaunchTelemetry(record, deps);
   };
 
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
@@ -1352,9 +1522,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // (403) exits an idle=no player in ~100 ms, before the pipe exists, so mpv
   // must already own the next entry to advance (measured: 1.7 s to a frame on
   // entry 2 versus a dead player with the IPC append).
-  const ladderArgs = [plan.primary, ...plan.fallbacks]
-    .filter((rung) => rung && rung.url)
-    .flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
+  // One ladder list: mpv gets one per-file group per rung, and the rung summary
+  // and the failover audio attach both index into this same array.
+  const ladderEntries = [plan.primary, ...plan.fallbacks].filter((rung) => rung && rung.url);
+  const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
   // A planned launch is the only player the user asked for: retire every
   // recorded player so two windows can never coexist. By default the retire
   // runs while the replacement spawns, so the user does not wait out the
@@ -1387,6 +1558,18 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
     return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
   }
+  // Attach the exit/first-frame listeners before the first await. A player that
+  // exits immediately (rejected URL, missing binary) would otherwise emit its
+  // "exit" into the void and the launch would wait out the whole no-frame
+  // ceiling instead of reporting the failure at once.
+  let releaseFirstFrameWait = () => {};
+  const firstFrameSeen = new Promise((resolve) => { releaseFirstFrameWait = resolve; });
+  const exited = new Promise((resolve) => child.once("exit", (code) => {
+    // A dead player will never render a frame; release the background audio
+    // attach instead of letting it sit on the full timeout.
+    releaseFirstFrameWait();
+    resolve(code);
+  }));
   // mpv can print its first marker while the registry lock or the retired
   // player's timeout is still pending. Buffer both pipes before the first
   // await; the real handlers replay the buffer once they exist.
@@ -1439,8 +1622,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // One row per ladder rung: which the player tried, which rendered a frame and
   // what stopped it. No URL is kept here, so the summary that travels in the
   // failed event cannot leak a signed link.
-  const rungs = [plan.primary, ...plan.fallbacks]
-    .filter((rung) => rung && rung.url)
+  const rungs = ladderEntries
     .map((rung, index) => ({
       index,
       kind: String(rung.kind || "").slice(0, 24),
@@ -1491,9 +1673,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     stderrLines.push(clean);
     if (stderrLines.length > PLAN_STDERR_MAX_LINES) stderrLines.shift();
   };
-  let releaseFirstFrameWait = () => {};
-  const firstFrameSeen = new Promise((resolve) => { releaseFirstFrameWait = resolve; });
   const failoverTargets = new Set();
+  // Assigned once the ladder IPC helpers exist (a failover can only be heard
+  // after the pipes are wired, but the buffer replay must not hit a TDZ).
+  let attachFailoverAudio = null;
+  // A failover marker buffered before the pipes were wired is replayed early;
+  // its rung audio is scheduled here instead of being dropped.
+  let pendingFailoverAudio = null;
   const emitFirstFrame = (ms) => {
     if (firstFrameMs !== null) return;
     firstFrameMs = Math.max(0, Number(ms) || Date.now() - startedAt);
@@ -1519,15 +1705,37 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
     const toIndex = Number.isFinite(Number(to)) ? Number(to) : fromIndex + 1;
     if (toIndex >= 0 && toIndex < rungs.length) currentRung = toIndex;
+    // Rung 0's split audio never belongs to the rung mpv just moved to: bind the
+    // new rung's own audioFiles (the raw hls-video-only fallback now carries
+    // them) or the failover plays silent video.
+    if (attachFailoverAudio) attachFailoverAudio(currentRung);
+    else pendingFailoverAudio = currentRung;
     send("failover", {
       from, to, reason: reason || "error", position: position || 0,
       ...(firstFrameMs === null ? { stderrTail: stderrTail() } : {}),
     });
   };
+  // Ground-truth telemetry from stream-controller.lua: the track mpv actually
+  // selected (aid/samplerate) and the height it really rendered. audioOk is
+  // computed from this instead of being inferred from the plan alone.
+  const observed = { aid: null, samplerate: null, width: null, height: null, firstFrameMs: null };
   const handleMarker = (marker) => {
     if (!marker || typeof marker !== "object") return;
     if (marker.event === "first-frame") emitFirstFrame(marker.ms);
     else if (marker.event === "failover") emitFailover(marker.from, marker.to, marker.reason, marker.position);
+    else if (marker.event === "telemetry") {
+      const height = Number(marker.height) || 0;
+      // Keep the rung that actually rendered: a later dead rung's zeros must
+      // never overwrite a good observation.
+      if (height > 0 || observed.height == null) {
+        observed.aid = marker.aid == null ? null : String(marker.aid).slice(0, 16);
+        observed.samplerate = Number.isFinite(Number(marker.samplerate)) ? Number(marker.samplerate) : 0;
+        observed.width = Number(marker.width) || 0;
+        observed.height = height;
+        observed.firstFrameMs = Number.isFinite(Number(marker.firstFrameMs))
+          ? Math.max(0, Number(marker.firstFrameMs)) : null;
+      }
+    }
   };
 
   if (child.stdout) {
@@ -1564,13 +1772,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     for (const chunk of earlyStderr) handleStderr(chunk);
     child.stderr.on("data", handleStderr);
   }
-
-  const exited = new Promise((resolve) => child.once("exit", (code) => {
-    // A dead player will never render a frame; release the background audio
-    // attach instead of letting it sit on the full timeout.
-    releaseFirstFrameWait();
-    resolve(code);
-  }));
 
   // The player exists the moment mpv is spawned: report it now. Gating
   // "started" on the HLS duration poll and the subtitle attach made a rejected
@@ -1611,6 +1812,64 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (plannedSession) plannedSession.close();
   });
 
+  // One shared file-loaded wait: subtitles and split audio both attach from the
+  // same promise, so a launch never registers two duplicate observe_property
+  // polls against the same player.
+  let fileLoadedPromise = null;
+  const getFileLoadedPromise = () => {
+    if (!fileLoadedPromise) {
+      fileLoadedPromise = (async () => {
+        const attachDeps = await attachDepsForSession();
+        return attachDeps.ipcSession
+          ? attachDeps.ipcSession.waitForFileLoadedEvent(Number.isFinite(Number(deps.fileLoadedWaitMs))
+            ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS)
+          : waitForPlanFileLoaded(ipcPipe, attachDeps);
+      })();
+    }
+    return fileLoadedPromise;
+  };
+
+  // Split audio for a failover rung. Rung 0's attach gives up when the primary
+  // fails over, so the rung mpv actually landed on must announce and add its own
+  // paired audio playlist.
+  const attachRungAudio = async (rungEntry) => {
+    if (!rungEntry || isSynthesizedEntry(rungEntry)) return [];
+    const files = Array.isArray(rungEntry.audioFiles) ? rungEntry.audioFiles : [];
+    if (!files.length) return [];
+    const audioDeps = await attachDepsForSession();
+    const hintUrl = files[0] && files[0].url;
+    const attached = await attachPlannedAudio(files, ipcPipe, {
+      ...audioDeps,
+      plannedAudioHint: isSafeUrl(hintUrl) ? hintUrl : null,
+      onAudioError: (error) => {
+        const reason = redactMpvStderr(String((error && error.message) || error));
+        captureLogLine("audio-add failed: " + reason);
+        appendLaunchLog("[" + new Date().toISOString() + "] failover split audio failed: " + reason);
+      },
+    });
+    if (attached.length) {
+      appendLaunchLog("[" + new Date().toISOString() +
+        "] failover rung " + String(currentRung) + " split audio attached=" + attached.length);
+    }
+    return attached;
+  };
+  attachFailoverAudio = (index) => {
+    pendingFailoverAudio = null;
+    const rungEntry = ladderEntries[index];
+    if (!rungEntry) return;
+    void (async () => {
+      try {
+        await Promise.race([getFileLoadedPromise(), sleepUnref(PLAN_AUDIO_WAIT_MS)]);
+        if (index !== currentRung) return;
+        await attachRungAudio(rungEntry);
+      } catch {
+        // A missing audio track must never disturb the video that is playing.
+      }
+    })();
+  };
+
+  if (pendingFailoverAudio !== null) attachFailoverAudio(pendingFailoverAudio);
+
   // HLS start and subtitles are best effort and must never delay or fail the
   // launch: they run behind "started" and only log when they cannot be done.
   // A synthesized master that actually embedded its split audio and subtitle
@@ -1628,7 +1887,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     try {
       await waitForPlanIpc(ipcPipe, deps);
       const attachDeps = await attachDepsForSession();
-      const session = attachDeps.ipcSession || null;
       // HLS start is applied here, after the manifest duration is known,
       // instead of in the loadfile options (see planEntryOptions).
       const startSeconds = planEntryStartSeconds(plan.primary);
@@ -1643,12 +1901,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       // Raw .vtt/.srt/.ass sidecars are never embedded in a synthesized master,
       // so they attach whenever plan.subs is non-empty, even when the master
       // already carries its audio.
-      const fileLoadedWaitMs = Number.isFinite(Number(deps.fileLoadedWaitMs))
-        ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS;
       const attached = Array.isArray(plan.subs) && plan.subs.length
-        ? await (session
-          ? session.waitForFileLoadedEvent(fileLoadedWaitMs)
-          : waitForPlanFileLoaded(ipcPipe, attachDeps))
+        ? await getFileLoadedPromise()
           .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, attachDeps))
         : [];
       if (attached.length) {
@@ -1671,7 +1925,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       try {
         const waitMs = Number.isFinite(Number(deps.audioWaitMs))
           ? Math.max(0, Number(deps.audioWaitMs)) : PLAN_AUDIO_WAIT_MS;
-        await Promise.race([firstFrameSeen, sleepUnref(waitMs)]);
+        // file-loaded resolves before the first frame is presented, so audio
+        // can attach while the video is still opening instead of after it.
+        // A file-loaded sample only means something once the player answers IPC:
+        // without a persistent session a pipe that does not exist yet reports
+        // "not loaded" at once, and audio-add would land in a spawning player.
+        // waitForPlanIpc is bounded by PLAN_IPC_TIMEOUT_MS and falls back to the
+        // first-frame/deadline race when the pipe never comes up.
+        const loadedAfterIpc = waitForPlanIpc(ipcPipe, deps).then(
+          () => getFileLoadedPromise(), () => false);
+        await Promise.race([loadedAfterIpc, firstFrameSeen, sleepUnref(waitMs)]);
         // A rung-0 stall that is already failing over must not receive
         // audio-add: the command would land on the rung mpv is leaving, and the
         // attach then reads as "video with no sound".
@@ -1685,20 +1948,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         const audioDeps = await attachDepsForSession();
         // Tell the player this rung is meant to have sound: mpv's ladder
         // supervisor repairs a missing audio track and fails a silent rung over
-        // instead of counting a video-only playback as healthy.
+        // instead of counting a video-only playback as healthy. The hint rides
+        // in the same batchSend as the audio-adds when an IPC session is up.
         const hintUrl = plan.primary.audioFiles[0] && plan.primary.audioFiles[0].url;
-        if (hintUrl && isSafeUrl(hintUrl)) {
-          try {
-            await (audioDeps.sendIpc || sendIpc)(
-              ["script-message-to", "stream_controller", "planned-audio", hintUrl],
-              ipcPipe,
-              400,
-            );
-          } catch { /* the hint is best effort and must never block the attach */ }
-        }
         const attached = await Promise.race([
           attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
             ...audioDeps,
+            plannedAudioHint: isSafeUrl(hintUrl) ? hintUrl : null,
             onAudioError: (error) => {
               const reason = redactMpvStderr(String((error && error.message) || error));
               captureLogLine("audio-add failed: " + reason);
@@ -1835,10 +2091,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // A live frame wins even if a later failover happened; only a rung that
   // failed before the first frame is recorded as a miss.
   const primaryFirstFrame = !failedOverBeforeFrame;
+  // Ground truth beats the plan: stream-controller.lua reports the selected
+  // track (aid/samplerate) and the rendered height. Without a telemetry marker
+  // fall back to the split-audio attach result.
+  const audioExpected = Boolean(plan.primary.audioFiles && plan.primary.audioFiles.length);
+  const audioOk = observed.samplerate != null
+    ? ((observed.aid !== "no" && Number(observed.samplerate) > 0) || !audioExpected)
+    : !audioAttachFailed;
   recordStrategyOutcome(
     primaryFirstFrame,
     firstFrameMs,
-    primaryFirstFrame ? !audioAttachFailed : true,
+    primaryFirstFrame ? audioOk : true,
   );
   return {
     ok: true,
@@ -1983,7 +2246,7 @@ function main() {
   const framer = createFramer(async (msg) => {
     inFlight += 1;
     try {
-      const result = await handle(msg, { emit: writeOut });
+      const result = await handle(msg, { emit: writeOut, writeTelemetry: true });
       writeOut(result);
       if (msg && msg.action === "launchPlan") stdinEnded = true;
     } catch (err) {
@@ -2030,6 +2293,8 @@ module.exports = {
   seekPlannedHlsStart,
   attachPlannedSubtitles,
   attachAudioToPlayer,
+  appendLaunchTelemetry,
+  launchTelemetryPath,
   registerSynthesizedMasterCleanup,
   releaseSynthesizedMasters,
   cleanupSynthesizedMasters,

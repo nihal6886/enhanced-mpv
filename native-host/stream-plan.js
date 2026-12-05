@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const { isSafeUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 const { armForEntry, hostnameForPlan } = require("./origin-strategy");
+const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const PROBE_TIMEOUT_MS = 1500;
 // Verified-Primary Contract: one request may never block a launch longer than
@@ -358,6 +359,9 @@ function parseHls(text, baseUrl, meta = {}) {
     if (/^#EXT-X-PLAYLIST-TYPE:/i.test(line)) playlistType = line.slice(line.indexOf(":") + 1).trim().toUpperCase();
     if (/^#EXT-X-TARGETDURATION:/i.test(line)) targetDuration = Number(line.slice(line.indexOf(":") + 1)) || 0;
   }
+  // CUE-OUT / SCTE35 pods: a playlist that is almost entirely ad time is an ad
+  // pod, not the feature. Mid-roll pods stay metrics, never gates.
+  const adPods = taxonomy.hlsAdPods(text);
   const truncated = Boolean(meta.truncated) && !endlist;
   // Masters have no ENDLIST: their live state is UNKNOWN, not live.
   const live = isMaster ? null : (endlist || playlistType === "VOD" ? false : (truncated ? null : true));
@@ -367,6 +371,8 @@ function parseHls(text, baseUrl, meta = {}) {
     groups,
     duration,
     discontinuities,
+    cueOutDuration: adPods.cueOutDuration,
+    hasCueOut: adPods.hasCueOut,
     live,
     drm: drmInHls(text),
     playlistType,
@@ -993,6 +999,8 @@ function previewGate(result, intent) {
   const streamDuration = Number(parsed && parsed.duration);
   // A probe-capped playlist has a lower-bound duration: never gate on it.
   if (parsed && parsed.truncated && !parsed.complete) return "";
+  const cueOutDuration = Number(parsed && parsed.cueOutDuration) || 0;
+  if (streamDuration > 0 && cueOutDuration > 0 && cueOutDuration / streamDuration >= 0.85) return "ad pod";
   if (pageDuration > 60 && streamDuration > 0 && streamDuration < pageDuration * 0.2) return "short preview";
   if (pageDuration > 60 && streamDuration > 0 && streamDuration <= 15) return "short preview";
   return "";
@@ -1066,7 +1074,7 @@ function failedProbeUrls(raceResults) {
   return failed;
 }
 
-function splitAudioFor(winner, intent, raceResults) {
+function splitAudioFor(winner, intent, raceResults, options = {}) {
   if (!winner || !winner.candidate) return null;
   const winnerKind = String(winner.candidate.kind || "").toLowerCase();
   const winnerAudioUrl = winner.candidate.audioUrl;
@@ -1079,6 +1087,12 @@ function splitAudioFor(winner, intent, raceResults) {
   if (!winnerCanPair) return null;
   const results = Array.isArray(raceResults) ? raceResults : [];
   const failed = failedProbeUrls(results);
+  // A verified winner that saw its audio sibling fail a probe should not pair
+  // it: the sibling really is broken. An UNVERIFIED fallback winner proved
+  // nothing at all, so its own 500 is as transient as the sibling's — pair the
+  // captured audio and let the player's supervisor fail a silent rung over
+  // instead of launching video with no sound.
+  const allowFailed = options.allowFailedProbeAudio === true;
   const probed = results.find((result) => result && result.ok && result.candidate &&
     String(result.candidate.kind || "").toLowerCase() === "hls-audio-only");
   if (probed) {
@@ -1092,7 +1106,7 @@ function splitAudioFor(winner, intent, raceResults) {
   }
   const captured = ((intent && intent.candidates) || []).find((candidate) => candidate &&
     String(candidate.kind || "").toLowerCase() === "hls-audio-only" &&
-    candidate.url && isSafeUrl(candidate.url) && !failed.has(String(candidate.url)));
+    candidate.url && isSafeUrl(candidate.url) && (allowFailed || !failed.has(String(candidate.url))));
   if (captured) {
     return {
       url: captured.url,
@@ -1106,7 +1120,7 @@ function splitAudioFor(winner, intent, raceResults) {
   // kept; cross-origin ones are already sanitized by headerMap/headersForUrl.
   if (winnerHasAudio) {
     const audioUrl = String(winnerAudioUrl);
-    if (!failed.has(audioUrl)) {
+    if (allowFailed || !failed.has(audioUrl)) {
       const audioHeaders = winner.candidate.audioHeaders &&
         Object.keys(winner.candidate.audioHeaders).length
         ? winner.candidate.audioHeaders
@@ -1457,7 +1471,9 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   const synthesizedEmbedded = Array.isArray(primary.embeddedAudioUrls) && primary.embeddedAudioUrls.length > 0
     || primary.embeddedAudio === true;
   if (primary.kind !== "hls-synthesized" || !synthesizedEmbedded) {
-    const splitAudio = splitAudioFor(winner, intent, race.results);
+    const splitAudio = splitAudioFor(winner, intent, race.results, {
+      allowFailedProbeAudio: winner && winner.reason === "unverified manifest fallback",
+    });
     if (splitAudio && !(primary.audioFiles || []).some((audio) => audio && audio.url === splitAudio.url)) {
       primary.audioFiles = [...(primary.audioFiles || []), splitAudio];
     }
@@ -1530,8 +1546,10 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
         kind: primary.kind,
         headers: primary.headers,
         start: primary.start,
-        subs: [],
-        audioFiles: [],
+        // A failover to this raw rung must keep the split audio (and subtitle
+        // sidecars) the primary carried, or rung 1 plays silent video.
+        subs: primary.subs || [],
+        audioFiles: primary.audioFiles || [],
         effectiveUrl: rawUrl,
       });
     }

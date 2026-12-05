@@ -75,3 +75,22 @@ test("the host announces planned split audio before attaching it", () => {
   const attachIndex = host.indexOf("attachPlannedAudio(plan.primary.audioFiles");
   assert.ok(hintIndex > 0 && attachIndex > hintIndex, "the hint must precede the attach");
 });
+
+test("file-loaded starts the audio supervisor immediately, not on the first 0.5s period", () => {
+  const lua = fs.readFileSync(path.join(ROOT, "mpv-config", "scripts", "stream-controller.lua"), "utf8");
+  assert.match(lua, /local function start_health_timer\(\)[\s\S]*?add_periodic_timer\(0\.5, health_tick\)/,
+    "the steady-state cadence stays 0.5s");
+  const startFn = lua.slice(lua.indexOf("local function start_health_timer"), lua.indexOf('register_script_message("planned-audio"'));
+  assert.match(startFn, /add_timeout\(0\.05, function\(\)/,
+    "an armed audio watch gets one 50ms tick right after file-loaded");
+  assert.match(startFn, /armed and armed ~= ""/,
+    "the early tick only fires when a paired audio URL is actually armed");
+  // The early tick outlives its owner unless it is tracked: an end-file at
+  // 20 ms (a rejected rung) must not let a queued tick land on the next rung.
+  assert.match(startFn, /early_health_tick = mp\.add_timeout\(/,
+    "the early tick is stored so stop_health_timer can cancel it");
+  const stopFn = lua.slice(lua.indexOf("local function stop_health_timer"),
+    lua.indexOf("local function audio_watch_url"));
+  assert.match(stopFn, /early_health_tick:kill\(\)/,
+    "every stop path (end-file, failover, quit) cancels the pending early tick");
+});

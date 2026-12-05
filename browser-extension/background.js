@@ -4,10 +4,14 @@
 // Node's golden tests.  importScripts is unavailable in the VM test harness,
 // which preloads the same file on globalThis instead.
 if (typeof globalThis.importScripts === "function") {
-  globalThis.importScripts("shared/stream-score.js", "shared/token-horizon.js");
+  // player-taxonomy and calibrated-weights must load before stream-score: the
+  // scorer reads the taxonomy gates and the calibrated deltas at load time.
+  globalThis.importScripts("shared/player-taxonomy.js", "shared/calibrated-weights.js",
+    "shared/stream-score.js", "shared/token-horizon.js");
 }
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
 const sharedTokenHorizon = globalThis.EnhancedMpvTokenHorizon || null;
+const sharedTaxonomy = globalThis.EnhancedMpvTaxonomy || null;
 const remainingTokenHorizonMs = sharedTokenHorizon && typeof sharedTokenHorizon.remainingHorizonMs === "function"
   ? sharedTokenHorizon.remainingHorizonMs
   : () => null;
@@ -119,6 +123,67 @@ const PAGE_STREAM_LABEL = "Page Stream via yt-dlp (Best Video + Audio + Captions
 
 const tabState = new Map();
 const sessionRestorePromise = restoreSessionState();
+
+// Per-host outcome feedback for the candidate scorer. Keys are hostnames only
+// and the map is bounded, so no URL, path or query can reach local storage.
+const SITE_MEMORY_KEY = "siteMemory";
+const SITE_MEMORY_MAX_HOSTS = 256;
+const siteMemory = {};
+
+function normalizeSiteHostname(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : "https://" + raw);
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function clampSiteMemory(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-10, Math.min(20, Math.round(n)));
+}
+
+function siteMemoryFor(url) {
+  const host = normalizeSiteHostname(url);
+  if (!host) return {};
+  const score = clampSiteMemory(siteMemory[host]);
+  return score ? { score } : {};
+}
+
+// A finished launch is real feedback: a clean end nudges the host toward +20, a
+// failure toward -10, in roughly three observations.
+function recordSiteOutcome(url, ok) {
+  const host = normalizeSiteHostname(url);
+  if (!host) return null;
+  const previous = clampSiteMemory(siteMemory[host]);
+  const target = ok ? 20 : -10;
+  siteMemory[host] = clampSiteMemory(previous + (target - previous) * 0.34);
+  const hosts = Object.keys(siteMemory);
+  if (hosts.length > SITE_MEMORY_MAX_HOSTS) {
+    for (const stale of hosts.slice(0, hosts.length - SITE_MEMORY_MAX_HOSTS)) delete siteMemory[stale];
+  }
+  try {
+    void chrome.storage.local.set({ [SITE_MEMORY_KEY]: { ...siteMemory } });
+  } catch { /* local storage is best effort */ }
+  return siteMemory[host];
+}
+
+async function restoreSiteMemory() {
+  try {
+    const stored = await chrome.storage.local.get(SITE_MEMORY_KEY);
+    const raw = stored && stored[SITE_MEMORY_KEY];
+    if (!raw || typeof raw !== "object") return;
+    for (const [host, value] of Object.entries(raw)) {
+      const key = normalizeSiteHostname(host);
+      if (key && Number.isFinite(Number(value))) siteMemory[key] = clampSiteMemory(value);
+    }
+  } catch { /* local storage may be unavailable in a constrained browser */ }
+}
+void restoreSiteMemory();
 let launchStatus = null;
 let activeLaunchPort = null;
 const manifestResolution = new Map();
@@ -220,6 +285,9 @@ function classifyStreamCandidate(url, responseHeaders = {}) {
   if (!value || isRejectedSchemeUrl(value) || AD_RE.test(value) || PIXEL_RE.test(value) || isNonMediaAssetUrl(value)) {
     return "junk";
   }
+  // Shared protocol-level ad gate: VAST/VMAP/IMA tags and tracking beacons are
+  // never captured as a candidate, whatever their extension claims.
+  if (sharedTaxonomy && sharedTaxonomy.adEndpointReason(value, contentType)) return "junk";
   if (/^(?:image\/|font\/|text\/(?:css|javascript|html)|application\/(?:x-)?javascript|application\/json)/i.test(contentType)) return "junk";
   if (isInitSegment(value)) return "segment-init";
   if (CHUNK_RE.test(value) || /(?:seg(?:ment)?|chunk|frag)[_-]?\d+/i.test(lower)) return "segment";
@@ -379,6 +447,13 @@ function hasLiveTraffic(tabId, url) {
 
 function emptyState() {
   return {
+    // Monotonic per-tab page epoch. It is bumped by resetTabState so a late
+    // async probe can tell its captures belong to a page that no longer exists.
+    generation: 0,
+    // Quality epoch: bumped on every in-player rendition upgrade. Evidence and
+    // audio pairings belong to one epoch only.
+    qualityEpoch: 0,
+    qualityChangedAt: 0,
     videos: [],
     audioStreams: [],
     subs: [],
@@ -537,6 +612,15 @@ const LAUNCH_TELEMETRY_TTL_MS = 90_000;
 function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   const prev = tabState.get(tabId);
   const fresh = emptyState();
+  fresh.generation = (Number(prev && prev.generation) || 0) + 1;
+  // Every URL captured on the page being replaced loses its sticky evidence:
+  // a hot-attach marker would silence the new page's split-audio attach and a
+  // cached liveness verdict would keep a dead manifest "verified" forever.
+  const staleUrls = prev
+    ? [...(prev.videos || []), ...(prev.audioStreams || [])].map((item) => item && item.url).filter(Boolean)
+    : [];
+  clearTabHotAttached(tabId);
+  clearTabLivenessCache(staleUrls);
   if (prev && preserveTelemetry) {
     const launched = prev.lastLaunch;
     const launchedAt = launched ? Number(launched.at || launched.time || 0) : 0;
@@ -555,6 +639,9 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   for (const [k] of preResolveInFlight) if (k.startsWith(tabId + "|")) preResolveInFlight.delete(k);
   for (const k of [...audioProbeDone]) if (k.startsWith(tabId + "|")) audioProbeDone.delete(k);
   for (const [k] of audioRecoveryInFlight) if (k.startsWith(tabId + "|")) audioRecoveryInFlight.delete(k);
+  // A prewarmed plan belongs to the page that produced it. Drop it so the next
+  // click re-probes instead of trusting a manifest this page no longer owns.
+  if (staleUrls.length) void nativeSend({ action: "invalidatePrepare", urls: staleUrls.slice(0, 8) });
   clearTimeout(persistTimers.get(tabId)); persistTimers.delete(tabId);
   persist(tabId);
   return fresh;
@@ -999,6 +1086,22 @@ const audioRecoveryInFlight = new Map();
 const HOT_ATTACH_WINDOW_MS = 15000;
 const hotAttached = new Set();
 
+// Sticky per-tab bookkeeping. Both structures are keyed `${tabId}|...`, so a
+// reset for one tab deletes exactly that tab's entries and nothing else.
+function clearTabHotAttached(tabId) {
+  if (tabId == null || tabId < 0) return;
+  const prefix = tabId + "|";
+  for (const key of [...hotAttached]) {
+    if (key.startsWith(prefix)) hotAttached.delete(key);
+  }
+}
+
+function clearTabLivenessCache(urls) {
+  for (const url of Array.isArray(urls) ? urls : []) {
+    if (typeof url === "string" && url) livenessCache.delete(url);
+  }
+}
+
 function isVideoOnlyVideo(v) {
   if (!v || !/\.m3u8(?:$|[?#])/i.test(v.url || "")) return false;
   if (isAudioPlaylistUrl(v.url)) return false;
@@ -1077,6 +1180,7 @@ function addAudioStream(tabId, url, extra) {
     type: "audio",
     kind: "hls-audio-only",
     score: 100,
+    qualityEpoch: Number(state.qualityEpoch) || 0,
     time: Date.now(),
     headers,
     bitrate: Number(extra && extra.bitrate) || 0,
@@ -1344,6 +1448,47 @@ function rekindleAudioPairing(tabId, url) {
   persist(tabId);
 }
 
+// An in-player quality upgrade invalidates the evidence that made the old rung
+// win: the sticky live boost, the previous epoch's audio pairing and the
+// prepared plan built for the superseded variant.
+function applyQualityChange(tabId, width, height, src) {
+  const state = getState(tabId);
+  const now = Date.now();
+  state.qualityEpoch = (Number(state.qualityEpoch) || 0) + 1;
+  state.qualityChangedAt = now;
+  const nextWidth = Number(width) || 0;
+  const nextHeight = Number(height) || 0;
+  if (state.nowPlaying && typeof state.nowPlaying === "object") {
+    if (nextWidth > 0) state.nowPlaying.videoWidth = nextWidth;
+    if (nextHeight > 0) state.nowPlaying.videoHeight = nextHeight;
+  } else {
+    state.nowPlaying = { videoWidth: nextWidth, videoHeight: nextHeight };
+  }
+  const superseded = [];
+  for (const video of state.videos) {
+    const evidenceAt = Number(video.segmentEvidence && video.segmentEvidence.lastSeen) || 0;
+    const evidenceStale = !evidenceAt || now - evidenceAt > LIVE_TRAFFIC_TTL_MS;
+    if (evidenceStale && video.liveBoosted) {
+      video.liveBoosted = false;
+      video.score = (Number(video.score) || 0) - LIVE_SIGNAL_SCORE;
+    }
+    const videoHeight = Number(video.height) || urlQualityHeight(video.url);
+    if (nextHeight > 0 && videoHeight > 0 && videoHeight !== nextHeight) superseded.push(video.url);
+  }
+  state.videos.sort((a, b) => (b.score || 0) - (a.score || 0));
+  const staleUrls = superseded.filter((url) => typeof url === "string" && url);
+  if (typeof src === "string" && /^https?:/i.test(src)) staleUrls.push(src);
+  if (staleUrls.length) void nativeSend({ action: "invalidatePrepare", urls: staleUrls.slice(0, 8) });
+  // The paired audio of the previous rung is not the new rung's sibling.
+  for (const video of state.videos) {
+    if (needsAudioPairing(video)) {
+      void ensureAudioRecovery(tabId, video.url, video.headers || {}, video.frameId);
+    }
+  }
+  persist(tabId);
+  return state;
+}
+
 function parentMasterCandidates(videoUrl) {
   const candidates = new Set();
   try {
@@ -1449,14 +1594,20 @@ async function probeAndPromoteParentMaster(tabId, url, headers) {
 
 function ensureAudioRecovery(tabId, url, headers, frameId) {
   if (tabId == null || tabId < 0) return Promise.resolve();
-  const key = tabId + "|" + url;
+  // Recovery is scoped to a quality epoch: after a 720p -> 1080p switch the
+  // audio streams captured for the old rung are not an answer for the new one.
+  const epoch = Number(getState(tabId).qualityEpoch) || 0;
+  const key = tabId + "|" + epoch + "|" + url;
   const existing = audioRecoveryInFlight.get(key);
   if (existing) return existing;
   const promise = (async () => {
     try {
       void frameId;
       const state = getState(tabId);
-      if ((state.audioStreams || []).length === 0 && !audioProbeDone.has(key)) {
+      const currentEpoch = Number(state.qualityEpoch) || 0;
+      const epochAudio = (state.audioStreams || []).some((item) =>
+        (Number(item && item.qualityEpoch) || 0) === currentEpoch);
+      if (!epochAudio && !audioProbeDone.has(key)) {
         audioProbeDone.add(key);
         await harvestFrameAudioResources(tabId);
         if ((getState(tabId).audioStreams || []).length === 0) {
@@ -1574,6 +1725,32 @@ function scoreVideoOnly(url, u, frameId, allVideos, audioStreams, baseScore) {
   return { score, kind: "hls-video-only", audioUrl };
 }
 
+// A newly selected 1080p rung arrives with no liveness history while the 720p
+// rung it replaced still carries +5000 (verified) and +4000 (sticky live). The
+// fresh higher rung has to win, or every in-player upgrade re-launches the old
+// quality for the rest of the session.
+const QUALITY_PROMOTION_WINDOW_MS = 8000;
+const QUALITY_PROMOTION_SCORE = 6000;
+
+function urlQualityHeight(value) {
+  const match = /(?:^|[^\d])(2160|1440|1080|720|480|360)(?:p|[^\d]|$)/i.exec(String(value || ""));
+  return match ? Number(match[1]) : 0;
+}
+
+function qualityPromotionBonus(state, url, metadata, existingVideos) {
+  const changedAt = Number(state && state.qualityChangedAt) || 0;
+  if (!changedAt || Date.now() - changedAt > QUALITY_PROMOTION_WINDOW_MS) return 0;
+  const target = Number(state.nowPlaying && state.nowPlaying.videoHeight) || 0;
+  const height = Number(metadata && metadata.height) || urlQualityHeight(url);
+  if (!(height > 0)) return 0;
+  if (target > 0 && height >= target) return QUALITY_PROMOTION_SCORE;
+  const bestExisting = (existingVideos || []).reduce((best, video) => {
+    if (!video || video.url === url) return best;
+    return Math.max(best, Number(video.height) || urlQualityHeight(video.url));
+  }, 0);
+  return bestExisting > 0 && height > bestExisting ? QUALITY_PROMOTION_SCORE : 0;
+}
+
 function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams = [], frameId = null, metadata = {}) {
   const state = getState(tabId);
   const policy = sharedStreamScore && sharedStreamScore.scoreCandidate({
@@ -1600,13 +1777,24 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     return { score: -Infinity, kind, audioUrl: null, manifestInfo: null, frameId, reasons: policy.reasons, gated: true };
   }
   const legacy = legacyScoreStreamCandidate(url, headers, tabId, allVideos, audioStreams, frameId);
-  if (!policy || !Number.isFinite(legacy.score)) return legacy;
+  const promotion = Number.isFinite(legacy.score)
+    ? qualityPromotionBonus(state, url, metadata, allVideos)
+    : 0;
+  const scored = !policy || !Number.isFinite(legacy.score)
+    ? legacy
+    : {
+      ...legacy,
+      score: legacy.score + policy.score,
+      reasons: policy.reasons,
+      staticScore: policy.score,
+      gated: false,
+    };
+  if (!promotion) return scored;
   return {
-    ...legacy,
-    score: legacy.score + policy.score,
-    reasons: policy.reasons,
-    staticScore: policy.score,
-    gated: false,
+    ...scored,
+    score: scored.score + promotion,
+    qualityPromoted: true,
+    reasons: [...(scored.reasons || []), "quality promotion"],
   };
 }
 
@@ -1672,6 +1860,10 @@ function legacyScoreStreamCandidate(url, headers, tabId, allVideos = [], audioSt
 }
 
 const livenessCache = new Map();
+// A liveness verdict is a snapshot of one moment: a signed manifest that
+// answered 206 ten minutes ago (or an hour ago, in a long-lived worker) may be
+// a 403 now. Expiring the cache keeps repair rungs honest.
+const LIVENESS_CACHE_TTL_MS = 30_000;
 const LIVENESS_PROBE_TIMEOUT_MS = 1500;
 const LIVENESS_MAX_PARALLEL = 3;
 const LIVENESS_MAX_BYTES = 2048;
@@ -1684,10 +1876,12 @@ async function probeLivenessParallel(candidates) {
     while (next < queue.length) {
       const candidate = queue[next++];
       const url = candidate.url;
-      if (livenessCache.has(url)) {
-        results.set(url, { url, ...livenessCache.get(url) });
+      const cached = livenessCache.get(url);
+      if (cached && Date.now() - Number(cached.cachedAt || 0) <= LIVENESS_CACHE_TTL_MS) {
+        results.set(url, { url, ...cached });
         continue;
       }
+      livenessCache.delete(url);
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), LIVENESS_PROBE_TIMEOUT_MS);
       try {
@@ -1721,11 +1915,11 @@ async function probeLivenessParallel(candidates) {
           text.includes("#EXTINF") || text.includes("<MPD") ||
           (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70);
         const result = { status: res.status, verified: res.ok && !isHtml && mediaSig, mediaSig, isHtml };
-        livenessCache.set(url, result);
+        livenessCache.set(url, { ...result, cachedAt: Date.now() });
         results.set(url, { url, ...result });
       } catch (e) {
         const result = { status: 0, verified: false, error: String(e) };
-        livenessCache.set(url, result);
+        livenessCache.set(url, { ...result, cachedAt: Date.now() });
         results.set(url, { url, ...result });
       } finally {
         clearTimeout(timeout);
@@ -1821,7 +2015,22 @@ function upsert(list, item, keyFn) {
     // URL metadata. A changing id defeats the prewarm debounce and restarts
     // the paused standby load on every scan.
     const previous = list[idx];
+    const sameUrl = item.url === previous.url;
     const merged = { ...previous, ...item, id: previous.id || item.id };
+    if (!sameUrl) {
+      // Same path, different query: the token rotated, or the page switched to
+      // another quality rung. Nothing learned about the old URL may survive the
+      // swap, or the new rung inherits a verified/playUrl verdict it never had.
+      delete merged.manifestInfo;
+      delete merged.playUrl;
+      delete merged.preResolvedAt;
+      delete merged.qualities;
+      delete merged.isVerifiedMaster;
+      delete merged.isMuxedMaster;
+      delete merged.audioHeaders;
+      merged.verified = item.verified === true;
+      merged.audioUrl = item.audioUrl || null;
+    }
     if (item.frameId == null && previous.frameId != null) merged.frameId = previous.frameId;
     // A later MAIN-world/restored scan re-adds the same URL with only the
     // backfilled trio and no response; plain spreading let it erase the real
@@ -1832,9 +2041,11 @@ function upsert(list, item, keyFn) {
       ? mergeCapturedHeaders(item.headers, previous.headers)
       : mergeCapturedHeaders(previous.headers, item.headers);
     if (!item.response && previous.response) merged.response = previous.response;
-    if (item.verified !== true && previous.verified === true) merged.verified = true;
-    if (!item.audioUrl && previous.audioUrl) merged.audioUrl = previous.audioUrl;
-    if (!item.audioHeaders && previous.audioHeaders) merged.audioHeaders = previous.audioHeaders;
+    if (sameUrl) {
+      if (item.verified !== true && previous.verified === true) merged.verified = true;
+      if (!item.audioUrl && previous.audioUrl) merged.audioUrl = previous.audioUrl;
+      if (!item.audioHeaders && previous.audioHeaders) merged.audioHeaders = previous.audioHeaders;
+    }
     list[idx] = merged;
     return;
   }
@@ -1895,7 +2106,9 @@ function addVideo(tabId, url, extra) {
 
   const streamScore = extractedYoutubeMedia
     ? {
-      score: SCORE_PROGRESSIVE + Math.min(Number(extra.height) || 0, 2160) + Math.min((Number(extra.bitrate) || 0) / 10000, 500),
+      score: SCORE_PROGRESSIVE + Math.min(Number(extra.height) || 0, 2160) +
+        Math.min((Number(extra.bitrate) || 0) / 10000, 500) +
+        qualityPromotionBonus(state, url, { height: extra && extra.height }, state.videos),
       kind: "youtube-extracted",
       audioUrl: null,
     }
@@ -1912,6 +2125,7 @@ function addVideo(tabId, url, extra) {
       requiresAuthHeaders: extra && extra.requiresAuthHeaders,
       drm: extra && extra.drm,
       manifest: extra && extra.manifest,
+      siteMemory: siteMemoryFor(url),
       time: Date.now(),
     });
   const { score, kind, audioUrl, reasons = [] } = streamScore;
@@ -1926,6 +2140,9 @@ function addVideo(tabId, url, extra) {
       time: Date.now(),
       headers,
       frameId,
+      // An audio sibling belongs to the quality epoch that discovered it; a
+      // later switch makes it a candidate for recovery, not a pairing answer.
+      qualityEpoch: Number(state.qualityEpoch) || 0,
       reasons,
     }, (a) => a.url.split("?")[0]);
     capCandidates(state);
@@ -2352,6 +2569,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true });
       return;
     }
+    if (msg.type === "qualityChanged") {
+      // MSE players switch rendition without a new loadedmetadata; content.js
+      // reports the new intrinsic size so the higher rung can win immediately.
+      if (Number.isInteger(tabId) && tabId >= 0) {
+        const state = applyQualityChange(tabId, msg.width, msg.height, msg.src);
+        sendResponse({ ok: true, qualityEpoch: state.qualityEpoch });
+      } else {
+        sendResponse({ ok: true, ignored: true });
+      }
+      return;
+    }
     if (msg.type === "spaNavigate") {
       // Only the top frame owns the tab's route. A pushState from an ad or an
       // embedded player iframe must not wipe the main frame's media captures.
@@ -2459,7 +2687,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "player:switch-quality") {
-      sendResponse({ ok: true });
+      const id = Number.isInteger(tabId) ? tabId : Number(msg.tabId);
+      if (!Number.isInteger(id) || id < 0) {
+        sendResponse({ ok: false, error: "no tab for quality switch" });
+        return;
+      }
+      const switchUrl = typeof msg.url === "string" ? msg.url : "";
+      // Open the epoch first so the incoming rung is scored inside the
+      // promotion window instead of inheriting the old rung's boost.
+      const state = applyQualityChange(id, msg.width, msg.height, switchUrl);
+      if (switchUrl) {
+        addVideo(id, switchUrl, {
+          type: "player-switch",
+          frameId: Number.isInteger(msg.frameId) ? msg.frameId : null,
+          height: msg.height,
+          width: msg.width,
+        });
+      }
+      sendResponse({ ok: true, qualityEpoch: getState(id).qualityEpoch || state.qualityEpoch });
       return;
     }
     if (msg.type === "bridge:getStatus") {
@@ -2800,12 +3045,23 @@ async function buildPayload(tab, url, extra) {
       throw new Error("YouTube reported multiple audio languages but the active language could not be identified.");
     }
   } else if (selectedVideo && isVideoOnlyVideo(selectedVideo) && !selectedVideo.audioUrl) {
-    const bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+    let bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+    if (!bestAudio) {
+      const tabId = tab ? tab.id : -1;
+      const recovery = ensureAudioRecovery(tabId, selectedVideo.url, selectedVideo.headers || {}, selectedVideo.frameId);
+      if (!(state.audioStreams || []).length) {
+        // The video-only winner and its audio sibling are usually captured at
+        // the same moment, so a bounded 300 ms wait pairs them on the first
+        // click instead of launching a silent rung. A slower recovery still
+        // runs in the background and the click is never held longer than this.
+        await Promise.race([recovery, new Promise((resolve) => setTimeout(resolve, 300))]);
+        bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+      } else {
+        void recovery.catch(() => {});
+      }
+    }
     if (bestAudio) {
       selectedVideo = { ...selectedVideo, audioUrl: bestAudio.url, audioHeaders: bestAudio.headers || {} };
-    } else {
-      const tabId = tab ? tab.id : -1;
-      void ensureAudioRecovery(tabId, selectedVideo.url, selectedVideo.headers || {}, selectedVideo.frameId);
     }
   }
 
@@ -3261,6 +3517,10 @@ async function retryWithLiveCandidate(payload) {
     action: "play",
     url: live.url,
     liveRetry: true,
+    // The retry must keep the launch's identity: a plan message keeps its title
+    // on intent.title, and the live candidate may not carry an audioUrl yet.
+    title: source.title || (source.intent && source.intent.title) || "",
+    audioUrl: next.audioUrl || source.audioUrl || "",
     candidates: [next, ...currentList.filter((item) => item && item.url && item.url !== next.url)],
   });
 }
@@ -3544,6 +3804,41 @@ function recordLaunchEvent(event) {
   return emitLaunchStatus(applyLaunchEvent(launchStatus, event, Date.now()));
 }
 
+// A finished player session leaves no launch-specific evidence behind. An
+// expired signed URL must not become rung 0 of the next click, a hot-attach
+// marker would silence the next split-audio attach, and a cached liveness
+// verdict would keep that same dead URL "verified" for the worker's lifetime.
+function pruneTabAfterLaunch(tabId, eventName, exitCode = null) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  clearTabHotAttached(tabId);
+  const state = tabState.get(tabId);
+  if (!state) return;
+  const urls = [...(state.videos || []), ...(state.audioStreams || [])]
+    .map((item) => item && item.url)
+    .filter(Boolean);
+  // Feed the per-host scorer memory from the session that just ended.
+  const launchedUrl = state.lastLaunch && state.lastLaunch.url;
+  const outcomeUrl = launchedUrl || urls[0] || "";
+  const cleanEnd = eventName === "ended" && (exitCode == null || Number(exitCode) === 0);
+  if (outcomeUrl) recordSiteOutcome(outcomeUrl, cleanEnd);
+  clearTabLivenessCache(urls);
+  if (urls.length) void nativeSend({ action: "invalidatePrepare", urls: urls.slice(0, 8) });
+  const videos = Array.isArray(state.videos) ? state.videos : [];
+  const pruned = videos.filter((video) => {
+    if (!video || typeof video.url !== "string" || !video.url) return false;
+    if (video.failedAt) return false;
+    const horizon = remainingTokenHorizonMs(video.url, Date.now());
+    return !(horizon != null && horizon <= 0);
+  });
+  if (pruned.length !== videos.length) {
+    state.videos = pruned.sort((a, b) => (b.score || 0) - (a.score || 0));
+  }
+  // A clean end (mpv exited through eof/quit) finishes the launch telemetry; a
+  // failure keeps it so the popup can still explain what went wrong.
+  if (eventName === "ended" && (exitCode == null || Number(exitCode) === 0)) state.lastLaunch = null;
+  void persist(tabId);
+}
+
 function markThinLaunchFallback(result) {
   const base = launchStatus || launchStatusBase();
   return emitLaunchStatus({
@@ -3560,6 +3855,9 @@ function markThinLaunchFallback(result) {
 // started (or failed). The port stays open across playback so host events keep
 // updating the stored status, and is closed on ended/failed.
 function openLaunchPort(planMessage, retryPayload = null) {
+  const plannedTabId = planMessage && planMessage.intent && Number.isInteger(planMessage.intent.tabId)
+    ? planMessage.intent.tabId
+    : null;
   return new Promise((resolve) => {
     let port = null;
     let settled = false;
@@ -3600,6 +3898,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
           } else if (message.event === "failed") {
             const wasSettled = settled;
             closePort();
+            pruneTabAfterLaunch(plannedTabId, "failed");
             const failure = { ok: false, error: message.reason || "launch failed", code: message.code || "LAUNCH_FAILED", command: [] };
             settle({ result: failure });
             // The port settles at "started", so a manifest that dies later
@@ -3612,6 +3911,8 @@ function openLaunchPort(planMessage, retryPayload = null) {
             }
           } else if (message.event === "ended") {
             closePort();
+            pruneTabAfterLaunch(plannedTabId, "ended",
+              Number.isFinite(Number(message.code)) ? Number(message.code) : null);
             settle({ result: { ok: status.state !== "failed", error: null, code: "OK", planned: true, command: [] } });
           }
           return;
@@ -3635,6 +3936,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
           // The provider port vanished while the player was still ours: that is a
           // lost host, not a clean end of playback.
           recordLaunchEvent({ event: "ended", code: null, cause: "host-lost" });
+          pruneTabAfterLaunch(plannedTabId, "host-lost");
         }
       });
     }
@@ -3899,6 +4201,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const closing = tabState.get(tabId);
+  if (closing) {
+    clearTabLivenessCache([...(closing.videos || []), ...(closing.audioStreams || [])]
+      .map((item) => item && item.url)
+      .filter(Boolean));
+  }
+  clearTabHotAttached(tabId);
   tabState.delete(tabId);
   liveTraffic.delete(tabId);
   chunkManifestMap.delete(tabId);
@@ -3959,18 +4268,35 @@ async function maybePrewarmYoutubeUrl(url) {
   }
 }
 
+// A reload (F5 / location.reload) reports status "loading" for the URL the tab
+// already shows. It starts a new document, exactly like a cross-origin hop.
+function isHardReload(tabId, change) {
+  if (!change || change.status !== "loading" || !change.url) return false;
+  const current = getState(tabId).page && getState(tabId).page.url;
+  if (!current) return false;
+  const stem = (value) => String(value || "").split("#")[0];
+  return stem(change.url) === stem(current);
+}
+
 function isRealNavigation(tabId, change) {
   if (change.status === "loading" && change.url) return true;
   return change.status === "complete" && change.favIconUrl === undefined &&
     Boolean(change.url) && change.url !== getState(tabId).page.url;
 }
 
+function navigationResetReason(tabId, change) {
+  if (isHardReload(tabId, change)) return "hard-reload";
+  const current = getState(tabId).page && getState(tabId).page.url;
+  return current && safeOrigin(current) !== safeOrigin(change.url)
+    ? "cross-origin-navigation"
+    : "full-navigation";
+}
+
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (isRealNavigation(tabId, change)) {
-    resetTabState(tabId, {
-      reason: "full-navigation",
-      preserveTelemetry: { url: change.url, origin: safeOrigin(change.url) }
-    });
+    // The document is gone, so its telemetry is gone with it. Only a same-origin
+    // pushState (spaNavigate) keeps nowPlaying/lastLaunch alive.
+    resetTabState(tabId, { reason: navigationResetReason(tabId, change), preserveTelemetry: null });
   }
   const tabUrl = (change && change.url) || (tab && tab.url) || "";
   if (tabUrl) {

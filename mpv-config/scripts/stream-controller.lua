@@ -704,11 +704,19 @@ if ladder_mode then
     -- video, or an idle cache while not paused). Those never emit end-file, so
     -- the end-file path alone would stall on a dead rung forever.
     local health_timer = nil
+    -- One-shot early tick armed by start_health_timer; it is tracked so an
+    -- end-file, a failover or a quit cancels it instead of letting it land on
+    -- a rung that is already gone.
+    local early_health_tick = nil
 
     local function stop_health_timer()
       if health_timer then
         health_timer:kill()
         health_timer = nil
+      end
+      if early_health_tick then
+        early_health_tick:kill()
+        early_health_tick = nil
       end
     end
 
@@ -748,11 +756,63 @@ if ladder_mode then
     -- toast(success) only when the samplerate really appears.
     local repair_toast_pending = false
 
+    -- Ground truth for the host: one compact marker per rung once the first
+    -- frame is on screen and the audio side has settled (or 2.5 s passed when
+    -- this rung was never expected to carry a separate audio playlist).
+    local telemetry = { sent = false, timer = nil, loaded_at = nil, frame_at = nil }
+
+    local function stop_telemetry_timer()
+      if telemetry.timer then
+        telemetry.timer:kill()
+        telemetry.timer = nil
+      end
+    end
+
+    local function reset_telemetry()
+      stop_telemetry_timer()
+      telemetry.sent = false
+      telemetry.frame_at = nil
+      telemetry.loaded_at = mp.get_time()
+    end
+
+    local function emit_telemetry()
+      if telemetry.sent then return end
+      telemetry.sent = true
+      stop_telemetry_timer()
+      local input = health_input()
+      local first_frame_ms = 0
+      if telemetry.frame_at and telemetry.loaded_at then
+        first_frame_ms = math.max(0, math.floor((telemetry.frame_at - telemetry.loaded_at) * 1000))
+      end
+      emit_host_event("telemetry", {
+        aid = tostring(input.aid or "no"),
+        samplerate = input.audio_samplerate or 0,
+        width = input.width or 0,
+        height = mp.get_property_number("height") or 0,
+        firstFrameMs = first_frame_ms,
+      })
+    end
+
     local function health_tick()
       local input = health_input()
       if repair_toast_pending and (input.audio_samplerate or 0) > 0 then
         repair_toast_pending = false
         notify_toast("success", "Audio attached", 1.6)
+      end
+      -- Telemetry runs before the early return below: a healthy rung stops the
+      -- health timer as soon as the frame is up, so this is the last chance.
+      if core.first_frame and input.decoded_vf > 0 and not telemetry.sent then
+        telemetry.frame_at = telemetry.frame_at or mp.get_time()
+        local audio_ok = input.aid ~= nil and tostring(input.aid) ~= "no" and
+          (input.audio_samplerate or 0) > 0
+        if audio_ok or not input.audio_expected then
+          emit_telemetry()
+        elseif not telemetry.timer then
+          telemetry.timer = mp.add_timeout(2.5, function()
+            telemetry.timer = nil
+            emit_telemetry()
+          end)
+        end
       end
       -- A displayed frame settles the video side; the tick keeps running only
       -- while this rung's audio is still being verified.
@@ -786,6 +846,20 @@ if ladder_mode then
     local function start_health_timer()
       stop_health_timer()
       health_timer = mp.add_periodic_timer(0.5, health_tick)
+      -- A split-audio rung whose file is already open must not wait out the
+      -- first 0.5 s period to learn that its audio track is missing. One early
+      -- tick 50 ms after file-loaded starts the supervisor's silence clock (and
+      -- catches an already-displayed failover rung) without changing the
+      -- steady-state cadence.
+      local armed = audio_watch_url()
+      -- Pre-load ticks only judge the manifest open, so the early tick (which
+      -- exists to start the silence clock) waits for a really loaded file.
+      if armed and armed ~= "" and core.file_loaded then
+        early_health_tick = mp.add_timeout(0.05, function()
+          early_health_tick = nil
+          health_tick()
+        end)
+      end
     end
 
     -- The host knows from the launch plan that this rung carries a separate
@@ -801,6 +875,15 @@ if ladder_mode then
       end
     end)
 
+    -- start-file fires before the manifest is open, so a rung that stalls
+    -- during the open never reaches file-loaded and would never arm the health
+    -- timer. Arm it here too: the core fails the rung after 5.5 s.
+    mp.register_event("start-file", function()
+      local position = mp.get_property_number("playlist-pos")
+      core.on_start_file(mp.get_time(), position and position + 1 or nil)
+      start_health_timer()
+    end)
+
     mp.register_event("file-loaded", function(event)
       local entry_id = event and event.playlist_entry_id or nil
       local position = mp.get_property_number("playlist-pos")
@@ -809,10 +892,14 @@ if ladder_mode then
       if seek_to then
         mp.commandv("seek", string.format("%.3f", seek_to), "absolute")
       end
+      reset_telemetry()
       start_health_timer()
     end)
 
     mp.register_event("end-file", function(reason)
+      -- A rung that ends before its telemetry marker still reports what it had:
+      -- zero height/samplerate is honest ground truth for the host's outcome.
+      emit_telemetry()
       stop_health_timer()
       local event = core.on_end_file(reason, mp.get_property_number("playlist-count") or 0)
       if event then emit_host_event(event.event, event) end

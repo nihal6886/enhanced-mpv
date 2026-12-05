@@ -13,7 +13,7 @@ const { spawnSync } = require("node:child_process");
 const CORE_DIR = path.join(__dirname, "..", "..", "mpv-config", "scripts", "script-modules");
 
 function findLua() {
-  const candidates = [process.env.LUA_BIN, "lua"].filter(Boolean);
+  const candidates = [process.env.LUA_BIN, "luajit", "lua"].filter(Boolean);
   try {
     const local = path.join(process.env.LOCALAPPDATA || "", "Microsoft", "WinGet", "Packages");
     for (const dir of fs.readdirSync(local)) {
@@ -208,6 +208,28 @@ local lev = lastrung.on_health_tick(last_silent, 2.5)
 check("audio: the last rung still attempts one repair", lev ~= nil and lev.event == "repair-audio")
 check("audio: the last rung never fails over", lastrung.on_health_tick(last_silent, 4.0) == nil)
 check("audio: the last rung stops watching", lastrung.watch_done == true)
+
+-- Pre-load stalls: a rung whose manifest never opens is failed over after
+-- 5.5 s even though file-loaded (and therefore every post-load rule) never ran.
+local pre = core.create()
+pre.on_start_file(0)
+check("pre-load: under 5.5 s returns nil", pre.on_health_tick({ playlist_count = 2 }, 5.4) == nil)
+local pev = pre.on_health_tick({ playlist_count = 2 }, 5.6)
+check("pre-load: 5.5 s fails over to the next rung", pev ~= nil and pev.event == "failover"
+  and pev.from == 0 and pev.to == 1 and pev.reason == "pre-load-stall")
+check("pre-load: one failover per rung", pre.on_health_tick({ playlist_count = 2 }, 9.0) == nil)
+local pre_single = core.create()
+pre_single.on_start_file(0)
+check("pre-load: the single rung never fails over",
+  pre_single.on_health_tick({ playlist_count = 1 }, 30) == nil)
+local pre_loaded = core.create()
+pre_loaded.on_start_file(0)
+pre_loaded.on_file_loaded(1)
+check("pre-load: file-loaded clears the open clock", pre_loaded.loading_started_at == nil)
+check("pre-load: a loaded rung uses the 2.5 s stall rule",
+  pre_loaded.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0, playlist_count = 2 }, 6.0) == nil)
+check("pre-load: 30 s open on a loaded rung is not pre-load-stall",
+  pre_loaded.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0, playlist_count = 2 }, 9.0).reason == "health")
 
 if failed > 0 then os.exit(1) end
 print("all core checks passed")

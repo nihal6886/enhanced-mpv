@@ -370,11 +370,42 @@ function nowPlayingFor(video) {
   };
 }
 
+// Player ad states across the common frameworks (IMA, Video.js, JW Player) and
+// generic overlay containers an obfuscated class name still has to spell out.
+const AD_VIDEO_SELECTOR = [
+  ".ad-showing video", ".ad-interrupting video", ".vjs-ad-playing video",
+  ".jw-flag-ads video", '[class*="ima-ad"] video', '[class*="ad-overlay"] video',
+  '[data-ad="true"] video',
+].join(", ");
+
+// An ad bumper is often a second, muted, much smaller <video> playing beside
+// the real player, with no ad class at all. The user's own interaction rescues
+// it: a muted thumbnail the viewer clicked is not an ad.
+function isAdVideo(video, primary, adSources) {
+  if (!video || !video.src) return true;
+  if (adSources.has(video.src)) return true;
+  if (!primary || video.src === primary.src) return false;
+  const area = Number(video.area) || 0;
+  const primaryArea = Number(primary.area) || 0;
+  const unInteracted = !(Number(video.recentInteraction) > 0);
+  return Boolean(video.muted && unInteracted && !primary.muted &&
+    area > 0 && primaryArea > area * 4);
+}
+
 async function collect() {
   const media = await videoState();
   const nowPlaying = nowPlayingFor(activeVideo(media));
+  const adSources = new Set();
+  try {
+    for (const el of document.querySelectorAll(AD_VIDEO_SELECTOR)) {
+      adSources.add(el.currentSrc || el.src || "");
+    }
+  } catch { /* restricted document */ }
+  const primary = media.reduce((best, video) =>
+    (Number(video.area) || 0) > (Number(best && best.area) || 0) ? video : best, null);
   const videos = media.map((v) => {
     // Skip hidden videos, ads, invalid/zero duration, or already-ended videos
+    if (isAdVideo(v, primary, adSources)) return null;
     if (!(v.area > 0)) return null;
     if (v.ended || !(v.duration > 0)) return null;
     return {
@@ -386,12 +417,6 @@ async function collect() {
       audioLang: v.audioLang || "",
     };
   }).filter((v) => v && v.src && !v.src.startsWith("blob:"));
-  // Ad overlays are still excluded when the DOM can see them.
-  for (const el of document.querySelectorAll(".ad-showing video, .ad-interrupting video")) {
-    const src = el.currentSrc || el.src || "";
-    const i = videos.findIndex((v) => v.src === src);
-    if (i >= 0) videos.splice(i, 1);
-  }
 
   const tracks = [...document.querySelectorAll("track")].map((el) => ({
     src: el.src,
@@ -464,6 +489,26 @@ function watchVideo(video) {
   const ready = () => { if (video.readyState >= 1) scheduleSpeculativeScan(); };
   video.addEventListener("loadedmetadata", ready, { passive: true });
   video.addEventListener("playing", ready, { passive: true });
+  // MSE players (hls.js, Shaka, dash.js) switch rendition without a new
+  // loadedmetadata: only the intrinsic size changes. Report that immediately so
+  // the worker can promote the higher rung and re-bind split audio instead of
+  // waiting for the 4 s poll, which reports the new size but never a switch.
+  video.addEventListener("resize", () => {
+    const width = Number(video.videoWidth) || 0;
+    const height = Number(video.videoHeight) || 0;
+    if (!width || !height) return;
+    const area = width * height;
+    const previous = Number(video.__empvLastArea) || 0;
+    if (previous === area) return;
+    video.__empvLastArea = area;
+    safeRuntimeSendMessage({
+      type: "qualityChanged",
+      width,
+      height,
+      src: video.currentSrc || video.src || "",
+    });
+    scheduleSpeculativeScan();
+  }, { passive: true });
   ready();
 }
 

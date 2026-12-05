@@ -66,6 +66,26 @@ function M.lerp_factor(per_frame, dt, fps)
     return math.max(0, math.min(1, step))
 end
 
+-- Velocity-smoothed cursor prediction: filters raw pointer velocity with an
+-- exponential moving average (tau) and projects a bounded lead distance so
+-- fast pointer flicks glide smoothly across 60..144 Hz refresh rates.
+function M.smooth_velocity(vx, vy, raw_vx, raw_vy, dt, tau)
+    local alpha = 1 - math.exp(-clamp(dt or 0, 0, 0.05) / math.max(tau or 0.045, 1e-3))
+    return vx + (raw_vx - vx) * alpha, vy + (raw_vy - vy) * alpha
+end
+
+function M.predict_target(x, y, vx, vy, lead_s, max_lead_px)
+    local dx = (vx or 0) * (lead_s or 0.018)
+    local dy = (vy or 0) * (lead_s or 0.018)
+    local limit = max_lead_px or 42
+    local dist = math.sqrt(dx * dx + dy * dy)
+    if dist > limit and dist > 0 then
+        local scale = limit / dist
+        dx, dy = dx * scale, dy * scale
+    end
+    return x + dx, y + dy
+end
+
 -- GSAP power1.inOut drives the reference entry tween (cache -> mouse in 0.8 s).
 function M.ease_power1_in_out(t)
     local x = math.max(0, math.min(1, t or 0))
@@ -214,6 +234,41 @@ function M.settle(position, velocity, target, pos_band, vel_band)
         return target, 0, true
     end
     return position, velocity, false
+end
+
+-- Maps raw loading-screen-status messages and mpv load flags to one of the
+-- three Paper & Ink micro-stage labels: PROBING -> SYNTHESIZING -> BUFFERING.
+function M.stage_label(raw_status, file_loaded, tracks_ready)
+    local s = string.upper(tostring(raw_status or ""))
+    if s:find("SYNTH", 1, true) or s:find("MASTER", 1, true) or s:find("PREWARM", 1, true) then
+        return "SYNTHESIZING"
+    end
+    if s:find("BUFFER", 1, true) or s:find("CACHE", 1, true)
+        or s:find("PLAY", 1, true) or s:find("READY", 1, true) then
+        return "BUFFERING"
+    end
+    if s:find("PROB", 1, true) or s:find("SNIFF", 1, true)
+        or s:find("FAILOVER", 1, true) or s:find("SEARCH", 1, true) then
+        return "PROBING"
+    end
+    if file_loaded or tracks_ready then
+        return "BUFFERING"
+    end
+    return "PROBING"
+end
+
+-- Same three stages, phrased for the window titlebar (UTF-8 ellipsis). The
+-- loader no longer paints a canvas pill, so the progress text lives in the
+-- title where it survives a black or missing first frame.
+local STAGE_TITLES = {
+    PROBING = "Probing\226\128\166",
+    SYNTHESIZING = "Synthesizing\226\128\166",
+    BUFFERING = "Buffering\226\128\166",
+}
+
+function M.stage_title(raw_status, file_loaded, tracks_ready)
+    local label = M.stage_label(raw_status, file_loaded, tracks_ready)
+    return STAGE_TITLES[label] or "Probing\226\128\166"
 end
 
 return M

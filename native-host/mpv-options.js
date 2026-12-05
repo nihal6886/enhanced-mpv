@@ -32,7 +32,9 @@ const LEGACY_YTDL_EXTRACTOR_ARGS = Object.freeze([
 // rejected by libavformat's default allow-list. Allow every extension for
 // every site, not only relay or split-audio launches.
 const LAVF_ALLOW_ALL_EXTENSIONS = "allowed_extensions=ALL";
-const LAVF_IO_OPTIONS = "rw_timeout=8000000,reconnect=1,reconnect_streamed=1,reconnect_delay_max=2," +
+// 4 s per read (two attempts inside the host's 12 s no-frame ceiling) and a
+// 1 s reconnect delay, so a stalled open fails forward instead of hanging.
+const LAVF_IO_OPTIONS = "rw_timeout=4000000,reconnect=1,reconnect_streamed=1,reconnect_delay_max=1," +
   LAVF_ALLOW_ALL_EXTENSIONS;
 // mpv's KV list options append exactly one pair per -append flag; a packed
 // comma value stays a single unparsed item.
