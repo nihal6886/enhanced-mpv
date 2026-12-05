@@ -56,7 +56,7 @@ mpv is never forked or rebuilt. The project is Lua, `mpv.conf`, JavaScript, and 
 | **Stream capture and auth** | Copy URLs and headers by hand | Locked in the tab | Cross-frame sniffer that keeps per-iframe `Referer`, `Origin`, `Cookie`, `User-Agent` |
 | **Split-audio HLS** | Manual `--audio-file` | In-tab only | Audio paired automatically, attached with `audio-add`, relayed locally when protected (`stream-relay.js`) |
 | **Expiring signed URLs** | 403 once the token dies | Tab-bound | `token-horizon.js` reads the expiry already inside the URL and skips preparing manifests about to die. The page stays as the last failover rung to mint a fresh signature |
-| **Origin routing** | None | Single CDN | `origin-strategy.js` keeps a per-origin UCB1-style bandit, so origins that reach first frame get ranked higher next time |
+| **Origin routing** | None | Single CDN | `player-taxonomy.js` classifies CDN/player archetypes and feeds a contextual UCB1 bandit (`origin-strategy.js`) that ranks winning origins higher |
 | **Startup and IPC** | Cold process per URL | Instant | Speculative `prewarm` / `prepare`, hover-triggered probing, one persistent pipelined IPC session (`ipc-batch.js`) |
 | **Subtitles** | Manual load | Site-dependent | Local scan, OpenSubtitles hash lookup, and a scorer (`sub-evaluator.lua`) that weighs coverage, reading speed, character entropy, and language |
 | **UI and loading** | Minimal OSC | Site player | ModernZ, thumbfast, and a custom loader that follows your display refresh rate (60 to 144 Hz) |
@@ -202,13 +202,13 @@ sequenceDiagram
 
 ### Stream selection
 
-A deterministic scorer ranks every captured stream. Live traffic is the strongest signal: if the browser is downloading segments for a manifest, that manifest beats stubs and dead playlists. Muxed masters beat proxy wrappers, and pages yt-dlp supports (YouTube, Vimeo, Twitch, Reddit, X, Dailymotion, Bilibili) use the clean page URL instead of raw chunk URLs.
+A deterministic scorer ranks every captured stream, with offline weight calibration via `node scripts/train-scorer.js`. Live traffic is the strongest signal: if the browser is downloading segments for a manifest, that manifest beats stubs and dead playlists. Muxed masters beat proxy wrappers, `player-taxonomy.js` identifies CDN/player archetypes for cold-start priors, and pages yt-dlp supports (YouTube, Vimeo, Twitch, Reddit, X, Dailymotion, Bilibili) use the clean page URL instead of raw chunk URLs.
 
 Limits: 50 tracked streams per tab (LRU), one in-flight manifest probe per URL, 2.5 s manifest and 1.5 s liveness timeouts, no polling loops. If a stream dies, mpv moves to the next rung of the ladder.
 
 ### Split audio and protected streams
 
-A video-only HLS playlist is paired with the best audio-only playlist from the same tab, and the pair survives verification, promotion, and demotion. If the audio is protected, the host starts an authenticated localhost relay and attaches the audio with `audio-add` after `file-loaded`. The relay includes an in-memory segment ring (32 MiB, or 8 MiB under 8 GiB RAM) for protected playlists and first segments.
+A video-only HLS playlist is paired with the best audio-only playlist from the same tab, and the pair survives verification, promotion, demotion, and MSE quality switches (re-binding split audio on quality upgrades). If the audio is protected, the host starts an authenticated localhost relay and attaches the audio with `audio-add` after `file-loaded`. The relay includes an in-memory segment ring (32 MiB, or 8 MiB under 8 GiB RAM) for protected playlists and first segments.
 
 ### Subtitles
 
