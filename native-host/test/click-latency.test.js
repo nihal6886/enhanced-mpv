@@ -16,7 +16,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { attachPlannedSubtitles } = require("../index");
+const os = require("node:os");
+const { attachPlannedSubtitles, launchThin } = require("../index");
 
 const COOKIE_TTL_MS = 5000; // mirrors COOKIE_CACHE_TTL_MS in background.js
 
@@ -221,5 +222,54 @@ describe("click-path latency regression locks", () => {
     const attached = await pending;
     assert.equal(attached.length, 6, "every materialized subtitle must attach");
     assert.equal(started, 6, "the remaining two attachments must run after a lane frees");
+  });
+
+  it("bounds the thin launch's in-flight wait and never blocks the spawn on slow subtitles", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-click-"));
+    let cacheOptions = null;
+    let spawns = 0;
+    let materializeStarted = false;
+    const subtitles = [{ url: "https://cdn.example.test/en.vtt", language: "en", label: "English" }];
+    const deps = {
+      registryFile: path.join(dir, "players.json"),
+      lockTimeoutMs: 500,
+      retireTimeoutMs: 0,
+      readConfig: () => ({ launchMode: "replace" }),
+      resolveLaunchSource: async (_msg, options) => {
+        cacheOptions = options;
+        return {
+          playUrl: "https://cdn.example.test/video.mp4",
+          audioUrl: null,
+          headersPayload: {},
+          title: "Test Video",
+          duration: 10,
+          useYtdl: false,
+          cacheHit: true,
+          inFlightWaited: false,
+        };
+      },
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { spawns += 1; return { pid: 7000, unref() {} }; },
+      isProcessAlive: () => false,
+      processLooksLikeMpv: () => false,
+      sendIpc: async () => ({ error: "success", data: null }),
+      // A slow sidecar host: resolving after 600 ms must not delay the spawn.
+      materializeSubtitles: () => {
+        materializeStarted = true;
+        return new Promise((resolve) => setTimeout(() => resolve([]), 600));
+      },
+    };
+
+    const startedAt = Date.now();
+    const res = await launchThin({ action: "launch", url: "https://example.com/watch", subtitles }, deps);
+    const elapsed = Date.now() - startedAt;
+
+    assert.equal(res.ok, true);
+    assert.equal(spawns, 1);
+    assert.equal(materializeStarted, true, "subtitles are still fetched, just not waited on");
+    assert.equal(cacheOptions && cacheOptions.inFlightWaitMs, 1500,
+      "a running prewarm worker must not add its full 20 s wait to a click");
+    assert.ok(elapsed < 2000, `the spawn must not wait on slow subtitles (took ${elapsed} ms)`);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

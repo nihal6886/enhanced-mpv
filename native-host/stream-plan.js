@@ -1546,8 +1546,10 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
         kind: primary.kind,
         headers: primary.headers,
         start: primary.start,
-        subs: [],
-        audioFiles: [],
+        // A failover to this raw rung must keep the split audio (and subtitle
+        // sidecars) the primary carried, or rung 1 plays silent video.
+        subs: primary.subs || [],
+        audioFiles: primary.audioFiles || [],
         effectiveUrl: rawUrl,
       });
     }

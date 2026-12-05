@@ -1400,6 +1400,128 @@ describe("launchPlanned ladder", () => {
     assert.equal(result.planned, false);
   });
 
+  it("keeps the page title and the paired audio on a thin fallback launch", async () => {
+    const emitted = [];
+    let fallbackMessage = null;
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { throw new Error("must not spawn an empty playlist"); },
+      buildPlan: async () => ({
+        // A primary survived planning but carries no playable URL.
+        primary: {
+          kind: "hls-media",
+          title: "Plan title",
+          audioFiles: [{ url: audioUrl, headers: { Referer: "https://page.example.test/" } }],
+        },
+        fallbacks: [],
+        reasons: ["No playable stream"],
+      }),
+      launchThin: async (message) => { fallbackMessage = message; return { ok: true, pid: 432 }; },
+      isProcessAlive: () => false,
+    };
+    await launchPlanned({
+      action: "launchPlan",
+      intent: {
+        pageUrl: "https://page.example.test/watch",
+        title: "My Show",
+        candidates: [{ url: "https://cdn.example.test/a/master.m3u8", kind: "hls-master", staticScore: 900 }],
+      },
+    }, (event) => emitted.push(event), deps);
+
+    assert.equal(fallbackMessage.url, "https://page.example.test/watch");
+    assert.equal(fallbackMessage.title, "My Show",
+      "the retry must not show the raw URL in the titlebar");
+    assert.equal(fallbackMessage.audioUrl, audioUrl, "the paired split audio travels with the retry");
+    assert.deepEqual(fallbackMessage.audioHeaders, { Referer: "https://page.example.test/" });
+  });
+
+  it("reports a player that exits right after spawn without waiting out the no-frame ceiling", async () => {
+    const emitted = [];
+    const child = new FakeChild();
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async () => ({ error: "success", data: null }),
+      allowLoopback: true,
+      ipcWaitMs: 20,
+      hlsDurationWaitMs: 20,
+      pollMs: 200,
+      retireTimeoutMs: 10,
+      // Deliberately far above the wall-clock budget: the exit listener wins.
+      noFrameTimeoutMs: 5000,
+      isProcessAlive: () => false,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+    };
+    const startedAt = Date.now();
+    const pending = launchPlanned({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/first.mp4")],
+    }, (event) => emitted.push(event), deps);
+    await until(() => child.listenerCount("exit") > 0);
+    child.emit("exit", 0);
+    const result = await pending;
+
+    assert.ok(Date.now() - startedAt < 4000,
+      "an early exit must not wait out the 12 s no-frame ceiling");
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PLAN_NO_FRAME");
+    assert.equal(emitted.some((event) => event.event === "failed" &&
+      /exited before playback/.test(event.reason)), true);
+  });
+
+  it("binds the new rung's split audio after a failover", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] !== "get_property") return { error: "success", data: null };
+      if (command[1] === "idle-active") return { error: "success", data: false };
+      if (command[1] === "filename") return { error: "success", data: "raw.m3u8" };
+      return { error: "success", data: 0 };
+    };
+    const firstAudio = "https://hls.shegu.net/m3u8_proxy/8700/audio_a.m3u8";
+    const secondAudio = "https://hls.shegu.net/m3u8_proxy/8700/audio_b.m3u8";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { calls.push(["spawn"]); return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      ipcWaitMs: 20,
+      hlsDurationWaitMs: 20,
+      fileLoadedWaitMs: 200,
+      fileLoadedPollMs: 10,
+      pollMs: 200,
+      retireTimeoutMs: 10,
+      isProcessAlive: () => false,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [{ url: firstAudio }],
+        }),
+        fallbacks: [entry("http://127.0.0.1:9000/raw.m3u8", {
+          kind: "hls-video-only",
+          audioFiles: [{ url: secondAudio }],
+        })],
+        reasons: [],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "spawn"));
+    child.stdout.emit("data", Buffer.from(
+      'ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403"}\n'));
+    await until(() => calls.some((command) => command[0] === "audio-add" && command[1] === secondAudio));
+    child.emit("exit", 0);
+    await pending;
+
+    const added = calls.filter((command) => command[0] === "audio-add").map((command) => command[1]);
+    assert.ok(added.includes(secondAudio), "rung 1 must announce and add its own split audio");
+  });
+
   it("keeps working when the click payload url is not usable", async () => {
     const emitted = [];
     const deps = {
