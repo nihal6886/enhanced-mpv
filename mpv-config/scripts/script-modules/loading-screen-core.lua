@@ -257,4 +257,18 @@ function M.stage_label(raw_status, file_loaded, tracks_ready)
     return "PROBING"
 end
 
+-- Same three stages, phrased for the window titlebar (UTF-8 ellipsis). The
+-- loader no longer paints a canvas pill, so the progress text lives in the
+-- title where it survives a black or missing first frame.
+local STAGE_TITLES = {
+    PROBING = "Probing\226\128\166",
+    SYNTHESIZING = "Synthesizing\226\128\166",
+    BUFFERING = "Buffering\226\128\166",
+}
+
+function M.stage_title(raw_status, file_loaded, tracks_ready)
+    local label = M.stage_label(raw_status, file_loaded, tracks_ready)
+    return STAGE_TITLES[label] or "Probing\226\128\166"
+end
+
 return M

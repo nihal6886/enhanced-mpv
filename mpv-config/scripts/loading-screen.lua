@@ -63,6 +63,8 @@ pcall(function() overlay.z = 2000 end)
 local last_overlay_data, last_res_x, last_res_y
 local timer, started, minimum_visible_until, max_visible_deadline
 local arm_cold
+-- Forward-declared: frame_arrived() runs before the helpers are defined below.
+local restore_titlebar
 local start_file_seen = false
 local visible, cold_armed, tracks_ready, file_loaded = false, false, false, false
 local current_frame_ready, playback_restarted, has_video_track = false, false, true
@@ -80,6 +82,9 @@ local mouse_vx, mouse_vy = 0, 0
 local mouse_blend = 0
 local target_changed_at = 0
 local raw_stage_status = ""
+-- Stage telemetry lives in the window titlebar instead of an ASS pill.
+local last_window_title = nil
+local saved_title_template = nil
 -- Odometer columns: [1] ones (a spring chasing an integer), [2] tens (derived).
 local cols = { { pos = 0, vel = 0 }, { pos = 0, vel = 0 } }
 local cache_x, cache_y = 0, 0
@@ -147,10 +152,7 @@ local CANVAS_HEX = "#EFF3F3"
 local CANVAS_ASS = rgb_to_ass(CANVAS_HEX)
 local COUNTER_HEX = "#AFB2AF"
 local COUNTER_ASS = rgb_to_ass(COUNTER_HEX)
-local STAGE_INK_ASS = rgb_to_ass("#141514")
-local STAGE_LIME_ASS = rgb_to_ass("#B6E548")
 local COUNTER_FONT = "Goga"
-local STAGE_FONT = (TOKENS.fonts and TOKENS.fonts.ui) or "Segoe UI"
 local REFERENCE_STAGGER = 5 / 12
 local DIGIT_LIT = COUNTER_ASS
 local DIGIT_DARK = "8F928E"
@@ -308,6 +310,7 @@ local function frame_arrived()
     if visible and mp.get_time() >= (minimum_visible_until or 0) then
         set_progress(99)
         fade_started = mp.get_time()
+        restore_titlebar()
     end
 end
 local function remove_overlay()
@@ -323,8 +326,46 @@ local function remove_overlay()
     visible = false
     cold_armed, fade_started = false, nil
 end
+-- The base name shown before the stage suffix: the launcher's forced title
+-- wins, then mpv's own media title, then the product name.
+local function resolve_base_title()
+    local forced = mp.get_property("force-media-title", "") or ""
+    if forced ~= "" then return forced end
+    local media = mp.get_property("media-title", "") or ""
+    if media ~= "" then return media end
+    return "Enhanced MPV"
+end
+
+-- While the loader is up the window title reads "<name> · Buffering…", so the
+-- stage stays visible even when no video frame can be painted yet.
+local function update_titlebar_stage()
+    if not visible or fade_started then return end
+    if saved_title_template == nil then
+        saved_title_template = mp.get_property("title", "") or ""
+    end
+    local stage = CORE.stage_title(raw_stage_status, file_loaded, tracks_ready)
+    local next_title = resolve_base_title() .. " \194\183 " .. stage
+    if next_title ~= last_window_title then
+        last_window_title = next_title
+        mp.set_property("title", next_title)
+    end
+end
+
+-- Put the title back as the user (or mpv.conf's templated title) had it.
+function restore_titlebar()
+    if last_window_title == nil then return end
+    last_window_title = nil
+    if saved_title_template and saved_title_template:find("${", 1, true) then
+        mp.set_property("title", saved_title_template)
+    else
+        mp.set_property("title", resolve_base_title())
+    end
+    saved_title_template = nil
+end
+
 local function cleanup()
     if visible then trace("overlay removed") end
+    restore_titlebar()
     if end_file_timer then end_file_timer:kill(); end_file_timer = nil end
     remove_overlay()
     started, last_time, minimum_visible_until, max_visible_deadline = nil, 0, nil, nil
@@ -355,6 +396,7 @@ local function on_end_file(event)
                 if cold_armed and not fade_started then
                     trace("terminal end-file (" .. tostring(reason) .. ") without failover")
                     fade_started = mp.get_time()
+                    restore_titlebar()
                 end
             end)
         end
@@ -475,41 +517,6 @@ local function draw_digit(out, scale, alpha_hex, lift_px)
         digit_column(out, cols[place + 1].pos, x, base_y, scale, alpha_hex)
     end
 end
--- Minimalist Paper & Ink micro-stage badge (PROBING -> SYNTHESIZING -> BUFFERING)
--- rendered in #141514 / #B6E548 at bottom-left, sharing canvas alpha_hex.
-local function draw_stage_badge(out, scale, alpha_hex, lift_px)
-    local label = CORE.stage_label(raw_stage_status, file_loaded, tracks_ready)
-    local fs = math.max(11, CORE.round(13 * scale))
-    local pad_x = CORE.round(12 * scale)
-    local pill_h = CORE.round(24 * scale)
-    local pill_w = CORE.round(pad_x * 2 + #label * fs * 0.62 + 12 * scale)
-    local left = CORE.round(44 * scale)
-    local bottom = height - CORE.round(44 * scale) - (lift_px or 0)
-    local top = bottom - pill_h
-    local r = CORE.round(6 * scale)
-    out[#out + 1] = string.format(
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\alpha&H%s&\\p1}" ..
-        "m %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d " ..
-        "l %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d{\\p0}",
-        STAGE_INK_ASS, alpha_hex,
-        left + r, top, left, top, left, top, left, top + r,
-        left, bottom - r, left, bottom, left, bottom, left + r, bottom,
-        left + pill_w - r, bottom, left + pill_w, bottom, left + pill_w, bottom, left + pill_w, bottom - r,
-        left + pill_w, top + r, left + pill_w, top, left + pill_w, top, left + pill_w - r, top)
-    local dot_r = math.max(2, CORE.round(3 * scale))
-    local dot_cx = left + pad_x + dot_r
-    local dot_cy = CORE.round((top + bottom) * 0.5)
-    out[#out + 1] = string.format(
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\alpha&H%s&\\p1}" ..
-        "m %d %d l %d %d l %d %d l %d %d{\\p0}",
-        STAGE_LIME_ASS, alpha_hex,
-        dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy - dot_r,
-        dot_cx + dot_r, dot_cy + dot_r, dot_cx - dot_r, dot_cy + dot_r)
-    out[#out + 1] = string.format(
-        "{\\an4\\pos(%d,%d)\\bord0\\shad0\\1c&H%s&\\alpha&H%s&\\fn%s\\fs%d\\b1}%s",
-        dot_cx + dot_r + CORE.round(7 * scale), dot_cy,
-        STAGE_LIME_ASS, alpha_hex, STAGE_FONT, fs, label)
-end
 -- Pace the timer to the real display refresh (display-fps, clamped 60..144 Hz,
 -- 60 Hz when unknown). Writing timeout only changes the next period, so a
 -- monitor change never restarts the timer or the animation.
@@ -619,12 +626,14 @@ local function tick(now)
     if not fade_started and max_visible_deadline and now >= max_visible_deadline then
         trace("ceiling " .. MAX_VISIBLE_SECONDS .. "s reached without a ready frame")
         fade_started = now
+        restore_titlebar()
     end
     local dt = CORE.frame_dt(now, last_time, 0.05)
     last_time = now
     if current_frame_ready and not fade_started and now >= (minimum_visible_until or 0) then
         set_progress(99)
         fade_started = now
+        restore_titlebar()
     end
     -- The reference trail is a 12-sticker effect tuned at 60 Hz. Reducing the
     -- count under load collapses the stickers onto one coordinate, so every
@@ -720,7 +729,7 @@ local function tick(now)
         " l 0 " .. curtain_h .. " l 0 0{\\p0}"
     -- The newest active badge is first, so it keeps overlay id 22 on top.
     render_sticker_overlays(active, #active)
-    draw_stage_badge(out, scale, alpha_hex, lift_px)
+    update_titlebar_stage()
     draw_digit(out, scale, alpha_hex, lift_px)
     -- Skip the update when nothing changed (settled digits, opaque canvas).
     local data = table.concat(out, "\n")
@@ -765,6 +774,7 @@ arm_cold = function(restart)
             reset_trail(cx, cy)
             reset_progress(4)
             started = mp.get_time()
+            last_window_title = nil
         end
         target_progress = math.max(target_progress, 4)
         return
@@ -856,6 +866,7 @@ mp.register_event("shutdown", cleanup)
 mp.register_script_message("enhanced-mpv-loading", function() arm_cold(true) end)
 mp.register_script_message("loading-screen-status", function(status)
     raw_stage_status = tostring(status or "")
+    update_titlebar_stage()
 end)
 mp.register_script_message("enhanced-mpv-focus", function() end)
 

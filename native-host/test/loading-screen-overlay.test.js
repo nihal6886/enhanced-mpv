@@ -57,6 +57,19 @@ describe("loading screen sticker overlays", () => {
     assert.match(addBody, /overlay_put\(id, badge\.asset, x, y\)/);
   });
 
+  it("renders only the canvas backdrop and the 2-digit odometer, with no stage pill", () => {
+    const tick = section("    local out = draw_buffer", "    -- Skip the update when nothing changed");
+    assert.ok(tick.includes("draw_digit(out, scale, alpha_hex, lift_px)"),
+      "the odometer is the only painted text layer");
+    assert.ok(tick.includes("update_titlebar_stage()"),
+      "the stage is reported through the window title instead");
+    assert.equal(SOURCE.includes("draw_stage_badge"), false,
+      "the ASS stage pill is gone");
+    assert.equal(/STAGE_(INK|LIME)_ASS/.test(SOURCE), false);
+    assert.match(SOURCE, /local back = CANVAS_ASS/);
+    assert.match(SOURCE, /local CANVAS_HEX = "#EFF3F3"/);
+  });
+
   it("still frees every overlay id on teardown", () => {
     const remove = section("local function remove_overlay", "local function cleanup");
     assert.match(remove, /for id = 11, 22 do[\s\S]*overlay-remove/);
