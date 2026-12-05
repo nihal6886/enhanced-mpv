@@ -84,6 +84,22 @@ function deletePreparedEntry(cacheDir, url) {
   try { fs.unlinkSync(entryFile(cacheDir, urlHash(url))); } catch { /* already gone */ }
 }
 
+// A prepared plan belongs to the page (and the token) that produced it. When
+// that page navigates away, drop the JSON entry and the temp master it points
+// at so a later click re-probes instead of promoting a superseded manifest.
+function invalidatePrepared(urls = [], options = {}) {
+  const cacheDir = prepareCacheDir(options);
+  let removed = 0;
+  for (const url of Array.isArray(urls) ? urls : []) {
+    if (typeof url !== "string" || !url) continue;
+    const entry = readJsonSafe(entryFile(cacheDir, urlHash(url)));
+    if (entry) removeSynthesizedMaster(entry);
+    deletePreparedEntry(cacheDir, url);
+    removed += 1;
+  }
+  return removed;
+}
+
 function verdictFor(result) {
   if (!result) return "failed";
   if (result.ok) return "playable";
@@ -452,6 +468,7 @@ module.exports = {
   entryFile,
   entryFromProbe,
   isEntryLive,
+  invalidatePrepared,
   writePrepared,
   readPrepared,
   isPreparedFresh,

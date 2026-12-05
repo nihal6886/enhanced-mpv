@@ -237,6 +237,15 @@ async function handle(msg, deps = {}) {
       return resolveCache.prewarm(msg.url || msg.videoId, msg);
     case "prepare":
       return prepareStreams(msg, deps);
+    case "invalidatePrepare": {
+      // The extension dropped this page (reload, cross-origin hop, player
+      // closed). Prepared entries for its now-stale manifests must go too.
+      const invalidated = (deps.prepareCache || prepareCache).invalidatePrepared(
+        Array.isArray(msg.urls) ? msg.urls : [],
+        deps.cacheDir ? { cacheDir: deps.cacheDir } : {},
+      );
+      return { ok: true, error: null, code: "OK", invalidated, command: [] };
+    }
     case "launch":
       return launchThin(msg);
     case "launchPlan":

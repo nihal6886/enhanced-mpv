@@ -171,10 +171,18 @@ function telemetryValue(value) {
   return value === null || value === undefined || value === "" ? "–" : String(value);
 }
 
+// The popup is per-tab, but launchStatus lives in session storage for the whole
+// extension. A launch owned by another tab must not be painted (or shown as an
+// error) here.
+let popupTabId = null;
+function launchStatusBelongsToTab(status) {
+  return !(status && status.tabId != null && popupTabId != null && status.tabId !== popupTabId);
+}
+
 function renderLaunchStatus(status) {
   const box = $("launchStatus");
   if (!box) return;
-  if (!status || !status.state) {
+  if (!status || !status.state || !launchStatusBelongsToTab(status)) {
     box.hidden = true;
     return;
   }
@@ -216,8 +224,14 @@ async function refreshLaunchStatus() {
     if (!chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== "function") return;
     const stored = await chrome.storage.session.get("launchStatus");
     const status = stored && stored.launchStatus;
+    if (popupTabId == null) {
+      const tab = await activeTab().catch(() => null);
+      popupTabId = tab && tab.id != null ? tab.id : null;
+    }
     renderLaunchStatus(status);
-    if (status && status.state === "failed") showError({ ok: false, error: status.error, code: status.code });
+    if (status && status.state === "failed" && launchStatusBelongsToTab(status)) {
+      showError({ ok: false, error: status.error, code: status.code });
+    }
   } catch { /* no stored status yet */ }
 }
 
@@ -259,6 +273,7 @@ function applyPopupState(state) {
 
 async function load() {
   const tab = await activeTab();
+  popupTabId = tab && tab.id != null ? tab.id : null;
   if (tab) {
     if ($("pageTitle")) $("pageTitle").textContent = tab.title || tab.url || "";
     let state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
@@ -793,7 +808,7 @@ if (chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessag
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.type !== "launchStatus") return;
     renderLaunchStatus(msg.status);
-    if (msg.status && msg.status.state === "failed") {
+    if (msg.status && msg.status.state === "failed" && launchStatusBelongsToTab(msg.status)) {
       showError({ ok: false, error: msg.status.error || "Launch failed", code: msg.status.code });
     }
   });

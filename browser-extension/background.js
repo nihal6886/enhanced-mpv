@@ -379,6 +379,9 @@ function hasLiveTraffic(tabId, url) {
 
 function emptyState() {
   return {
+    // Monotonic per-tab page epoch. It is bumped by resetTabState so a late
+    // async probe can tell its captures belong to a page that no longer exists.
+    generation: 0,
     videos: [],
     audioStreams: [],
     subs: [],
@@ -537,6 +540,15 @@ const LAUNCH_TELEMETRY_TTL_MS = 90_000;
 function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   const prev = tabState.get(tabId);
   const fresh = emptyState();
+  fresh.generation = (Number(prev && prev.generation) || 0) + 1;
+  // Every URL captured on the page being replaced loses its sticky evidence:
+  // a hot-attach marker would silence the new page's split-audio attach and a
+  // cached liveness verdict would keep a dead manifest "verified" forever.
+  const staleUrls = prev
+    ? [...(prev.videos || []), ...(prev.audioStreams || [])].map((item) => item && item.url).filter(Boolean)
+    : [];
+  clearTabHotAttached(tabId);
+  clearTabLivenessCache(staleUrls);
   if (prev && preserveTelemetry) {
     const launched = prev.lastLaunch;
     const launchedAt = launched ? Number(launched.at || launched.time || 0) : 0;
@@ -555,6 +567,9 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   for (const [k] of preResolveInFlight) if (k.startsWith(tabId + "|")) preResolveInFlight.delete(k);
   for (const k of [...audioProbeDone]) if (k.startsWith(tabId + "|")) audioProbeDone.delete(k);
   for (const [k] of audioRecoveryInFlight) if (k.startsWith(tabId + "|")) audioRecoveryInFlight.delete(k);
+  // A prewarmed plan belongs to the page that produced it. Drop it so the next
+  // click re-probes instead of trusting a manifest this page no longer owns.
+  if (staleUrls.length) void nativeSend({ action: "invalidatePrepare", urls: staleUrls.slice(0, 8) });
   clearTimeout(persistTimers.get(tabId)); persistTimers.delete(tabId);
   persist(tabId);
   return fresh;
@@ -998,6 +1013,22 @@ const audioProbeDone = new Set();
 const audioRecoveryInFlight = new Map();
 const HOT_ATTACH_WINDOW_MS = 15000;
 const hotAttached = new Set();
+
+// Sticky per-tab bookkeeping. Both structures are keyed `${tabId}|...`, so a
+// reset for one tab deletes exactly that tab's entries and nothing else.
+function clearTabHotAttached(tabId) {
+  if (tabId == null || tabId < 0) return;
+  const prefix = tabId + "|";
+  for (const key of [...hotAttached]) {
+    if (key.startsWith(prefix)) hotAttached.delete(key);
+  }
+}
+
+function clearTabLivenessCache(urls) {
+  for (const url of Array.isArray(urls) ? urls : []) {
+    if (typeof url === "string" && url) livenessCache.delete(url);
+  }
+}
 
 function isVideoOnlyVideo(v) {
   if (!v || !/\.m3u8(?:$|[?#])/i.test(v.url || "")) return false;
@@ -1672,6 +1703,10 @@ function legacyScoreStreamCandidate(url, headers, tabId, allVideos = [], audioSt
 }
 
 const livenessCache = new Map();
+// A liveness verdict is a snapshot of one moment: a signed manifest that
+// answered 206 ten minutes ago (or an hour ago, in a long-lived worker) may be
+// a 403 now. Expiring the cache keeps repair rungs honest.
+const LIVENESS_CACHE_TTL_MS = 30_000;
 const LIVENESS_PROBE_TIMEOUT_MS = 1500;
 const LIVENESS_MAX_PARALLEL = 3;
 const LIVENESS_MAX_BYTES = 2048;
@@ -1684,10 +1719,12 @@ async function probeLivenessParallel(candidates) {
     while (next < queue.length) {
       const candidate = queue[next++];
       const url = candidate.url;
-      if (livenessCache.has(url)) {
-        results.set(url, { url, ...livenessCache.get(url) });
+      const cached = livenessCache.get(url);
+      if (cached && Date.now() - Number(cached.cachedAt || 0) <= LIVENESS_CACHE_TTL_MS) {
+        results.set(url, { url, ...cached });
         continue;
       }
+      livenessCache.delete(url);
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), LIVENESS_PROBE_TIMEOUT_MS);
       try {
@@ -1721,11 +1758,11 @@ async function probeLivenessParallel(candidates) {
           text.includes("#EXTINF") || text.includes("<MPD") ||
           (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70);
         const result = { status: res.status, verified: res.ok && !isHtml && mediaSig, mediaSig, isHtml };
-        livenessCache.set(url, result);
+        livenessCache.set(url, { ...result, cachedAt: Date.now() });
         results.set(url, { url, ...result });
       } catch (e) {
         const result = { status: 0, verified: false, error: String(e) };
-        livenessCache.set(url, result);
+        livenessCache.set(url, { ...result, cachedAt: Date.now() });
         results.set(url, { url, ...result });
       } finally {
         clearTimeout(timeout);
@@ -3544,6 +3581,36 @@ function recordLaunchEvent(event) {
   return emitLaunchStatus(applyLaunchEvent(launchStatus, event, Date.now()));
 }
 
+// A finished player session leaves no launch-specific evidence behind. An
+// expired signed URL must not become rung 0 of the next click, a hot-attach
+// marker would silence the next split-audio attach, and a cached liveness
+// verdict would keep that same dead URL "verified" for the worker's lifetime.
+function pruneTabAfterLaunch(tabId, eventName, exitCode = null) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  clearTabHotAttached(tabId);
+  const state = tabState.get(tabId);
+  if (!state) return;
+  const urls = [...(state.videos || []), ...(state.audioStreams || [])]
+    .map((item) => item && item.url)
+    .filter(Boolean);
+  clearTabLivenessCache(urls);
+  if (urls.length) void nativeSend({ action: "invalidatePrepare", urls: urls.slice(0, 8) });
+  const videos = Array.isArray(state.videos) ? state.videos : [];
+  const pruned = videos.filter((video) => {
+    if (!video || typeof video.url !== "string" || !video.url) return false;
+    if (video.failedAt) return false;
+    const horizon = remainingTokenHorizonMs(video.url, Date.now());
+    return !(horizon != null && horizon <= 0);
+  });
+  if (pruned.length !== videos.length) {
+    state.videos = pruned.sort((a, b) => (b.score || 0) - (a.score || 0));
+  }
+  // A clean end (mpv exited through eof/quit) finishes the launch telemetry; a
+  // failure keeps it so the popup can still explain what went wrong.
+  if (eventName === "ended" && (exitCode == null || Number(exitCode) === 0)) state.lastLaunch = null;
+  void persist(tabId);
+}
+
 function markThinLaunchFallback(result) {
   const base = launchStatus || launchStatusBase();
   return emitLaunchStatus({
@@ -3560,6 +3627,9 @@ function markThinLaunchFallback(result) {
 // started (or failed). The port stays open across playback so host events keep
 // updating the stored status, and is closed on ended/failed.
 function openLaunchPort(planMessage, retryPayload = null) {
+  const plannedTabId = planMessage && planMessage.intent && Number.isInteger(planMessage.intent.tabId)
+    ? planMessage.intent.tabId
+    : null;
   return new Promise((resolve) => {
     let port = null;
     let settled = false;
@@ -3600,6 +3670,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
           } else if (message.event === "failed") {
             const wasSettled = settled;
             closePort();
+            pruneTabAfterLaunch(plannedTabId, "failed");
             const failure = { ok: false, error: message.reason || "launch failed", code: message.code || "LAUNCH_FAILED", command: [] };
             settle({ result: failure });
             // The port settles at "started", so a manifest that dies later
@@ -3612,6 +3683,8 @@ function openLaunchPort(planMessage, retryPayload = null) {
             }
           } else if (message.event === "ended") {
             closePort();
+            pruneTabAfterLaunch(plannedTabId, "ended",
+              Number.isFinite(Number(message.code)) ? Number(message.code) : null);
             settle({ result: { ok: status.state !== "failed", error: null, code: "OK", planned: true, command: [] } });
           }
           return;
@@ -3635,6 +3708,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
           // The provider port vanished while the player was still ours: that is a
           // lost host, not a clean end of playback.
           recordLaunchEvent({ event: "ended", code: null, cause: "host-lost" });
+          pruneTabAfterLaunch(plannedTabId, "host-lost");
         }
       });
     }
@@ -3899,6 +3973,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const closing = tabState.get(tabId);
+  if (closing) {
+    clearTabLivenessCache([...(closing.videos || []), ...(closing.audioStreams || [])]
+      .map((item) => item && item.url)
+      .filter(Boolean));
+  }
+  clearTabHotAttached(tabId);
   tabState.delete(tabId);
   liveTraffic.delete(tabId);
   chunkManifestMap.delete(tabId);
@@ -3959,18 +4040,35 @@ async function maybePrewarmYoutubeUrl(url) {
   }
 }
 
+// A reload (F5 / location.reload) reports status "loading" for the URL the tab
+// already shows. It starts a new document, exactly like a cross-origin hop.
+function isHardReload(tabId, change) {
+  if (!change || change.status !== "loading" || !change.url) return false;
+  const current = getState(tabId).page && getState(tabId).page.url;
+  if (!current) return false;
+  const stem = (value) => String(value || "").split("#")[0];
+  return stem(change.url) === stem(current);
+}
+
 function isRealNavigation(tabId, change) {
   if (change.status === "loading" && change.url) return true;
   return change.status === "complete" && change.favIconUrl === undefined &&
     Boolean(change.url) && change.url !== getState(tabId).page.url;
 }
 
+function navigationResetReason(tabId, change) {
+  if (isHardReload(tabId, change)) return "hard-reload";
+  const current = getState(tabId).page && getState(tabId).page.url;
+  return current && safeOrigin(current) !== safeOrigin(change.url)
+    ? "cross-origin-navigation"
+    : "full-navigation";
+}
+
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (isRealNavigation(tabId, change)) {
-    resetTabState(tabId, {
-      reason: "full-navigation",
-      preserveTelemetry: { url: change.url, origin: safeOrigin(change.url) }
-    });
+    // The document is gone, so its telemetry is gone with it. Only a same-origin
+    // pushState (spaNavigate) keeps nowPlaying/lastLaunch alive.
+    resetTabState(tabId, { reason: navigationResetReason(tabId, change), preserveTelemetry: null });
   }
   const tabUrl = (change && change.url) || (tab && tab.url) || "";
   if (tabUrl) {
