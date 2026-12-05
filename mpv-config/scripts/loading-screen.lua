@@ -76,8 +76,10 @@ local live_buffer, active_buffer = {}, {}
 local ticking = false
 local mouse_x, mouse_y, last_mouse_time = 0, 0, 0
 local previous_mouse_x, previous_mouse_y = 0, 0
+local mouse_vx, mouse_vy = 0, 0
 local mouse_blend = 0
 local target_changed_at = 0
+local raw_stage_status = ""
 -- Odometer columns: [1] ones (a spring chasing an integer), [2] tens (derived).
 local cols = { { pos = 0, vel = 0 }, { pos = 0, vel = 0 } }
 local cache_x, cache_y = 0, 0
@@ -124,6 +126,8 @@ local EXIT_OMEGA, EXIT_STAGGER = 14, 0.008
 local INTRO_FADE, INTRO_DELAY = 0.16, 0.10
 -- The tracked target blends idle path -> pointer so a hover start never teleports it.
 local BLEND_UP, BLEND_DOWN = 0.07, 0.5
+-- Velocity-smoothed cursor prediction: filters jitter and projects a short lead.
+local POINTER_VEL_TAU, POINTER_LEAD_S, POINTER_LEAD_MAX_PX = 0.045, 0.018, 42
 -- Odometer ones column: a crisp ~0.25 s roll per digit with a tiny settle. The
 -- tens column is derived from it (CORE.tens_position) so both roll together.
 local ODO_ONES = { omega = 22, zeta = 0.9 }
@@ -137,12 +141,16 @@ local function rgb_to_ass(hex)
 end
 -- Loader-only surfaces stay local: TOKENS.ass.canvas is dark for other UI,
 -- and changing that shared token must never paint the loader black.
--- Reference preloader: #EFF3F3 canvas, #AFB2AF counter squares/digits.
+-- Reference preloader: #EFF3F3 canvas, #AFB2AF counter squares/digits,
+-- #141514 / #B6E548 Paper & Ink micro-stage badge.
 local CANVAS_HEX = "#EFF3F3"
 local CANVAS_ASS = rgb_to_ass(CANVAS_HEX)
 local COUNTER_HEX = "#AFB2AF"
 local COUNTER_ASS = rgb_to_ass(COUNTER_HEX)
+local STAGE_INK_ASS = rgb_to_ass("#141514")
+local STAGE_LIME_ASS = rgb_to_ass("#B6E548")
 local COUNTER_FONT = "Goga"
+local STAGE_FONT = (TOKENS.fonts and TOKENS.fonts.ui) or "Segoe UI"
 local REFERENCE_STAGGER = 5 / 12
 local DIGIT_LIT = COUNTER_ASS
 local DIGIT_DARK = "8F928E"
@@ -166,9 +174,10 @@ end
 -- a cold remote start on slow links and short enough not to look hung.
 local MAX_VISIBLE_SECONDS = clamp(tonumber(opts.max_visible) or 20, 2, 300)
 local END_FILE_GRACE = clamp(tonumber(opts.end_file_grace) or 1.5, 0.1, 10)
--- Reveal: the canvas fades over two thirds of it while the badges leave.
+-- Reveal: seamless 110 ms curtain-lift alpha dissolve while stickers peel out.
 local REVEAL_TOTAL = clamp(tonumber(opts.reveal) or 0.45, 0.15, 2)
-local REVEAL_FADE = REVEAL_TOTAL * 0.66
+local CURTAIN_LIFT = 0.11
+local REVEAL_FADE = math.min(REVEAL_TOTAL * 0.66, CURTAIN_LIFT)
 local CREEP = opts.creep ~= false and opts.creep ~= "no"
 local fallback_traced = false
 local end_file_timer
@@ -325,7 +334,8 @@ local function cleanup()
     playback_restarted, has_video_track = false, true
     last_spawn_x, last_spawn_y = 0, 0
     img_position, z_index, intro_spawned = 0, 1, 0
-    mouse_blend = 0
+    mouse_vx, mouse_vy, mouse_blend = 0, 0, 0
+    raw_stage_status = ""
 end
 local function on_end_file(event)
     -- Replacing a paused prewarm item or a fast 403/404 emits end-file during a
@@ -411,7 +421,7 @@ local function begin_reveal(live, cx, cy, w, h)
     end
 end
 -- ASS alpha: 0 is opaque. The canvas eases in (0.16 s, quadratic) at arm time and
--- fades out with a cubic ease-out during the reveal; canvas, digits share the same byte (badges are bitmaps).
+-- dissolves with a 110 ms cubic curtain-lift ease-out during the reveal.
 local function canvas_alpha(now)
     local opacity = 1
     if started then
@@ -421,6 +431,11 @@ local function canvas_alpha(now)
         opacity = opacity * (1 - CORE.ease_out_cubic((now - fade_started) / REVEAL_FADE))
     end
     return math.floor((1 - opacity) * 255 + 0.5)
+end
+local function curtain_lift_offset(now, h)
+    if not fade_started then return 0 end
+    local progress = CORE.ease_out_cubic(clamp((now - fade_started) / CURTAIN_LIFT, 0, 1))
+    return CORE.round(h * 0.05 * progress)
 end
 local function digit_event(out, x, y, digit, color, band, fs, alpha_hex)
     out[#out + 1] = string.format(
@@ -450,15 +465,50 @@ local function digit_column(out, pos, x, y, scale, alpha_hex)
         end
     end
 end
-local function draw_digit(out, scale, alpha_hex)
+local function draw_digit(out, scale, alpha_hex, lift_px)
     -- Two individually clipped columns form a rolling 00..99 odometer (no % symbol).
     -- place 0 = ones (rightmost), place 1 = tens (to its left), so 47 reads "47".
-    local right, base_y = width - 86 * scale, height - 104 * scale
+    local right, base_y = width - 86 * scale, height - 104 * scale - (lift_px or 0)
     local step_x = 96 * scale
     for place = 1, 0, -1 do
         local x = right - place * step_x
         digit_column(out, cols[place + 1].pos, x, base_y, scale, alpha_hex)
     end
+end
+-- Minimalist Paper & Ink micro-stage badge (PROBING -> SYNTHESIZING -> BUFFERING)
+-- rendered in #141514 / #B6E548 at bottom-left, sharing canvas alpha_hex.
+local function draw_stage_badge(out, scale, alpha_hex, lift_px)
+    local label = CORE.stage_label(raw_stage_status, file_loaded, tracks_ready)
+    local fs = math.max(11, CORE.round(13 * scale))
+    local pad_x = CORE.round(12 * scale)
+    local pill_h = CORE.round(24 * scale)
+    local pill_w = CORE.round(pad_x * 2 + #label * fs * 0.62 + 12 * scale)
+    local left = CORE.round(44 * scale)
+    local bottom = height - CORE.round(44 * scale) - (lift_px or 0)
+    local top = bottom - pill_h
+    local r = CORE.round(6 * scale)
+    out[#out + 1] = string.format(
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\alpha&H%s&\\p1}" ..
+        "m %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d " ..
+        "l %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d{\\p0}",
+        STAGE_INK_ASS, alpha_hex,
+        left + r, top, left, top, left, top, left, top + r,
+        left, bottom - r, left, bottom, left, bottom, left + r, bottom,
+        left + pill_w - r, bottom, left + pill_w, bottom, left + pill_w, bottom, left + pill_w, bottom - r,
+        left + pill_w, top + r, left + pill_w, top, left + pill_w, top, left + pill_w - r, top)
+    local dot_r = math.max(2, CORE.round(3 * scale))
+    local dot_cx = left + pad_x + dot_r
+    local dot_cy = CORE.round((top + bottom) * 0.5)
+    out[#out + 1] = string.format(
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\alpha&H%s&\\p1}" ..
+        "m %d %d l %d %d l %d %d l %d %d{\\p0}",
+        STAGE_LIME_ASS, alpha_hex,
+        dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy - dot_r,
+        dot_cx + dot_r, dot_cy + dot_r, dot_cx - dot_r, dot_cy + dot_r)
+    out[#out + 1] = string.format(
+        "{\\an4\\pos(%d,%d)\\bord0\\shad0\\1c&H%s&\\alpha&H%s&\\fn%s\\fs%d\\b1}%s",
+        dot_cx + dot_r + CORE.round(7 * scale), dot_cy,
+        STAGE_LIME_ASS, alpha_hex, STAGE_FONT, fs, label)
 end
 -- Pace the timer to the real display refresh (display-fps, clamped 60..144 Hz,
 -- 60 Hz when unknown). Writing timeout only changes the next period, so a
@@ -590,10 +640,13 @@ local function tick(now)
     -- so drive the same cursor along the established Lissajous idle path.
     local mouse = mp.get_property_native("mouse-pos")
     local hover = mouse and mouse.hover == true
+    local inv_dt = dt > 0 and 1 / dt or 0
     if mouse and mouse.x and mouse.y then
         mouse_x, mouse_y = mouse.x, mouse.y
-        local mouse_delta = math.abs(mouse_x - previous_mouse_x) + math.abs(mouse_y - previous_mouse_y)
-        if hover and mouse_delta > 0.7 then last_mouse_time = now end
+        local dx_m, dy_m = mouse_x - previous_mouse_x, mouse_y - previous_mouse_y
+        if hover and math.abs(dx_m) + math.abs(dy_m) > 0.7 then last_mouse_time = now end
+        mouse_vx, mouse_vy = CORE.smooth_velocity(
+            mouse_vx, mouse_vy, dx_m * inv_dt, dy_m * inv_dt, dt, POINTER_VEL_TAU)
         previous_mouse_x, previous_mouse_y = mouse_x, mouse_y
     end
     local idle = not hover or now - last_mouse_time > 0.8
@@ -604,14 +657,15 @@ local function tick(now)
     tx = cx + (tx - cx) * math.cos(precession) + math.min(w, h) * 0.042 * math.sin(angle * 0.5)
     local ty = cy + math.min(w, h) * 0.21 * math.sin(angle * 2) +
         math.min(w, h) * 0.026 * math.cos(angle * 0.5)
-    -- Blend idle path -> pointer instead of switching: the target glides to the
-    -- cursor (fast) and drifts back to the idle path (slow), so it never
-    -- teleports and never lays a long streak of badges across the screen.
+    -- Blend idle path -> velocity-predicted pointer instead of switching: the
+    -- target glides to the cursor (fast) and drifts back to the idle path (slow).
     local blend_goal = idle and 0 or 1
     local tau = blend_goal > mouse_blend and BLEND_UP or BLEND_DOWN
     mouse_blend = mouse_blend + (blend_goal - mouse_blend) * (1 - math.exp(-dt / tau))
     tx = tx + (mouse_x - tx) * mouse_blend
     ty = ty + (mouse_y - ty) * mouse_blend
+    tx, ty = CORE.predict_target(
+        tx, ty, mouse_vx * mouse_blend, mouse_vy * mouse_blend, POINTER_LEAD_S, POINTER_LEAD_MAX_PX)
 
     -- cacheMousePos: exactly 0.1 of the remaining distance per 60 Hz frame,
     -- normalized by dt so neither a dropped frame nor a 144 Hz tick changes the follow speed.
@@ -620,7 +674,6 @@ local function tick(now)
     cache_x = cache_x + (tx - cache_x) * factor
     cache_y = cache_y + (ty - cache_y) * factor
     -- Head velocity: new badges are born carrying a share of it.
-    local inv_dt = dt > 0 and 1 / dt or 0
     local birth_vx, birth_vy = limit_vector(
         (cache_x - old_cache_x) * inv_dt * ENTER_INHERIT,
         (cache_y - old_cache_y) * inv_dt * ENTER_INHERIT, MAX_BIRTH_SPEED)
@@ -635,12 +688,7 @@ local function tick(now)
             intro_spawned = intro_spawned + 1
             last_spawn_x, last_spawn_y = tx, ty
         else
-            -- Walk the pointer segment in spacing-sized steps. A fast flick now
-            -- leaves an even chain instead of one badge at the endpoint, and the
-            -- newest step is born last so it stays on top (overlay id 22).
-            -- The walk starts from a FIXED origin: stepping from the updated
-            -- last_spawn while also scaling dx compounds (2 steps land 50% past
-            -- the pointer, 4 steps 150% past, and a stall feeds back to infinity).
+            -- Walk the pointer segment in spacing-sized steps from a fixed origin.
             local origin_x, origin_y = last_spawn_x, last_spawn_y
             local dx, dy = tx - origin_x, ty - origin_y
             local distance = math.sqrt(dx * dx + dy * dy)
@@ -660,17 +708,20 @@ local function tick(now)
 
     local alpha = canvas_alpha(now)
     local alpha_hex = string.format("%02X", alpha)
+    local lift_px = curtain_lift_offset(now, h)
+    local curtain_h = math.max(0, h - lift_px)
     local out = draw_buffer
     for i = #out, 1, -1 do out[i] = nil end
     local back = CANVAS_ASS
     -- ASS alpha is hex: %02X keeps 00 (opaque) while loading so the warm
-    -- off-white canvas is actually painted, and fades to FF during the reveal.
+    -- off-white canvas is actually painted, and dissolves via curtain lift.
     out[#out + 1] = "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H" .. back ..
-        "&\\alpha&H" .. alpha_hex .. "&\\p1}m 0 0 l " .. w .. " 0 l " .. w .. " " .. h ..
-        " l 0 " .. h .. " l 0 0{\\p0}"
+        "&\\alpha&H" .. alpha_hex .. "&\\p1}m 0 0 l " .. w .. " 0 l " .. w .. " " .. curtain_h ..
+        " l 0 " .. curtain_h .. " l 0 0{\\p0}"
     -- The newest active badge is first, so it keeps overlay id 22 on top.
     render_sticker_overlays(active, #active)
-    draw_digit(out, scale, alpha_hex)
+    draw_stage_badge(out, scale, alpha_hex, lift_px)
+    draw_digit(out, scale, alpha_hex, lift_px)
     -- Skip the update when nothing changed (settled digits, opaque canvas).
     local data = table.concat(out, "\n")
     if data ~= last_overlay_data or w ~= last_res_x or h ~= last_res_y then
@@ -684,7 +735,7 @@ local function reset_trail(cx, cy)
     cache_x, cache_y = cx, cy
     last_spawn_x, last_spawn_y = cx, cy
     img_position, z_index, intro_spawned = 0, 1, 0
-    mouse_blend = 0
+    mouse_vx, mouse_vy, mouse_blend = 0, 0, 0
     for i = 1, 12 do
         local b = stickers[i]
         b.x, b.y, b.vx, b.vy = cx, cy, 0, 0
@@ -803,6 +854,9 @@ mp.register_event("shutdown", cleanup)
 
 -- Hosts may arm early too; start-file is the reliable cold and reuse fallback.
 mp.register_script_message("enhanced-mpv-loading", function() arm_cold(true) end)
+mp.register_script_message("loading-screen-status", function(status)
+    raw_stage_status = tostring(status or "")
+end)
 mp.register_script_message("enhanced-mpv-focus", function() end)
 
 -- A thin-host cold launch passes --force-window=immediate, so the window exists
