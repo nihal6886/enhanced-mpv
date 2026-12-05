@@ -1298,6 +1298,58 @@ describe("Card S4b: popup live launch status", () => {
   });
 });
 
+function messageBackground(harness, msg, sender) {
+  return new Promise((resolve) => {
+    harness.onMessageListeners[0](msg, sender, resolve);
+  });
+}
+
+describe("behavioral autoPrewarm intent", () => {
+  it("schedules nothing from a background tab", async () => {
+    const h = createBackgroundHarness();
+    const scheduled = [];
+    h.bg.schedulePrepareHint = (tabId) => scheduled.push(tabId);
+    h.bg.getState(7).nowPlaying = { paused: false, currentTime: 12, decodedByteGrowth: 0 };
+    const result = await messageBackground(
+      h,
+      { type: "autoPrewarm", playing: true },
+      { tab: { id: 7, active: false } },
+    );
+    assert.equal(result.scheduled, false);
+    assert.equal(result.intentScore < 0.70, true);
+    assert.deepEqual(scheduled, []);
+  });
+
+  it("schedules an active playing tab through the prepare hint", async () => {
+    const h = createBackgroundHarness();
+    const scheduled = [];
+    h.bg.schedulePrepareHint = (tabId) => scheduled.push(tabId);
+    h.bg.getState(9).nowPlaying = { paused: false, currentTime: 20, decodedByteGrowth: 10 };
+    const result = await messageBackground(
+      h,
+      { type: "autoPrewarm", playing: true },
+      { tab: { id: 9, active: true } },
+    );
+    assert.equal(result.scheduled, true);
+    assert.equal(result.intentScore, 0.75);
+    assert.deepEqual(scheduled, [9]);
+  });
+
+  it("does not prewarm an active tab with no playback evidence", async () => {
+    const h = createBackgroundHarness();
+    const scheduled = [];
+    h.bg.schedulePrepareHint = (tabId) => scheduled.push(tabId);
+    const result = await messageBackground(
+      h,
+      { type: "autoPrewarm", playing: false },
+      { tab: { id: 11, active: true } },
+    );
+    assert.equal(result.scheduled, false);
+    assert.equal(result.intentScore, 0.45);
+    assert.deepEqual(scheduled, []);
+  });
+});
+
 describe("Card O5-8: pointer prewarm on the Launch button", () => {
   it("sends one prepare hint for a hover/focus burst and never launches", async () => {
     const p = createPopupHarness();

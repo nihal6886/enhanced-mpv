@@ -14,7 +14,11 @@ function scheduleSpeculativeScan() {
   clearTimeout(speculativeTimer);
   speculativeTimer = setTimeout(() => {
     void post();
-    safeRuntimeSendMessage({ type: "autoPrewarm" });
+    let playing = false;
+    try {
+      playing = [...deepVideos()].some((video) => !video.paused && video.readyState >= 2);
+    } catch { playing = false; }
+    safeRuntimeSendMessage({ type: "autoPrewarm", playing });
   }, 600);
 }
 
@@ -379,6 +383,7 @@ async function collect() {
       duration: v.duration,
       currentTime: v.currentTime,
       frameId: 0,
+      audioLang: v.audioLang || "",
     };
   }).filter((v) => v && v.src && !v.src.startsWith("blob:"));
   // Ad overlays are still excluded when the DOM can see them.

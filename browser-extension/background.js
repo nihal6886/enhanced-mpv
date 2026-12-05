@@ -390,6 +390,7 @@ function emptyState() {
     nowPlaying: null,
     mse: false,
     frameResources: new Map(),
+    frameGraph: new Map(),
     pageResources: [],
   };
 }
@@ -416,6 +417,7 @@ async function restoreSessionState() {
       restored.requestMeta = new Map(Object.entries(value.requestMeta || {}));
       restored.segmentEvidence = new Map(Object.entries(value.segmentEvidence || {}));
       restored.frameResources = new Map(Object.entries(value.frameResources || {}));
+      restored.frameGraph = new Map(Object.entries(value.frameGraph || {}));
       restored.videos = Array.isArray(value.videos) ? value.videos : [];
       restored.audioStreams = Array.isArray(value.audioStreams) ? value.audioStreams : [];
       restored.subs = Array.isArray(value.subs) ? value.subs : [];
@@ -436,6 +438,97 @@ function safeOrigin(url) {
 
 function sameOrigin(origin, url) {
   return origin !== "" && safeOrigin(url) === origin;
+}
+
+// Bounded per-tab frame graph. Content scripts report the frame's own origin,
+// active video, tracks and selected audio language; webRequest fills in the
+// origin/parent for frames whose script cannot see the player. Split-audio
+// pairing uses this instead of a flat tab-wide list.
+const MAX_FRAME_GRAPH = 32;
+const FRAME_GRAPH_TTL_MS = 10 * 60 * 1000;
+
+function frameGraphNode(state, frameId) {
+  const key = String(frameId == null ? 0 : frameId);
+  let node = state.frameGraph.get(key);
+  if (!node) {
+    node = {
+      frameId: Number.isInteger(Number(key)) ? Number(key) : key,
+      origin: "",
+      parentFrameId: null,
+      activeVideo: null,
+      tracks: [],
+      audioTrack: null,
+      updatedAt: 0,
+    };
+    state.frameGraph.set(key, node);
+  }
+  while (state.frameGraph.size > MAX_FRAME_GRAPH) {
+    const oldest = [...state.frameGraph.entries()]
+      .sort((a, b) => (Number(a[1].updatedAt) || 0) - (Number(b[1].updatedAt) || 0))[0];
+    if (!oldest) break;
+    state.frameGraph.delete(oldest[0]);
+  }
+  return node;
+}
+
+function frameGraphFor(state, frameId) {
+  if (!state || !state.frameGraph || frameId == null) return null;
+  const node = state.frameGraph.get(String(frameId)) || null;
+  if (!node) return null;
+  if (Date.now() - (Number(node.updatedAt) || 0) > FRAME_GRAPH_TTL_MS) return null;
+  return node;
+}
+
+function touchFrameGraph(state, details) {
+  if (!state || !details || !Number.isInteger(details.frameId)) return null;
+  const node = frameGraphNode(state, details.frameId);
+  const origin = safeOrigin(details.documentUrl || details.initiator || "");
+  if (origin) node.origin = origin;
+  if (Number.isInteger(details.parentFrameId) && details.parentFrameId >= 0) {
+    node.parentFrameId = details.parentFrameId;
+  }
+  node.updatedAt = Date.now();
+  return node;
+}
+
+function updateFrameGraphFromTracks(state, msg, sender) {
+  const frameId = sender && Number.isInteger(sender.frameId) ? sender.frameId : 0;
+  const node = frameGraphNode(state, frameId);
+  const origin = safeOrigin((msg.page && msg.page.url) || state.page.url);
+  if (origin) node.origin = origin;
+  if (Number.isInteger(sender && sender.frameId) && sender.frameId !== 0) {
+    // Chrome reports the top frame as parent of every sub-frame.
+    if (node.parentFrameId == null) node.parentFrameId = 0;
+  }
+  const videos = Array.isArray(msg.videos) ? msg.videos : [];
+  let active = null;
+  for (const video of videos) {
+    if (!video || !video.src) continue;
+    if (!active) { active = video; continue; }
+    const current = Number(video.currentTime) || 0;
+    const previous = Number(active.currentTime) || 0;
+    if (current > previous || (video.paused === false && active.paused !== false)) active = video;
+  }
+  if (active) {
+    node.activeVideo = {
+      url: active.src,
+      currentTime: Number(active.currentTime) || 0,
+      duration: Number(active.duration) || 0,
+      paused: active.paused === true,
+    };
+  }
+  node.tracks = (Array.isArray(msg.tracks) ? msg.tracks : [])
+    .filter((track) => track && track.src)
+    .slice(0, 16)
+    .map((track) => ({
+      src: track.src,
+      language: String(track.srclang || "").slice(0, 20),
+      label: String(track.label || "").slice(0, 60),
+    }));
+  const audioLanguage = String((msg.nowPlaying && msg.nowPlaying.audioLang) || (active && active.audioLang) || "");
+  node.audioTrack = normalizeAudioTrack({ language: audioLanguage }) || node.audioTrack;
+  node.updatedAt = Date.now();
+  return node;
 }
 
 // Telemetry (nowPlaying/lastLaunch) survives a same-origin route change for as
@@ -550,8 +643,22 @@ function scheduleWarmLaunch() {
 // Card S5: prepare hints. The host probes the top candidates ahead of a click;
 // hints are throttled per tab so a busy page cannot spawn workers in a loop.
 const PREPARE_HINT_MIN_GAP_MS = 5000;
+const INTENT_HOVER_WINDOW_MS = 10000;
+const INTENT_THRESHOLD = 0.70;
 const prepareHintAt = new Map();
 const prepareHintTimers = new Map();
+const recentHoverAt = new Map();
+
+function autoPrewarmIntent(tabId, tab, playingHint, now = Date.now()) {
+  const active = Boolean(tab && tab.active === true);
+  const state = getState(tabId);
+  const nowPlaying = state.nowPlaying;
+  const playing = playingHint === true || Boolean(nowPlaying && !nowPlaying.paused &&
+    (Number(nowPlaying.decodedByteGrowth) > 0 || Number(nowPlaying.currentTime) > 0));
+  const hover = now - (recentHoverAt.get(tabId) || 0) <= INTENT_HOVER_WINDOW_MS;
+  const score = (active ? 0.45 : 0) + (playing ? 0.30 : 0) + (hover ? 0.25 : 0);
+  return { active, playing, hover, score, schedule: active && score >= INTENT_THRESHOLD };
+}
 
 function schedulePrepareHint(tabId) {
   if (!Number.isInteger(tabId) || tabId < 0) return;
@@ -575,6 +682,7 @@ function clearPrepareHint(tabId) {
   if (timer) clearTimeout(timer);
   prepareHintTimers.delete(tabId);
   prepareHintAt.delete(tabId);
+  recentHoverAt.delete(tabId);
 }
 
 async function sendPrepareHint(tabId) {
@@ -1371,24 +1479,56 @@ function ensureAudioRecovery(tabId, url, headers, frameId) {
   return promise;
 }
 
-function audioGraphScore(videoUrl, audioUrl) {
+// Cross-frame pair score: 40 for the same frame, 30 * normalized directory
+// prefix similarity, 30 for a matching selected audio language. Callers require
+// >= 35 before binding audio from a different frame; a same-frame pair is always
+// eligible even when the CDN paths share nothing.
+function pathPrefixSimilarity(videoUrl, audioUrl) {
   try {
     const v = new URL(videoUrl);
     const a = new URL(audioUrl);
     if (v.host !== a.host) return 0;
-    let score = 40;
-    const vParts = v.pathname.split("/").filter(Boolean);
-    const aParts = a.pathname.split("/").filter(Boolean);
-    if (vParts[0] && vParts[0] === aParts[0]) score += 80;
-    const vStem = v.pathname.replace(/\.m3u8?$/i, "").replace(/\/[^/]*$/, "");
-    const aStem = a.pathname.replace(/\.m3u8?$/i, "").replace(/\/[^/]*$/, "");
-    if (vStem && aStem && (vStem === aStem || vStem.startsWith(aStem + "/") || aStem.startsWith(vStem + "/"))) {
-      score += 120;
+    const dirs = (pathname) => {
+      const parts = pathname.split("/").filter(Boolean);
+      if (parts.length <= 1) return [];
+      return parts.slice(0, -1);
+    };
+    const vDirs = dirs(v.pathname);
+    const aDirs = dirs(a.pathname);
+    if (!vDirs.length || !aDirs.length) return 0;
+    let common = 0;
+    while (common < vDirs.length && common < aDirs.length && vDirs[common] === aDirs[common]) common += 1;
+    return common / Math.max(vDirs.length, aDirs.length);
+  } catch {
+    return 0;
+  }
+}
+
+function audioGraphScore(videoUrl, audioUrl, options = {}) {
+  try {
+    const v = new URL(videoUrl);
+    const a = new URL(audioUrl);
+    if (v.host !== a.host) return 0;
+    let score = 0;
+    const videoFrame = options.videoFrameId;
+    const audioFrame = options.audioFrameId;
+    if (videoFrame != null && audioFrame != null &&
+      String(videoFrame) === String(audioFrame)) {
+      score += 40;
     }
+    score += pathPrefixSimilarity(videoUrl, audioUrl) * 30;
+    const wanted = normalizeAudioTrack(options.selectedTrack);
+    const actual = normalizeAudioTrack(options.audioTrack);
+    if (wanted && actual && audioTrackMatchScore(actual, wanted) > 0) score += 30;
     return score;
   } catch {
     return 0;
   }
+}
+
+function isCrossFrame(video, audio) {
+  return Boolean(video && audio && video.frameId != null && audio.frameId != null &&
+    String(video.frameId) !== String(audio.frameId));
 }
 
 function scoreVideoOnly(url, u, frameId, allVideos, audioStreams, baseScore) {
@@ -1409,11 +1549,19 @@ function scoreVideoOnly(url, u, frameId, allVideos, audioStreams, baseScore) {
     ...audioStreams,
   ];
   const audioCandidates = audioPool
-    .filter(v => !(frameId && v.frameId && v.frameId !== frameId))
-    .map((a) => ({
-      ...a,
-      pairScore: (a.score || 0) + audioGraphScore(url, a.url) + (frameId && a.frameId === frameId ? 100 : 0),
-    }))
+    .map((a) => {
+      const graphScore = audioGraphScore(url, a.url, {
+        videoFrameId: frameId,
+        audioFrameId: a.frameId,
+        audioTrack: a.audioTrack,
+      });
+      return {
+        ...a,
+        graphScore,
+        pairScore: (a.score || 0) + graphScore + (frameId && a.frameId === frameId ? 100 : 0),
+      };
+    })
+    .filter((a) => !isCrossFrame({ frameId }, a) || a.graphScore >= 35)
     .sort((a, b) => b.pairScore - a.pairScore);
 
   let audioUrl = null;
@@ -2041,6 +2189,7 @@ chrome.webRequest.onBeforeRequest.addListener(
     if (!CAPTURE_HINT_RE.test(details.url) && !looksLikeSegmentPath(details.tabId, details.url)) return;
     const url = details.url;
     const state = getState(details.tabId);
+    touchFrameGraph(state, details);
     const requestHeaders = state.requestHeaders.get(url) || {};
     recordSegmentEvidence(details.tabId, url, { requestHeaders }, details.frameId);
     if (VIDEO_RE.test(url)) addVideo(details.tabId, url, { ...details, headers: requestHeaders });
@@ -2068,7 +2217,9 @@ chrome.webRequest.onHeadersReceived.addListener(
     const headers = response.headers;
     const url = details.url;
     const classification = classifyStreamCandidate(url, headers);
-    const requestHeaders = getState(details.tabId).requestHeaders.get(url) || {};
+    const state = getState(details.tabId);
+    touchFrameGraph(state, details);
+    const requestHeaders = state.requestHeaders.get(url) || {};
     recordSegmentEvidence(details.tabId, url, { requestHeaders, responseHeaders: headers }, details.frameId);
     if (["hls", "dash", "progressive", "audio"].includes(classification)) {
       addVideo(details.tabId, url, { ...details, classification, response, responseHeaders: headers, headers: requestHeaders });
@@ -2182,6 +2333,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
       }
+      updateFrameGraphFromTracks(state, msg, sender);
       persist(tabId);
       sendResponse({ ok: true });
       return;
@@ -2215,7 +2367,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true }); return;
     }
     if (msg.type === "autoPrewarm") {
-      sendResponse({ ok: true });
+      // Behavioral intent: active tab 0.45 + playing 0.30 + recent hover 0.25.
+      // Below 0.70 nothing is probed, so a background tab costs no network.
+      if (Number.isInteger(tabId) && tabId >= 0) {
+        const intent = autoPrewarmIntent(tabId, sender.tab, msg.playing === true);
+        if (intent.schedule) schedulePrepareHint(tabId);
+        sendResponse({ ok: true, intentScore: intent.score, scheduled: intent.schedule });
+      } else {
+        sendResponse({ ok: true, intentScore: 0, scheduled: false });
+      }
       return;
     }
     if (msg.type === "REQUEST_TAB_SCAN") {
@@ -2274,8 +2434,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === "prewarmHint") {
       // Card O5-8: reuse the S5 prepare hint and its per-tab throttle. A hint
-      // only probes; it can never spawn a player.
-      schedulePrepareHint(Number(msg.tabId));
+      // only probes; it can never spawn a player. Remember the pointer/focus
+      // as behavioral intent for a later autoPrewarm.
+      const id = Number(msg.tabId);
+      if (Number.isInteger(id) && id >= 0) recentHoverAt.set(id, Date.now());
+      schedulePrepareHint(id);
       sendResponse({ ok: true });
       return;
     }
@@ -2482,15 +2645,29 @@ async function cookiesForUrl(targetUrl) {
 
 function bestAudioForVideo(state, video, selectedTrack) {
   const frameId = video && video.frameId;
+  const videoNode = frameGraphFor(state, frameId);
   const pool = [
     ...(state.audioStreams || []),
     ...(state.videos || []).filter((v) => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url)),
   ];
+  const activeTrack = normalizeAudioTrack(selectedTrack) ||
+    (state.page && state.page.selectedAudioTrack) ||
+    (videoNode && videoNode.audioTrack);
   const ordered = pool
-    .filter((a) => !(frameId && a.frameId && a.frameId !== frameId))
-    .map((a) => ({ ...a, pairScore: (a.score || 0) + (video ? audioGraphScore(video.url, a.url) : 0) }))
+    .map((a) => {
+      const audioNode = frameGraphFor(state, a.frameId);
+      const graphScore = audioGraphScore(video && video.url, a.url, {
+        videoFrameId: frameId,
+        audioFrameId: a.frameId,
+        selectedTrack: activeTrack,
+        audioTrack: a.audioTrack || (audioNode && audioNode.audioTrack),
+      });
+      return { ...a, graphScore, pairScore: (a.score || 0) + graphScore };
+    })
+    // Frame-local audio always binds; another frame's audio must prove itself
+    // with a shared path and/or the selected language (score >= 35).
+    .filter((a) => !isCrossFrame(video, a) || a.graphScore >= 35)
     .sort((a, b) => b.pairScore - a.pairScore);
-  const activeTrack = normalizeAudioTrack(selectedTrack) || (state.page && state.page.selectedAudioTrack);
   if (video && video.type === "youtube-extracted") {
     const youtubeTracks = ordered.filter((item) => item.source === "youtube-extracted");
     const selected = preferredAudioStream(youtubeTracks, activeTrack);
@@ -3532,6 +3709,7 @@ async function persist(tabId) {
     requestMeta: Object.fromEntries(state.requestMeta || []),
     segmentEvidence: Object.fromEntries(state.segmentEvidence || []),
     frameResources: Object.fromEntries(state.frameResources || []),
+    frameGraph: Object.fromEntries(state.frameGraph || []),
   };
   try {
     await chrome.storage.session.set({ ["tab:" + tabId]: durable });
