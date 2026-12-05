@@ -11,7 +11,7 @@ const players = require("./players");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
 const { isSafeUrl, launchHeaders, sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs,
-  joinHeaderFields, ytdlSupported } = require("./sanitizer");
+  joinHeaderFields, ytdlSupported, isLoopbackUrl } = require("./sanitizer");
 const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, buildYtdlRawOptions,
   readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
@@ -1558,6 +1558,21 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
     return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
   }
+  // Per-launch header-relayed audio files. An audio URL whose headers mpv's
+  // global flags cannot reproduce (Cookie/Authorization, a rung-specific
+  // Referer/Origin, or a custom header) is served from one local relay for the
+  // lifetime of this player, then closed on exit.
+  const audioRelayTokens = [];
+  const relayedAudioByUrl = new Map();
+  let childExited = false;
+  const stopAudioRelay = deps.stopAudioRelay || relay.stopRelay;
+  const stopAudioRelays = () => {
+    while (audioRelayTokens.length) {
+      const token = audioRelayTokens.pop();
+      try { stopAudioRelay(token); } catch { /* already closed */ }
+    }
+    relayedAudioByUrl.clear();
+  };
   // Attach the exit/first-frame listeners before the first await. A player that
   // exits immediately (rejected URL, missing binary) would otherwise emit its
   // "exit" into the void and the launch would wait out the whole no-frame
@@ -1601,7 +1616,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   };
   process.once("exit", killOnHostExit);
   child.once("exit", () => {
+    childExited = true;
     process.removeListener("exit", killOnHostExit);
+    stopAudioRelays();
     releaseSynthesized();
     void players.withLock(registryFile, async () => {
       const registry = players.readRegistry(registryFile);
@@ -1829,12 +1846,62 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     return fileLoadedPromise;
   };
 
+  // Replace any audio URL that needs per-request headers with a local relay
+  // URL. mpv's `audio-add` (and stream-controller.lua's AUDIO_REPAIR) only
+  // inherit the global CLI header flags, so a Cookie/Authorization or a
+  // differing Referer/Origin would otherwise 401/403 on the audio request.
+  const relayAudioFiles = async (files) => {
+    if (!Array.isArray(files) || !files.length) return [];
+    const startAudioRelay = deps.startAudioRelay || relay.startAudioRelay;
+    const out = [];
+    for (const audio of files) {
+      if (!audio || !audio.url) continue;
+      if (typeof startAudioRelay !== "function" || isLoopbackUrl(audio.url) ||
+          !relay.needsHeaderRelay(audio.headers, promoteValues)) {
+        out.push(audio);
+        continue;
+      }
+      const cached = relayedAudioByUrl.get(audio.url);
+      if (cached) {
+        out.push({ ...audio, url: cached });
+        continue;
+      }
+      try {
+        const relayed = await startAudioRelay(audio.url, audio.headers);
+        const relayUrl = relayed && typeof relayed === "object" ? relayed.relayUrl : relayed;
+        const token = relayed && typeof relayed === "object" ? relayed.token : null;
+        if (childExited) {
+          if (token) {
+            try { stopAudioRelay(token); } catch { /* already closed */ }
+          }
+          out.push(audio);
+          continue;
+        }
+        if (!relayUrl) {
+          out.push(audio);
+          continue;
+        }
+        if (token) audioRelayTokens.push(token);
+        relayedAudioByUrl.set(audio.url, relayUrl);
+        appendLaunchLog("[" + new Date().toISOString() + "] audio relay active for header-gated split audio");
+        out.push({ ...audio, url: relayUrl });
+      } catch {
+        // A relay failure must not drop the audio: try the direct URL so the
+        // player can still report a real HTTP status instead of silence.
+        out.push(audio);
+      }
+    }
+    return out;
+  };
+
   // Split audio for a failover rung. Rung 0's attach gives up when the primary
   // fails over, so the rung mpv actually landed on must announce and add its own
   // paired audio playlist.
   const attachRungAudio = async (rungEntry) => {
     if (!rungEntry || isSynthesizedEntry(rungEntry)) return [];
-    const files = Array.isArray(rungEntry.audioFiles) ? rungEntry.audioFiles : [];
+    const rawFiles = Array.isArray(rungEntry.audioFiles) ? rungEntry.audioFiles : [];
+    if (!rawFiles.length) return [];
+    const files = await relayAudioFiles(rawFiles);
     if (!files.length) return [];
     const audioDeps = await attachDepsForSession();
     const hintUrl = files[0] && files[0].url;
@@ -1946,13 +2013,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         }
         const audioDeadlineMs = Math.max(PLAN_AUDIO_WAIT_MS, 900 * plan.primary.audioFiles.length + 300);
         const audioDeps = await attachDepsForSession();
+        const audioFiles = await relayAudioFiles(plan.primary.audioFiles);
+        if (!audioFiles.length) return;
         // Tell the player this rung is meant to have sound: mpv's ladder
         // supervisor repairs a missing audio track and fails a silent rung over
         // instead of counting a video-only playback as healthy. The hint rides
         // in the same batchSend as the audio-adds when an IPC session is up.
-        const hintUrl = plan.primary.audioFiles[0] && plan.primary.audioFiles[0].url;
+        const hintUrl = audioFiles[0] && audioFiles[0].url;
         const attached = await Promise.race([
-          attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
+          attachPlannedAudio(audioFiles, ipcPipe, {
             ...audioDeps,
             plannedAudioHint: isSafeUrl(hintUrl) ? hintUrl : null,
             onAudioError: (error) => {

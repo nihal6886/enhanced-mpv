@@ -1014,6 +1014,7 @@ describe("launchPlanned ladder", () => {
       buildPlan: async () => ({
         primary: entry("http://127.0.0.1:9000/video.m3u8", {
           kind: "hls-media",
+          headers: { Referer: "https://page.example.test/" },
           audioFiles: [{ url: audioUrl, headers: { Referer: "https://page.example.test/" } }],
         }),
         fallbacks: [],
@@ -1767,6 +1768,7 @@ describe("launchPlanned ladder", () => {
       buildPlan: async () => ({
         primary: entry("http://127.0.0.1:9000/video.m3u8", {
           kind: "hls-media",
+          headers: { Referer: "https://page.example.test/" },
           audioFiles: [{ url: audioUrl, headers: { Referer: "https://page.example.test/" } }],
         }),
         fallbacks: [],
@@ -1833,6 +1835,7 @@ describe("launchPlanned ladder", () => {
       buildPlan: async () => ({
         primary: entry("http://127.0.0.1:9000/video.m3u8", {
           kind: "hls-media",
+          headers: { Referer: "https://page.example.test/" },
           audioFiles: [{ url: audioUrl, headers: { Referer: "https://page.example.test/" } }],
         }),
         fallbacks: [],
@@ -1893,6 +1896,7 @@ describe("launchPlanned ladder", () => {
       buildPlan: async () => ({
         primary: entry("http://127.0.0.1:9000/video.m3u8", {
           kind: "hls-media",
+          headers: { Referer: "https://page.example.test/" },
           audioFiles: [
             { url: audioUrl, headers: { Referer: "https://page.example.test/" } },
             { url: audioUrl2, headers: { Referer: "https://page.example.test/" } },
@@ -1916,6 +1920,127 @@ describe("launchPlanned ladder", () => {
     assert.equal(sends.filter((command) => command[0] === "wait-file-loaded").length, 1,
       "one shared file-loaded wait, not one per attach path");
     assert.equal(session.closed, true, "the session is closed with the player");
+  });
+
+  it("relays audioFiles carrying Cookie or mismatched headers and stops the relay on exit", async () => {
+    const child = new FakeChild();
+    const batches = [];
+    const relayCalls = [];
+    const stoppedTokens = [];
+    const session = {
+      closed: false,
+      send() { return Promise.resolve({ error: "success", data: null }); },
+      batchSend(commands) {
+        batches.push(commands);
+        return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
+      },
+      async waitForFileLoadedEvent() { return true; },
+      close() { this.closed = true; },
+    };
+    const audioUrl = "https://cdn.example.test/split/audio.m4a";
+    const relayedUrl = "http://127.0.0.1:45678/tok1/index.m3u8";
+    const pending = launchPlanned({
+      action: "launchPlan",
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.mp4", kind: "progressive" }] },
+    }, () => {}, {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      ipcSession: session,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      fileLoadedWaitMs: 50,
+      pollMs: 150,
+      noFrameTimeoutMs: 2000,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      startAudioRelay: async (url, headers) => {
+        relayCalls.push({ url, headers });
+        return { relayUrl: relayedUrl, token: "tok1" };
+      },
+      stopAudioRelay: (token) => stoppedTokens.push(token),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.mp4", {
+          kind: "mp4",
+          headers: { Referer: "https://page.example.test/" },
+          audioFiles: [{
+            url: audioUrl,
+            headers: { Cookie: "auth=secret", Referer: "https://other.example.test/" },
+          }],
+        }),
+        fallbacks: [],
+        reasons: [],
+        audioFiles: [{ url: audioUrl }],
+      }),
+    });
+    await until(() => batches.length > 0);
+    assert.equal(relayCalls.length, 1);
+    assert.equal(relayCalls[0].url, audioUrl);
+    assert.deepEqual(batches, [[
+      ["script-message-to", "stream_controller", "planned-audio", relayedUrl],
+      ["audio-add", relayedUrl, "select"],
+    ]]);
+    assert.deepEqual(stoppedTokens, []);
+    child.emit("exit", 0);
+    await pending;
+    assert.deepEqual(stoppedTokens, ["tok1"]);
+  });
+
+  it("skips the audio relay when audioFiles headers match promoted global flags", async () => {
+    const child = new FakeChild();
+    const batches = [];
+    let relayCalls = 0;
+    const session = {
+      closed: false,
+      send() { return Promise.resolve({ error: "success", data: null }); },
+      batchSend(commands) {
+        batches.push(commands);
+        return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
+      },
+      async waitForFileLoadedEvent() { return true; },
+      close() { this.closed = true; },
+    };
+    const audioUrl = "https://cdn.example.test/split/audio.m4a";
+    const pending = launchPlanned({
+      action: "launchPlan",
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.mp4", kind: "progressive" }] },
+    }, () => {}, {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      ipcSession: session,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      fileLoadedWaitMs: 50,
+      pollMs: 150,
+      noFrameTimeoutMs: 2000,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      startAudioRelay: async () => { relayCalls += 1; return { relayUrl: "http://127.0.0.1:1/x", token: "x" }; },
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.mp4", {
+          kind: "mp4",
+          headers: { Referer: "https://page.example.test/", Origin: "https://page.example.test" },
+          audioFiles: [{
+            url: audioUrl,
+            headers: { Referer: "https://page.example.test/", Origin: "https://page.example.test" },
+          }],
+        }),
+        fallbacks: [],
+        reasons: [],
+        audioFiles: [{ url: audioUrl }],
+      }),
+    });
+    await until(() => batches.length > 0);
+    child.emit("exit", 0);
+    await pending;
+    assert.equal(relayCalls, 0);
+    assert.deepEqual(batches, [[
+      ["script-message-to", "stream_controller", "planned-audio", audioUrl],
+      ["audio-add", audioUrl, "select"],
+    ]]);
   });
 });
 
