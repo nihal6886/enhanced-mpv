@@ -21,6 +21,36 @@ const resolveCache = require("./resolve-cache");
 const prepareCache = require("./prepare-cache");
 const { openIpcSession } = require("./ipc-batch");
 const strategyRouter = require("./origin-strategy");
+const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
+
+// Bounded, anonymized launch telemetry: feature vectors and outcomes only. No
+// URL, header, cookie or token is ever written; the offline calibrator reads it.
+const MAX_TELEMETRY_RECORDS = 2000;
+const TELEMETRY_FILE = "launch-telemetry.jsonl";
+
+function launchTelemetryPath(deps = {}) {
+  if (typeof deps.telemetryPath === "string" && deps.telemetryPath) return deps.telemetryPath;
+  if (deps.writeTelemetry !== true) return "";
+  return path.join((deps.configDir || configDir)(), TELEMETRY_FILE);
+}
+
+function appendLaunchTelemetry(record, deps = {}) {
+  const target = launchTelemetryPath(deps);
+  if (!target || !record || typeof record !== "object") return null;
+  try {
+    ensureDir(path.dirname(target));
+    fs.appendFileSync(target, JSON.stringify(record) + "\n", { encoding: "utf8", mode: 0o600 });
+    const text = fs.readFileSync(target, "utf8");
+    const lines = text.split("\n").filter(Boolean);
+    if (lines.length > MAX_TELEMETRY_RECORDS) {
+      fs.writeFileSync(target, lines.slice(-MAX_TELEMETRY_RECORDS).join("\n") + "\n",
+        { encoding: "utf8", mode: 0o600 });
+    }
+  } catch {
+    // Telemetry is an optimization; it must never change a launch result.
+  }
+  return target;
+}
 
 const HOST_NAME = "com.enhanced.mpv.host";
 
@@ -1344,17 +1374,60 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       strategyOutcome = null;
     }
   }
-  const recordStrategyOutcome = (firstFrame, firstFrameMs, audioOk) => {
-    if (!strategyOutcome || typeof strategy.recordOutcome !== "function") return;
+  const telemetryFeatures = () => {
+    const primary = (plan && plan.primary) || {};
+    let cdnArchetype = "";
     try {
-      strategy.recordOutcome(strategyOutcome.hostname, strategyOutcome.arm, {
-        firstFrame,
-        firstFrameMs,
-        audioOk,
-      });
+      cdnArchetype = taxonomy.classifyCdnArchetype(
+        primary.effectiveUrl || primary.sourceUrl || primary.url || "",
+        primary.headers || {},
+        primary.manifestText || "",
+      ).cdn;
     } catch {
-      // Memory is an optimization; never let it change a launch result.
+      cdnArchetype = "";
     }
+    return {
+      cdnArchetype: String(cdnArchetype || "").slice(0, 40),
+      playerArchetype: String((validated.intent && validated.intent.playerArchetype) || "unknown").slice(0, 40),
+      targetHeight: Math.max(0, Math.round(Number(validated.prefs && validated.prefs.maxHeight) || 0)),
+    };
+  };
+  // One outcome per launch: the bandit learns from it and the bounded telemetry
+  // log keeps the anonymized feature vector for offline weight calibration.
+  const recordStrategyOutcome = (firstFrame, firstFrameMs, audioOk) => {
+    const features = telemetryFeatures();
+    const failoverCount = failoverTargets.size;
+    const actualHeight = Number(observed.height) || 0;
+    const record = {
+      at: Date.now(),
+      firstFrame: firstFrame === true,
+      firstFrameMs: Number.isFinite(Number(firstFrameMs)) ? Math.max(0, Math.min(60000, Math.round(Number(firstFrameMs)))) : 0,
+      audioOk: audioOk !== false,
+      failoverCount,
+      actualHeight,
+      targetHeight: features.targetHeight,
+      heightRatio: features.targetHeight > 0 ? Math.round(Math.min(1, actualHeight / features.targetHeight) * 1000) / 1000 : 0,
+      cdnArchetype: features.cdnArchetype,
+      playerArchetype: features.playerArchetype,
+      arm: strategyOutcome ? strategyOutcome.arm : "",
+    };
+    if (strategyOutcome && strategy.recordOutcome && typeof strategy.recordOutcome === "function") {
+      try {
+        strategy.recordOutcome(strategyOutcome.hostname, strategyOutcome.arm, {
+          firstFrame,
+          firstFrameMs,
+          audioOk,
+          failoverCount,
+          actualHeight,
+          targetHeight: features.targetHeight,
+          cdnArchetype: features.cdnArchetype,
+          playerArchetype: features.playerArchetype,
+        });
+      } catch {
+        // Memory is an optimization; never let it change a launch result.
+      }
+    }
+    appendLaunchTelemetry(record, deps);
   };
 
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
@@ -1570,10 +1643,27 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       ...(firstFrameMs === null ? { stderrTail: stderrTail() } : {}),
     });
   };
+  // Ground-truth telemetry from stream-controller.lua: the track mpv actually
+  // selected (aid/samplerate) and the height it really rendered. audioOk is
+  // computed from this instead of being inferred from the plan alone.
+  const observed = { aid: null, samplerate: null, width: null, height: null, firstFrameMs: null };
   const handleMarker = (marker) => {
     if (!marker || typeof marker !== "object") return;
     if (marker.event === "first-frame") emitFirstFrame(marker.ms);
     else if (marker.event === "failover") emitFailover(marker.from, marker.to, marker.reason, marker.position);
+    else if (marker.event === "telemetry") {
+      const height = Number(marker.height) || 0;
+      // Keep the rung that actually rendered: a later dead rung's zeros must
+      // never overwrite a good observation.
+      if (height > 0 || observed.height == null) {
+        observed.aid = marker.aid == null ? null : String(marker.aid).slice(0, 16);
+        observed.samplerate = Number.isFinite(Number(marker.samplerate)) ? Number(marker.samplerate) : 0;
+        observed.width = Number(marker.width) || 0;
+        observed.height = height;
+        observed.firstFrameMs = Number.isFinite(Number(marker.firstFrameMs))
+          ? Math.max(0, Number(marker.firstFrameMs)) : null;
+      }
+    }
   };
 
   if (child.stdout) {
@@ -1895,10 +1985,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // A live frame wins even if a later failover happened; only a rung that
   // failed before the first frame is recorded as a miss.
   const primaryFirstFrame = !failedOverBeforeFrame;
+  // Ground truth beats the plan: stream-controller.lua reports the selected
+  // track (aid/samplerate) and the rendered height. Without a telemetry marker
+  // fall back to the split-audio attach result.
+  const audioExpected = Boolean(plan.primary.audioFiles && plan.primary.audioFiles.length);
+  const audioOk = observed.samplerate != null
+    ? ((observed.aid !== "no" && Number(observed.samplerate) > 0) || !audioExpected)
+    : !audioAttachFailed;
   recordStrategyOutcome(
     primaryFirstFrame,
     firstFrameMs,
-    primaryFirstFrame ? !audioAttachFailed : true,
+    primaryFirstFrame ? audioOk : true,
   );
   return {
     ok: true,
@@ -2043,7 +2140,7 @@ function main() {
   const framer = createFramer(async (msg) => {
     inFlight += 1;
     try {
-      const result = await handle(msg, { emit: writeOut });
+      const result = await handle(msg, { emit: writeOut, writeTelemetry: true });
       writeOut(result);
       if (msg && msg.action === "launchPlan") stdinEnded = true;
     } catch (err) {
@@ -2090,6 +2187,8 @@ module.exports = {
   seekPlannedHlsStart,
   attachPlannedSubtitles,
   attachAudioToPlayer,
+  appendLaunchTelemetry,
+  launchTelemetryPath,
   registerSynthesizedMasterCleanup,
   releaseSynthesizedMasters,
   cleanupSynthesizedMasters,

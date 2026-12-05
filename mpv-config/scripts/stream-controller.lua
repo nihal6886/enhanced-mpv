@@ -756,11 +756,63 @@ if ladder_mode then
     -- toast(success) only when the samplerate really appears.
     local repair_toast_pending = false
 
+    -- Ground truth for the host: one compact marker per rung once the first
+    -- frame is on screen and the audio side has settled (or 2.5 s passed when
+    -- this rung was never expected to carry a separate audio playlist).
+    local telemetry = { sent = false, timer = nil, loaded_at = nil, frame_at = nil }
+
+    local function stop_telemetry_timer()
+      if telemetry.timer then
+        telemetry.timer:kill()
+        telemetry.timer = nil
+      end
+    end
+
+    local function reset_telemetry()
+      stop_telemetry_timer()
+      telemetry.sent = false
+      telemetry.frame_at = nil
+      telemetry.loaded_at = mp.get_time()
+    end
+
+    local function emit_telemetry()
+      if telemetry.sent then return end
+      telemetry.sent = true
+      stop_telemetry_timer()
+      local input = health_input()
+      local first_frame_ms = 0
+      if telemetry.frame_at and telemetry.loaded_at then
+        first_frame_ms = math.max(0, math.floor((telemetry.frame_at - telemetry.loaded_at) * 1000))
+      end
+      emit_host_event("telemetry", {
+        aid = tostring(input.aid or "no"),
+        samplerate = input.audio_samplerate or 0,
+        width = input.width or 0,
+        height = mp.get_property_number("height") or 0,
+        firstFrameMs = first_frame_ms,
+      })
+    end
+
     local function health_tick()
       local input = health_input()
       if repair_toast_pending and (input.audio_samplerate or 0) > 0 then
         repair_toast_pending = false
         notify_toast("success", "Audio attached", 1.6)
+      end
+      -- Telemetry runs before the early return below: a healthy rung stops the
+      -- health timer as soon as the frame is up, so this is the last chance.
+      if core.first_frame and input.decoded_vf > 0 and not telemetry.sent then
+        telemetry.frame_at = telemetry.frame_at or mp.get_time()
+        local audio_ok = input.aid ~= nil and tostring(input.aid) ~= "no" and
+          (input.audio_samplerate or 0) > 0
+        if audio_ok or not input.audio_expected then
+          emit_telemetry()
+        elseif not telemetry.timer then
+          telemetry.timer = mp.add_timeout(2.5, function()
+            telemetry.timer = nil
+            emit_telemetry()
+          end)
+        end
       end
       -- A displayed frame settles the video side; the tick keeps running only
       -- while this rung's audio is still being verified.
@@ -829,10 +881,14 @@ if ladder_mode then
       if seek_to then
         mp.commandv("seek", string.format("%.3f", seek_to), "absolute")
       end
+      reset_telemetry()
       start_health_timer()
     end)
 
     mp.register_event("end-file", function(reason)
+      -- A rung that ends before its telemetry marker still reports what it had:
+      -- zero height/samplerate is honest ground truth for the host's outcome.
+      emit_telemetry()
       stop_health_timer()
       local event = core.on_end_file(reason, mp.get_property_number("playlist-count") or 0)
       if event then emit_host_event(event.event, event) end
