@@ -7,6 +7,8 @@ const { URL } = require("url");
 const {
   startMasterRelay,
   startRelay,
+  startAudioRelay,
+  needsHeaderRelay,
   stopRelay,
   parseM3U8,
   rewriteManifestUrls,
@@ -499,6 +501,75 @@ test("startRelay rewrites nested variant playlists so their segments use the rel
         upstream.closeAllConnections();
       }
     } catch { /* ignore */ }
+    upstream.close();
+  }
+});
+
+test("needsHeaderRelay flags Cookie, Authorization, and unpromoted headers", () => {
+  const promoted = { referer: "https://page.example/", origin: "https://page.example", "user-agent": "UA" };
+  assert.equal(needsHeaderRelay({
+    Referer: "https://page.example/",
+    Origin: "https://page.example",
+    Accept: "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+  }, promoted), false);
+  assert.equal(needsHeaderRelay({ Referer: "https://page.example/", Cookie: "sid=secret" }, promoted), true);
+  assert.equal(needsHeaderRelay({ Authorization: "Bearer tok" }, promoted), true);
+  assert.equal(needsHeaderRelay({ Referer: "https://other.example/" }, promoted), true);
+  assert.equal(needsHeaderRelay({ "X-Custom": "1" }, promoted), true);
+  assert.equal(needsHeaderRelay({}, promoted), false);
+});
+
+test("startAudioRelay proxies binary audio with Cookie, Referer, Origin, and Range intact", async () => {
+  const payload = Buffer.from("0123456789abcdef");
+  const seenHeaders = [];
+  const upstream = http.createServer((req, res) => {
+    seenHeaders.push(req.headers);
+    const range = String(req.headers.range || "");
+    const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+    if (match) {
+      const start = Number(match[1]);
+      const end = Math.min(payload.length - 1, Number(match[2]));
+      const slice = payload.subarray(start, end + 1);
+      res.writeHead(206, {
+        "Content-Type": "audio/mp4",
+        "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+        "Content-Length": String(slice.length),
+        "Accept-Ranges": "bytes",
+      });
+      res.end(slice);
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "audio/mp4",
+      "Content-Length": String(payload.length),
+      "Accept-Ranges": "bytes",
+    });
+    res.end(payload);
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const origin = "http://127.0.0.1:" + upstream.address().port;
+  let token = null;
+  try {
+    const started = await startAudioRelay(origin + "/audio-track", {
+      Cookie: "session=abc",
+      Referer: "https://embed.example.test/watch",
+      Origin: "https://embed.example.test",
+    });
+    token = started.token;
+    const res = await fetch(started.relayUrl, { headers: { Range: "bytes=4-9" } });
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get("content-type"), "audio/mp4");
+    assert.equal(res.headers.get("content-range"), "bytes 4-9/16");
+    assert.equal(res.headers.get("accept-ranges"), "bytes");
+    assert.equal(Buffer.from(await res.arrayBuffer()).toString("utf8"), "456789");
+    assert.equal(seenHeaders[0].cookie, "session=abc");
+    assert.equal(seenHeaders[0].referer, "https://embed.example.test/watch");
+    assert.equal(seenHeaders[0].origin, "https://embed.example.test");
+    assert.equal(seenHeaders[0].range, "bytes=4-9");
+  } finally {
+    if (token) stopRelay(token);
+    if (typeof upstream.closeAllConnections === "function") upstream.closeAllConnections();
     upstream.close();
   }
 });

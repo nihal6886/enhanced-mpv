@@ -37,7 +37,9 @@
   </tr>
 </table>
 
-[Watch the demo clip](docs/screenshots/test-clip.mp4)
+Watch the demo clip
+
+https://github.com/user-attachments/assets/cd8248a4-4c51-40d7-ad9a-aa15b2c78177
 
 </div>
 

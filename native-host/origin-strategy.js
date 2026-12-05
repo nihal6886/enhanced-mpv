@@ -11,10 +11,12 @@ const crypto = require("crypto");
 const { configDir, ensureDir } = require("./config");
 
 const STORE_FILE = "origin-strategies.json";
-// v2 adds an archetype bucket (cdn|player) so a hostname with no history can
-// start from what was learned about its CDN/player shape. A v1 store is read
-// as-is: hosts keep their stats and the archetype bucket starts empty.
-const STORE_VERSION = 2;
+// v2 added an archetype bucket (cdn|player) so a hostname with no history can
+// start from what was learned about its CDN/player shape. v3 decays pre-fix v2
+// host/archetype stats by 0.25x so stale silent-audio penalties fade cleanly
+// while v1 stores still migrate intact.
+const STORE_VERSION = 3;
+const V2_PENALTY_DECAY = 0.25;
 const MAX_HOSTS = 256;
 const MAX_ARCHETYPES = 64;
 const GAMMA = 0.9;
@@ -139,6 +141,16 @@ function trimArchetypes(store) {
   }
 }
 
+function decayNodeArms(node, factor) {
+  if (!node || !node.arms || typeof node.arms !== "object") return;
+  for (const arm of Object.keys(node.arms)) {
+    const stats = node.arms[arm];
+    if (!stats) continue;
+    stats.pulls = round(Math.max(0, Number(stats.pulls) || 0) * factor);
+    stats.reward = round((Number(stats.reward) || 0) * factor);
+  }
+}
+
 function loadStore(file = storePath()) {
   let parsed = null;
   try {
@@ -148,6 +160,7 @@ function loadStore(file = storePath()) {
   }
   if (!parsed || typeof parsed !== "object") return emptyStore();
   const store = emptyStore();
+  const decayV2 = Number(parsed.version) === 2;
   const seq = Number(parsed.seq);
   if (Number.isFinite(seq) && seq > 0) store.seq = Math.floor(seq);
   const hosts = parsed.hosts && typeof parsed.hosts === "object" ? parsed.hosts : {};
@@ -156,9 +169,11 @@ function loadStore(file = storePath()) {
     // Only canonical hostnames are stored. Anything else in the file is
     // ignored instead of being trusted or rewritten.
     if (!hostname || hostname !== rawName) continue;
-    store.hosts[hostname] = sanitizeHost(rawHost);
-    if (store.hosts[hostname].lastUsed > store.seq) {
-      store.seq = store.hosts[hostname].lastUsed;
+    const node = sanitizeHost(rawHost);
+    if (decayV2) decayNodeArms(node, V2_PENALTY_DECAY);
+    store.hosts[hostname] = node;
+    if (node.lastUsed > store.seq) {
+      store.seq = node.lastUsed;
     }
   }
   // v1 stores have no archetypes bucket; an invalid key is ignored rather than
@@ -166,7 +181,9 @@ function loadStore(file = storePath()) {
   const archetypes = parsed.archetypes && typeof parsed.archetypes === "object" ? parsed.archetypes : {};
   for (const [rawKey, rawNode] of Object.entries(archetypes)) {
     if (!ARCHETYPE_KEY_RE.test(rawKey)) continue;
-    store.archetypes[rawKey] = sanitizeHost(rawNode);
+    const node = sanitizeHost(rawNode);
+    if (decayV2) decayNodeArms(node, V2_PENALTY_DECAY);
+    store.archetypes[rawKey] = node;
   }
   trimHosts(store);
   trimArchetypes(store);

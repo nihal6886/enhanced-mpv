@@ -72,7 +72,7 @@ test("the host announces planned split audio before attaching it", () => {
     "the launch plan's audio URL must reach the ladder supervisor");
   assert.match(host, /isSafeUrl\(hintUrl\)/, "the hint is validated like every other attach URL");
   const hintIndex = host.indexOf('"planned-audio"');
-  const attachIndex = host.indexOf("attachPlannedAudio(plan.primary.audioFiles");
+  const attachIndex = host.indexOf("attachPlannedAudio(audioFiles, ipcPipe");
   assert.ok(hintIndex > 0 && attachIndex > hintIndex, "the hint must precede the attach");
 });
 
@@ -93,4 +93,11 @@ test("file-loaded starts the audio supervisor immediately, not on the first 0.5s
     lua.indexOf("local function audio_watch_url"));
   assert.match(stopFn, /early_health_tick:kill\(\)/,
     "every stop path (end-file, failover, quit) cancels the pending early tick");
+});
+
+test("start-file and end-file clear repair_toast_pending across rungs", () => {
+  const startBody = functionBody('mp.register_event("start-file", function()', 'mp.register_event("file-loaded"');
+  const endBody = functionBody('mp.register_event("end-file", function(reason)', 'mp.register_event("playback-restart"');
+  assert.match(startBody, /repair_toast_pending\s*=\s*false/);
+  assert.match(endBody, /repair_toast_pending\s*=\s*false/);
 });

@@ -147,16 +147,19 @@ describe("buildPlan origin routing", () => {
     const audioUrl = "https://hls.example.test/proxy/1/audio_128.m3u8";
     const calls = [];
     const router = {
-      rankArms(hostname, arms) {
-        calls.push({ hostname, arms });
+      rankArms(hostname, arms, context) {
+        calls.push({ hostname, arms, context });
         return ["ipc-audio-add", "synthesized-master", "direct-primary", "ytdl-page-rung"];
       },
     };
     const plan = await buildPlan(
-      { candidates: [
-        { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: { Referer: "https://page.test/" } },
-        { url: audioUrl, kind: "hls-audio-only", staticScore: 100, headers: { Referer: "https://page.test/" } },
-      ] },
+      {
+        playerArchetype: "hls-js",
+        candidates: [
+          { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: { Referer: "https://page.test/" } },
+          { url: audioUrl, kind: "hls-audio-only", staticScore: 100, headers: { Referer: "https://page.test/" } },
+        ],
+      },
       {},
       {
         originStrategy: router,
@@ -176,6 +179,8 @@ describe("buildPlan origin routing", () => {
       assert.equal(calls.length, 1);
       assert.equal(calls[0].hostname, "hls.example.test");
       assert.deepEqual(calls[0].arms, ["synthesized-master", "ipc-audio-add"]);
+      assert.equal(calls[0].context.playerArchetype, "hls-js");
+      assert.ok(typeof calls[0].context.cdnArchetype === "string" && calls[0].context.cdnArchetype.length > 0);
       assert.equal(plan.primary.kind, "hls-media");
       assert.equal(plan.primary.url, videoUrl);
       assert.equal(plan.strategyHost, "hls.example.test");

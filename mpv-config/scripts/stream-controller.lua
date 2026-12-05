@@ -879,6 +879,8 @@ if ladder_mode then
     -- during the open never reaches file-loaded and would never arm the health
     -- timer. Arm it here too: the core fails the rung after 5.5 s.
     mp.register_event("start-file", function()
+      -- A pending repair toast from the previous rung must not fire on this one.
+      repair_toast_pending = false
       local position = mp.get_property_number("playlist-pos")
       core.on_start_file(mp.get_time(), position and position + 1 or nil)
       start_health_timer()
@@ -899,6 +901,7 @@ if ladder_mode then
     mp.register_event("end-file", function(reason)
       -- A rung that ends before its telemetry marker still reports what it had:
       -- zero height/samplerate is honest ground truth for the host's outcome.
+      repair_toast_pending = false
       emit_telemetry()
       stop_health_timer()
       local event = core.on_end_file(reason, mp.get_property_number("playlist-count") or 0)

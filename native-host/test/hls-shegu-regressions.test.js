@@ -845,4 +845,75 @@ describe("hls.shegu.net end-to-end regressions", () => {
     assert.equal(payload.audioUrl, audioUrl,
       "an unmatched pool entry must not skip the first-click recovery wait");
   });
+
+  it("pairs extensionless Content-Type streams and preserves language/name/isVideoOnly", async () => {
+    const pageUrl = "https://www.example.test/watch";
+    const videoUrl = "https://cdn.example.test/media/stream-v";
+    const audioUrl = "https://cdn.example.test/media/stream-a";
+    const headers = { Referer: pageUrl, Origin: "https://www.example.test" };
+    const { bg } = createHarness();
+    const tabId = 133;
+    const state = bg.getState(tabId);
+    state.page.url = pageUrl;
+
+    bg.addVideo(tabId, audioUrl, {
+      headers,
+      responseHeaders: { "content-type": "audio/mp4" },
+      frameId: 3,
+    });
+    bg.addVideo(tabId, videoUrl, {
+      headers,
+      responseHeaders: { "content-type": "video/mp4" },
+      frameId: 3,
+      language: "en",
+      name: "1080p",
+      isVideoOnly: true,
+    });
+
+    assert.equal(state.audioStreams.length, 1);
+    assert.equal(state.videos.length, 1);
+    assert.equal(state.videos[0].kind, "progressive");
+    assert.equal(state.videos[0].audioUrl, audioUrl);
+
+    const payload = await bg.buildPayload(
+      { id: tabId, url: pageUrl, title: "Extensionless split" }, videoUrl, { action: "play" });
+    assert.equal(payload.audioUrl, audioUrl);
+    assert.equal(payload.candidates[0].language, "en");
+    assert.equal(payload.candidates[0].name, "1080p");
+    assert.equal(payload.candidates[0].isVideoOnly, true);
+
+    const message = bg.buildLaunchPlanMessage(payload);
+    assert.equal(message.intent.candidates[0].audioUrl, audioUrl);
+    assert.equal(message.intent.candidates[0].language, "en");
+    assert.equal(message.intent.candidates[0].name, "1080p");
+    assert.equal(message.intent.candidates[0].isVideoOnly, true);
+  });
+
+  it("pairs late-arriving audio onto an extensionless Content-Type video without losing kind", () => {
+    const pageUrl = "https://www.example.test/watch";
+    const videoUrl = "https://cdn.example.test/media/stream-v";
+    const audioUrl = "https://cdn.example.test/media/stream-a";
+    const headers = { Referer: pageUrl, Origin: "https://www.example.test" };
+    const { bg } = createHarness();
+    const tabId = 134;
+    bg.getState(tabId).page.url = pageUrl;
+
+    bg.addVideo(tabId, videoUrl, {
+      headers,
+      response: { status: 200, headers: { "content-type": "video/mp4" } },
+      responseHeaders: { "content-type": "video/mp4" },
+      frameId: 3,
+    });
+    assert.equal(bg.getState(tabId).videos[0].kind, "progressive");
+    assert.equal(bg.getState(tabId).videos[0].audioUrl, null);
+
+    bg.addVideo(tabId, audioUrl, {
+      headers,
+      responseHeaders: { "content-type": "audio/mp4" },
+      frameId: 3,
+    });
+    const pairedVideo = bg.getState(tabId).videos[0];
+    assert.equal(pairedVideo.kind, "progressive");
+    assert.equal(pairedVideo.audioUrl, audioUrl);
+  });
 });

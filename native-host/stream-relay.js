@@ -570,19 +570,6 @@ function sendPlaylist(res, text) {
   res.end(text);
 }
 
-// Fetch a playlist with the tab's headers and rewrite every URI through `base`.
-async function relayPlaylist(res, playlistUrl, headers, base) {
-  const { res: upstream, finalUrl } = await openUpstream(playlistUrl, headers);
-  if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
-    upstream.resume();
-    res.writeHead(502);
-    res.end("Manifest fetch failed");
-    return;
-  }
-  const body = await readBody(upstream);
-  sendPlaylist(res, rewriteManifestUrls(body.toString("utf8"), base, finalUrl));
-}
-
 // Proxy one resource. Nested playlists (variant / rendition playlists reached
 // from a master) are rewritten too, so their segments, keys, and init
 // segments also go through the authenticated relay.
@@ -638,7 +625,77 @@ async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
   }
   res.writeHead(upstream.statusCode);
   upstream.pipe(res);
+  upstream.on("error", () => { if (!res.destroyed) res.destroy(); });
   res.on("close", () => upstream.destroy());
+}
+
+// Proxy a direct media resource (split .mp4/.m4a/.webm/.mpd, or an
+// extensionless audio URL classified only by Content-Type) through the
+// authenticated relay. The body is never parsed as a playlist unless it really
+// is one, so binary media keeps its own status, Content-Type, Content-Length,
+// Content-Range and Accept-Ranges and the client's Range request is forwarded.
+async function relayDirect(req, res, url, headers, base) {
+  const upstreamHeaders = { ...headers };
+  if (req.headers.range) upstreamHeaders.Range = req.headers.range;
+  const { res: upstream, finalUrl } = await openUpstream(url, upstreamHeaders);
+  if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
+    upstream.resume();
+    res.writeHead(502);
+    res.end("Media fetch failed");
+    return;
+  }
+  const contentType = upstream.headers["content-type"] || "";
+  // An extensionless URL may still resolve to a variant playlist; rewrite it
+  // so its nested segments keep through the same authenticated relay.
+  if (looksLikePlaylist(finalUrl, contentType)) {
+    const body = await readBody(upstream);
+    const text = body.toString("utf8");
+    if (text.trimStart().startsWith("#EXTM3U")) {
+      sendPlaylist(res, rewriteManifestUrls(text, base, finalUrl));
+      return;
+    }
+    res.setHeader("Content-Type", contentType || "application/octet-stream");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.writeHead(upstream.statusCode);
+    res.end(body);
+    return;
+  }
+  res.setHeader("Content-Type", contentType || "application/octet-stream");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  for (const h of ["content-length", "content-range", "accept-ranges"]) {
+    if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
+  }
+  res.writeHead(upstream.statusCode);
+  upstream.pipe(res);
+  upstream.on("error", () => { if (!res.destroyed) res.destroy(); });
+  res.on("close", () => upstream.destroy());
+}
+
+// True when a per-request header set cannot be reproduced by the global CLI
+// flags mpv was started with. Cookie/Authorization are never promoted, and any
+// header whose value differs from the promoted value (a rung-specific Referer
+// or Origin, or a custom header) only survives through a local relay.
+const NEVER_PROMOTED_HEADERS = new Set(["cookie", "authorization"]);
+const BENIGN_UNPROMOTED_HEADERS = new Set(["accept", "accept-language"]);
+function needsHeaderRelay(headers, promotedValues = {}) {
+  if (!headers) return false;
+  const entries = Array.isArray(headers)
+    ? headers.map((line) => {
+      const text = String(line || "");
+      const split = text.indexOf(":");
+      return split === -1 ? [text, ""] : [text.slice(0, split), text.slice(split + 1)];
+    })
+    : Object.entries(headers);
+  const promoted = promotedValues && typeof promotedValues === "object" ? promotedValues : {};
+  for (const [rawName, rawValue] of entries) {
+    const name = String(rawName || "").trim().toLowerCase();
+    if (!name || BENIGN_UNPROMOTED_HEADERS.has(name)) continue;
+    const value = String(rawValue == null ? "" : rawValue).trim();
+    if (!value) continue;
+    if (NEVER_PROMOTED_HEADERS.has(name)) return true;
+    if (promoted[name] !== value) return true;
+  }
+  return false;
 }
 
 // One localhost relay server per playlist. `key` is the activeRelays entry,
@@ -662,7 +719,7 @@ function createPlaylistRelay(manifestUrl, headers, token, prefix, key) {
       const base = `http://127.0.0.1:${server.address().port}/${token}/${prefix ? prefix + "/" : ""}`;
       try {
         if (resource === "index.m3u8" || resource === "") {
-          await relayPlaylist(res, manifestUrl, headers, base);
+          await relayDirect(req, res, manifestUrl, headers, base);
           return;
         }
         const resourceUrl = decodeURIComponent(resource);
@@ -851,6 +908,14 @@ async function startRelay(manifestUrl, headers) {
   return relayUrl;
 }
 
+// Relay one audio file and hand back both the local URL mpv/mpv's audio-add
+// should request and the relay token the caller must stop when the player exits.
+async function startAudioRelay(audioUrl, headers) {
+  const token = generateToken();
+  const { relayUrl } = await createRelayServer(audioUrl, headers, token);
+  return { relayUrl, token };
+}
+
 function stopRelay(token) {
   const relay = activeRelays.get(token);
   if (relay) {
@@ -911,6 +976,8 @@ function getPrefetchCacheStats() {
 
 module.exports = {
   startRelay,
+  startAudioRelay,
+  needsHeaderRelay,
   startMasterRelay,
   stopRelay,
   getRelayInfo,

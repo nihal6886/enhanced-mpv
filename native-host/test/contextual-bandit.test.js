@@ -51,7 +51,42 @@ describe("archetype store migration", () => {
       strategy.recordOutcome("cdn.example.test", "direct-primary", {
         firstFrame: true, firstFrameMs: 800, audioOk: true,
       });
-      assert.equal(readStore().version, 2);
+      assert.equal(readStore().version, strategy.STORE_VERSION);
+    });
+  });
+
+  it("decays pre-fix v2 host and archetype penalties by 0.25x and writes v3 on save", () => {
+    withTempProfile(() => {
+      fs.writeFileSync(strategy.storePath(), JSON.stringify({
+        version: 2,
+        seq: 10,
+        hosts: {
+          "febbox.example.test": {
+            lastUsed: 10,
+            observations: 4,
+            arms: { "direct-primary": { pulls: 4, reward: -1.6 } },
+          },
+        },
+        archetypes: {
+          "mux|hls-js": {
+            lastUsed: 9,
+            observations: 4,
+            arms: { "direct-primary": { pulls: 8, reward: -2.0 } },
+          },
+        },
+      }), "utf8");
+
+      const store = strategy.loadStore();
+      assert.equal(store.version, strategy.STORE_VERSION);
+      assert.equal(store.hosts["febbox.example.test"].arms["direct-primary"].pulls, 1);
+      assert.equal(store.hosts["febbox.example.test"].arms["direct-primary"].reward, -0.4);
+      assert.equal(store.archetypes["mux|hls-js"].arms["direct-primary"].pulls, 2);
+      assert.equal(store.archetypes["mux|hls-js"].arms["direct-primary"].reward, -0.5);
+
+      strategy.recordOutcome("febbox.example.test", "direct-primary", {
+        firstFrame: true, firstFrameMs: 400, audioOk: true, ...CONTEXT,
+      });
+      assert.equal(readStore().version, strategy.STORE_VERSION);
     });
   });
 

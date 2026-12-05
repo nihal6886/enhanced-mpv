@@ -1111,22 +1111,32 @@ function isVideoOnlyVideo(v) {
   return v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url);
 }
 
+function isAudioCandidateItem(item) {
+  if (!item || typeof item.url !== "string" || !item.url) return false;
+  return item.kind === "hls-audio-only" ||
+    item.kind === "audio" ||
+    item.classification === "audio" ||
+    isAudioPlaylistUrl(item.url) ||
+    PROXY_AUDIO_RE.test(item.url);
+}
+
 // A captured video whose sound travels in a separate resource. HLS video-only
-// rungs are always eligible; a DASH (.mpd) or progressive (.mp4) capture only
-// once there is evidence of a split (a paired audioUrl or a captured audio
-// sibling), so a plain muxed .mp4 click never pays for audio recovery it cannot
-// use. Sites that ship video and audio as two DASH/progressive tracks need the
-// same pairing as a FebBox-style split HLS playlist.
+// rungs are always eligible; a DASH (.mpd), progressive (.mp4), or extensionless
+// stream capture once there is evidence of a split (a paired audioUrl or a
+// captured audio sibling), so a plain muxed .mp4 click never pays for audio
+// recovery it cannot use. Sites that ship video and audio as two tracks need
+// the same pairing as a FebBox-style split HLS playlist.
 function isSplitAudioEligibleVideo(v, audioStreams = [], allVideos = []) {
   if (!v || typeof v.url !== "string" || !v.url) return false;
   if (v.isVideoOnly === true) return true;
   if (isVideoOnlyVideo(v)) return true;
   const kind = String(v.kind || "").toLowerCase();
-  if (kind !== "dash" && kind !== "progressive" && kind !== "mp4") return false;
+  if (kind !== "dash" && kind !== "progressive" && kind !== "mp4" && kind !== "stream" && kind !== "unknown") {
+    return false;
+  }
   if (typeof v.audioUrl === "string" && v.audioUrl) return true;
-  return [...(audioStreams || []), ...(allVideos || [])].some((a) => a && typeof a.url === "string" &&
-    a.url && a.url !== v.url &&
-    (a.kind === "hls-audio-only" || isAudioPlaylistUrl(a.url) || PROXY_AUDIO_RE.test(a.url)));
+  return [...(audioStreams || []), ...(allVideos || [])].some((a) =>
+    a && a.url !== v.url && isAudioCandidateItem(a));
 }
 
 function normalizeAudioTrack(track) {
@@ -1342,8 +1352,8 @@ async function harvestFrameAudioResources(tabId) {
           for (const e of entries) {
             const name = e && e.name ? e.name : "";
             // Split audio is not always HLS: a DASH video can pair with a
-            // .m4a/.mp4 audio track, and a proxy can serve audio under any path.
-            if (/\.(m3u8|mpd|mp4|aac|m4a)(?:$|[?#])/i.test(name)) out.push(name);
+            // .m4a/.mp4/.webm audio track, and a proxy can serve audio under any path.
+            if (/\.(m3u8|mpd|mp4|webm|aac|m4a)(?:$|[?#])/i.test(name)) out.push(name);
           }
         } catch {
           void 0;
@@ -1358,7 +1368,7 @@ async function harvestFrameAudioResources(tabId) {
           if (!name) continue;
           allUrls.add(name);
           allUrls.add(name.split("?")[0]);
-          if (isAudioPlaylistUrl(name) || PROXY_AUDIO_RE.test(name) || /\.(aac|m4a)(?:$|[?#])/i.test(name)) {
+          if (isAudioPlaylistUrl(name) || PROXY_AUDIO_RE.test(name) || AUDIO_RE.test(name)) {
             addAudioStream(tabId, name, { frameId: r.frameId });
           }
         }
@@ -1409,7 +1419,9 @@ function needsAudioPairing(v) {
   if (v.kind === "hls-master") return info.isMuxed !== true && info.hasAudio !== true;
   // A DASH/progressive capture has no manifestInfo to prove it is muxed; it is a
   // pair target until an audio sibling actually lands.
-  if (v.kind === "dash" || v.kind === "progressive" || v.kind === "mp4") return !v.audioUrl;
+  if (v.kind === "dash" || v.kind === "progressive" || v.kind === "mp4" || v.kind === "stream") {
+    return !v.audioUrl;
+  }
   if (!(v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url))) return false;
   return !v.audioUrl && !v.playUrl;
 }
@@ -1465,11 +1477,21 @@ function rekindleAudioPairing(tabId, url) {
   } else if (v.playUrl) {
     return;
   }
-  const scored = scoreStreamCandidate(v.url, v.headers, tabId, state.videos, state.audioStreams, v.frameId);
+  const combinedHeaders = {
+    ...(v.headers || {}),
+    ...(v.response && v.response.headers ? v.response.headers : {}),
+  };
+  const scored = scoreStreamCandidate(v.url, combinedHeaders, tabId, state.videos, state.audioStreams, v.frameId);
   const audioUrl = scored.audioUrl || v.audioUrl || null;
+  const keepKind = scored.kind === "unknown" && v.kind && v.kind !== "unknown";
   state.videos[idx] = v.kind === "hls-master"
     ? { ...v, audioUrl }
-    : { ...v, score: scored.score, kind: scored.kind, audioUrl };
+    : {
+      ...v,
+      score: keepKind ? v.score : scored.score,
+      kind: keepKind ? v.kind : scored.kind,
+      audioUrl,
+    };
   state.videos.sort((a, b) => b.score - a.score);
   persist(tabId);
 }
@@ -1716,7 +1738,7 @@ function isCrossFrame(video, audio) {
 // progressive .mp4 whose sound is captured as its own resource.
 function pairedAudioFor(url, frameId, allVideos = [], audioStreams = []) {
   const audioPool = [
-    ...(allVideos || []).filter(v => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url)),
+    ...(allVideos || []).filter(isAudioCandidateItem),
     ...(audioStreams || []),
   ];
   const audioCandidates = audioPool
@@ -1788,6 +1810,8 @@ function qualityPromotionBonus(state, url, metadata, existingVideos) {
   return bestExisting > 0 && height > bestExisting ? QUALITY_PROMOTION_SCORE : 0;
 }
 
+const POLICY_SCORE_SCALE = 10;
+
 function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams = [], frameId = null, metadata = {}) {
   const state = getState(tabId);
   const policy = sharedStreamScore && sharedStreamScore.scoreCandidate({
@@ -1821,7 +1845,7 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     ? legacy
     : {
       ...legacy,
-      score: legacy.score + policy.score,
+      score: legacy.score + policy.score * POLICY_SCORE_SCALE,
       reasons: policy.reasons,
       staticScore: policy.score,
       gated: false,
@@ -2157,7 +2181,7 @@ function addVideo(tabId, url, extra) {
       kind: "youtube-extracted",
       audioUrl: null,
     }
-    : scoreStreamCandidate(url, { ...headers, ...(extra?.response?.headers || {}) }, tabId, state.videos, state.audioStreams, frameId, {
+    : scoreStreamCandidate(url, { ...headers, ...(extra?.response?.headers || {}), ...(extra?.responseHeaders || {}) }, tabId, state.videos, state.audioStreams, frameId, {
       response: extra && extra.response,
       status: extra && extra.response && extra.response.status,
       duration: extra && extra.duration,
@@ -2176,11 +2200,12 @@ function addVideo(tabId, url, extra) {
   const { score, kind, audioUrl, reasons = [] } = streamScore;
   if (kind === "junk") return;
 
-  if (kind === "hls-audio-only") {
+  if (kind === "hls-audio-only" || kind === "audio" || classification === "audio") {
     upsert(state.audioStreams, {
       url,
       type: "audio",
-      kind,
+      kind: kind === "audio" ? "audio" : "hls-audio-only",
+      classification,
       score,
       time: Date.now(),
       headers,
@@ -2229,6 +2254,9 @@ function addVideo(tabId, url, extra) {
     videoItem.isVideoOnly = extra.isVideoOnly === true;
     videoItem.audioTrack = normalizeAudioTrack(extra.audioTrack);
   }
+  if (extra && extra.isVideoOnly === true) videoItem.isVideoOnly = true;
+  if (extra && typeof extra.language === "string" && extra.language) videoItem.language = extra.language;
+  if (extra && typeof extra.name === "string" && extra.name) videoItem.name = extra.name;
   if (extra && Number.isFinite(Number(extra.currentTime))) videoItem.currentTime = Number(extra.currentTime);
   if (extra && Number.isFinite(Number(extra.duration))) videoItem.duration = Number(extra.duration);
   upsert(state.videos, videoItem, (v) => v.url.split("?")[0]);
@@ -2477,7 +2505,11 @@ chrome.webRequest.onBeforeRequest.addListener(
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    if (!CAPTURE_HINT_RE.test(details.url) && !looksLikeSegmentPath(details.tabId, details.url)) return;
+    const hasMediaContentType = (details.responseHeaders || []).some((h) =>
+      h && /^content-type$/i.test(h.name || "") &&
+      /^(?:video|audio)\/|mpegurl|dash\+xml/i.test(h.value || ""));
+    if (!CAPTURE_HINT_RE.test(details.url) && !looksLikeSegmentPath(details.tabId, details.url) &&
+        !hasMediaContentType) return;
     const response = captureResponseMetadata(details);
     const headers = response.headers;
     const url = details.url;
@@ -2941,7 +2973,7 @@ function bestAudioForVideo(state, video, selectedTrack) {
   const videoNode = frameGraphFor(state, frameId);
   const pool = [
     ...(state.audioStreams || []),
-    ...(state.videos || []).filter((v) => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url)),
+    ...(state.videos || []).filter(isAudioCandidateItem),
   ];
   const activeTrack = normalizeAudioTrack(selectedTrack) ||
     (state.page && state.page.selectedAudioTrack) ||
@@ -3012,6 +3044,13 @@ function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
     userAgent: headers.userAgent || "",
     cookies: headers.cookie || "",
     title: video.title || titleFallback || "",
+    language: typeof video.language === "string"
+      ? video.language
+      : (video.audioTrack && typeof video.audioTrack.language === "string" ? video.audioTrack.language : ""),
+    name: typeof video.name === "string"
+      ? video.name
+      : (video.audioTrack && typeof video.audioTrack.displayName === "string" ? video.audioTrack.displayName : ""),
+    ...(video.isVideoOnly === true ? { isVideoOnly: true } : {}),
     label,
     quality: label,
     kind: video.kind || "",
@@ -3045,7 +3084,7 @@ function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrac
       (selectedVideo.isVideoOnly === true ||
         isSplitAudioEligibleVideo(selectedVideo, state.audioStreams, videos)));
   const audioPool = selectedNeedsAudio
-    ? [...(state.audioStreams || []), ...videos.filter((v) => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url))]
+    ? [...(state.audioStreams || []), ...videos.filter(isAudioCandidateItem)]
     : [];
   const ordered = [
     selectedVideo,

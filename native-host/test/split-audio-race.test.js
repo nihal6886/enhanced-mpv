@@ -213,3 +213,51 @@ test("buildPlan pairs a DASH primary with its audio track on the first pass", as
     "the DASH primary must carry its split audio on the first pass");
   assert.ok((plan.audioFiles || []).some((file) => file.url === dashAudioUrl));
 });
+
+test("probeCandidate accepts a small split .m4a whose totalBytes exceeds PROBE_READ_CAP", async () => {
+  const result = await probeCandidate({ url: AUDIO_URL, kind: "audio", headers: { ...HEADERS } }, {
+    fetch: async (url) => fakeResponse({
+      status: 206,
+      body: AUDIO_TRACK,
+      headers: { "content-type": "audio/mp4", "content-range": "bytes 0-4095/16384" },
+      url,
+    }),
+  });
+  assert.equal(result.ok, true, `a 16 KB audio track > PROBE_READ_CAP must not be treated as init (${result.reason})`);
+});
+
+test("buildPlan carries split audio onto non-synthesized progressive fallback rungs", async () => {
+  const primaryVideo = "https://cdn.example.test/v1080.mp4";
+  const fallbackVideo = "https://cdn.example.test/v720.mp4";
+  const audioUrl = "https://cdn.example.test/audio.m4a";
+  const MP4 = Buffer.concat([mp4Box("ftyp", Buffer.from("isom")), mp4Box("mdat", Buffer.alloc(16, 1))]);
+  const plan = await buildPlan(
+    {
+      pageUrl: "https://page.example.test/watch",
+      candidates: [
+        { url: primaryVideo, kind: "progressive", staticScore: 3000, headers: { ...HEADERS } },
+        { url: fallbackVideo, kind: "progressive", staticScore: 2000, headers: { ...HEADERS } },
+        { url: audioUrl, kind: "audio", staticScore: 100, headers: { ...HEADERS } },
+      ],
+    },
+    {},
+    {
+      scoreGraceMs: 0,
+      pageRung: false,
+      fetch: async (url) => fakeResponse({
+        status: 206,
+        body: url === audioUrl ? AUDIO_TRACK : MP4,
+        headers: {
+          "content-type": url === audioUrl ? "audio/mp4" : "video/mp4",
+          "content-range": "bytes 0-4095/5242880",
+        },
+        url,
+      }),
+    }
+  );
+  assert.equal(plan.primary.url, primaryVideo);
+  assert.equal(plan.fallbacks.length, 1);
+  assert.equal(plan.fallbacks[0].url, fallbackVideo);
+  assert.ok((plan.fallbacks[0].audioFiles || []).some((file) => file.url === audioUrl),
+    "non-synthesized progressive fallback must keep the split audio");
+});

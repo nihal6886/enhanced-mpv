@@ -234,7 +234,7 @@ function initOnlyBody(body, responseHeaders) {
   if (!boxes.ftyp && !boxes.moov) return false;
   if (boxes.truncated === "ftyp" || boxes.truncated === "moov") return false;
   const total = totalBytes(responseHeaders);
-  if (Number.isFinite(total) && total > 65536) return false;
+  if (Number.isFinite(total) && total > PROBE_READ_CAP) return false;
   return true;
 }
 
@@ -1113,14 +1113,16 @@ function splitAudioFor(winner, intent, raceResults, options = {}) {
   const winnerKind = String(winner.candidate.kind || "").toLowerCase();
   const winnerAudioUrl = winner.candidate.audioUrl;
   const winnerHasAudio = Boolean(winnerAudioUrl && isSafeUrl(String(winnerAudioUrl)));
-  // A video-only (or bare media) candidate is pair-able, and so is any candidate
-  // that carries its audio sibling directly in audioUrl. The kind alone cannot
-  // tell a muxed master (embeds audio, no pair needed) from a video-only ladder
-  // rung that lost its audio track, so the explicit audioUrl wins when present.
-  // DASH (.mpd) and progressive (.mp4) winners ship their sound as a separate
-  // track just like an HLS video-only rung, so they are pair targets too.
-  const winnerCanPair = /^(?:hls-(?:video-only|media)|dash|progressive|mp4|stream)$/i.test(winnerKind) ||
-    winnerHasAudio;
+  // Any split video winner (HLS video-only/media, DASH, progressive MP4/WebM,
+  // extensionless stream, or a video-only master without parsed audio groups)
+  // can pair with an audio sibling; only a verified muxed master or a page
+  // ytdl rung does not need split audio pairing.
+  const parsed = winner.parsed || null;
+  const masterHasAudioGroups = Boolean(parsed && parsed.kind === "hls-master" &&
+    parsed.groups && Array.isArray(parsed.groups.audio) && parsed.groups.audio.length > 0);
+  const isVerifiedMuxedMaster = winnerKind === "hls-master" && masterHasAudioGroups && !winnerHasAudio;
+  const isPageRung = winnerKind === "page" || winnerKind === "ytdlp";
+  const winnerCanPair = !isVerifiedMuxedMaster && !isPageRung;
   if (!winnerCanPair) return null;
   const results = Array.isArray(raceResults) ? raceResults : [];
   const failed = failedProbeUrls(results);
@@ -1425,11 +1427,31 @@ function signedManifestResult(candidate) {
   };
 }
 
+function strategyContextFor(primary, intent) {
+  let cdnArchetype = "";
+  try {
+    if (primary && taxonomy && typeof taxonomy.classifyCdnArchetype === "function") {
+      cdnArchetype = taxonomy.classifyCdnArchetype(
+        primary.effectiveUrl || primary.sourceUrl || primary.url || "",
+        primary.headers || {},
+        primary.manifestText || "",
+      ).cdn || "";
+    }
+  } catch {
+    cdnArchetype = "";
+  }
+  const playerArchetype = String((intent && intent.playerArchetype) || "unknown").slice(0, 40);
+  return {
+    cdnArchetype: String(cdnArchetype || "").slice(0, 40),
+    playerArchetype,
+  };
+}
+
 // Reorder the finished ladder by the per-origin bandit memory. Arms are ranked
 // over the rungs that actually exist, and the sort is stable, so a cold origin
 // (all UCB values equal) keeps the planner's order exactly. A router failure is
 // a no-op: playback must never depend on strategy memory.
-function applyOriginStrategy(entries, strategy) {
+function applyOriginStrategy(entries, strategy, intent) {
   if (!strategy || typeof strategy.rankArms !== "function" || entries.length === 0) return null;
   try {
     const hostname = hostnameForPlan({ primary: entries[0], fallbacks: entries.slice(1) });
@@ -1440,7 +1462,8 @@ function applyOriginStrategy(entries, strategy) {
       if (arm && !available.includes(arm)) available.push(arm);
     }
     if (available.length === 0) return null;
-    const ranked = strategy.rankArms(hostname, available);
+    const context = strategyContextFor(entries[0], intent);
+    const ranked = strategy.rankArms(hostname, available, context);
     if (!Array.isArray(ranked) || ranked.length === 0) return null;
     const rank = new Map(ranked.map((arm, index) => [String(arm), index]));
     const unranked = ranked.length + 1;
@@ -1543,6 +1566,19 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       }
     }
   }
+  // Any non-synthesized fallback rung (e.g. a secondary DASH, progressive, or
+  // stream candidate) that has no audioFiles of its own inherits the split
+  // audio so a failover never lands on silent video.
+  if (Array.isArray(primary.audioFiles) && primary.audioFiles.length) {
+    for (let i = 1; i < entries.length; i += 1) {
+      const rung = entries[i];
+      if (!rung || rung.kind === "hls-synthesized" || rung.kind === "hls-master" ||
+          rung.kind === "page" || rung.kind === "ytdlp") continue;
+      if (!Array.isArray(rung.audioFiles) || rung.audioFiles.length === 0) {
+        rung.audioFiles = primary.audioFiles.slice();
+      }
+    }
+  }
   if (primary.kind === "hls-synthesized" && primary.sourceUrl && isSafeUrl(primary.sourceUrl) &&
       !entries.some((entry) => entry.url === primary.sourceUrl)) {
     // The prepare worker already wrote the master, so the raw media playlist is
@@ -1620,7 +1656,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
     }
   }
-  const strategy = applyOriginStrategy(entries, options.originStrategy);
+  const strategy = applyOriginStrategy(entries, options.originStrategy, intent);
   return {
     primary: entries[0],
     fallbacks: entries.slice(1),
