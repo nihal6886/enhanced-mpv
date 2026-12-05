@@ -1027,13 +1027,50 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
 // paired audio playlist over the same IPC pipe, the way sub-add attaches subs.
 // URLs are validated first and never logged; the global header flags already
 // installed by planLaunchArgs cover these nested audio requests too.
+// With a persistent IPC session the planned-audio hint and every audio-add ride
+// in ONE pipelined batchSend write; without one, the same commands fall back to
+// serial one-shot IPC round-trips in the same order.
 async function attachPlannedAudio(audioFiles, target, deps = {}) {
   if (!Array.isArray(audioFiles) || !audioFiles.length) return [];
+  const wanted = audioFiles
+    .map((audio) => audio && audio.url)
+    .filter((url) => url && isSafeUrl(url));
+  if (!wanted.length) return [];
+  const hintUrl = deps.plannedAudioHint && isSafeUrl(deps.plannedAudioHint)
+    ? deps.plannedAudioHint : wanted[0];
+  if (deps.ipcSession && typeof deps.ipcSession.batchSend === "function") {
+    let replies;
+    try {
+      replies = await deps.ipcSession.batchSend([
+        ["script-message-to", "stream_controller", "planned-audio", hintUrl],
+        ...wanted.map((url) => ["audio-add", url, "select"]),
+      ], 900);
+    } catch (error) {
+      // Report the reason (redacted, never the URL) into launch diagnostics: a
+      // silent failure here is exactly the "video with no sound" symptom.
+      if (typeof deps.onAudioError === "function") deps.onAudioError(error);
+      return [];
+    }
+    const attached = [];
+    wanted.forEach((url, index) => {
+      // batchSend restores the caller's order; index 0 is the hint reply.
+      const reply = Array.isArray(replies) ? replies[index + 1] : null;
+      if (reply && reply.error && reply.error !== "success") {
+        if (typeof deps.onAudioError === "function") {
+          deps.onAudioError(new Error(String(reply.error)));
+        }
+      } else {
+        attached.push(url);
+      }
+    });
+    return attached;
+  }
   const ipcSend = deps.sendIpc || sendIpc;
+  try {
+    await ipcSend(["script-message-to", "stream_controller", "planned-audio", hintUrl], target, 400);
+  } catch { /* the hint is best effort and must never block the attach */ }
   const attached = [];
-  for (const audio of audioFiles) {
-    const url = audio && audio.url;
-    if (!url || !isSafeUrl(url)) continue;
+  for (const url of wanted) {
     try {
       await ipcSend(["audio-add", url, "select"], target, 900);
       attached.push(url);
@@ -1611,6 +1648,23 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (plannedSession) plannedSession.close();
   });
 
+  // One shared file-loaded wait: subtitles and split audio both attach from the
+  // same promise, so a launch never registers two duplicate observe_property
+  // polls against the same player.
+  let fileLoadedPromise = null;
+  const getFileLoadedPromise = () => {
+    if (!fileLoadedPromise) {
+      fileLoadedPromise = (async () => {
+        const attachDeps = await attachDepsForSession();
+        return attachDeps.ipcSession
+          ? attachDeps.ipcSession.waitForFileLoadedEvent(Number.isFinite(Number(deps.fileLoadedWaitMs))
+            ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS)
+          : waitForPlanFileLoaded(ipcPipe, attachDeps);
+      })();
+    }
+    return fileLoadedPromise;
+  };
+
   // HLS start and subtitles are best effort and must never delay or fail the
   // launch: they run behind "started" and only log when they cannot be done.
   // A synthesized master that actually embedded its split audio and subtitle
@@ -1628,7 +1682,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     try {
       await waitForPlanIpc(ipcPipe, deps);
       const attachDeps = await attachDepsForSession();
-      const session = attachDeps.ipcSession || null;
       // HLS start is applied here, after the manifest duration is known,
       // instead of in the loadfile options (see planEntryOptions).
       const startSeconds = planEntryStartSeconds(plan.primary);
@@ -1643,12 +1696,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       // Raw .vtt/.srt/.ass sidecars are never embedded in a synthesized master,
       // so they attach whenever plan.subs is non-empty, even when the master
       // already carries its audio.
-      const fileLoadedWaitMs = Number.isFinite(Number(deps.fileLoadedWaitMs))
-        ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS;
       const attached = Array.isArray(plan.subs) && plan.subs.length
-        ? await (session
-          ? session.waitForFileLoadedEvent(fileLoadedWaitMs)
-          : waitForPlanFileLoaded(ipcPipe, attachDeps))
+        ? await getFileLoadedPromise()
           .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, attachDeps))
         : [];
       if (attached.length) {
@@ -1671,7 +1720,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       try {
         const waitMs = Number.isFinite(Number(deps.audioWaitMs))
           ? Math.max(0, Number(deps.audioWaitMs)) : PLAN_AUDIO_WAIT_MS;
-        await Promise.race([firstFrameSeen, sleepUnref(waitMs)]);
+        // file-loaded resolves before the first frame is presented, so audio
+        // can attach while the video is still opening instead of after it.
+        await Promise.race([getFileLoadedPromise(), firstFrameSeen, sleepUnref(waitMs)]);
         // A rung-0 stall that is already failing over must not receive
         // audio-add: the command would land on the rung mpv is leaving, and the
         // attach then reads as "video with no sound".
@@ -1685,20 +1736,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         const audioDeps = await attachDepsForSession();
         // Tell the player this rung is meant to have sound: mpv's ladder
         // supervisor repairs a missing audio track and fails a silent rung over
-        // instead of counting a video-only playback as healthy.
+        // instead of counting a video-only playback as healthy. The hint rides
+        // in the same batchSend as the audio-adds when an IPC session is up.
         const hintUrl = plan.primary.audioFiles[0] && plan.primary.audioFiles[0].url;
-        if (hintUrl && isSafeUrl(hintUrl)) {
-          try {
-            await (audioDeps.sendIpc || sendIpc)(
-              ["script-message-to", "stream_controller", "planned-audio", hintUrl],
-              ipcPipe,
-              400,
-            );
-          } catch { /* the hint is best effort and must never block the attach */ }
-        }
         const attached = await Promise.race([
           attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
             ...audioDeps,
+            plannedAudioHint: isSafeUrl(hintUrl) ? hintUrl : null,
             onAudioError: (error) => {
               const reason = redactMpvStderr(String((error && error.message) || error));
               captureLogLine("audio-add failed: " + reason);

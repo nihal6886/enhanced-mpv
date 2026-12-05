@@ -1611,6 +1611,120 @@ describe("launchPlanned ladder", () => {
     assert.equal(recorded[0][2].firstFrameMs, 450);
     assert.equal(recorded[0][2].audioOk, true);
   });
+
+  it("attaches split audio at file-loaded without waiting for the first frame", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    let loaded = false;
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] === "get_property") {
+        if (command[1] === "idle-active") return { error: "success", data: !loaded };
+        if (command[1] === "filename") return { error: "success", data: loaded ? "video.m3u8" : "" };
+        // time-pos (and duration) stay 0 forever: no frame is ever presented.
+        return { error: "success", data: 0 };
+      }
+      return { error: "success", data: null };
+    };
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { calls.push(["spawn"]); return child; },
+      sendIpc: ipc,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      pollMs: 150,
+      fileLoadedPollMs: 20,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [{ url: audioUrl, headers: { Referer: "https://page.example.test/" } }],
+        }),
+        fallbacks: [],
+        reasons: [],
+        audioFiles: [{ url: audioUrl }],
+      }),
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "spawn"));
+    // The file loads but the demuxer never presents a frame: the old
+    // firstFrameSeen gate would hold the audio until the 5 s deadline.
+    loaded = true;
+    await until(() => calls.some((command) => command[0] === "audio-add"));
+    child.emit("exit", 0);
+    await pending;
+    const hintIndex = calls.findIndex((command) =>
+      command[0] === "script-message-to" && command[2] === "planned-audio");
+    const audioIndex = calls.findIndex((command) => command[0] === "audio-add");
+    assert.ok(hintIndex >= 0, "the planned-audio hint must still be sent");
+    assert.ok(audioIndex > hintIndex, "the hint precedes the audio-add");
+  });
+
+  it("batches the planned-audio hint and every audio-add in one session write", async () => {
+    const child = new FakeChild();
+    const sends = [];
+    const batches = [];
+    const session = {
+      closed: false,
+      send(command) { sends.push(command); return Promise.resolve({ error: "success", data: null }); },
+      batchSend(commands) {
+        batches.push(commands);
+        return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
+      },
+      async waitForFileLoadedEvent() { sends.push(["wait-file-loaded"]); return true; },
+      close() { this.closed = true; },
+    };
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    const audioUrl2 = "https://hls.shegu.net/m3u8_proxy/8700/audio_256.m3u8";
+    const pending = launchPlanned({
+      action: "launchPlan",
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      ipcSession: session,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      fileLoadedWaitMs: 50,
+      pollMs: 150,
+      noFrameTimeoutMs: 2000,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [
+            { url: audioUrl, headers: { Referer: "https://page.example.test/" } },
+            { url: audioUrl2, headers: { Referer: "https://page.example.test/" } },
+          ],
+        }),
+        fallbacks: [],
+        reasons: [],
+        audioFiles: [{ url: audioUrl }],
+      }),
+    });
+    await until(() => batches.length > 0);
+    child.emit("exit", 0);
+    await pending;
+    assert.deepEqual(batches, [[
+      ["script-message-to", "stream_controller", "planned-audio", audioUrl],
+      ["audio-add", audioUrl, "select"],
+      ["audio-add", audioUrl2, "select"],
+    ]], "hint and both audio-adds must ride in a single batchSend write");
+    assert.equal(sends.some((command) => command[0] === "audio-add"), false,
+      "no serial audio-add round-trip may run when a session is active");
+    assert.equal(sends.filter((command) => command[0] === "wait-file-loaded").length, 1,
+      "one shared file-loaded wait, not one per attach path");
+    assert.equal(session.closed, true, "the session is closed with the player");
+  });
 });
 
 // The launch polls below are awaited work. They must wait on the ref'd sleep():
