@@ -4,10 +4,12 @@
 // Node's golden tests.  importScripts is unavailable in the VM test harness,
 // which preloads the same file on globalThis instead.
 if (typeof globalThis.importScripts === "function") {
-  globalThis.importScripts("shared/stream-score.js", "shared/token-horizon.js");
+  // player-taxonomy must load before stream-score: the scorer reads its gates.
+  globalThis.importScripts("shared/player-taxonomy.js", "shared/stream-score.js", "shared/token-horizon.js");
 }
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
 const sharedTokenHorizon = globalThis.EnhancedMpvTokenHorizon || null;
+const sharedTaxonomy = globalThis.EnhancedMpvTaxonomy || null;
 const remainingTokenHorizonMs = sharedTokenHorizon && typeof sharedTokenHorizon.remainingHorizonMs === "function"
   ? sharedTokenHorizon.remainingHorizonMs
   : () => null;
@@ -220,6 +222,9 @@ function classifyStreamCandidate(url, responseHeaders = {}) {
   if (!value || isRejectedSchemeUrl(value) || AD_RE.test(value) || PIXEL_RE.test(value) || isNonMediaAssetUrl(value)) {
     return "junk";
   }
+  // Shared protocol-level ad gate: VAST/VMAP/IMA tags and tracking beacons are
+  // never captured as a candidate, whatever their extension claims.
+  if (sharedTaxonomy && sharedTaxonomy.adEndpointReason(value, contentType)) return "junk";
   if (/^(?:image\/|font\/|text\/(?:css|javascript|html)|application\/(?:x-)?javascript|application\/json)/i.test(contentType)) return "junk";
   if (isInitSegment(value)) return "segment-init";
   if (CHUNK_RE.test(value) || /(?:seg(?:ment)?|chunk|frag)[_-]?\d+/i.test(lower)) return "segment";

@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const { isSafeUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 const { armForEntry, hostnameForPlan } = require("./origin-strategy");
+const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const PROBE_TIMEOUT_MS = 1500;
 // Verified-Primary Contract: one request may never block a launch longer than
@@ -358,6 +359,9 @@ function parseHls(text, baseUrl, meta = {}) {
     if (/^#EXT-X-PLAYLIST-TYPE:/i.test(line)) playlistType = line.slice(line.indexOf(":") + 1).trim().toUpperCase();
     if (/^#EXT-X-TARGETDURATION:/i.test(line)) targetDuration = Number(line.slice(line.indexOf(":") + 1)) || 0;
   }
+  // CUE-OUT / SCTE35 pods: a playlist that is almost entirely ad time is an ad
+  // pod, not the feature. Mid-roll pods stay metrics, never gates.
+  const adPods = taxonomy.hlsAdPods(text);
   const truncated = Boolean(meta.truncated) && !endlist;
   // Masters have no ENDLIST: their live state is UNKNOWN, not live.
   const live = isMaster ? null : (endlist || playlistType === "VOD" ? false : (truncated ? null : true));
@@ -367,6 +371,8 @@ function parseHls(text, baseUrl, meta = {}) {
     groups,
     duration,
     discontinuities,
+    cueOutDuration: adPods.cueOutDuration,
+    hasCueOut: adPods.hasCueOut,
     live,
     drm: drmInHls(text),
     playlistType,
@@ -993,6 +999,8 @@ function previewGate(result, intent) {
   const streamDuration = Number(parsed && parsed.duration);
   // A probe-capped playlist has a lower-bound duration: never gate on it.
   if (parsed && parsed.truncated && !parsed.complete) return "";
+  const cueOutDuration = Number(parsed && parsed.cueOutDuration) || 0;
+  if (streamDuration > 0 && cueOutDuration > 0 && cueOutDuration / streamDuration >= 0.85) return "ad pod";
   if (pageDuration > 60 && streamDuration > 0 && streamDuration < pageDuration * 0.2) return "short preview";
   if (pageDuration > 60 && streamDuration > 0 && streamDuration <= 15) return "short preview";
   return "";
