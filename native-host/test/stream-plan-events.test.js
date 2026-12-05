@@ -1139,39 +1139,44 @@ describe("launchPlanned ladder", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-ipc-audio-"));
     const prevConfigDir = process.env.ENHANCED_MPV_CONFIG_DIR;
     process.env.ENHANCED_MPV_CONFIG_DIR = dir;
-    const deps = {
-      findMpv: () => "C:/mpv/mpv.exe",
-      spawn: () => { calls.push(["spawn"]); return child; },
-      sendIpc: ipc,
-      allowLoopback: true,
-      ipcWaitMs: 50,
-      hlsDurationWaitMs: 50,
-      pollMs: 150,
-      audioWaitMs: 500,
-      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
-      buildPlan: async () => ({
-        primary: entry("http://127.0.0.1:9000/video.m3u8", {
-          kind: "hls-media",
-          audioFiles: [{ url: audioUrl }, { url: audioUrl2 }],
+    // A thrown assertion or a timeout must still restore the process env, or
+    // every later test in this run writes into this deleted temp dir.
+    try {
+      const deps = {
+        findMpv: () => "C:/mpv/mpv.exe",
+        spawn: () => { calls.push(["spawn"]); return child; },
+        sendIpc: ipc,
+        allowLoopback: true,
+        ipcWaitMs: 50,
+        hlsDurationWaitMs: 50,
+        pollMs: 150,
+        audioWaitMs: 500,
+        launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+        buildPlan: async () => ({
+          primary: entry("http://127.0.0.1:9000/video.m3u8", {
+            kind: "hls-media",
+            audioFiles: [{ url: audioUrl }, { url: audioUrl2 }],
+          }),
+          fallbacks: [],
+          reasons: [],
         }),
-        fallbacks: [],
-        reasons: [],
-      }),
-    };
-    const pending = launchPlanned({
-      action: "launchPlan",
-      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
-    }, () => {}, deps);
-    // No first-frame marker: the attach budget itself must carry the wait, so
-    // the test exercises the race against the per-file-count deadline.
-    await until(() => {
-      try { return fs.readFileSync(path.join(dir, "last-launch.log"), "utf8").includes("planned split audio attached=2"); }
-      catch { return false; }
-    }, 8000);
-    child.emit("exit", 0);
-    await pending;
-    if (prevConfigDir === undefined) delete process.env.ENHANCED_MPV_CONFIG_DIR;
-    else process.env.ENHANCED_MPV_CONFIG_DIR = prevConfigDir;
+      };
+      const pending = launchPlanned({
+        action: "launchPlan",
+        intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+      }, () => {}, deps);
+      // No first-frame marker: the attach budget itself must carry the wait, so
+      // the test exercises the race against the per-file-count deadline.
+      await until(() => {
+        try { return fs.readFileSync(path.join(dir, "last-launch.log"), "utf8").includes("planned split audio attached=2"); }
+        catch { return false; }
+      }, 8000);
+      child.emit("exit", 0);
+      await pending;
+    } finally {
+      if (prevConfigDir === undefined) delete process.env.ENHANCED_MPV_CONFIG_DIR;
+      else process.env.ENHANCED_MPV_CONFIG_DIR = prevConfigDir;
+    }
 
     const log = (() => { try { return fs.readFileSync(path.join(dir, "last-launch.log"), "utf8"); } catch { return ""; } })();
     assert.ok(log.includes("planned split audio attached=2"),

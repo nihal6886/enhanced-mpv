@@ -13,7 +13,7 @@ const { spawnSync } = require("node:child_process");
 const CORE_DIR = path.join(__dirname, "..", "..", "mpv-config", "scripts", "script-modules");
 
 function findLua() {
-  const candidates = [process.env.LUA_BIN, "lua"].filter(Boolean);
+  const candidates = [process.env.LUA_BIN, "luajit", "lua"].filter(Boolean);
   try {
     const local = path.join(process.env.LOCALAPPDATA || "", "Microsoft", "WinGet", "Packages");
     for (const dir of fs.readdirSync(local)) {

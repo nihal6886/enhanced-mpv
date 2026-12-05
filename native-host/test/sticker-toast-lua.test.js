@@ -14,7 +14,7 @@ const FILE = path.join(ROOT, "mpv-config", "scripts", "script-modules", "sticker
 const source = fs.readFileSync(FILE, "utf8");
 
 function findLua() {
-  const candidates = [process.env.LUA_BIN, "lua"].filter(Boolean);
+  const candidates = [process.env.LUA_BIN, "luajit", "lua"].filter(Boolean);
   try {
     const local = path.join(process.env.LOCALAPPDATA || "", "Microsoft", "WinGet", "Packages");
     for (const dir of fs.readdirSync(local)) {
@@ -32,7 +32,9 @@ function findLua() {
 const lua = findLua();
 
 test("sticker-toast.lua parses", { skip: lua ? false : "no Lua interpreter on PATH" }, () => {
-  const code = "local chunk, err = loadfile([[" + FILE + "]])\n" +
+  // A Windows path can contain "]]", so the chunk name uses a level-1 long
+  // bracket instead of the level-0 pair.
+  const code = "local chunk, err = loadfile([=[" + FILE + "]=])\n" +
     "if not chunk then error(err) end";
   const run = spawnSync(lua, ["-e", code], { encoding: "utf8" });
   assert.equal(run.status, 0, "sticker-toast.lua failed to parse:\n" + (run.stderr || ""));

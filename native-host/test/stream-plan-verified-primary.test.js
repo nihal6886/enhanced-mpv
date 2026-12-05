@@ -325,10 +325,17 @@ test("protocol accepts hls-synthesized only inside os.tmpdir() and never leaks t
   assert.equal(accepted.ladder[0].headers.Referer, "https://page.test/");
   assert.equal(accepted.ladder[0].start, 5);
 
+  // A repo checked out under os.tmpdir() (e.g. /tmp in a CI container) would
+  // make process.cwd() an accepted path, so derive a guaranteed-outside dir.
+  const tmpResolved = path.resolve(os.tmpdir());
+  const homeResolved = path.resolve(os.homedir());
+  const outsideDir = !homeResolved.startsWith(tmpResolved + path.sep) && homeResolved !== tmpResolved
+    ? homeResolved
+    : path.parse(tmpResolved).root;
   const rejected = [
     path.join(tmpRoot, "..", "enhanced-mpv-abc123.m3u8"),
     path.join(tmpRoot, "evil.m3u8"),
-    path.join(process.cwd(), "enhanced-mpv-abc123.m3u8"),
+    path.join(outsideDir, "enhanced-mpv-abc123.m3u8"),
     "https://cdn.test/enhanced-mpv-abc123.m3u8",
     "enhanced-mpv-abc123.m3u8",
   ];

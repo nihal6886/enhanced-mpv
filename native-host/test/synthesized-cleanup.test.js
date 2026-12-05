@@ -8,6 +8,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const {
   launchPlanned,
@@ -52,7 +53,14 @@ describe("synthesized master cleanup", () => {
   it("only accepts os.tmpdir() masters and removes them on cleanup", () => {
     const master = makeMaster();
     // A same-named file outside the temp dir is never registered or deleted.
-    const outside = path.join(__dirname, "enhanced-mpv-outside.m3u8");
+    // The repo itself can live under os.tmpdir() (CI checkouts), so derive a
+    // directory that is guaranteed to be outside it.
+    const tmpResolved = path.resolve(os.tmpdir());
+    const homeResolved = path.resolve(os.homedir());
+    const outsideDir = !homeResolved.startsWith(tmpResolved + path.sep) && homeResolved !== tmpResolved
+      ? homeResolved
+      : path.parse(tmpResolved).root;
+    const outside = path.join(outsideDir, "enhanced-mpv-outside.m3u8");
     assert.equal(registerSynthesizedMasterCleanup(outside, 60000), "");
     assert.equal(fs.existsSync(outside), false);
 
