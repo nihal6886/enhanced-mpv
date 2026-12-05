@@ -20,17 +20,17 @@
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="docs/screenshots/player-ui.png" alt="Player UI" width="100%" /><br>
+      <img src="docs/screenshots/player-ui.gif"alt="Player UI" width="100%" /><br>
       <strong>The player</strong><br>
       <sub>ModernZ controls · thumbfast previews · Anime4K presets</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/extension-popup.png" alt="Extension popup" width="100%" /><br>
+      <img src="docs/screenshots/extension-popup.gif" alt="Extension popup" width="100%" /><br>
       <strong>The extension</strong><br>
       <sub>Ranked streams · launch status · copy CLI command</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/setup-screen.png" alt="Installer" width="100%" /><br>
+      <img src="docs/screenshots/setup-screen.gif" alt="Installer" width="100%" /><br>
       <strong>The installer</strong><br>
       <sub>One wizard · five browser registrations · SHA256 releases</sub>
     </td>
