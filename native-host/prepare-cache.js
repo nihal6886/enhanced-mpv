@@ -132,8 +132,16 @@ function entryFromProbe(result, options = {}) {
   const candidateUrl = result && result.candidate && result.candidate.url;
   const expiryMs = parseTokenExpiryMs(candidateUrl, now);
   const tokenCapMs = expiryMs == null ? Infinity : expiryMs - 5000;
+  // A prepared plan pins one variant and one audio sibling. Remember which, so
+  // a later click at another height or with another paired track re-probes
+  // instead of playing a master the page no longer wants.
+  const targetHeight = Number(result && result.targetHeight) || Number(options.targetHeight) || 0;
+  const pairedAudio = (result && result.candidate && result.candidate.audioUrl) ||
+    (Array.isArray(synthesized && synthesized.audioUrls) ? synthesized.audioUrls[0] : "") || "";
   return {
     urlHash: urlHash(candidateUrl),
+    targetHeight,
+    audioUrlHash: pairedAudio ? urlHash(pairedAudio) : "",
     createdAt: now,
     expiresAt: Math.min(now + ttlMs, tokenCapMs),
     verdict: verdictFor(result),
@@ -258,6 +266,14 @@ function preparedResults(intent = {}, prefs = {}, options = {}) {
   for (const candidate of candidates) {
     const entry = readPrepared(candidate.url, readOptions);
     if (!entry || entry.verdict !== "playable") continue;
+    // A synthesized/hls-media master fixes one rendition: a 720p plan must not
+    // answer a 1080p click, and a plan paired to another audio sibling must not
+    // answer a request whose candidate carries a different one.
+    const entryHeight = Number(entry.targetHeight) || 0;
+    const pinnedVariant = entry.kind === "hls-synthesized" || entry.kind === "hls-media";
+    if (currentHeight > 0 && pinnedVariant && entryHeight > 0 && entryHeight !== currentHeight) continue;
+    const wantedAudioHash = candidate.audioUrl ? urlHash(candidate.audioUrl) : "";
+    if (entry.audioUrlHash && wantedAudioHash && entry.audioUrlHash !== wantedAudioHash) continue;
     if (tooShortPreview(entry, intent)) continue;
     const master = entry.kind === "hls-master" && Array.isArray(entry.variants) && entry.variants.length > 0;
     const synthesizedLocalPath = preparedSynthesizedPath(entry, now);
@@ -358,9 +374,12 @@ async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
       synthesized += 1;
     }
   }
+  const targetHeight = Number(intent.currentHeight) ||
+    Number(intent.nowPlaying && intent.nowPlaying.height) || 0;
+  const writeOptions = targetHeight > 0 ? { ...options, now, targetHeight } : { ...options, now };
   const written = [];
   for (const result of race.results) {
-    const entry = writePrepared(result, { ...options, now });
+    const entry = writePrepared(result, writeOptions);
     if (entry) written.push(entry.verdict);
     else if (result.synthesizedMaster) removeSynthesizedMaster(result);
   }

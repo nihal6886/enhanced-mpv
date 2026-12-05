@@ -382,6 +382,10 @@ function emptyState() {
     // Monotonic per-tab page epoch. It is bumped by resetTabState so a late
     // async probe can tell its captures belong to a page that no longer exists.
     generation: 0,
+    // Quality epoch: bumped on every in-player rendition upgrade. Evidence and
+    // audio pairings belong to one epoch only.
+    qualityEpoch: 0,
+    qualityChangedAt: 0,
     videos: [],
     audioStreams: [],
     subs: [],
@@ -1108,6 +1112,7 @@ function addAudioStream(tabId, url, extra) {
     type: "audio",
     kind: "hls-audio-only",
     score: 100,
+    qualityEpoch: Number(state.qualityEpoch) || 0,
     time: Date.now(),
     headers,
     bitrate: Number(extra && extra.bitrate) || 0,
@@ -1375,6 +1380,47 @@ function rekindleAudioPairing(tabId, url) {
   persist(tabId);
 }
 
+// An in-player quality upgrade invalidates the evidence that made the old rung
+// win: the sticky live boost, the previous epoch's audio pairing and the
+// prepared plan built for the superseded variant.
+function applyQualityChange(tabId, width, height, src) {
+  const state = getState(tabId);
+  const now = Date.now();
+  state.qualityEpoch = (Number(state.qualityEpoch) || 0) + 1;
+  state.qualityChangedAt = now;
+  const nextWidth = Number(width) || 0;
+  const nextHeight = Number(height) || 0;
+  if (state.nowPlaying && typeof state.nowPlaying === "object") {
+    if (nextWidth > 0) state.nowPlaying.videoWidth = nextWidth;
+    if (nextHeight > 0) state.nowPlaying.videoHeight = nextHeight;
+  } else {
+    state.nowPlaying = { videoWidth: nextWidth, videoHeight: nextHeight };
+  }
+  const superseded = [];
+  for (const video of state.videos) {
+    const evidenceAt = Number(video.segmentEvidence && video.segmentEvidence.lastSeen) || 0;
+    const evidenceStale = !evidenceAt || now - evidenceAt > LIVE_TRAFFIC_TTL_MS;
+    if (evidenceStale && video.liveBoosted) {
+      video.liveBoosted = false;
+      video.score = (Number(video.score) || 0) - LIVE_SIGNAL_SCORE;
+    }
+    const videoHeight = Number(video.height) || urlQualityHeight(video.url);
+    if (nextHeight > 0 && videoHeight > 0 && videoHeight !== nextHeight) superseded.push(video.url);
+  }
+  state.videos.sort((a, b) => (b.score || 0) - (a.score || 0));
+  const staleUrls = superseded.filter((url) => typeof url === "string" && url);
+  if (typeof src === "string" && /^https?:/i.test(src)) staleUrls.push(src);
+  if (staleUrls.length) void nativeSend({ action: "invalidatePrepare", urls: staleUrls.slice(0, 8) });
+  // The paired audio of the previous rung is not the new rung's sibling.
+  for (const video of state.videos) {
+    if (needsAudioPairing(video)) {
+      void ensureAudioRecovery(tabId, video.url, video.headers || {}, video.frameId);
+    }
+  }
+  persist(tabId);
+  return state;
+}
+
 function parentMasterCandidates(videoUrl) {
   const candidates = new Set();
   try {
@@ -1480,14 +1526,20 @@ async function probeAndPromoteParentMaster(tabId, url, headers) {
 
 function ensureAudioRecovery(tabId, url, headers, frameId) {
   if (tabId == null || tabId < 0) return Promise.resolve();
-  const key = tabId + "|" + url;
+  // Recovery is scoped to a quality epoch: after a 720p -> 1080p switch the
+  // audio streams captured for the old rung are not an answer for the new one.
+  const epoch = Number(getState(tabId).qualityEpoch) || 0;
+  const key = tabId + "|" + epoch + "|" + url;
   const existing = audioRecoveryInFlight.get(key);
   if (existing) return existing;
   const promise = (async () => {
     try {
       void frameId;
       const state = getState(tabId);
-      if ((state.audioStreams || []).length === 0 && !audioProbeDone.has(key)) {
+      const currentEpoch = Number(state.qualityEpoch) || 0;
+      const epochAudio = (state.audioStreams || []).some((item) =>
+        (Number(item && item.qualityEpoch) || 0) === currentEpoch);
+      if (!epochAudio && !audioProbeDone.has(key)) {
         audioProbeDone.add(key);
         await harvestFrameAudioResources(tabId);
         if ((getState(tabId).audioStreams || []).length === 0) {
@@ -1605,6 +1657,32 @@ function scoreVideoOnly(url, u, frameId, allVideos, audioStreams, baseScore) {
   return { score, kind: "hls-video-only", audioUrl };
 }
 
+// A newly selected 1080p rung arrives with no liveness history while the 720p
+// rung it replaced still carries +5000 (verified) and +4000 (sticky live). The
+// fresh higher rung has to win, or every in-player upgrade re-launches the old
+// quality for the rest of the session.
+const QUALITY_PROMOTION_WINDOW_MS = 8000;
+const QUALITY_PROMOTION_SCORE = 6000;
+
+function urlQualityHeight(value) {
+  const match = /(?:^|[^\d])(2160|1440|1080|720|480|360)(?:p|[^\d]|$)/i.exec(String(value || ""));
+  return match ? Number(match[1]) : 0;
+}
+
+function qualityPromotionBonus(state, url, metadata, existingVideos) {
+  const changedAt = Number(state && state.qualityChangedAt) || 0;
+  if (!changedAt || Date.now() - changedAt > QUALITY_PROMOTION_WINDOW_MS) return 0;
+  const target = Number(state.nowPlaying && state.nowPlaying.videoHeight) || 0;
+  const height = Number(metadata && metadata.height) || urlQualityHeight(url);
+  if (!(height > 0)) return 0;
+  if (target > 0 && height >= target) return QUALITY_PROMOTION_SCORE;
+  const bestExisting = (existingVideos || []).reduce((best, video) => {
+    if (!video || video.url === url) return best;
+    return Math.max(best, Number(video.height) || urlQualityHeight(video.url));
+  }, 0);
+  return bestExisting > 0 && height > bestExisting ? QUALITY_PROMOTION_SCORE : 0;
+}
+
 function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams = [], frameId = null, metadata = {}) {
   const state = getState(tabId);
   const policy = sharedStreamScore && sharedStreamScore.scoreCandidate({
@@ -1631,13 +1709,24 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     return { score: -Infinity, kind, audioUrl: null, manifestInfo: null, frameId, reasons: policy.reasons, gated: true };
   }
   const legacy = legacyScoreStreamCandidate(url, headers, tabId, allVideos, audioStreams, frameId);
-  if (!policy || !Number.isFinite(legacy.score)) return legacy;
+  const promotion = Number.isFinite(legacy.score)
+    ? qualityPromotionBonus(state, url, metadata, allVideos)
+    : 0;
+  const scored = !policy || !Number.isFinite(legacy.score)
+    ? legacy
+    : {
+      ...legacy,
+      score: legacy.score + policy.score,
+      reasons: policy.reasons,
+      staticScore: policy.score,
+      gated: false,
+    };
+  if (!promotion) return scored;
   return {
-    ...legacy,
-    score: legacy.score + policy.score,
-    reasons: policy.reasons,
-    staticScore: policy.score,
-    gated: false,
+    ...scored,
+    score: scored.score + promotion,
+    qualityPromoted: true,
+    reasons: [...(scored.reasons || []), "quality promotion"],
   };
 }
 
@@ -1858,7 +1947,22 @@ function upsert(list, item, keyFn) {
     // URL metadata. A changing id defeats the prewarm debounce and restarts
     // the paused standby load on every scan.
     const previous = list[idx];
+    const sameUrl = item.url === previous.url;
     const merged = { ...previous, ...item, id: previous.id || item.id };
+    if (!sameUrl) {
+      // Same path, different query: the token rotated, or the page switched to
+      // another quality rung. Nothing learned about the old URL may survive the
+      // swap, or the new rung inherits a verified/playUrl verdict it never had.
+      delete merged.manifestInfo;
+      delete merged.playUrl;
+      delete merged.preResolvedAt;
+      delete merged.qualities;
+      delete merged.isVerifiedMaster;
+      delete merged.isMuxedMaster;
+      delete merged.audioHeaders;
+      merged.verified = item.verified === true;
+      merged.audioUrl = item.audioUrl || null;
+    }
     if (item.frameId == null && previous.frameId != null) merged.frameId = previous.frameId;
     // A later MAIN-world/restored scan re-adds the same URL with only the
     // backfilled trio and no response; plain spreading let it erase the real
@@ -1869,9 +1973,11 @@ function upsert(list, item, keyFn) {
       ? mergeCapturedHeaders(item.headers, previous.headers)
       : mergeCapturedHeaders(previous.headers, item.headers);
     if (!item.response && previous.response) merged.response = previous.response;
-    if (item.verified !== true && previous.verified === true) merged.verified = true;
-    if (!item.audioUrl && previous.audioUrl) merged.audioUrl = previous.audioUrl;
-    if (!item.audioHeaders && previous.audioHeaders) merged.audioHeaders = previous.audioHeaders;
+    if (sameUrl) {
+      if (item.verified !== true && previous.verified === true) merged.verified = true;
+      if (!item.audioUrl && previous.audioUrl) merged.audioUrl = previous.audioUrl;
+      if (!item.audioHeaders && previous.audioHeaders) merged.audioHeaders = previous.audioHeaders;
+    }
     list[idx] = merged;
     return;
   }
@@ -1932,7 +2038,9 @@ function addVideo(tabId, url, extra) {
 
   const streamScore = extractedYoutubeMedia
     ? {
-      score: SCORE_PROGRESSIVE + Math.min(Number(extra.height) || 0, 2160) + Math.min((Number(extra.bitrate) || 0) / 10000, 500),
+      score: SCORE_PROGRESSIVE + Math.min(Number(extra.height) || 0, 2160) +
+        Math.min((Number(extra.bitrate) || 0) / 10000, 500) +
+        qualityPromotionBonus(state, url, { height: extra && extra.height }, state.videos),
       kind: "youtube-extracted",
       audioUrl: null,
     }
@@ -1963,6 +2071,9 @@ function addVideo(tabId, url, extra) {
       time: Date.now(),
       headers,
       frameId,
+      // An audio sibling belongs to the quality epoch that discovered it; a
+      // later switch makes it a candidate for recovery, not a pairing answer.
+      qualityEpoch: Number(state.qualityEpoch) || 0,
       reasons,
     }, (a) => a.url.split("?")[0]);
     capCandidates(state);
@@ -2389,6 +2500,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true });
       return;
     }
+    if (msg.type === "qualityChanged") {
+      // MSE players switch rendition without a new loadedmetadata; content.js
+      // reports the new intrinsic size so the higher rung can win immediately.
+      if (Number.isInteger(tabId) && tabId >= 0) {
+        const state = applyQualityChange(tabId, msg.width, msg.height, msg.src);
+        sendResponse({ ok: true, qualityEpoch: state.qualityEpoch });
+      } else {
+        sendResponse({ ok: true, ignored: true });
+      }
+      return;
+    }
     if (msg.type === "spaNavigate") {
       // Only the top frame owns the tab's route. A pushState from an ad or an
       // embedded player iframe must not wipe the main frame's media captures.
@@ -2496,7 +2618,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "player:switch-quality") {
-      sendResponse({ ok: true });
+      const id = Number.isInteger(tabId) ? tabId : Number(msg.tabId);
+      if (!Number.isInteger(id) || id < 0) {
+        sendResponse({ ok: false, error: "no tab for quality switch" });
+        return;
+      }
+      const switchUrl = typeof msg.url === "string" ? msg.url : "";
+      // Open the epoch first so the incoming rung is scored inside the
+      // promotion window instead of inheriting the old rung's boost.
+      const state = applyQualityChange(id, msg.width, msg.height, switchUrl);
+      if (switchUrl) {
+        addVideo(id, switchUrl, {
+          type: "player-switch",
+          frameId: Number.isInteger(msg.frameId) ? msg.frameId : null,
+          height: msg.height,
+          width: msg.width,
+        });
+      }
+      sendResponse({ ok: true, qualityEpoch: getState(id).qualityEpoch || state.qualityEpoch });
       return;
     }
     if (msg.type === "bridge:getStatus") {

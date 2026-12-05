@@ -464,6 +464,26 @@ function watchVideo(video) {
   const ready = () => { if (video.readyState >= 1) scheduleSpeculativeScan(); };
   video.addEventListener("loadedmetadata", ready, { passive: true });
   video.addEventListener("playing", ready, { passive: true });
+  // MSE players (hls.js, Shaka, dash.js) switch rendition without a new
+  // loadedmetadata: only the intrinsic size changes. Report that immediately so
+  // the worker can promote the higher rung and re-bind split audio instead of
+  // waiting for the 4 s poll, which reports the new size but never a switch.
+  video.addEventListener("resize", () => {
+    const width = Number(video.videoWidth) || 0;
+    const height = Number(video.videoHeight) || 0;
+    if (!width || !height) return;
+    const area = width * height;
+    const previous = Number(video.__empvLastArea) || 0;
+    if (previous === area) return;
+    video.__empvLastArea = area;
+    safeRuntimeSendMessage({
+      type: "qualityChanged",
+      width,
+      height,
+      src: video.currentSrc || video.src || "",
+    });
+    scheduleSpeculativeScan();
+  }, { passive: true });
   ready();
 }
 
