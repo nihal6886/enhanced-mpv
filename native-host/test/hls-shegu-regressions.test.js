@@ -382,6 +382,174 @@ describe("hls.shegu.net end-to-end regressions", () => {
     assert.equal(candidate.audioHeaders.Referer, headers.Referer);
   });
 
+  it("does not re-fetch a signed manifest on capture", async () => {
+    const { bg, listeners } = createHarness();
+    const tabId = 95;
+    const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/40123557/dv1942975/video_4k_hdr.m3u8?KEY2=1796219594&sign=v";
+    const requestHeaders = {
+      accept: "*/*",
+      referer: "https://www.febbox.com/share/fixture",
+      origin: "https://www.febbox.com",
+      "user-agent": "Mozilla/5.0 RealBrowser/158",
+    };
+    const state = bg.getState(tabId);
+    state.page.url = "https://www.febbox.com/share/fixture";
+    state.requestHeaders.set(videoUrl, requestHeaders);
+    let fetchCalls = 0;
+    bg.fetch = async () => {
+      fetchCalls += 1;
+      return { ok: false, status: 403, text: async () => "" };
+    };
+
+    listeners.headersReceived({
+      tabId,
+      url: videoUrl,
+      frameId: 5,
+      statusCode: 200,
+      responseHeaders: [{ name: "content-type", value: "application/vnd.apple.mpegurl" }],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.equal(fetchCalls, 0, "a signed manifest must not be fetched again at capture time");
+    assert.equal(state.videos.length, 1, "the captured candidate must still be recorded");
+  });
+
+  it("passes the captured user-agent to a non-signed manifest verification", async () => {
+    const { bg, listeners } = createHarness();
+    const tabId = 97;
+    const videoUrl = "https://cdn.example.test/show/master.m3u8";
+    const variantUrl = "https://cdn.example.test/show/variant.m3u8";
+    const requestHeaders = {
+      accept: "*/*",
+      referer: "https://player.example.test/embed/1",
+      origin: "https://player.example.test",
+      "user-agent": "Mozilla/5.0 RealBrowser/158",
+    };
+    const state = bg.getState(tabId);
+    state.requestHeaders.set(videoUrl, requestHeaders);
+    const seen = [];
+    const response = (body, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers({ "content-type": "application/vnd.apple.mpegurl" }),
+      body: null,
+      text: async () => body,
+    });
+    bg.fetch = async (url, init = {}) => {
+      seen.push((init.headers && init.headers["User-Agent"]) || "");
+      if (url === videoUrl) return response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n" + variantUrl + "\n");
+      if (url === variantUrl) return response("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n");
+      return response("", 206);
+    };
+
+    listeners.headersReceived({
+      tabId,
+      url: videoUrl,
+      frameId: 5,
+      statusCode: 200,
+      responseHeaders: [{ name: "content-type", value: "application/vnd.apple.mpegurl" }],
+    });
+    for (let attempt = 0; attempt < 60 && seen.length === 0; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    assert.ok(seen.length > 0, "a non-signed manifest still gets verified at capture time");
+    assert.equal(seen[0], "Mozilla/5.0 RealBrowser/158",
+      "the captured lower-case user-agent header must reach the probe");
+  });
+
+  it("pairs a late hls-audio-only capture with a promoted video-only master", async () => {
+    const { bg, listeners } = createHarness();
+    const tabId = 98;
+    const videoUrl = "https://cdn.example.test/show/master.m3u8";
+    const variantUrl = "https://cdn.example.test/show/variant.m3u8";
+    const audioUrl = "https://cdn.example.test/show/audio.m3u8";
+    const headers = {
+      Referer: "https://player.example.test/embed/1",
+      Origin: "https://player.example.test",
+      "User-Agent": "Mozilla/5.0 TestBrowser/158",
+    };
+    const response = (body, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers({ "content-type": "application/vnd.apple.mpegurl" }),
+      body: null,
+      text: async () => body,
+    });
+    bg.fetch = async (url) => {
+      if (url === videoUrl) {
+        return response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n" + variantUrl + "\n");
+      }
+      if (url === variantUrl) return response("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n");
+      return response("", 206);
+    };
+
+    const state = bg.getState(tabId);
+    state.requestHeaders.set(videoUrl, headers);
+    bg.addVideo(tabId, videoUrl, { classification: "hls", headers, frameId: 5 });
+    listeners.headersReceived({
+      tabId,
+      url: videoUrl,
+      frameId: 5,
+      statusCode: 200,
+      responseHeaders: [{ name: "content-type", value: "application/vnd.apple.mpegurl" }],
+    });
+    let video = null;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      video = state.videos.find((v) => v.url.split("?")[0] === videoUrl);
+      if (video && video.kind === "hls-master" && video.playUrl && video.manifestInfo) break;
+    }
+    assert.ok(video && video.kind === "hls-master", "the video-only manifest must be promoted first");
+    assert.equal(video.audioUrl, null);
+    // promoteToMaster() is the path that sets playUrl; emulate the promotion
+    // state the old `!v.playUrl` pairing guard skipped.
+    video.playUrl = variantUrl;
+
+    // The audio playlist only shows up after the promotion.
+    bg.addAudioStream(tabId, audioUrl, { frameId: 5, headers });
+    assert.equal(bg.getState(tabId).videos[0].audioUrl, audioUrl,
+      "a promoted video-only master must still accept its late split-audio pair");
+  });
+
+  it("gives fallback video candidates origin cookies when split audio fills the pool", async () => {
+    const { bg } = createHarness({
+      cookiesByUrl: {
+        "https://cdn.example.test": [{ name: "cdn_tok", value: "cdn-only" }],
+        "https://other.example.test": [{ name: "other_tok", value: "other-only" }],
+      },
+    });
+    const tabId = 99;
+    const headers = {
+      Referer: "https://player.example.test/embed/1",
+      Origin: "https://player.example.test",
+      "User-Agent": "Mozilla/5.0 TestBrowser/158",
+    };
+    const state = bg.getState(tabId);
+    state.page.url = "https://www.febbox.com/share/fixture";
+    state.videos = [
+      { url: "https://cdn.example.test/a/video.m3u8", kind: "hls-video-only", score: 900, time: Date.now(), headers: { ...headers }, frameId: 5 },
+      { url: "https://other.example.test/b/video.m3u8", kind: "hls-media", score: 100, time: Date.now(), headers: { ...headers }, frameId: 5 },
+    ];
+    state.audioStreams = [
+      { url: "https://cdn.example.test/a/audio-en.m3u8", kind: "hls-audio-only", score: 200, time: Date.now(), headers: { ...headers } },
+      { url: "https://cdn.example.test/a/audio-de.m3u8", kind: "hls-audio-only", score: 150, time: Date.now(), headers: { ...headers } },
+    ];
+
+    const payload = await bg.buildPayload(
+      { id: tabId, url: "https://www.febbox.com/share/fixture", title: "Fallback cookie test" },
+      "https://cdn.example.test/a/video.m3u8",
+      { action: "play" },
+    );
+
+    assert.ok(payload.candidates.length >= 4, "probe race keeps the selected video, two audio tracks and the fallback");
+    const fallback = payload.candidates.find((c) => c.url === "https://other.example.test/b/video.m3u8");
+    assert.ok(fallback, "the fallback video must still be offered");
+    assert.equal(String(fallback.headers.Cookie || "").includes("other_tok"), true,
+      "the fallback video keeps its own origin cookies even behind two audio candidates");
+    assert.equal(String(fallback.headers.Cookie || "").includes("cdn_tok"), false);
+  });
+
   it("does not fabricate an unverified siblingAudioUrl for signed video_4k_hdr manifests", async () => {
     const { bg } = createHarness({
       executeScript: async () => [{ frameId: 5, result: [] }],

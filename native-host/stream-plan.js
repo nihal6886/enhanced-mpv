@@ -12,6 +12,10 @@ const PROBE_TIMEOUT_MS = 1500;
 const VERIFY_TIMEOUT_MS = 1000;
 const RACE_BUDGET_MS = 400;
 const SCORE_GRACE_MS = 300;
+// A split-audio probe is verified for pairing only, so it gets its own
+// cancellation window after the race winner is known: the audio result must
+// still reach splitAudioFor, but a slow audio CDN may not block the launch.
+const AUDIO_PAIR_GRACE_MS = 400;
 const MAX_CANDIDATES = 3;
 const MAX_LADDER_RUNGS = 3;
 const PROBE_RANGE_BYTES = 1024;      // first attempt: Range bytes=0-1023
@@ -171,7 +175,7 @@ function hasRealCapturedHeaders(candidate) {
 }
 
 function isSignedManifestCandidate(candidate) {
-  return Boolean(candidate && isSignedManifestUrl(candidate.url) &&
+  return Boolean(candidate && isSignedManifestCandidateUrl(candidate) &&
     hasCapturedBrowserHeaders(candidate) && hasRealCapturedHeaders(candidate));
 }
 
@@ -666,15 +670,37 @@ async function verifyCandidates(candidates, options = {}) {
   const selected = selectVerifyCandidates(candidates);
   const startedAt = Date.now();
   const controller = new AbortController();
+  // Split-audio candidates get a second controller: the winner's abort must not
+  // cancel the pairing probe, or the aborted result looks like a failed probe
+  // and splitAudioFor drops the audio track of a perfectly good video rung.
+  const audioController = new AbortController();
+  const audioGraceMs = Number.isFinite(Number(options.audioGraceMs))
+    ? Math.max(0, Number(options.audioGraceMs)) : AUDIO_PAIR_GRACE_MS;
   const results = [];
   let aborted = false;
   let loserTimer = null;
+  let audioTimer = null;
+  const pending = new Set(selected.map((_, idx) => idx));
+  const pendingAudio = () => {
+    for (const idx of pending) {
+      if (isAudioOnlyResult(selected[idx])) return true;
+    }
+    return false;
+  };
+  const abortAudio = () => {
+    try { audioController.abort(); } catch { /* already aborted */ }
+  };
   const abortLosers = () => {
     if (aborted) return;
     aborted = true;
     try { controller.abort(); } catch { /* already aborted */ }
+    if (!pendingAudio()) return;
+    if (audioGraceMs === 0) {
+      abortAudio();
+      return;
+    }
+    audioTimer = setTimeout(abortAudio, audioGraceMs);
   };
-  const pending = new Set(selected.map((_, idx) => idx));
   let bestVerified = null;
   const pickBetter = (a, b) => {
     if (!a) return b;
@@ -714,9 +740,10 @@ async function verifyCandidates(candidates, options = {}) {
       loserTimer = setTimeout(abortLosers, grace);
     }
   };
-  const tasks = selected.map((candidate, idx) =>
-    Promise.resolve()
-      .then(() => verifyCandidate(candidate, { ...options, signal: controller.signal }))
+  const tasks = selected.map((candidate, idx) => {
+    const signal = isAudioOnlyResult(candidate) ? audioController.signal : controller.signal;
+    return Promise.resolve()
+      .then(() => verifyCandidate(candidate, { ...options, signal }))
       .then((result) => {
         const normalized = {
           ...result,
@@ -733,8 +760,8 @@ async function verifyCandidates(candidates, options = {}) {
         results.push(failed);
         noteResult(idx, failed);
         return failed;
-      })
-  );
+      });
+  });
   const allDone = Promise.allSettled(tasks);
   const budget = Number(options.raceBudgetMs);
   if (Number.isFinite(budget) && budget > 0) {
@@ -745,6 +772,9 @@ async function verifyCandidates(candidates, options = {}) {
     await allDone;
   }
   if (loserTimer) clearTimeout(loserTimer);
+  if (audioTimer) clearTimeout(audioTimer);
+  // Release any audio probe that outlived the race so no timer keeps it live.
+  abortAudio();
   const valid = results.filter((result) => result.ok && !isAudioOnlyResult(result)).sort((a, b) =>
     a.completedAt - b.completedAt ||
     (Number(b.candidate.staticScore) || 0) - (Number(a.candidate.staticScore) || 0) ||
@@ -1023,6 +1053,10 @@ function failedProbeUrls(raceResults) {
   const failed = new Set();
   for (const result of (Array.isArray(raceResults) ? raceResults : [])) {
     if (!result || result.ok) continue;
+    // "probe aborted" is the race cancelling a loser, not evidence that the URL
+    // is unplayable. Recording it would drop a split-audio sibling that never
+    // got to answer.
+    if (result.reason === "probe aborted") continue;
     const candidateUrl = result.candidate && result.candidate.url;
     if (candidateUrl) failed.add(String(candidateUrl));
     if (result.effectiveUrl) failed.add(String(result.effectiveUrl));

@@ -59,6 +59,9 @@ function M.create()
     end
     self.position = 0
     self.first_frame = false
+    -- Stall time belongs to one rung: carrying it into the next entry made a
+    -- freshly started rung fail over on its first health tick.
+    self._stall_since = nil
     local resume = self.resume_at
     self.resume_at = 0
     if resume and resume > 1 then
@@ -125,8 +128,11 @@ function M.create()
   -- a normal eof, never on the last entry.
   function self.on_health_tick(t, now)
     if self.first_frame and (t.decoded_vf or 0) > 0 then self._stall_since = nil; return nil end
+    -- A paused rung has no decoded frames by definition; that is user intent,
+    -- not a dead stream, and must neither start nor accumulate a stall.
+    if t.paused then self._stall_since = nil; return nil end
     local bad = (t.video_expected and ((t.width or 0) <= 0 or (t.decoded_vf or 0) == 0))
-      or (t.cache_idle and not t.paused)
+      or t.cache_idle
     if not bad then self._stall_since = nil; return nil end
     self._stall_since = self._stall_since or now
     if now - self._stall_since < 2.5 then return nil end

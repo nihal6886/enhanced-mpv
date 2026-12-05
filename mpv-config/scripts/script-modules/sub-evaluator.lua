@@ -32,7 +32,9 @@ function M.score(track, stats, wanted_langs, audio_lang)
   s = s + math.min((stats.chars_per_sec or 0) * 2, 20)       -- real words, not coordinates
   if stats.sprite_hits and stats.sprite_hits > 0 then s = s - 100 end -- #xywh= leaked in
   if lang_ok(track.lang, wanted_langs) then s = s + 25 end
-  if audio_lang and track.lang == audio_lang then s = s + 10 end -- dual-dialogue bonus
+  if audio_lang and tostring(track.lang or ""):lower() == tostring(audio_lang):lower() then
+    s = s + 10 -- dual-dialogue bonus
+  end
   return s
 end
 

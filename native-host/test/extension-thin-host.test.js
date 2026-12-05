@@ -419,6 +419,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
       url: "https://page.example.test/watch",
       pageUrl: "https://page.example.test/watch",
       tabId: 9,
+      title: "Big Buck Bunny\n(2008)",
       startTime: 42.9,
       duration: 300,
       height: 720,
@@ -427,6 +428,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
         {
           url: "https://cdn.example.test/a/master.m3u8?token=secret-token",
           kind: "hls-master",
+          title: "Big Buck Bunny",
           headers: { Referer: "https://page.example.test/watch", Cookie: "sid=secret-cookie" },
           frameId: 3,
           score: 5040.4,
@@ -453,6 +455,10 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(msg.intent.candidates[0].staticScore, 5040);
     assert.equal(msg.intent.candidates[0].frameId, 3);
     assert.equal(msg.intent.candidates[1].staticScore, 12);
+    // The planned launch names its window from intent.title / candidate.title.
+    assert.equal(msg.intent.title, "Big Buck Bunny\n(2008)");
+    assert.equal(msg.intent.candidates[0].title, "Big Buck Bunny");
+    assert.equal(msg.intent.candidates[1].title, "", "a candidate without a title sends an empty string");
     assert.equal(JSON.stringify(msg).includes("frame-secret"), false);
 
     const empty = h.bg.buildLaunchPlanMessage({ url: "https://page.example.test/watch", candidates: [] });
@@ -598,6 +604,30 @@ describe("Card S4b: launchPlan message and host event status", () => {
         kind: "hls-video-only",
         // accept proves a real request; the Origin/Referer/UA trio is also what
         // backfillStreamHeaders synthesizes, so it alone is not evidence.
+        headers: {
+          accept: "*/*",
+          Referer: "https://www.febbox.com/share/abc",
+          Origin: "https://www.febbox.com",
+          "User-Agent": "Mozilla/5.0 Brave/158",
+        },
+      }],
+    });
+    assert.equal(result.skipped, "signed");
+    assert.equal(result.pageLaunch, false);
+    assert.equal(h.fetchCalls.length, 0);
+  });
+
+  it("does not probe an extensionless signed proxy manifest", async () => {
+    const h = createBackgroundHarness({
+      fetchImpl: () => { throw new Error("an extensionless signed proxy manifest must not be probed"); },
+    });
+    const result = await h.bg.refreshStaleCandidate({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://www.febbox.com/share/abc",
+      candidates: [{
+        url: "https://hls.shegu.net/m3u8_proxy/video/8700?KEY2=1796111259&KEY0=2&sign=abc",
+        kind: "hls-video-only",
         headers: {
           accept: "*/*",
           Referer: "https://www.febbox.com/share/abc",

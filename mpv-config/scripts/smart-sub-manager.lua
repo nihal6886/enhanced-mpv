@@ -769,10 +769,71 @@ local function load_sub_evaluator()
   return nil
 end
 
-local function auto_select_web_subtitle()
-  if mp.get_time() > auto_select_deadline then return end
+-- A local sidecar is scored from its own cues instead of 300 ms of sub-text
+-- polling: during an opening-credits or logo intro every poll returns "" and a
+-- perfectly good track scored zero coverage.
+local function local_cue_stats(path, evaluator)
+  if not path or path == "" then return nil end
+  local f = io.open(path, "r")
+  if not f then return nil end
+  local data = f:read(65536) or ""
+  f:close()
+  if data == "" then return nil end
+  local cues, dialogue, chars, sprite_hits = 0, 0, 0, 0
+  for line in data:gmatch("[^\r\n]+") do
+    local text = line:gsub("^%s+", ""):gsub("%s+$", "")
+    local header = text == "" or text:match("^%d+$") or text:match("^WEBVTT")
+      or text:match("^NOTE") or text:match("^Kind:") or text:match("^Language:")
+    if not header then
+      if text:find("-->", 1, true) then
+        cues = cues + 1
+      else
+        dialogue = dialogue + 1
+        chars = chars + #text
+        if evaluator and evaluator.is_sprite_text(text) then sprite_hits = sprite_hits + 1 end
+      end
+    end
+  end
+  if cues == 0 and dialogue == 0 then return nil end
+  local cue_count = math.max(1, cues)
+  return {
+    coverage = math.min(1, dialogue / cue_count),
+    -- A cue averages a couple of seconds, which makes this a stable stand-in
+    -- for characters per second that does not depend on the playback clock.
+    chars_per_sec = chars / (cue_count * 2),
+    sprite_hits = sprite_hits,
+  }
+end
+
+-- Single-flight: every sub-add rewrites track-list, so an unguarded observer
+-- spawned a second scoring loop that fought the first one over sid (visible as
+-- subtitle flicker). A re-run is deferred until the current one settles.
+local auto_select_active = false
+local auto_select_rerun = false
+local auto_select_done = nil
+
+local function auto_select_web_subtitle(on_done)
+  if auto_select_active then
+    auto_select_rerun = true
+    if on_done then auto_select_done = on_done end
+    return
+  end
+  auto_select_active = true
+  local function release()
+    auto_select_active = false
+    local rerun = auto_select_rerun
+    local done = auto_select_done
+    auto_select_rerun = false
+    auto_select_done = nil
+    if rerun then
+      auto_select_web_subtitle(done)
+      return
+    end
+    if done then done() end
+  end
+  if mp.get_time() > auto_select_deadline then release(); return end
   local sid = mp.get_property_native("sid")
-  if sid and sid ~= "no" then auto_select_deadline = 0; return end
+  if sid and sid ~= "no" then auto_select_deadline = 0; release(); return end
   local wanted = {}
   if web_sub_pref ~= "" then wanted[#wanted + 1] = web_sub_pref end
   for _, lang in ipairs(preferred_langs()) do wanted[#wanted + 1] = lang end
@@ -781,14 +842,16 @@ local function auto_select_web_subtitle()
   local candidates = {}
   for _, t in ipairs(mp.get_property_native("track-list") or {}) do
     if t.type == "sub" and t.external and t.id then
-      local url = t.external_filename or t.src or ""
+      -- mpv exposes external file paths as "external-filename"; the underscore
+      -- spelling is always nil, which made rejects() score an empty URL.
+      local url = t["external-filename"] or t.src or ""
       if not (evaluator and evaluator.rejects(url, t.title)) then
         candidates[#candidates + 1] = t
       end
       if #candidates >= 3 then break end
     end
   end
-  if #candidates == 0 then return end
+  if #candidates == 0 then release(); return end
 
   if not evaluator then
     -- Module missing: keep the original first-match behaviour.
@@ -799,6 +862,7 @@ local function auto_select_web_subtitle()
     end
     if best and best.id then mp.set_property_number("sid", tonumber(best.id) or 0) end
     auto_select_deadline = 0
+    release()
     return
   end
 
@@ -818,10 +882,11 @@ local function auto_select_web_subtitle()
     end
     if best and best.id then
       mp.set_property_number("sid", tonumber(best.id) or 0)
-      toast("Subtitles: " .. tostring(best.title or best.lang or "web"), 2)
-      toast("Clean dialogue track selected", 2, "success")
+      -- One toast: two back-to-back calls overwrote the sticker card.
+      toast("Subtitles: " .. tostring(best.title or best.lang or "web"), 2, "success")
     end
     auto_select_deadline = 0
+    release()
   end
 
   -- Score up to 3 candidates, 300 ms each, in track order. Ties stay with the
@@ -832,9 +897,18 @@ local function auto_select_web_subtitle()
     if mp.get_time() > auto_select_deadline then
       stopped = true
       mp.set_property("sid", sid or "no")
+      release()
       return
     end
     local track = candidates[index]
+    -- A materialized local file answers instantly and is immune to a silent
+    -- intro; only a streamed/unknown path falls back to sub-text polling.
+    local direct = local_cue_stats(track["external-filename"], evaluator)
+    if direct then
+      results[index] = direct
+      next_candidate(index + 1)
+      return
+    end
     local samples = {}
     local function sample(i)
       samples[i] = mp.get_property("sub-text") or ""
@@ -883,12 +957,15 @@ local function on_file_loaded()
       end
     end
     -- Web subtitles were handed over by the browser extension; the cloud hash
-    -- lookup would be redundant, so skip the automatic search entirely.
-    auto_select_web_subtitle()
-    if has_web_subtitles() or has_usable_subtitle() then
-      return
-    end
-    search_flow(false)
+    -- lookup would be redundant, so skip the automatic search entirely. The
+    -- check runs after selection settles: fired before it, a still-attaching
+    -- sub-add looked like "no subtitles" and the search raced the attach.
+    auto_select_web_subtitle(function()
+      if has_web_subtitles() or has_usable_subtitle() then
+        return
+      end
+      search_flow(false)
+    end)
   end)
 end
 

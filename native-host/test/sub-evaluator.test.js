@@ -94,6 +94,15 @@ check("tie-break is order independent", pick({ { lang = "de" }, { lang = "de" } 
 check("better track still wins",
   pick({ { lang = "fr" }, { lang = "en" } }, { "eng", "en" }, nil) == 2)
 
+-- The dual-dialogue bonus compares languages case-insensitively: mpv reports
+-- track langs as "en"/"eng" while the audio language can be "EN".
+local bonus = ev.score({ lang = "en" }, stats, {}, "EN") - ev.score({ lang = "en" }, stats, {}, nil)
+check("dual-dialogue bonus matches EN against en", near(bonus, 10))
+local no_bonus = ev.score({ lang = "en" }, stats, {}, "fr") - ev.score({ lang = "en" }, stats, {}, nil)
+check("dual-dialogue bonus needs the same language", near(no_bonus, 0))
+check("dual-dialogue bonus tolerates a missing lang",
+  near(ev.score({}, stats, {}, "en") - ev.score({}, stats, {}, nil), 0))
+
 if failed > 0 then os.exit(1) end
 print("all sub-evaluator checks passed")
 `;

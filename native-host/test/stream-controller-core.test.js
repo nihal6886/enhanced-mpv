@@ -119,6 +119,37 @@ check("health: cache underrun fails over", cuev ~= nil and cuev.reason == "healt
 check("health: cache underrun fails over once", cu.on_health_tick({ cache_idle = true, paused = false,
   playlist_count = 3 }, 5.0) == nil)
 
+-- A new file clears the stall clock: a fresh rung must get its full 2.5 s.
+local fl = core.create()
+fl.on_file_loaded(1)
+fl.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0, paused = false, playlist_count = 3 }, 0)
+fl.on_file_loaded(2)
+check("health: file-loaded clears the stall clock", fl.on_health_tick({ video_expected = true, width = 0,
+  decoded_vf = 0, paused = false, playlist_count = 3 }, 2.0) == nil)
+local flex = fl.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0, paused = false,
+  playlist_count = 3 }, 4.5)
+check("health: the new rung fails only after its own 2.5 s", flex ~= nil and flex.from == 1 and flex.to == 2)
+
+-- Pausing before the first frame is user intent, not a dead rung.
+local pz = core.create()
+pz.on_file_loaded(1)
+check("health: paused rung starts no clock", pz.on_health_tick({ video_expected = true, width = 1280,
+  decoded_vf = 0, cache_idle = true, paused = true, playlist_count = 3 }, 0) == nil)
+check("health: 5 s paused is still not a stall", pz.on_health_tick({ video_expected = true, width = 1280,
+  decoded_vf = 0, cache_idle = true, paused = true, playlist_count = 3 }, 5) == nil)
+local pzev = pz.on_health_tick({ video_expected = true, width = 1280, decoded_vf = 0, cache_idle = true,
+  paused = true, playlist_count = 3 }, 9)
+check("health: a paused rung never fails over", pzev == nil)
+
+-- A pause in the middle of a stall resets it instead of banking the time.
+local pr = core.create()
+pr.on_file_loaded(1)
+pr.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0, paused = false, playlist_count = 3 }, 0)
+check("health: pause clears a running stall", pr.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0,
+  cache_idle = true, paused = true, playlist_count = 3 }, 10) == nil)
+check("health: resumed rung gets a fresh 2.5 s", pr.on_health_tick({ video_expected = true, width = 0,
+  decoded_vf = 0, paused = false, playlist_count = 3 }, 10.5) == nil)
+
 if failed > 0 then os.exit(1) end
 print("all core checks passed")
 `;

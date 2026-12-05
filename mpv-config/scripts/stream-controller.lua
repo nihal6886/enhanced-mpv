@@ -398,120 +398,124 @@ local function apply_pipeline_state(ps)
   })
 end
 
--- Initialize on file load
-mp.register_event("file-loaded", function()
-  local loadedPath = mp.get_property("path") or ""
-  if is_idle_or_dummy_source(loadedPath) then
-    state.pending_audio_url = nil
-    disarm_failover()
-    state.current_url = ""
-    state.video_width, state.video_height = 0, 0
-    state.sniffer_state = PipelineStage.IDLE
-    state.zero_wait_ready = false
-    update_loading_screen("IDLE")
-    send_state_update("standby_idle", { url = loadedPath })
-    return
-  end
-  if loadedPath ~= state.current_url then
-    state.failed_urls = {}
-  end
-  state.last_time_pos = 0
-  state.last_duration = mp.get_property_number("duration") or 0
-  state.video_width = mp.get_property_number("width") or 0
-  state.video_height = mp.get_property_number("height") or 0
+-- Non-ladder handlers only. In ladder mode the host owns the playlist and
+-- the ladder block below owns file-loaded/playback-restart/end-file; keeping
+-- these registered too let them mutate state and the loading screen twice.
+if not ladder_mode then
+  mp.register_event("file-loaded", function()
+    local loadedPath = mp.get_property("path") or ""
+    if is_idle_or_dummy_source(loadedPath) then
+      state.pending_audio_url = nil
+      disarm_failover()
+      state.current_url = ""
+      state.video_width, state.video_height = 0, 0
+      state.sniffer_state = PipelineStage.IDLE
+      state.zero_wait_ready = false
+      update_loading_screen("IDLE")
+      send_state_update("standby_idle", { url = loadedPath })
+      return
+    end
+    if loadedPath ~= state.current_url then
+      state.failed_urls = {}
+    end
+    state.last_time_pos = 0
+    state.last_duration = mp.get_property_number("duration") or 0
+    state.video_width = mp.get_property_number("width") or 0
+    state.video_height = mp.get_property_number("height") or 0
 
-  local path = loadedPath
-  if path ~= state.current_url and #state.candidates > 0 then
-    -- New file loaded via external means (e.g., mpv-launcher.js)
-    -- Find matching candidate
-    for i, c in ipairs(state.candidates) do
-      if c.url == path or (c.playUrl and c.playUrl == path) then
-        state.current_idx = i
-        state.current_url = path
-        state.verified = c.verified or false
-        state.stream_type = get_stream_type(path)
-        break
+    local path = loadedPath
+    if path ~= state.current_url and #state.candidates > 0 then
+      -- New file loaded via external means (e.g., mpv-launcher.js)
+      -- Find matching candidate
+      for i, c in ipairs(state.candidates) do
+        if c.url == path or (c.playUrl and c.playUrl == path) then
+          state.current_idx = i
+          state.current_url = path
+          state.verified = c.verified or false
+          state.stream_type = get_stream_type(path)
+          break
+        end
       end
     end
-  end
 
-  disarm_failover()
-  arm_failover()
-  update_loading_screen("BUFFERING...")
-  send_state_update("file_loaded", { url = path, index = state.current_idx, total = #state.candidates })
-
-  -- Split audio is attached after the video file is loaded. Passing it as a
-  -- per-file audio-files option did not reliably initialise the nested HLS
-  -- demuxer in mpv 0.42, so use audio-add once and never let a bad audio
-  -- playlist disturb the video rung.
-  local pending_audio = state.pending_audio_url
-  state.pending_audio_url = nil
-  if pending_audio and pending_audio ~= "" then
-    mp.add_timeout(0, function()
-      local ok, err = pcall(mp.commandv, "audio-add", pending_audio, "select")
-      if not ok then
-        msg.warn("stream-controller: audio-add failed: " .. tostring(err))
-      end
-    end)
-  end
-end)
-
--- Track video-out-params to disarm failover when real frame arrives
-local function mark_stream_ready()
-  if is_idle_or_dummy_source() or mp.get_property_native("core-idle") == true then return end
-  local w = mp.get_property_number("width") or 0
-  local h = mp.get_property_number("height") or 0
-  if w <= 0 or h <= 0 then return end
-  state.video_width, state.video_height = w, h
-  if state.failover_armed then
     disarm_failover()
-    update_loading_screen("READY")
-    send_state_update("stream_ready", { width = w, height = h })
+    arm_failover()
+    update_loading_screen("BUFFERING...")
+    send_state_update("file_loaded", { url = path, index = state.current_idx, total = #state.candidates })
+
+    -- Split audio is attached after the video file is loaded. Passing it as a
+    -- per-file audio-files option did not reliably initialise the nested HLS
+    -- demuxer in mpv 0.42, so use audio-add once and never let a bad audio
+    -- playlist disturb the video rung.
+    local pending_audio = state.pending_audio_url
+    state.pending_audio_url = nil
+    if pending_audio and pending_audio ~= "" then
+      mp.add_timeout(0, function()
+        local ok, err = pcall(mp.commandv, "audio-add", pending_audio, "select")
+        if not ok then
+          msg.warn("stream-controller: audio-add failed: " .. tostring(err))
+        end
+      end)
+    end
+  end)
+
+  -- Track video-out-params to disarm failover when real frame arrives
+  local function mark_stream_ready()
+    if is_idle_or_dummy_source() or mp.get_property_native("core-idle") == true then return end
+    local w = mp.get_property_number("width") or 0
+    local h = mp.get_property_number("height") or 0
+    if w <= 0 or h <= 0 then return end
+    state.video_width, state.video_height = w, h
+    if state.failover_armed then
+      disarm_failover()
+      update_loading_screen("READY")
+      send_state_update("stream_ready", { width = w, height = h })
+    end
+    state.sniffer_state = PipelineStage.PLAYING
+    state.zero_wait_ready = true
+    if testing_active then
+      testing_active = false
+      local idx = testing_index or state.current_idx
+      testing_index = nil
+      notify_toast("success", "Stream " .. tostring(idx) .. " healthy", 1.6)
+    end
+    send_state_update("sniffer_state_change", { state = PipelineStage.PLAYING, zero_wait_ready = true })
   end
-  state.sniffer_state = PipelineStage.PLAYING
-  state.zero_wait_ready = true
-  if testing_active then
-    testing_active = false
-    local idx = testing_index or state.current_idx
-    testing_index = nil
-    notify_toast("success", "Stream " .. tostring(idx) .. " healthy", 1.6)
-  end
-  send_state_update("sniffer_state_change", { state = PipelineStage.PLAYING, zero_wait_ready = true })
+
+  mp.observe_property("video-out-params", "native", function(_, value)
+    if is_idle_or_dummy_source() then return end
+    if value and value.w and value.h and value.w > 0 and value.h > 0 then
+      state.video_width = value.w
+      state.video_height = value.h
+      mark_stream_ready()
+    end
+  end)
+
+  -- file-loaded may observe dimensions before the VO reports video-out-params;
+  -- playback-restart is the reliable point to cancel the failover timer.
+  mp.register_event("playback-restart", mark_stream_ready)
+
+  -- Track playback position for seamless switching
+  mp.observe_property("time-pos", "number", function(_, val)
+    if val and val > 0 then
+      state.last_time_pos = val
+    end
+  end)
+
+  -- Handle end-file for failover
+  mp.register_event("end-file", function(reason)
+    if reason and reason.error and state.failover_armed then
+      msg.warn("stream-controller: end-file error during failover window: " .. (reason.error or "unknown"))
+      mp.add_timeout(0.1, function()
+        if state.failover_armed then
+          advance_candidate()
+        end
+      end)
+    else
+      disarm_failover()
+    end
+  end)
 end
-
-mp.observe_property("video-out-params", "native", function(_, value)
-  if is_idle_or_dummy_source() then return end
-  if value and value.w and value.h and value.w > 0 and value.h > 0 then
-    state.video_width = value.w
-    state.video_height = value.h
-    mark_stream_ready()
-  end
-end)
-
--- file-loaded may observe dimensions before the VO reports video-out-params;
--- playback-restart is the reliable point to cancel the failover timer.
-mp.register_event("playback-restart", mark_stream_ready)
-
--- Track playback position for seamless switching
-mp.observe_property("time-pos", "number", function(_, val)
-  if val and val > 0 then
-    state.last_time_pos = val
-  end
-end)
-
--- Handle end-file for failover
-mp.register_event("end-file", function(reason)
-  if reason and reason.error and state.failover_armed then
-    msg.warn("stream-controller: end-file error during failover window: " .. (reason.error or "unknown"))
-    mp.add_timeout(0.1, function()
-      if state.failover_armed then
-        advance_candidate()
-      end
-    end)
-  else
-    disarm_failover()
-  end
-end)
 
 -- Handle IPC messages from mpv-launcher.js / player-menus.lua / WebSocket bridge
 mp.register_script_message("stream-controller-load", function(json)
@@ -738,6 +742,12 @@ if ladder_mode then
       if ev then
         emit_host_event(ev.event, ev)
         notify_testing(ev.to + 1, input.playlist_count)
+        -- A health failover produces no end-file, so mpv would sit on the dead
+        -- rung while the host advanced its own index. Jump the playlist here;
+        -- the new file-loaded restarts the health timer for that rung.
+        stop_health_timer()
+        local moved = pcall(mp.set_property_number, "playlist-pos", ev.to)
+        if not moved then mp.commandv("playlist-next", "force") end
       end
     end
 
