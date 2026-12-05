@@ -676,6 +676,7 @@ async function relayDirect(req, res, url, headers, base) {
 // header whose value differs from the promoted value (a rung-specific Referer
 // or Origin, or a custom header) only survives through a local relay.
 const NEVER_PROMOTED_HEADERS = new Set(["cookie", "authorization"]);
+const BENIGN_UNPROMOTED_HEADERS = new Set(["accept", "accept-language"]);
 function needsHeaderRelay(headers, promotedValues = {}) {
   if (!headers) return false;
   const entries = Array.isArray(headers)
@@ -688,7 +689,7 @@ function needsHeaderRelay(headers, promotedValues = {}) {
   const promoted = promotedValues && typeof promotedValues === "object" ? promotedValues : {};
   for (const [rawName, rawValue] of entries) {
     const name = String(rawName || "").trim().toLowerCase();
-    if (!name) continue;
+    if (!name || BENIGN_UNPROMOTED_HEADERS.has(name)) continue;
     const value = String(rawValue == null ? "" : rawValue).trim();
     if (!value) continue;
     if (NEVER_PROMOTED_HEADERS.has(name)) return true;

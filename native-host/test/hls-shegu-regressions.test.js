@@ -888,4 +888,32 @@ describe("hls.shegu.net end-to-end regressions", () => {
     assert.equal(message.intent.candidates[0].name, "1080p");
     assert.equal(message.intent.candidates[0].isVideoOnly, true);
   });
+
+  it("pairs late-arriving audio onto an extensionless Content-Type video without losing kind", () => {
+    const pageUrl = "https://www.example.test/watch";
+    const videoUrl = "https://cdn.example.test/media/stream-v";
+    const audioUrl = "https://cdn.example.test/media/stream-a";
+    const headers = { Referer: pageUrl, Origin: "https://www.example.test" };
+    const { bg } = createHarness();
+    const tabId = 134;
+    bg.getState(tabId).page.url = pageUrl;
+
+    bg.addVideo(tabId, videoUrl, {
+      headers,
+      response: { status: 200, headers: { "content-type": "video/mp4" } },
+      responseHeaders: { "content-type": "video/mp4" },
+      frameId: 3,
+    });
+    assert.equal(bg.getState(tabId).videos[0].kind, "progressive");
+    assert.equal(bg.getState(tabId).videos[0].audioUrl, null);
+
+    bg.addVideo(tabId, audioUrl, {
+      headers,
+      responseHeaders: { "content-type": "audio/mp4" },
+      frameId: 3,
+    });
+    const pairedVideo = bg.getState(tabId).videos[0];
+    assert.equal(pairedVideo.kind, "progressive");
+    assert.equal(pairedVideo.audioUrl, audioUrl);
+  });
 });

@@ -1419,7 +1419,9 @@ function needsAudioPairing(v) {
   if (v.kind === "hls-master") return info.isMuxed !== true && info.hasAudio !== true;
   // A DASH/progressive capture has no manifestInfo to prove it is muxed; it is a
   // pair target until an audio sibling actually lands.
-  if (v.kind === "dash" || v.kind === "progressive" || v.kind === "mp4") return !v.audioUrl;
+  if (v.kind === "dash" || v.kind === "progressive" || v.kind === "mp4" || v.kind === "stream") {
+    return !v.audioUrl;
+  }
   if (!(v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url))) return false;
   return !v.audioUrl && !v.playUrl;
 }
@@ -1475,11 +1477,21 @@ function rekindleAudioPairing(tabId, url) {
   } else if (v.playUrl) {
     return;
   }
-  const scored = scoreStreamCandidate(v.url, v.headers, tabId, state.videos, state.audioStreams, v.frameId);
+  const combinedHeaders = {
+    ...(v.headers || {}),
+    ...(v.response && v.response.headers ? v.response.headers : {}),
+  };
+  const scored = scoreStreamCandidate(v.url, combinedHeaders, tabId, state.videos, state.audioStreams, v.frameId);
   const audioUrl = scored.audioUrl || v.audioUrl || null;
+  const keepKind = scored.kind === "unknown" && v.kind && v.kind !== "unknown";
   state.videos[idx] = v.kind === "hls-master"
     ? { ...v, audioUrl }
-    : { ...v, score: scored.score, kind: scored.kind, audioUrl };
+    : {
+      ...v,
+      score: keepKind ? v.score : scored.score,
+      kind: keepKind ? v.kind : scored.kind,
+      audioUrl,
+    };
   state.videos.sort((a, b) => b.score - a.score);
   persist(tabId);
 }

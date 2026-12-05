@@ -507,7 +507,12 @@ test("startRelay rewrites nested variant playlists so their segments use the rel
 
 test("needsHeaderRelay flags Cookie, Authorization, and unpromoted headers", () => {
   const promoted = { referer: "https://page.example/", origin: "https://page.example", "user-agent": "UA" };
-  assert.equal(needsHeaderRelay({ Referer: "https://page.example/", Origin: "https://page.example" }, promoted), false);
+  assert.equal(needsHeaderRelay({
+    Referer: "https://page.example/",
+    Origin: "https://page.example",
+    Accept: "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+  }, promoted), false);
   assert.equal(needsHeaderRelay({ Referer: "https://page.example/", Cookie: "sid=secret" }, promoted), true);
   assert.equal(needsHeaderRelay({ Authorization: "Bearer tok" }, promoted), true);
   assert.equal(needsHeaderRelay({ Referer: "https://other.example/" }, promoted), true);
