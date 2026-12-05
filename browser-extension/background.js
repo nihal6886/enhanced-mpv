@@ -1111,6 +1111,24 @@ function isVideoOnlyVideo(v) {
   return v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url);
 }
 
+// A captured video whose sound travels in a separate resource. HLS video-only
+// rungs are always eligible; a DASH (.mpd) or progressive (.mp4) capture only
+// once there is evidence of a split (a paired audioUrl or a captured audio
+// sibling), so a plain muxed .mp4 click never pays for audio recovery it cannot
+// use. Sites that ship video and audio as two DASH/progressive tracks need the
+// same pairing as a FebBox-style split HLS playlist.
+function isSplitAudioEligibleVideo(v, audioStreams = [], allVideos = []) {
+  if (!v || typeof v.url !== "string" || !v.url) return false;
+  if (v.isVideoOnly === true) return true;
+  if (isVideoOnlyVideo(v)) return true;
+  const kind = String(v.kind || "").toLowerCase();
+  if (kind !== "dash" && kind !== "progressive" && kind !== "mp4") return false;
+  if (typeof v.audioUrl === "string" && v.audioUrl) return true;
+  return [...(audioStreams || []), ...(allVideos || [])].some((a) => a && typeof a.url === "string" &&
+    a.url && a.url !== v.url &&
+    (a.kind === "hls-audio-only" || isAudioPlaylistUrl(a.url) || PROXY_AUDIO_RE.test(a.url)));
+}
+
 function normalizeAudioTrack(track) {
   if (typeof track === "string") track = { id: track };
   if (!track || typeof track !== "object") return null;
@@ -1323,7 +1341,9 @@ async function harvestFrameAudioResources(tabId) {
           const entries = performance.getEntriesByType("resource");
           for (const e of entries) {
             const name = e && e.name ? e.name : "";
-            if (/\.(m3u8|aac|m4a)(?:$|[?#])/i.test(name)) out.push(name);
+            // Split audio is not always HLS: a DASH video can pair with a
+            // .m4a/.mp4 audio track, and a proxy can serve audio under any path.
+            if (/\.(m3u8|mpd|mp4|aac|m4a)(?:$|[?#])/i.test(name)) out.push(name);
           }
         } catch {
           void 0;
@@ -1387,6 +1407,9 @@ function needsAudioPairing(v) {
   if (!v || typeof v.url !== "string" || !v.url) return false;
   const info = v.manifestInfo || {};
   if (v.kind === "hls-master") return info.isMuxed !== true && info.hasAudio !== true;
+  // A DASH/progressive capture has no manifestInfo to prove it is muxed; it is a
+  // pair target until an audio sibling actually lands.
+  if (v.kind === "dash" || v.kind === "progressive" || v.kind === "mp4") return !v.audioUrl;
   if (!(v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url))) return false;
   return !v.audioUrl && !v.playUrl;
 }
@@ -1400,7 +1423,7 @@ function maybeHotAttachAudio(tabId) {
     const key = v.url.split("?")[0];
     return (
       key === launched.url.split("?")[0] &&
-      (v.kind === "hls-video-only" || PROXY_VIDEO_RE.test(v.url)) &&
+      isSplitAudioEligibleVideo(v, state.audioStreams, state.videos) &&
       !v.audioUrl &&
       !v.playUrl
     );
@@ -1428,6 +1451,9 @@ function rekindleAudioPairing(tabId, url) {
   const idx = state.videos.findIndex(v => v.url.split("?")[0] === url.split("?")[0]);
   if (idx < 0) return;
   const v = state.videos[idx];
+  // YouTube pairs through its own language-aware pool; re-scoring the extracted
+  // googlevideo URL here would relabel it a media segment.
+  if (v.type === "youtube-extracted") return;
   const info = v.manifestInfo || {};
   // A verified muxed master already carries audio. A video-only master is a
   // split-audio pair target just like an hls-video-only rung, and promotion to
@@ -1602,15 +1628,19 @@ function ensureAudioRecovery(tabId, url, headers, frameId) {
   if (existing) return existing;
   const promise = (async () => {
     try {
-      void frameId;
       const state = getState(tabId);
+      // An audio entry captured for this tab says nothing about THIS video: it
+      // can be cross-frame, from another host, or left over from the previous
+      // quality epoch. Treating the pool as proof skipped the harvest that would
+      // have found the real sibling, so the first click launched silent. Only a
+      // pool that actually pairs with this URL can skip recovery.
       const currentEpoch = Number(state.qualityEpoch) || 0;
-      const epochAudio = (state.audioStreams || []).some((item) =>
-        (Number(item && item.qualityEpoch) || 0) === currentEpoch);
-      if (!epochAudio && !audioProbeDone.has(key)) {
+      const pairedAudio = bestAudioForVideo(state, { url, frameId }, null);
+      const pairedEpoch = pairedAudio ? (Number(pairedAudio.qualityEpoch) || 0) : null;
+      if (pairedEpoch !== currentEpoch && !audioProbeDone.has(key)) {
         audioProbeDone.add(key);
         await harvestFrameAudioResources(tabId);
-        if ((getState(tabId).audioStreams || []).length === 0) {
+        if (!bestAudioForVideo(getState(tabId), { url, frameId }, null)) {
           const sib = siblingAudioUrl(url);
           if (sib) {
             addAudioStream(tabId, sib, { frameId: null, headers });
@@ -1682,22 +1712,12 @@ function isCrossFrame(video, audio) {
     String(video.frameId) !== String(audio.frameId));
 }
 
-function scoreVideoOnly(url, u, frameId, allVideos, audioStreams, baseScore) {
-  let score = baseScore;
-
-  if (/(2160|4k|uhd)/i.test(u)) score += 400;
-  else if (/(1440|2k|qhd)/i.test(u)) score += 300;
-  else if (/(1080|fhd)/i.test(u)) score += 300;
-  else if (/(720|hd)/i.test(u)) score += 200;
-
-  if (!/(proxy|relay|googlevideo|manifest\.googlevideo)/i.test(u)) score += 100;
-
-  const bw = /bandwidth[=_](\d+)/i.exec(url);
-  if (bw) score += Math.min(Number(bw[1]) / 1e6, 300);
-
+// One audio-pairing decision shared by every video-only shape: HLS, DASH and a
+// progressive .mp4 whose sound is captured as its own resource.
+function pairedAudioFor(url, frameId, allVideos = [], audioStreams = []) {
   const audioPool = [
-    ...allVideos.filter(v => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url)),
-    ...audioStreams,
+    ...(allVideos || []).filter(v => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url)),
+    ...(audioStreams || []),
   ];
   const audioCandidates = audioPool
     .map((a) => {
@@ -1714,14 +1734,31 @@ function scoreVideoOnly(url, u, frameId, allVideos, audioStreams, baseScore) {
     })
     .filter((a) => !isCrossFrame({ frameId }, a) || a.graphScore >= 35)
     .sort((a, b) => b.pairScore - a.pairScore);
+  return audioCandidates[0] || null;
+}
 
-  let audioUrl = null;
-  if (audioCandidates.length > 0) {
-    audioUrl = audioCandidates[0].url;
-    score += 300;
-  } else {
-    score -= 100;
-  }
+function scoreVideoOnly(url, u, frameId, allVideos, audioStreams, baseScore) {
+  let score = baseScore;
+
+  if (/(2160|4k|uhd)/i.test(u)) score += 400;
+  else if (/(1440|2k|qhd)/i.test(u)) score += 300;
+  else if (/(1080|fhd)/i.test(u)) score += 300;
+  else if (/(720|hd)/i.test(u)) score += 200;
+
+  if (!/(proxy|relay|googlevideo|manifest\.googlevideo)/i.test(u)) score += 100;
+
+  const bw = /bandwidth[=_](\d+)/i.exec(url);
+  if (bw) score += Math.min(Number(bw[1]) / 1e6, 300);
+
+        const pairedAudio = pairedAudioFor(url, frameId, allVideos, audioStreams);
+
+      let audioUrl = null;
+      if (pairedAudio) {
+        audioUrl = pairedAudio.url;
+        score += 300;
+      } else {
+        score -= 100;
+      }
   return { score, kind: "hls-video-only", audioUrl };
 }
 
@@ -1842,7 +1879,11 @@ function legacyScoreStreamCandidate(url, headers, tabId, allVideos = [], audioSt
     else if (/(1440|2k|qhd)/i.test(u)) score += 300;
     else if (/(1080|fhd)/i.test(u)) score += 300;
     else if (/(720|hd)/i.test(u)) score += 200;
-    return { score, kind, audioUrl: null, manifestInfo: null, frameId: null };
+    // A DASH/progressive capture can be video-only too (a .mpd video adaptation
+    // beside a separate audio one, or a video-only .mp4 beside an .m4a), so pair
+    // the captured sibling and keep frameId instead of discarding both.
+    const paired = pairedAudioFor(url, frameId, allVideos, audioStreams);
+    return { score, kind, audioUrl: paired ? paired.url : null, manifestInfo: null, frameId };
   }
 
   if (classification === "progressive") {
@@ -1853,7 +1894,11 @@ function legacyScoreStreamCandidate(url, headers, tabId, allVideos = [], audioSt
     else if (/(1440|2k|qhd)/i.test(u)) score += 300
     else if (/(1080|fhd)/i.test(u)) score += 300;
     else if (/(720|hd)/i.test(u)) score += 200;
-    return { score, kind, audioUrl: null, manifestInfo: null, frameId: null };
+    // A DASH/progressive capture can be video-only too (a .mpd video adaptation
+    // beside a separate audio one, or a video-only .mp4 beside an .m4a), so pair
+    // the captured sibling and keep frameId instead of discarding both.
+    const paired = pairedAudioFor(url, frameId, allVideos, audioStreams);
+    return { score, kind, audioUrl: paired ? paired.url : null, manifestInfo: null, frameId };
   }
 
   return { score, kind, audioUrl, manifestInfo, frameId };
@@ -2209,7 +2254,10 @@ function addVideo(tabId, url, extra) {
     }
   })();
 
-  if (kind === "hls-video-only" && !audioUrl) {
+  // A YouTube extracted stream pairs its language tracks itself; recovery is
+  // HLS-sibling oriented and would re-score the googlevideo URL as a segment.
+  if (!audioUrl && !extractedYoutubeMedia &&
+      isSplitAudioEligibleVideo(videoItem, state.audioStreams, state.videos)) {
     void ensureAudioRecovery(tabId, url, headers, frameId);
   }
 }
@@ -2930,7 +2978,8 @@ function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
     info.isMuxed !== true && info.hasAudio !== true;
   const needsSeparateAudio = masterNeedsAudio ||
     (video.kind !== "hls-master" &&
-      (video.kind === "hls-video-only" || video.isVideoOnly === true || isVideoOnlyVideo(video)));
+      (video.isVideoOnly === true ||
+        isSplitAudioEligibleVideo(video, state.audioStreams, state.videos)));
   const activeTrack = normalizeAudioTrack(selectedAudioTrack) || (state.page && state.page.selectedAudioTrack);
   const bestAudio = needsSeparateAudio &&
     (!video.audioUrl || (video.type === "youtube-extracted" && activeTrack))
@@ -2993,8 +3042,8 @@ function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrac
     selectedInfo.isMuxed !== true && selectedInfo.hasAudio !== true;
   const selectedNeedsAudio = selectedMasterNeedsAudio ||
     (selectedVideo.type !== "youtube-extracted" &&
-      (selectedVideo.kind === "hls-video-only" ||
-        selectedVideo.isVideoOnly === true || isVideoOnlyVideo(selectedVideo)));
+      (selectedVideo.isVideoOnly === true ||
+        isSplitAudioEligibleVideo(selectedVideo, state.audioStreams, videos)));
   const audioPool = selectedNeedsAudio
     ? [...(state.audioStreams || []), ...videos.filter((v) => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url))]
     : [];
@@ -3044,21 +3093,22 @@ async function buildPayload(tab, url, extra) {
     if (!selectedVideo.audioUrl && (state.audioStreams || []).some((item) => item.source === "youtube-extracted" && item.audioTrack?.language)) {
       throw new Error("YouTube reported multiple audio languages but the active language could not be identified.");
     }
-  } else if (selectedVideo && isVideoOnlyVideo(selectedVideo) && !selectedVideo.audioUrl) {
+  } else if (selectedVideo &&
+      isSplitAudioEligibleVideo(selectedVideo, state.audioStreams, state.videos) &&
+      !selectedVideo.audioUrl) {
     let bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
     if (!bestAudio) {
       const tabId = tab ? tab.id : -1;
       const recovery = ensureAudioRecovery(tabId, selectedVideo.url, selectedVideo.headers || {}, selectedVideo.frameId);
-      if (!(state.audioStreams || []).length) {
-        // The video-only winner and its audio sibling are usually captured at
-        // the same moment, so a bounded 300 ms wait pairs them on the first
-        // click instead of launching a silent rung. A slower recovery still
-        // runs in the background and the click is never held longer than this.
-        await Promise.race([recovery, new Promise((resolve) => setTimeout(resolve, 300))]);
-        bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
-      } else {
-        void recovery.catch(() => {});
-      }
+      // The video winner and its audio sibling are usually captured at the same
+      // moment, so a bounded 300 ms wait pairs them on the first click instead
+      // of launching a silent rung. Never skip the wait just because the pool is
+      // non-empty: an unmatched or stale-epoch entry sits there while the real
+      // sibling is still arriving, and a fire-and-forget recovery would only
+      // help the second click. A slower recovery still runs in the background
+      // and the click is never held longer than this.
+      await Promise.race([recovery, new Promise((resolve) => setTimeout(resolve, 300))]);
+      bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
     }
     if (bestAudio) {
       selectedVideo = { ...selectedVideo, audioUrl: bestAudio.url, audioHeaders: bestAudio.headers || {} };
@@ -3088,7 +3138,8 @@ async function buildPayload(tab, url, extra) {
   const needsSeparateAudio = Boolean(selectedVideo) &&
     (masterNeedsAudio ||
       (selectedVideo.kind !== "hls-master" && !(isVerifiedMaster && masterHasAudio) &&
-        (selectedVideo.isVideoOnly === true || selectedVideo.kind === "hls-video-only" || isVideoOnlyVideo(selectedVideo))));
+        (selectedVideo.isVideoOnly === true ||
+          isSplitAudioEligibleVideo(selectedVideo, state.audioStreams, state.videos))));
   if (!needsSeparateAudio) {
     audioUrl = null;
   } else if (!audioUrl) {
@@ -3099,21 +3150,11 @@ async function buildPayload(tab, url, extra) {
         audioHeaders = { ...(selectedVideo?.headers || {}), ...(bestAudio.headers || {}) };
       }
     } else {
-      const videoFrameId = selectedVideo?.frameId || null;
-      const audioPool = [
-        ...(state.audioStreams || []),
-        ...(state.videos || []).filter(v => v.kind === "hls-audio-only" || isAudioPlaylistUrl(v.url))
-      ];
-      const sameFrameAudio = audioPool
-        .filter(a => videoFrameId && a.frameId && a.frameId === videoFrameId)
-        .sort((a, b) => (b.score || 0) - (a.score || 0));
-      const otherAudio = audioPool
-        .filter(a => !(videoFrameId && a.frameId && a.frameId === videoFrameId))
-        .sort((a, b) => (b.score || 0) - (a.score || 0));
-      const orderedAudio = [...sameFrameAudio, ...otherAudio];
-
-      if (orderedAudio.length > 0) {
-        const bestAudio = orderedAudio[0];
+      // The frame/language-aware pairing decides, not "same frame first, then
+      // anything": that order bound a stale or cross-frame track and launched a
+      // silent rung even when the real sibling was in the pool.
+      const bestAudio = bestAudioForVideo(state, selectedVideo, selectedAudioTrack);
+      if (bestAudio) {
         audioUrl = bestAudio.url;
         audioHeaders = { ...(selectedVideo?.headers || {}), ...(bestAudio.headers || {}) };
       }
@@ -3576,6 +3617,11 @@ function buildLaunchPlanMessage(payload) {
       // The planned launch opens a temp master or a signed manifest, so mpv has
       // no page title of its own to show. Carry it through the plan.
       title: typeof candidate.title === "string" ? candidate.title.slice(0, 300) : "",
+      // Split-audio matching on the host prefers the track the page is playing
+      // and a same-renderer name, so both have to survive the payload.
+      language: typeof candidate.language === "string" ? candidate.language.slice(0, 40) : "",
+      name: typeof candidate.name === "string" ? candidate.name.slice(0, 200) : "",
+      ...(candidate.isVideoOnly === true ? { isVideoOnly: true } : {}),
       headers,
       audioUrl,
       audioHeaders,

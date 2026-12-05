@@ -775,4 +775,74 @@ describe("hls.shegu.net end-to-end regressions", () => {
     assert.ok(elapsed < 1500, `a hung audio recovery must not stall the click (took ${elapsed} ms)`);
     assert.equal(payload.url, videoUrl);
   });
+
+  it("pairs a DASH or progressive video candidate with its audio sibling on the first pass", async () => {
+    const pageUrl = "https://www.example.test/watch";
+    const videoUrl = "https://cdn.example.test/dash/video.mpd";
+    const audioUrl = "https://cdn.example.test/dash/audio.m4a";
+    const headers = { Referer: pageUrl, Origin: "https://www.example.test" };
+    const { bg } = createHarness();
+    const tabId = 131;
+    const state = bg.getState(tabId);
+    state.page.url = pageUrl;
+    state.videos = [{
+      url: videoUrl, kind: "dash", score: 800, time: Date.now(), headers, frameId: 4,
+    }];
+    state.audioStreams = [{
+      url: audioUrl, kind: "hls-audio-only", score: 100, time: Date.now(), headers, frameId: 4,
+    }];
+
+    const scored = bg.legacyScoreStreamCandidate(
+      videoUrl, headers, tabId, state.videos, state.audioStreams, 4);
+    assert.equal(scored.audioUrl, audioUrl, "a scored DASH capture must keep its audio sibling");
+
+    const payload = await bg.buildPayload(
+      { id: tabId, url: pageUrl, title: "DASH split" }, videoUrl, { action: "play" });
+    assert.equal(payload.candidates[0].kind, "dash");
+    assert.equal(payload.candidates[0].audioUrl, audioUrl);
+    assert.equal(payload.audioUrl, audioUrl);
+
+    const message = bg.buildLaunchPlanMessage(payload);
+    assert.equal(message.intent.candidates[0].audioUrl, audioUrl,
+      "the paired audio must reach the host plan, not only the thin payload");
+  });
+
+  it("still awaits a bounded audio recovery when the pool holds an unmatched entry", async () => {
+    const videoUrl = "https://hls.shegu.net/m3u8_proxy/video/1/video_4k_hdr.m3u8";
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/audio/1/video_4k_hdr.m3u8";
+    const { bg } = createHarness({
+      executeScript: () => new Promise((resolve) =>
+        setTimeout(() => resolve([{ frameId: 5, result: [audioUrl] }]), 120)),
+    });
+    const tabId = 132;
+    const state = bg.getState(tabId);
+    state.page.url = "https://www.febbox.com/share/fixture";
+    state.videos = [{
+      url: videoUrl,
+      kind: "hls-video-only",
+      score: 900,
+      time: Date.now(),
+      headers: { Referer: "https://player.febbox.test/embed/1" },
+      frameId: 5,
+    }];
+    // A stale sibling from another frame and host: bestAudioForVideo rejects it,
+    // and its mere presence used to skip the 300 ms first-click wait entirely.
+    state.audioStreams = [{
+      url: "https://stale.example.test/audio/old.m3u8",
+      kind: "hls-audio-only",
+      score: 100,
+      time: Date.now(),
+      headers: {},
+      frameId: 9,
+    }];
+
+    const payload = await bg.buildPayload(
+      { id: tabId, url: "https://www.febbox.com/share/fixture", title: "Stale pool" },
+      videoUrl,
+      { action: "play" },
+    );
+
+    assert.equal(payload.audioUrl, audioUrl,
+      "an unmatched pool entry must not skip the first-click recovery wait");
+  });
 });
