@@ -820,6 +820,17 @@ if ($IconGenNode) {
   else { Write-Host "Generating browser-extension icons..." }
   & $IconGenNode $IconScript
 }
+# The setup guide points its tab favicon at icon32.png beside itself. A checkout
+# keeps the guide in installer\onboarding and the installed app in
+# {app}\onboarding; neither folder has an icons\ directory of its own, so the
+# generated icon is placed next to the page in both layouts.
+$GuideIcon = Join-Path $Root "browser-extension\icons\icon32.png"
+if (Test-Path $GuideIcon -PathType Leaf) {
+  foreach ($guideDir in @((Join-Path $Root "installer\onboarding"), (Join-Path $Root "onboarding"))) {
+    if (-not (Test-Path $guideDir -PathType Container)) { continue }
+    Copy-Item -LiteralPath $GuideIcon -Destination (Join-Path $guideDir "icon32.png") -Force
+  }
+}
 $managedFiles = @(Get-ChildItem $BundledMpvConfig -File -Recurse | ForEach-Object {
   $_.FullName.Substring($BundledMpvConfig.Length + 1)
 }) + @("enhanced-mpv.ico", "script-opts\ytdl_hook.conf")

@@ -4,9 +4,43 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Enhanced MPV Settings</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23141514'/%3E%3Cpath d='M12 9.5L23.5 16L12 22.5V9.5Z' fill='%23EFF3F3'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/png" href="icons/icon32.png" />
   <link rel="stylesheet" href="theme.css" />
   <style>
+    :root {
+      color-scheme: light;
+      --empv-canvas: #EFF3F3;
+      --empv-bg-canvas: #EFF3F3;
+      --empv-bg-card: #FFFFFF;
+      --empv-ink-primary: #141514;
+      --empv-surface: #FFFFFF;
+      --empv-surface-elevated: #FFFFFF;
+      --empv-surface-card: #FFFFFF;
+      --empv-surface-row: #E3E7E6;
+      --empv-surface-hover: #E3E7E6;
+      --empv-text: #141514;
+      --empv-text-secondary: #555956;
+      --empv-muted: #8E928F;
+      --empv-dim: #AFB2AF;
+      --empv-accent: #141514;
+      --empv-accent-bright: #2E302E;
+      --empv-accent-vivid: #B6E548;
+      --empv-info: #56CBEF;
+      --empv-warning: #F6D649;
+      --empv-danger: #EB4C42;
+      --empv-sticker-lime: #B6E548;
+      --empv-sticker-cyan: #56CBEF;
+      --empv-sticker-coral: #EB4C42;
+      --empv-sticker-yellow: #F6D649;
+      --empv-sticker-pink: #F478B8;
+      --empv-sticker-cream: #F5EEDB;
+      --empv-border: #CDD2D0;
+      --empv-outline: #141514;
+      --ui-font: -apple-system, BlinkMacSystemFont, Segoe UI, Inter, system-ui, sans-serif;
+      --term-font: SF Mono, JetBrains Mono, ui-monospace, Menlo, Consolas, monospace;
+      font-family: var(--ui-font);
+    }
+
     *,
     *::before,
     *::after {
@@ -24,7 +58,7 @@
 
     body {
       margin: 0;
-      padding: 28px 20px 48px;
+      padding: 24px 16px 40px;
       width: 100%;
       min-height: 100vh;
       display: flex;
@@ -34,15 +68,15 @@
       background-color: var(--empv-canvas);
       color: var(--empv-ink-primary);
       font-family: var(--ui-font);
-      font-size: 13px;
-      line-height: 1.5;
+      font-size: 12px;
+      line-height: 1.45;
       -webkit-font-smoothing: antialiased;
     }
 
     main.terminal-window {
       width: 100%;
       max-width: 720px;
-      background: var(--empv-bg-card);
+      background: var(--empv-canvas);
       border: 1.5px solid var(--empv-ink-primary);
       border-radius: 8px;
       box-shadow: 2px 2px 0 var(--empv-ink-primary);
@@ -53,7 +87,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 18px;
+      padding: 7px 14px;
       background: var(--empv-canvas);
       border-bottom: 1.5px solid var(--empv-ink-primary);
     }
@@ -61,7 +95,7 @@
     .window-title {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       font-size: 11px;
       font-weight: 700;
       letter-spacing: 0.06em;
@@ -73,76 +107,160 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      padding: 2px 7px;
+      padding: 1px 6px;
       border-radius: 4px;
       border: 1.5px solid var(--empv-ink-primary);
       background: var(--empv-accent-vivid);
       color: var(--empv-ink-primary);
       font-family: var(--term-font);
-      font-size: 10px;
+      font-size: 9.5px;
       font-weight: 800;
+      letter-spacing: 0.04em;
+    }
+
+    .tty-dims {
+      font-family: var(--term-font);
+      font-variant-numeric: tabular-nums;
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--empv-ink-primary);
+      padding: 1px 6px;
+      border: 1.5px solid var(--empv-ink-primary);
+      border-radius: 4px;
+      background: var(--empv-sticker-cream);
     }
 
     .terminal-body {
-      padding: 20px 22px 18px;
+      padding: 12px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 10px;
     }
 
+    /* Header Card */
     .term-header {
-      padding-bottom: 14px;
-      border-bottom: 1.5px solid var(--empv-ink-primary);
+      background: var(--empv-bg-card);
+      border: 1.5px solid var(--empv-ink-primary);
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
     }
 
-    .header-meta {
+    .header-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+
+    .header-left {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+
+    .header-right {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 6px;
+      gap: 5px;
+      flex: 0 0 auto;
+    }
+
+    .login-banner {
+      font-family: var(--term-font);
+      font-variant-numeric: tabular-nums;
+      font-size: 9px;
+      font-weight: 600;
+      line-height: 1.15;
+      color: var(--empv-text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
     }
 
     .eyebrow {
       font-family: var(--term-font);
-      font-size: 10px;
-      font-weight: 700;
+      font-size: 9px;
+      font-weight: 600;
+      line-height: 1.15;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: var(--empv-text-secondary);
+    }
+
+    .ready-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 18px;
+      padding: 0 6px;
+      border-radius: 4px;
+      border: 1.5px solid var(--empv-ink-primary);
+      background: var(--empv-accent-vivid);
+      color: var(--empv-ink-primary);
+      font-family: var(--term-font);
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
     }
 
     .path-pill {
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
-      font-size: 10.5px;
-      font-weight: 800;
+      font-size: 10px;
+      font-weight: 700;
       color: var(--empv-ink-primary);
-      background: var(--empv-info);
+      background: var(--empv-sticker-cream);
       border: 1.5px solid var(--empv-ink-primary);
       border-radius: 4px;
-      padding: 2px 8px;
+      padding: 1px 6px;
     }
 
-    .header-meta .path-pill {
-      background: var(--empv-warning);
+    .title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
 
-    h1 {
-      margin: 0 0 6px;
-      font-size: 20px;
+    .title-row h1 {
+      margin: 0;
+      font-size: 16px;
       font-weight: 700;
-      letter-spacing: -0.02em;
+      line-height: 1.2;
+      letter-spacing: -0.01em;
       color: var(--empv-ink-primary);
     }
 
-    h2 {
-      margin: 6px 0 0;
-      font-size: 11px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--empv-text-secondary);
+    .signal-bars {
+      display: inline-flex;
+      align-items: flex-end;
+      gap: 2px;
+      height: 10px;
+    }
+
+    .signal-bars i {
+      display: block;
+      width: 2px;
+      height: 10px;
+      background: var(--empv-ink-primary);
+      border-radius: 1px;
+      transform-origin: bottom center;
+      animation: signalPulse 1.2s ease-in-out infinite;
+    }
+
+    .signal-bars i:nth-child(1) { transform: scaleY(0.4); opacity: 0.45; animation-delay: 0s; }
+    .signal-bars i:nth-child(2) { transform: scaleY(0.7); opacity: 0.7; animation-delay: 0.2s; }
+    .signal-bars i:nth-child(3) { transform: scaleY(0.5); opacity: 0.55; animation-delay: 0.4s; }
+    .signal-bars i:nth-child(4) { transform: scaleY(1); opacity: 1; animation-delay: 0.6s; }
+
+    @keyframes signalPulse {
+      0%, 100% { transform: scaleY(0.35); opacity: 0.45; }
+      50% { transform: scaleY(1); opacity: 1; }
     }
 
     p {
@@ -151,12 +269,12 @@
 
     .muted {
       color: var(--empv-text-secondary);
-      font-size: 12.5px;
+      font-size: 11.5px;
     }
 
     code {
       font-family: var(--term-font);
-      font-size: 11.5px;
+      font-size: 11px;
       padding: 1px 5px;
       border-radius: 3px;
       background: var(--empv-canvas);
@@ -168,71 +286,113 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      margin-top: 10px;
-      padding: 7px 10px;
+      margin-top: 4px;
+      padding: 6px 10px;
       background: var(--empv-canvas);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
-      min-height: 32px;
+      border: 1px solid var(--empv-border);
+      border-radius: 4px;
+      min-height: 30px;
     }
 
-    .status-prompt {
-      font-family: var(--term-font);
-      font-size: 10px;
-      font-weight: 800;
-      text-transform: uppercase;
-      padding: 1px 6px;
-      border-radius: 4px;
-      border: 1.5px solid var(--empv-ink-primary);
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
       background: var(--empv-accent-vivid);
-      color: var(--empv-ink-primary);
+      border: 1px solid var(--empv-ink-primary);
+      flex: 0 0 auto;
     }
 
     .status-stamp-img {
       margin-left: auto;
-      height: 24px;
+      height: 22px;
       width: auto;
       background: transparent;
-      transform: rotate(3deg);
       transition: transform 160ms cubic-bezier(0.34, 1.56, 0.64, 1);
     }
 
     .status-stamp-img:hover {
-      transform: scale(1.12) rotate(-2deg);
+      transform: scale(1.1);
     }
 
     #status {
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
-      font-size: 11.5px;
+      font-size: 11px;
+      font-weight: 600;
       color: var(--empv-ink-primary);
     }
 
     #status.muted {
       color: var(--empv-text-secondary);
+      font-weight: 500;
+    }
+
+    /* Section Cards matching popup.html .card */
+    .card {
+      margin: 0;
+      background: var(--empv-bg-card);
+      border: 1.5px solid var(--empv-ink-primary);
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .card-header h2 {
+      margin: 0;
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--empv-ink-primary);
+    }
+
+    .section-tag {
+      font-family: var(--term-font);
+      font-size: 9px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--empv-ink-primary);
+      padding: 1px 6px;
+      border: 1.5px solid var(--empv-ink-primary);
+      border-radius: 4px;
+      background: var(--empv-info);
+    }
+
+    .section-tag.subs {
+      background: var(--empv-warning);
+    }
+
+    .section-tag.json {
+      background: var(--empv-sticker-cream);
     }
 
     .field-group {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
     }
 
-    .field-card {
+    .field-row {
       display: flex;
       flex-direction: column;
-      gap: 5px;
+      gap: 4px;
       margin: 0;
-      padding: 8px 12px;
-      background: var(--empv-canvas);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
     }
 
-    .field-card > span {
-      font-size: 12px;
+    .field-row > span {
+      font-size: 11.5px;
       font-weight: 600;
       color: var(--empv-ink-primary);
     }
@@ -241,20 +401,20 @@
     select,
     textarea {
       width: 100%;
-      padding: 8px 10px;
+      padding: 7px 10px;
       border-radius: 4px;
       border: 1px solid var(--empv-border);
-      background: var(--empv-bg-card);
+      background: var(--empv-canvas);
       color: var(--empv-ink-primary);
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
-      font-size: 12px;
+      font-size: 11.5px;
       transition: border-color 120ms ease, background-color 120ms ease;
     }
 
     input:not([type="checkbox"])::placeholder,
     textarea::placeholder {
-      color: var(--empv-ink-primary);
+      color: var(--empv-muted);
     }
 
     input:not([type="checkbox"]):focus,
@@ -262,11 +422,21 @@
     textarea:focus {
       outline: none;
       border-color: var(--empv-ink-primary);
+      background: var(--empv-bg-card);
     }
 
     textarea {
       resize: vertical;
       line-height: 1.45;
+    }
+
+    /* Toggle Switches matching popup.html .toggles-group */
+    .toggles-group {
+      background: var(--empv-bg-card);
+      border: 1.5px solid var(--empv-ink-primary);
+      border-radius: 6px;
+      box-shadow: 2px 2px 0 var(--empv-ink-primary);
+      overflow: hidden;
     }
 
     .checkbox-row {
@@ -277,15 +447,16 @@
       gap: 12px;
       min-height: 42px;
       margin: 0;
-      padding: 8px 12px;
+      padding: 8px 14px;
       background: var(--empv-bg-card);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
       cursor: pointer;
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 500;
       color: var(--empv-ink-primary);
+    }
+
+    .checkbox-row + .checkbox-row {
+      border-top: 1px solid var(--empv-border);
     }
 
     .checkbox-row:hover {
@@ -297,12 +468,11 @@
       -webkit-appearance: none;
       box-sizing: border-box;
       position: relative;
-      display: inline-flex;
-      align-items: center;
+      display: inline-block;
       flex: 0 0 40px;
       width: 40px;
       height: 22px;
-      padding: 2px;
+      padding: 0;
       margin: 0;
       border-radius: 999px;
       background: var(--empv-border);
@@ -313,12 +483,15 @@
 
     input[type="checkbox"]::before {
       content: "";
-      display: block;
-      width: 15px;
-      height: 15px;
+      position: absolute;
+      top: 50%;
+      left: 3px;
+      width: 14px;
+      height: 14px;
       border-radius: 50%;
       background: var(--empv-bg-card);
-      transition: transform 140ms ease, background-color 140ms ease;
+      transform: translateY(-50%);
+      transition: left 140ms ease, background-color 140ms ease;
     }
 
     input[type="checkbox"]:checked {
@@ -327,14 +500,11 @@
     }
 
     input[type="checkbox"]:checked::before {
-      transform: translateX(18px);
+      left: calc(100% - 17px);
       background: var(--empv-ink-primary);
     }
 
-    .section-note {
-      margin-top: -6px;
-    }
-
+    /* Actions & Buttons */
     .row {
       display: flex;
       align-items: center;
@@ -343,14 +513,14 @@
     }
 
     button {
-      height: 34px;
+      height: 30px;
       padding: 0 14px;
       border-radius: 5px;
       border: 1.5px solid var(--empv-ink-primary);
       background: var(--empv-bg-card);
       color: var(--empv-ink-primary);
       font-family: var(--ui-font);
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
       transition: background-color 120ms ease, color 120ms ease;
@@ -358,6 +528,10 @@
 
     button:hover {
       background: var(--empv-surface-row);
+    }
+
+    button:active {
+      background: var(--empv-border);
     }
 
     button:focus-visible,
@@ -388,13 +562,13 @@
     #doctorOut.card {
       margin: 0;
       padding: 8px 12px;
-      background: var(--empv-canvas);
+      background: var(--empv-bg-card);
       border: 1.5px solid var(--empv-ink-primary);
       border-radius: 6px;
       box-shadow: 2px 2px 0 var(--empv-ink-primary);
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
-      font-size: 11.5px;
+      font-size: 11px;
       line-height: 1.45;
       color: var(--empv-ink-primary);
       white-space: pre-wrap;
@@ -409,16 +583,20 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding-top: 10px;
-      border-top: 1px solid var(--empv-border);
+      padding-top: 6px;
+      border-top: 1px solid var(--empv-ink-primary);
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
-      font-size: 10.5px;
+      font-size: 9.5px;
+      line-height: 1.2;
       color: var(--empv-text-secondary);
     }
 
-    .shell-footer .status-prompt {
-      margin-right: 6px;
+    .status-prompt {
+      font-weight: 700;
+      color: var(--empv-ink-primary);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
     }
   </style>
 </head>
@@ -429,42 +607,64 @@
         <span class="folder-glyph" aria-hidden="true">EM</span>
         <span>Enhanced MPV · Settings</span>
       </div>
-      <span class="path-pill">config.json</span>
+      <span class="tty-dims">config.json</span>
     </div>
 
     <div class="terminal-body">
       <header class="term-header">
-        <div class="header-meta">
-          <span class="eyebrow">native host config</span>
-          <span class="path-pill">~/.enhanced-mpv/config.json</span>
+        <div class="header-top">
+          <div class="header-left">
+            <div class="login-banner" aria-hidden="true">native host: config store</div>
+            <div class="eyebrow">~/.enhanced-mpv/config.json</div>
+          </div>
+          <div class="header-right">
+            <span class="ready-pill" aria-hidden="true">SYNCED</span>
+          </div>
         </div>
-        <h1>Enhanced MPV</h1>
+        <div class="title-row">
+          <h1>Enhanced MPV</h1>
+          <div class="signal-bars" aria-hidden="true">
+            <i></i><i></i><i></i><i></i>
+          </div>
+        </div>
         <p class="muted">Settings are saved in <code>~/.enhanced-mpv/config.json</code> through the Native Messaging host so Lua scripts and your browser stay in sync.</p>
 
         <div class="status-bar">
-          <span class="status-prompt" aria-hidden="true">status</span>
+          <span class="status-dot" aria-hidden="true"></span>
           <p id="status" class="status muted"></p>
           <img class="status-stamp-img" src="icons/stickers/sticker-04.png" alt="" aria-hidden="true" />
         </div>
       </header>
 
-      <h2>Playback</h2>
-      <div class="field-group">
-        <label class="field-card">
-          <span>Default video quality / yt-dlp format</span>
-          <input id="ytdlFormat" placeholder="bestvideo*+bestaudio/best" />
-        </label>
-        <label class="field-card">
-          <span>Queue mode</span>
-          <select id="queueMode">
-            <option value="replace">Play now (replace)</option>
-            <option value="queue">Queue in existing window</option>
-          </select>
-        </label>
-        <label class="field-card">
-          <span>Default mpv profile</span>
-          <input id="profile" placeholder="cinema-hdr" />
-        </label>
+      <section class="card">
+        <div class="card-header">
+          <h2>Playback</h2>
+          <span class="section-tag">MPV · YT-DLP</span>
+        </div>
+        <div class="field-group">
+          <label class="field-row">
+            <span>Default video quality / yt-dlp format</span>
+            <input id="ytdlFormat" placeholder="bestvideo*+bestaudio/best" />
+          </label>
+          <label class="field-row">
+            <span>Queue mode</span>
+            <select id="queueMode">
+              <option value="replace">Play now (replace)</option>
+              <option value="queue">Queue in existing window</option>
+            </select>
+          </label>
+          <label class="field-row">
+            <span>Default mpv profile</span>
+            <input id="profile" placeholder="cinema-hdr" />
+          </label>
+          <label class="field-row">
+            <span>Auto-intercept domains (comma-separated, empty = all)</span>
+            <input id="autoInterceptDomains" placeholder="youtube.com, vimeo.com, jellyfin.local" />
+          </label>
+        </div>
+      </section>
+
+      <div class="toggles-group">
         <label class="checkbox-row">
           <input type="checkbox" id="clipboardWatch" />
           <span>Clipboard Watch Mode</span>
@@ -477,39 +677,45 @@
           <input type="checkbox" id="autoIntercept" />
           <span>Auto-intercept video pages</span>
         </label>
-        <label class="field-card">
-          <span>Auto-intercept domains (comma-separated, empty = all)</span>
-          <input id="autoInterceptDomains" placeholder="youtube.com, vimeo.com, jellyfin.local" />
-        </label>
       </div>
 
-      <h2>Subtitles</h2>
-      <div class="field-group">
-        <label class="field-card">
-          <span>Preferred subtitle languages (ISO codes, comma-separated)</span>
-          <input id="preferredSubtitleLanguages" placeholder="eng, spa" />
-        </label>
-        <label class="field-card">
-          <span>Native audio languages (forced-only subs)</span>
-          <input id="nativeAudioLanguages" placeholder="eng, en" />
-        </label>
-        <label class="field-card">
-          <span>OpenSubtitles API key (optional)</span>
-          <input id="apiKey" type="password" autocomplete="off" />
-        </label>
-        <label class="field-card">
-          <span>OpenSubtitles username (optional)</span>
-          <input id="osUser" />
-        </label>
-        <label class="field-card">
-          <span>OpenSubtitles password (optional)</span>
-          <input id="osPass" type="password" autocomplete="off" />
-        </label>
-      </div>
+      <section class="card">
+        <div class="card-header">
+          <h2>Subtitles</h2>
+          <span class="section-tag subs">VTT · SRT · ASS</span>
+        </div>
+        <div class="field-group">
+          <label class="field-row">
+            <span>Preferred subtitle languages (ISO codes, comma-separated)</span>
+            <input id="preferredSubtitleLanguages" placeholder="eng, spa" />
+          </label>
+          <label class="field-row">
+            <span>Native audio languages (forced-only subs)</span>
+            <input id="nativeAudioLanguages" placeholder="eng, en" />
+          </label>
+          <label class="field-row">
+            <span>OpenSubtitles API key (optional)</span>
+            <input id="apiKey" type="password" autocomplete="off" />
+          </label>
+          <label class="field-row">
+            <span>OpenSubtitles username (optional)</span>
+            <input id="osUser" />
+          </label>
+          <label class="field-row">
+            <span>OpenSubtitles password (optional)</span>
+            <input id="osPass" type="password" autocomplete="off" />
+          </label>
+        </div>
+      </section>
 
-      <h2>Custom mpv profiles</h2>
-      <p class="muted section-note">These names appear in the uosc Profiles menu. <code>mpvProfile</code> must match a profile section in mpv.conf.</p>
-      <textarea id="profiles" rows="8" spellcheck="false">[]</textarea>
+      <section class="card">
+        <div class="card-header">
+          <h2>Custom mpv profiles</h2>
+          <span class="section-tag json">JSON</span>
+        </div>
+        <p class="muted">These names appear in the uosc Profiles menu. <code>mpvProfile</code> must match a profile section in mpv.conf.</p>
+        <textarea id="profiles" rows="8" spellcheck="false">[]</textarea>
+      </section>
 
       <div class="row">
         <button class="primary" id="save" type="button">Save to disk</button>
@@ -521,7 +727,7 @@
 
       <div class="shell-footer" aria-hidden="true">
         <div>
-          <span class="status-prompt">config</span>~/.enhanced-mpv/config.json
+          <span class="status-prompt">config</span> ~/.enhanced-mpv/config.json
         </div>
         <span>UTF-8</span>
       </div>
