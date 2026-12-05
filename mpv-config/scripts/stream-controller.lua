@@ -112,6 +112,9 @@ local state = {
   prewarm_ms = 0,
   launch_ms = 0,
   pending_audio_url = nil,
+  -- Split audio the host announced for this launch; kept across rungs so a
+  -- failover to another video-only rung can still repair its sound.
+  planned_audio_url = nil,
 }
 
 local function send_state_update(event, data)
@@ -713,10 +716,17 @@ if ladder_mode then
     -- unknown property only logs an error and returns nil. picture-type is the
     -- real "a frame is on screen" signal, and paused-for-cache is the real
     -- demuxer/network underrun state.
+    local function audio_watch_url()
+      local url = state.pending_audio_url
+      if not url or url == "" then url = state.planned_audio_url end
+      return url
+    end
+
     local function health_input()
       local width = mp.get_property_number("width") or 0
       local picture = mp.get_property("video-frame-info/picture-type")
       local decoded = (width > 0 and picture ~= nil and picture ~= "") and 1 or 0
+      local audio_url = audio_watch_url()
       return {
         -- buildPlan never promotes an audio-only playlist, so every ladder rung
         -- is expected to carry video even while track-list is still empty.
@@ -726,20 +736,42 @@ if ladder_mode then
         cache_idle = mp.get_property_bool("paused-for-cache") or false,
         paused = mp.get_property_bool("pause") or false,
         playlist_count = mp.get_property_number("playlist-count") or 0,
+        -- Silence is only a fault when this rung was supposed to carry sound.
+        aid = mp.get_property("aid"),
+        audio_samplerate = mp.get_property_number("audio-params/samplerate") or 0,
+        audio_expected = audio_url ~= nil and audio_url ~= "",
+        audio_repair_available = audio_url ~= nil and audio_url ~= "",
       }
     end
 
+    -- Set once a repair has been issued, so the pairing is toast(info) ->
+    -- toast(success) only when the samplerate really appears.
+    local repair_toast_pending = false
+
     local function health_tick()
       local input = health_input()
-      -- A displayed frame means this rung survived startup. The core has no
-      -- post-first-frame rules, so stop polling instead of reading properties
-      -- for the rest of playback.
-      if core.first_frame and input.decoded_vf > 0 then
+      if repair_toast_pending and (input.audio_samplerate or 0) > 0 then
+        repair_toast_pending = false
+        notify_toast("success", "Audio attached", 1.6)
+      end
+      -- A displayed frame settles the video side; the tick keeps running only
+      -- while this rung's audio is still being verified.
+      if core.first_frame and input.decoded_vf > 0 and core.watch_done then
         stop_health_timer()
         return
       end
       local ev = core.on_health_tick(input, mp.get_time())
-      if ev then
+      if ev and ev.event == "repair-audio" then
+        local audio_url = audio_watch_url()
+        if audio_url and audio_url ~= "" then
+          local ok = pcall(mp.commandv, "audio-add", audio_url, "select")
+          msg.info("stream-controller: repairing missing audio on this rung")
+          notify_toast("info", "Repairing audio\226\128\166", 1.8)
+          repair_toast_pending = ok
+        else
+          msg.warn("stream-controller: no paired audio URL to repair with")
+        end
+      elseif ev then
         emit_host_event(ev.event, ev)
         notify_testing(ev.to + 1, input.playlist_count)
         -- A health failover produces no end-file, so mpv would sit on the dead
@@ -755,6 +787,19 @@ if ladder_mode then
       stop_health_timer()
       health_timer = mp.add_periodic_timer(0.5, health_tick)
     end
+
+    -- The host knows from the launch plan that this rung carries a separate
+    -- audio playlist before mpv can report anything about it. That expectation
+    -- is what turns silence into a repair or a failover instead of a "healthy"
+    -- rung with no sound.
+    mp.register_script_message("planned-audio", function(url)
+      local announced = tostring(url or "")
+      if announced == "" then return end
+      state.planned_audio_url = announced
+      if not health_timer and core.first_frame and not core.watch_done then
+        start_health_timer()
+      end
+    end)
 
     mp.register_event("file-loaded", function(event)
       local entry_id = event and event.playlist_entry_id or nil

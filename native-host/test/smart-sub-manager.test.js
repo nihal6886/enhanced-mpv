@@ -53,3 +53,15 @@ test("shows one toast per selection and defers the OpenSubtitles search", () => 
   assert.equal(/auto_select_web_subtitle\(\)\s*\n\s*if has_web_subtitles/.test(script), false,
     "search_flow(false) must not race the async sub-add");
 });
+
+test("creates the temp subtitle dir without a shell-OR one-liner", () => {
+  // `mkdir "x" 2>nul || mkdir -p "x"` runs on both branches: cmd.exe sees
+  // `-p` as a second name and POSIX creates a stray ./nul file.
+  assert.equal(script.includes('\'mkdir "%s" 2>nul || mkdir -p "%s"\''), false);
+  assert.match(script, /package\.config:sub\(1, 1\) == "\\\\"/,
+    "the helper branches on the OS separator");
+  assert.match(script, /os\.execute\('cmd \/c mkdir "/);
+  assert.match(script, /local quoted = "'" \.\. dir:gsub\("'", "'\\\\''"\) \.\. "'"/,
+    "POSIX paths must be single-quoted and escaped");
+  assert.match(script, /os\.execute\("mkdir -p " \.\. quoted/);
+});

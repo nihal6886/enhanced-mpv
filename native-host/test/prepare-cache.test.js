@@ -60,6 +60,28 @@ describe("prepare cache", () => {
     }
   });
 
+  it("caps the cache TTL five seconds before a signed URL expires", () => {
+    const now = 1767225600000;
+    const expSeconds = Math.floor(now / 1000) + 20;
+    const url = "https://cdn.example.test/live.m3u8?exp=" + expSeconds;
+    const cacheDir = path.join(tempDir(), "prepare");
+    const entry = prepare.writePrepared(masterProbe(url), { cacheDir, now });
+    assert.equal(entry.expiresAt, expSeconds * 1000 - 5000);
+    assert.ok(prepare.readPrepared(url, { cacheDir, now: expSeconds * 1000 - 6000 }));
+    assert.equal(prepare.readPrepared(url, { cacheDir, now: expSeconds * 1000 - 4000 }), null,
+      "the entry dies with the token, not the 60 s prepare TTL");
+  });
+
+  it("never caches a token that was already expired", () => {
+    const now = 1767225600000;
+    const cacheDir = path.join(tempDir(), "prepare");
+    const url = "https://cdn.example.test/dead.m3u8?exp=" + (Math.floor(now / 1000) - 1);
+    const entry = prepare.entryFromProbe(masterProbe(url), { now });
+    assert.equal(entry.expiresAt < now, true);
+    prepare.writePrepared(masterProbe(url), { cacheDir, now });
+    assert.equal(prepare.readPrepared(url, { cacheDir, now }), null);
+  });
+
   it("evicts a prepared entry whose synthesized master was swept", () => {
     const cacheDir = path.join(tempDir(), "prepare");
     const localPath = path.join(os.tmpdir(),
@@ -212,7 +234,8 @@ describe("prepare cache", () => {
     const masterText = fs.readFileSync(localPath, "utf8");
     assert.equal(masterText.includes(video), true);
     assert.equal(masterText.includes(audio), true);
-    assert.equal(masterText.includes("en.vtt"), true);
+    assert.equal(masterText.includes("en.vtt"), false,
+      "raw WebVTT is a sub-add sidecar, not an HLS subtitle rendition");
 
     // The cache file itself still holds no URL, token or header value.
     const cacheText = fs.readFileSync(prepare.entryFile(cacheDir, prepare.urlHash(video)), "utf8");
@@ -230,9 +253,11 @@ describe("prepare cache", () => {
     });
     assert.equal(plan.primary.kind, "hls-synthesized");
     assert.equal(plan.primary.localPath, localPath);
-    assert.equal(plan.primary.audioFiles.length, 0);
-    assert.equal(plan.primary.subs.length, 0);
+    assert.equal(plan.primary.audioFiles.length, 1);
+    assert.equal(plan.primary.subs.length, 1);
+    assert.equal(plan.primary.subs[0].url, "https://pages.example.test/subs/en.vtt");
     assert.equal(plan.fallbacks[0].url, video);
+    assert.equal(plan.fallbacks[0].audioFiles.length, 1);
     assert.equal(plan.fallbacks.filter((entry) => entry.url === video).length, 1,
       "the raw playlist must appear exactly once behind the master");
     fs.unlinkSync(localPath);

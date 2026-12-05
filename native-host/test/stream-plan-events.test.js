@@ -7,7 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
-const { launchPlanned, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded } = require("../index");
+const { launchPlanned, holdFallbackPlayer, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan } = require("../stream-plan");
 
@@ -656,8 +656,64 @@ describe("launchPlanned ladder", () => {
     assert.equal(result.events.length, 5);
   });
 
-  it("emits started before any blocking HLS seek or IPC wait", async () => {
-    const child = new FakeChild(9182);
+  it("routes planned seeks and subtitle attaches through one IPC session", async () => {
+    const child = new FakeChild(7731);
+    const calls = [];
+    const session = {
+      calls,
+      closed: false,
+      send(command) {
+        calls.push(command);
+        if (command[0] === "get_property" && command[1] === "duration") {
+          return Promise.resolve({ error: "success", data: 3600 });
+        }
+        if (command[0] === "get_property" && command[1] === "sid") {
+          return Promise.resolve({ error: "success", data: "no" });
+        }
+        if (command[0] === "get_property" && command[1] === "track-list") {
+          return Promise.resolve({ error: "success", data: [{ type: "sub", external: true, id: 3, lang: "en" }] });
+        }
+        return Promise.resolve({ error: "success", data: command[0] === "get_property" ? false : null });
+      },
+      async waitForFileLoadedEvent() { calls.push(["wait-file-loaded"]); return true; },
+      close() { this.closed = true; },
+    };
+    const subUrl = "https://cdn.example.test/en.vtt";
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: {
+        candidates: [{ url: "http://127.0.0.1:9000/live.m3u8", kind: "hls-media" }],
+        subs: [{ url: subUrl, language: "en", label: "English", headers: {} }],
+      },
+    }, () => {}, {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      ipcSession: session,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      hlsDurationWaitMs: 50,
+      fileLoadedWaitMs: 50,
+      pollMs: 150,
+      noFrameTimeoutMs: 2000,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      materializeSubtitles: async () => ["C:/tmp/web-en.srt"],
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/live.m3u8", { kind: "hls-media", start: 42 }),
+        fallbacks: [],
+        subs: [{ url: subUrl, language: "en", label: "English", headers: {} }],
+      }),
+    });
+
+    await until(() => calls.some((command) => command[0] === "sub-add"));
+    child.emit("exit", 0);
+    await pending;
+    assert.equal(calls.filter((command) => command[0] === "seek").length, 1);
+    assert.equal(calls.some((command) => command[0] === "wait-file-loaded"), true);
+    assert.equal(session.closed, true, "the session is closed with the player");
+  });
+
+  it("emits started before any blocking HLS seek or IPC wait", async () => {    const child = new FakeChild(9182);
     const emitted = [];
     const ipcCalls = [];
     let ipcAtStarted = null;
@@ -1515,6 +1571,46 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
   });
+
+  it("records the leading arm and first-frame outcome once per launch", async () => {
+    const child = new FakeChild();
+    const recorded = [];
+    let spawned = false;
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { spawned = true; return child; },
+      sendIpc: async (command) => ({
+        error: "success",
+        data: command[0] === "get_property" ? 0 : null,
+      }),
+      allowLoopback: true,
+      pollMs: 50,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: { ...entry("http://127.0.0.1:9000/video.mp4"), kind: "hls-master" },
+        fallbacks: [],
+        reasons: [],
+      }),
+      originStrategy: { recordOutcome: (...args) => recorded.push(args) },
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.mp4", kind: "hls-master" }] },
+    }, () => {}, deps);
+    await until(() => spawned);
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":450}\n'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    child.emit("exit", 0);
+    const result = await pending;
+
+    assert.equal(result.ok, true);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0][0], "127.0.0.1");
+    assert.equal(recorded[0][1], "direct-primary");
+    assert.equal(recorded[0][2].firstFrame, true);
+    assert.equal(recorded[0][2].firstFrameMs, 450);
+    assert.equal(recorded[0][2].audioOk, true);
+  });
 });
 
 // The launch polls below are awaited work. They must wait on the ref'd sleep():
@@ -1530,13 +1626,24 @@ test("awaited launch polls use the ref'd sleep, not sleepUnref", () => {
       .filter((index) => index > start);
     return source.slice(start, ends.length ? Math.min(...ends) : start + 2000);
   };
-  for (const name of ["closeHiddenPlayer", "seekPlannedHlsStart", "waitForPlanIpc",
+  for (const name of ["holdFallbackPlayer", "closeHiddenPlayer", "seekPlannedHlsStart", "waitForPlanIpc",
     "waitForPlanFileLoaded", "retirePlannedChild"]) {
     const fn = body(name);
     assert.match(fn, /\bsleep\(/, name + " must wait on the ref'd sleep()");
     assert.ok(!/sleepUnref\(/.test(fn),
       name + " must not use sleepUnref: the loop could drain while a caller awaits it");
   }
+});
+
+test("holdFallbackPlayer keeps its poll injected and uses a ref'd wait", async () => {
+  let alive = 2;
+  const waits = [];
+  await holdFallbackPlayer({ ok: true, pid: 123 }, {
+    isProcessAlive: () => alive-- > 0,
+    sleep: async (ms) => { waits.push(ms); },
+    fallbackPollMs: 25,
+  });
+  assert.deepEqual(waits, [25, 25], "one wait per live poll, then the loop exits");
 });
 
 test("the no-frame stall deadline keeps the loop alive (not unref'd)", () => {

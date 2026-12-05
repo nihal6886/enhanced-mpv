@@ -1,0 +1,216 @@
+"use strict";
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { buildPlan, headerMap } = require("../stream-plan");
+const strategy = require("../origin-strategy");
+
+function withTempProfile(run) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-origin-strategy-"));
+  const previous = process.env.ENHANCED_MPV_CONFIG_DIR;
+  process.env.ENHANCED_MPV_CONFIG_DIR = dir;
+  try {
+    return run(dir);
+  } finally {
+    if (previous === undefined) delete process.env.ENHANCED_MPV_CONFIG_DIR;
+    else process.env.ENHANCED_MPV_CONFIG_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function readStore() {
+  return JSON.parse(fs.readFileSync(strategy.storePath(), "utf8"));
+}
+
+describe("origin strategy store", () => {
+  it("persists only canonical hostnames, never URLs, queries, tokens or headers", () => {
+    withTempProfile(() => {
+      strategy.recordOutcome(
+        "https://user:pass@cdn.example.test:8443/live/secret/master.m3u8?token=TOPSECRET&sig=abc",
+        "synthesized-master",
+        { firstFrame: true, firstFrameMs: 900, audioOk: true },
+      );
+      strategy.recordOutcome("cdn.example.test", "direct-primary", {
+        firstFrame: true, firstFrameMs: 2000, audioOk: false,
+      });
+      const raw = fs.readFileSync(strategy.storePath(), "utf8");
+      for (const forbidden of [
+        "TOPSECRET", "sig=abc", "master.m3u8", "/live/secret", "user:pass",
+        "https://", "Referer", "Cookie", "Authorization", "token",
+      ]) {
+        assert.equal(raw.includes(forbidden), false, forbidden + " must not be persisted");
+      }
+      const store = readStore();
+      assert.deepEqual(Object.keys(store.hosts), ["cdn.example.test"]);
+      assert.equal(store.hosts["cdn.example.test"].arms["synthesized-master"].pulls, 0.9);
+      assert.equal(store.hosts["cdn.example.test"].arms["direct-primary"].pulls, 1);
+      assert.equal(store.hosts["cdn.example.test"].arms["direct-primary"].reward, 0.35);
+    });
+  });
+
+  it("rejects non-http schemes and malformed hostnames", () => {
+    withTempProfile(() => {
+      assert.equal(strategy.normalizeHostname("javascript:alert(1)"), "");
+      assert.equal(strategy.normalizeHostname("file:///C:/secret.txt"), "");
+      assert.equal(strategy.normalizeHostname("not a host"), "");
+      assert.equal(strategy.recordOutcome("javascript:alert(1)", "direct-primary", {}), null);
+      assert.equal(strategy.recordOutcome("cdn.example.test", "made-up-arm", {}), null);
+      assert.equal(fs.existsSync(strategy.storePath()), false);
+    });
+  });
+
+  it("converges on a successful arm after repeated primary failures", () => {
+    withTempProfile(() => {
+      for (let round = 0; round < 12; round += 1) {
+        strategy.recordOutcome("cdn.example.test", "synthesized-master", {
+          firstFrame: false,
+          firstFrameMs: 0,
+          audioOk: true,
+        });
+        strategy.recordOutcome("cdn.example.test", "direct-primary", {
+          firstFrame: true,
+          firstFrameMs: 600,
+          audioOk: true,
+        });
+      }
+      const ranked = strategy.rankArms("cdn.example.test", strategy.ARMS);
+      assert.equal(ranked[0], "direct-primary");
+      assert.ok(ranked.indexOf("synthesized-master") > 0);
+      const store = readStore();
+      const node = store.hosts["cdn.example.test"];
+      // Exponential decay bounds each arm's effective pull count at 1/(1-gamma).
+      assert.ok(node.arms["synthesized-master"].pulls <= 10.0001);
+      assert.ok(node.arms["direct-primary"].pulls <= 10.0001);
+      assert.ok(node.arms["direct-primary"].reward > node.arms["synthesized-master"].reward);
+    });
+  });
+
+  it("keeps the caller's order for a cold origin", () => {
+    withTempProfile(() => {
+      const arms = ["ipc-audio-add", "synthesized-master", "direct-primary"];
+      assert.deepEqual(strategy.rankArms("cold.example.test", arms), arms);
+      assert.equal(fs.existsSync(strategy.storePath()), false, "ranking must not write");
+    });
+  });
+
+  it("bounds the store to 256 hostnames with LRU eviction", () => {
+    withTempProfile(() => {
+      for (let index = 0; index < 300; index += 1) {
+        strategy.recordOutcome("host" + index + ".example.test", "direct-primary", {
+          firstFrame: true,
+          firstFrameMs: 1000,
+          audioOk: true,
+        });
+      }
+      const store = readStore();
+      const hosts = Object.keys(store.hosts);
+      assert.equal(hosts.length, strategy.MAX_HOSTS);
+      assert.equal(Object.hasOwn(store.hosts, "host0.example.test"), false);
+      assert.equal(Object.hasOwn(store.hosts, "host43.example.test"), false);
+      assert.equal(Object.hasOwn(store.hosts, "host44.example.test"), true);
+      assert.equal(Object.hasOwn(store.hosts, "host299.example.test"), true);
+    });
+  });
+
+  it("computes the documented discounted reward", () => {
+    assert.equal(strategy.rewardFor({ firstFrame: false }), 0);
+    assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 0, audioOk: true }), 1);
+    assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 2000, audioOk: true }), 0.75);
+    assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 4000, audioOk: true }), 0.5);
+    assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 4000, audioOk: false }), 0.1);
+    assert.equal(strategy.rewardFor({ firstFrame: false, audioOk: false }), -0.4);
+  });
+
+  it("classifies ladder rungs into the four arms", () => {
+    assert.equal(strategy.armForEntry({ kind: "hls-synthesized", url: "C:/tmp/master.m3u8" }),
+      "synthesized-master");
+    assert.equal(strategy.armForEntry({ kind: "hls-media", audioFiles: [{ url: "https://cdn.test/a.m3u8" }] }),
+      "ipc-audio-add");
+    assert.equal(strategy.armForEntry({ kind: "hls-master", audioFiles: [] }), "direct-primary");
+    assert.equal(strategy.armForEntry({ kind: "page" }), "ytdl-page-rung");
+    assert.equal(strategy.hostnameForEntry({
+      url: "C:/tmp/master.m3u8",
+      effectiveUrl: "https://cdn.example.test/live/video.m3u8?token=SECRET",
+    }), "cdn.example.test");
+  });
+});
+
+describe("buildPlan origin routing", () => {
+  it("lets the router move the raw playlist ahead of the synthesized master", async () => {
+    const videoUrl = "https://hls.example.test/proxy/1/video_720.m3u8";
+    const audioUrl = "https://hls.example.test/proxy/1/audio_128.m3u8";
+    const calls = [];
+    const router = {
+      rankArms(hostname, arms) {
+        calls.push({ hostname, arms });
+        return ["ipc-audio-add", "synthesized-master", "direct-primary", "ytdl-page-rung"];
+      },
+    };
+    const plan = await buildPlan(
+      { candidates: [
+        { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: { Referer: "https://page.test/" } },
+        { url: audioUrl, kind: "hls-audio-only", staticScore: 100, headers: { Referer: "https://page.test/" } },
+      ] },
+      {},
+      {
+        originStrategy: router,
+        probe: async (candidate) => ({
+          candidate,
+          ok: true,
+          kind: candidate.kind === "hls-audio-only" ? "hls-audio-only" : "hls-media",
+          parsed: null,
+          headers: headerMap(candidate.headers),
+          effectiveUrl: candidate.url,
+          completedAt: Date.now(),
+        }),
+        raceBudgetMs: 100,
+      },
+    );
+    try {
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].hostname, "hls.example.test");
+      assert.deepEqual(calls[0].arms, ["synthesized-master", "ipc-audio-add"]);
+      assert.equal(plan.primary.kind, "hls-media");
+      assert.equal(plan.primary.url, videoUrl);
+      assert.equal(plan.strategyHost, "hls.example.test");
+      assert.equal(plan.strategyArm, "ipc-audio-add");
+      assert.equal(plan.fallbacks[0].kind, "hls-synthesized");
+      assert.equal(plan.fallbacks[0].audioFiles[0].url, audioUrl);
+    } finally {
+      for (const rung of [plan.primary, ...plan.fallbacks]) {
+        if (rung && rung.localPath) {
+          try { fs.unlinkSync(rung.localPath); } catch { /* already gone */ }
+        }
+      }
+    }
+  });
+
+  it("keeps the planner order when the router is absent or throws", async () => {
+    const videoUrl = "https://hls.example.test/proxy/2/video.m3u8";
+    const intent = { candidates: [
+      { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: {} },
+    ] };
+    const probe = async (candidate) => ({
+      candidate,
+      ok: true,
+      kind: "hls-media",
+      parsed: null,
+      headers: headerMap(candidate.headers),
+      effectiveUrl: candidate.url,
+      completedAt: Date.now(),
+    });
+    const plain = await buildPlan(intent, {}, { probe, raceBudgetMs: 100 });
+    assert.equal(plain.primary.url, videoUrl);
+    assert.equal(plain.strategyHost, undefined);
+    const broken = await buildPlan(intent, {}, {
+      probe,
+      raceBudgetMs: 100,
+      originStrategy: { rankArms: () => { throw new Error("boom"); } },
+    });
+    assert.equal(broken.primary.url, videoUrl);
+    assert.equal(broken.strategyHost, undefined);
+  });
+});

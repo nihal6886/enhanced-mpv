@@ -150,6 +150,65 @@ check("health: pause clears a running stall", pr.on_health_tick({ video_expected
 check("health: resumed rung gets a fresh 2.5 s", pr.on_health_tick({ video_expected = true, width = 0,
   decoded_vf = 0, paused = false, playlist_count = 3 }, 10.5) == nil)
 
+-- Audio supervision: a rung that expected split audio is repaired once after
+-- 1.5 s of silence and failed over after another 1.5 s.
+local silent = { video_expected = true, width = 1920, decoded_vf = 1, audio_expected = true,
+  aid = "no", audio_samplerate = 0, audio_repair_available = true, playlist_count = 3 }
+local av = core.create()
+av.on_file_loaded(1)
+check("audio: nothing to watch before the first frame", av.on_health_tick(silent, 0) == nil)
+av.on_playback_restart(1920)
+check("audio: silence under 1.5 s is only verified", av.on_health_tick(silent, 1.0) == nil
+  and av.av_state == "AV_VERIFY")
+local rep = av.on_health_tick(silent, 2.5)
+check("audio: 1.5 s of silence requests one repair", rep ~= nil and rep.event == "repair-audio")
+check("audio: repair state is AUDIO_REPAIR", av.av_state == "AUDIO_REPAIR")
+check("audio: the repair is not repeated", av.on_health_tick(silent, 3.0) == nil)
+local aev = av.on_health_tick(silent, 4.0)
+check("audio: still silent 1.5 s after the repair fails over",
+  aev ~= nil and aev.reason == "no-audio" and aev.from == 0 and aev.to == 1)
+check("audio: one audio failover per rung", av.on_health_tick(silent, 5.5) == nil)
+
+-- A track that starts decoding audio ends the watch for good.
+local okstream = core.create()
+okstream.on_file_loaded(1)
+okstream.on_playback_restart(1920)
+check("audio: a silent rung keeps watching",
+  okstream.on_health_tick(silent, 0.5) == nil and okstream.watch_done == false)
+check("audio: sound settles the watch", okstream.on_health_tick({ video_expected = true, width = 1920,
+  decoded_vf = 1, audio_expected = true, aid = 1, audio_samplerate = 48000, playlist_count = 3 }, 1.0) == nil
+  and okstream.av_state == "STEADY" and okstream.watch_done == true)
+
+-- No expected audio at all: a video-only rung is healthy, not silent.
+local noexp = core.create()
+noexp.on_file_loaded(1)
+noexp.on_playback_restart(1920)
+check("audio: no expectation settles on the next tick", noexp.on_health_tick({ video_expected = true,
+  width = 1920, decoded_vf = 1, aid = "no", playlist_count = 3 }, 5.0) == nil
+  and noexp.av_state == "STEADY" and noexp.watch_done == true)
+
+-- Paused silence is user intent, not a dead rung: hold mid-verify at 3 s+.
+local pz2 = core.create()
+pz2.on_file_loaded(1)
+pz2.on_playback_restart(1920)
+local paused_silent = { video_expected = true, width = 1920, decoded_vf = 1, paused = true,
+  audio_expected = true, aid = "no", audio_samplerate = 0, audio_repair_available = true, playlist_count = 3 }
+check("audio: a paused silent rung never repairs", pz2.on_health_tick(paused_silent, 9) == nil)
+check("audio: a paused silent rung never fails over", pz2.on_health_tick(paused_silent, 20) == nil)
+
+-- Silence on the last rung has nowhere to fail over to: stop watching rather
+-- than poll a silent rung forever.
+local lastrung = core.create()
+lastrung.on_file_loaded(2)
+lastrung.on_playback_restart(1920)
+local last_silent = { video_expected = true, width = 1920, decoded_vf = 1, audio_expected = true,
+  aid = "no", audio_repair_available = true, playlist_count = 2 }
+lastrung.on_health_tick(last_silent, 0)
+local lev = lastrung.on_health_tick(last_silent, 2.5)
+check("audio: the last rung still attempts one repair", lev ~= nil and lev.event == "repair-audio")
+check("audio: the last rung never fails over", lastrung.on_health_tick(last_silent, 4.0) == nil)
+check("audio: the last rung stops watching", lastrung.watch_done == true)
+
 if failed > 0 then os.exit(1) end
 print("all core checks passed")
 `;

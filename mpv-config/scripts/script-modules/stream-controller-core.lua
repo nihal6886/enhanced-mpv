@@ -28,6 +28,26 @@ local function to_number(value)
   return n
 end
 
+-- One failover per rung, never from the last entry: the same rule the end-file
+-- path follows, shared by the video and the audio supervision.
+local function fail_rung(self, t, reason)
+  local from = self.entry_id and (self.entry_id - 1) or nil
+  if not from or from < 0 or self.failed_from[from] then return nil end
+  local count = to_number(t.playlist_count) or 0
+  if from + 1 >= count then return nil end
+  self.failed_from[from] = true
+  return { event = "failover", from = from, to = from + 1,
+           reason = reason, position = self.position or 0 }
+end
+
+-- A rung that should carry sound but has no decodable audio track is silent
+-- video. mpv reports aid "no" (no audio track at all) or a samplerate of zero
+-- (track present, nothing decoding); neither ever produces an end-file.
+local function audio_missing(t)
+  if tostring(t.aid or "") == "no" then return true end
+  return (to_number(t.audio_samplerate) or 0) <= 0
+end
+
 function M.create()
   local self = {
     -- 1-based id of the entry mpv is playing, or nil before the first file.
@@ -39,6 +59,13 @@ function M.create()
     -- Last real end-file reason seen ("eof", "quit", ...).
     end_reason = nil,
     failed_from = {},
+    -- Closed-loop AV watch: BOOT -> VIDEO_WAIT -> AV_VERIFY -> STEADY, with
+    -- AUDIO_REPAIR while a silent rung is being repaired.
+    av_state = "BOOT",
+    -- True once the caller has nothing left to verify on this rung, so a
+    -- periodic health tick can stop polling.
+    watch_done = false,
+    audio_repair_sent = false,
   }
 
   -- time-pos only feeds the resume position and first-frame reporting.
@@ -59,9 +86,13 @@ function M.create()
     end
     self.position = 0
     self.first_frame = false
-    -- Stall time belongs to one rung: carrying it into the next entry made a
-    -- freshly started rung fail over on its first health tick.
+    self.av_state = "VIDEO_WAIT"
+    self.watch_done = false
+    self.audio_repair_sent = false
+    -- Stall and silence time belong to one rung: carrying them into the next
+    -- entry made a freshly started rung fail over on its first health tick.
     self._stall_since = nil
+    self._silent_since = nil
     local resume = self.resume_at
     self.resume_at = 0
     if resume and resume > 1 then
@@ -107,6 +138,7 @@ function M.create()
     local w = to_number(width) or 0
     if w <= 0 then return nil end
     self.first_frame = true
+    self.av_state = "AV_VERIFY"
     return {
       event = "first-frame",
       position = self.position or 0,
@@ -124,24 +156,81 @@ function M.create()
     return "eof"
   end
 
+  -- Audio watch: the video is up, so silence is the only thing left to verify.
+  -- Returns (event, watch_done): a repair-audio request once, then a failover
+  -- when the rung is still silent 1.5 s after that repair.
+  local function audio_watch(ctl, t, now)
+    if not ctl.first_frame then return nil, false end
+    if not t.audio_expected then
+      ctl._silent_since = nil
+      ctl.av_state = "STEADY"
+      return nil, true
+    end
+    -- A paused player decodes no audio by definition; that is user intent, not
+    -- silence, and it must neither start nor bank the clock.
+    if t.paused then
+      ctl._silent_since = nil
+      return nil, false
+    end
+    if not audio_missing(t) then
+      ctl._silent_since = nil
+      ctl.av_state = "STEADY"
+      return nil, true
+    end
+    ctl._silent_since = ctl._silent_since or now
+    local silent_for = now - ctl._silent_since
+    if silent_for < 1.5 then
+      ctl.av_state = "AV_VERIFY"
+      return nil, false
+    end
+    if not ctl.audio_repair_sent and t.audio_repair_available then
+      ctl.audio_repair_sent = true
+      ctl.av_state = "AUDIO_REPAIR"
+      local from = ctl.entry_id and (ctl.entry_id - 1) or 0
+      return { event = "repair-audio", from = from, to = from, reason = "no-audio",
+               position = ctl.position or 0 }, false
+    end
+    if silent_for < 3.0 then
+      ctl.av_state = "AV_VERIFY"
+      return nil, false
+    end
+    local event = fail_rung(ctl, t, "no-audio")
+    -- With nowhere left to fail over to, stop watching instead of polling a
+    -- silent last rung forever.
+    ctl.av_state = event and "AUDIO_REPAIR" or "STEADY"
+    return event, event == nil
+  end
+
   -- Health rules mirror the end-file rules: one failover per rung, never after
   -- a normal eof, never on the last entry.
   function self.on_health_tick(t, now)
-    if self.first_frame and (t.decoded_vf or 0) > 0 then self._stall_since = nil; return nil end
-    -- A paused rung has no decoded frames by definition; that is user intent,
-    -- not a dead stream, and must neither start nor accumulate a stall.
-    if t.paused then self._stall_since = nil; return nil end
-    local bad = (t.video_expected and ((t.width or 0) <= 0 or (t.decoded_vf or 0) == 0))
-      or t.cache_idle
-    if not bad then self._stall_since = nil; return nil end
-    self._stall_since = self._stall_since or now
-    if now - self._stall_since < 2.5 then return nil end
-    local from = self.entry_id and (self.entry_id - 1) or nil
-    if not from or self.failed_from[from] then return nil end
-    if from + 1 >= (t.playlist_count or 0) then return nil end
-    self.failed_from[from] = true
-    return { event = "failover", from = from, to = from + 1,
-             reason = "health", position = self.position or 0 }
+    t = t or {}
+    local at = to_number(now) or 0
+    -- Once a frame is displayed the video side is settled for this rung; a
+    -- paused rung has no decoded frames by definition, which is user intent and
+    -- must neither start nor accumulate a stall.
+    local video_settled = self.first_frame and (t.decoded_vf or 0) > 0
+    if video_settled or t.paused then
+      self._stall_since = nil
+    else
+      local bad = (t.video_expected and ((t.width or 0) <= 0 or (t.decoded_vf or 0) == 0))
+        or t.cache_idle
+      if bad then
+        self._stall_since = self._stall_since or at
+        if at - self._stall_since >= 2.5 then
+          local event = fail_rung(self, t, "health")
+          if event then
+            self.watch_done = false
+            return event
+          end
+        end
+      else
+        self._stall_since = nil
+      end
+    end
+    local event, done = audio_watch(self, t, at)
+    self.watch_done = done and true or false
+    return event
   end
 
   return self

@@ -14,7 +14,11 @@ function scheduleSpeculativeScan() {
   clearTimeout(speculativeTimer);
   speculativeTimer = setTimeout(() => {
     void post();
-    safeRuntimeSendMessage({ type: "autoPrewarm" });
+    let playing = false;
+    try {
+      playing = [...deepVideos()].some((video) => !video.paused && video.readyState >= 2);
+    } catch { playing = false; }
+    safeRuntimeSendMessage({ type: "autoPrewarm", playing });
   }, 600);
 }
 
@@ -379,6 +383,7 @@ async function collect() {
       duration: v.duration,
       currentTime: v.currentTime,
       frameId: 0,
+      audioLang: v.audioLang || "",
     };
   }).filter((v) => v && v.src && !v.src.startsWith("blob:"));
   // Ad overlays are still excluded when the DOM can see them.
@@ -470,7 +475,11 @@ observeVideos();
 new MutationObserver(observeVideos).observe(document.documentElement, { childList: true, subtree: true });
 document.addEventListener("visibilitychange", observeVideos);
 
-chrome.runtime.onMessage.addListener(async (msg, _sender, sendResponse) => {
+// MV3 closes the message channel as soon as the listener returns unless it
+// returns `true` synchronously. An async listener returns a Promise, so the
+// async branches below run inside an IIFE and the synchronous `return true`
+// keeps the port open until sendResponse is called.
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "TAKEOVER_PAUSE") {
     takeoverRestore = deepVideos().map((element) => ({ element, paused: element.paused, muted: element.muted }));
     for (const v of deepVideos()) try { v.pause(); v.muted = true; } catch { /* ignore */ }
@@ -498,10 +507,12 @@ chrome.runtime.onMessage.addListener(async (msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.type === "scan") {
-    await post();
-    sendResponse({ ok: true });
+    (async () => {
+      try { await post(); } finally { sendResponse({ ok: true }); }
+    })();
     return true;
   }
+  return false;
 });
 
 window.addEventListener("message", async (event) => {

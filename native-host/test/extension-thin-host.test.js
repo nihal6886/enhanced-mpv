@@ -155,6 +155,12 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  // Same globals importScripts installs in the service worker.
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "..", "..", "browser-extension", "shared", "token-horizon.js"), "utf8"),
+    sandbox,
+    { filename: "token-horizon.js" }
+  );
   vm.runInContext(code, sandbox, { filename: "background.js" });
 
   return {
@@ -591,6 +597,45 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(h.fetchCalls.length, 0);
   });
 
+  it("refreshes a near-expiry token from the live player before planning", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 6;
+    const h = createBackgroundHarness({
+      videoState: {
+        videos: [{ url: "https://cdn.example.test/rotated.m3u8?exp=" + (exp + 600), kind: "hls-media", currentTime: 12, duration: 300 }],
+      },
+      fetchImpl: () => { throw new Error("a near-expiry token must not be probed"); },
+    });
+    const payload = {
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://page.example.test/watch",
+      candidates: [{ url: "https://cdn.example.test/live.m3u8?exp=" + exp, kind: "hls-media" }],
+    };
+    const result = await h.bg.refreshStaleCandidate(payload);
+    assert.equal(result.nearExpiry, true);
+    assert.equal(result.refreshed, true);
+    assert.equal(payload.candidates[0].url, "https://cdn.example.test/rotated.m3u8?exp=" + (exp + 600));
+    assert.equal(payload.candidates[0].verified, true);
+    assert.equal(h.fetchCalls.length, 0);
+  });
+
+  it("does not spend a near-expiry token on a probe when the tab has no live copy", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 4;
+    const h = createBackgroundHarness({
+      fetchImpl: () => { throw new Error("a near-expiry token must not be probed"); },
+    });
+    const result = await h.bg.refreshStaleCandidate({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://page.example.test/watch",
+      candidates: [{ url: "https://cdn.example.test/live.m3u8?exp=" + exp, kind: "hls-media" }],
+    });
+    assert.equal(result.nearExpiry, true);
+    assert.equal(result.pageLaunch, false);
+    assert.equal(h.fetchCalls.length, 0);
+    assert.equal(h.tabMessages.some((entry) => entry.msg.type === "getVideoState"), true);
+  });
+
   it("does not probe a signed manifest with a real webRequest capture", async () => {
     const h = createBackgroundHarness({
       fetchImpl: () => { throw new Error("a signed manifest must not be probed"); },
@@ -600,7 +645,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
       tabId: 7,
       pageUrl: "https://www.febbox.com/share/abc",
       candidates: [{
-        url: "https://hls.shegu.net/m3u8_proxy/video/1/video.m3u8?KEY2=1796111259&KEY0=2&sign=abc",
+        url: "https://hls.shegu.net/m3u8_proxy/video/1/video.m3u8?KEY2=1893456000&KEY0=2&sign=abc",
         kind: "hls-video-only",
         // accept proves a real request; the Origin/Referer/UA trio is also what
         // backfillStreamHeaders synthesizes, so it alone is not evidence.
@@ -626,7 +671,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
       tabId: 7,
       pageUrl: "https://www.febbox.com/share/abc",
       candidates: [{
-        url: "https://hls.shegu.net/m3u8_proxy/video/8700?KEY2=1796111259&KEY0=2&sign=abc",
+        url: "https://hls.shegu.net/m3u8_proxy/video/8700?KEY2=1893456000&KEY0=2&sign=abc",
         kind: "hls-video-only",
         headers: {
           accept: "*/*",
@@ -1250,6 +1295,58 @@ describe("Card S4b: popup live launch status", () => {
     assert.equal(p.elements.get("launchStatus").classList.contains("failed"), true);
     assert.equal(p.elements.get("errorBox").hidden, false);
     assert.equal(p.elements.get("errorText").textContent, "HTTP 403");
+  });
+});
+
+function messageBackground(harness, msg, sender) {
+  return new Promise((resolve) => {
+    harness.onMessageListeners[0](msg, sender, resolve);
+  });
+}
+
+describe("behavioral autoPrewarm intent", () => {
+  it("schedules nothing from a background tab", async () => {
+    const h = createBackgroundHarness();
+    const scheduled = [];
+    h.bg.schedulePrepareHint = (tabId) => scheduled.push(tabId);
+    h.bg.getState(7).nowPlaying = { paused: false, currentTime: 12, decodedByteGrowth: 0 };
+    const result = await messageBackground(
+      h,
+      { type: "autoPrewarm", playing: true },
+      { tab: { id: 7, active: false } },
+    );
+    assert.equal(result.scheduled, false);
+    assert.equal(result.intentScore < 0.70, true);
+    assert.deepEqual(scheduled, []);
+  });
+
+  it("schedules an active playing tab through the prepare hint", async () => {
+    const h = createBackgroundHarness();
+    const scheduled = [];
+    h.bg.schedulePrepareHint = (tabId) => scheduled.push(tabId);
+    h.bg.getState(9).nowPlaying = { paused: false, currentTime: 20, decodedByteGrowth: 10 };
+    const result = await messageBackground(
+      h,
+      { type: "autoPrewarm", playing: true },
+      { tab: { id: 9, active: true } },
+    );
+    assert.equal(result.scheduled, true);
+    assert.equal(result.intentScore, 0.75);
+    assert.deepEqual(scheduled, [9]);
+  });
+
+  it("does not prewarm an active tab with no playback evidence", async () => {
+    const h = createBackgroundHarness();
+    const scheduled = [];
+    h.bg.schedulePrepareHint = (tabId) => scheduled.push(tabId);
+    const result = await messageBackground(
+      h,
+      { type: "autoPrewarm", playing: false },
+      { tab: { id: 11, active: true } },
+    );
+    assert.equal(result.scheduled, false);
+    assert.equal(result.intentScore, 0.45);
+    assert.deepEqual(scheduled, []);
   });
 });
 

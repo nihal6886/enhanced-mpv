@@ -5,6 +5,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { isSafeUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
+const { armForEntry, hostnameForPlan } = require("./origin-strategy");
 
 const PROBE_TIMEOUT_MS = 1500;
 // Verified-Primary Contract: one request may never block a launch longer than
@@ -879,31 +880,6 @@ async function planEntry(result, intent, prefs, options) {
       result.headers,
       result.candidate && result.candidate.headers,
     );
-    // The prepare worker may have already written the synthesized master into
-    // os.tmpdir(). Use that file instead of re-fetching or re-writing it; the
-    // verified raw playlist is added as the first fallback by buildPlan.
-    const preparedSynthesized = options.verifiedPrimary !== false && result.synthesizedLocalPath
-      ? safeSynthesizedMasterPath(result.synthesizedLocalPath) : "";
-    if (preparedSynthesized) {
-      const embeddedAudioUrls = (result.synthesizedMaster && Array.isArray(result.synthesizedMaster.audioUrls) && result.synthesizedMaster.audioUrls.length > 0)
-        ? result.synthesizedMaster.audioUrls
-        : [];
-      const embeddedAudio = Boolean(result.synthesizedMaster && result.synthesizedMaster.embeddedAudio === true);
-      return {
-        url: preparedSynthesized,
-        localPath: preparedSynthesized,
-        sourceUrl: result.candidate.url,
-        kind: "hls-synthesized",
-        headers: preparedHeaders,
-        start: result.live || !(preparedTime > 0) ? null : preparedTime,
-        subs: [],
-        audioFiles: [],
-        embeddedAudioUrls,
-        embeddedAudio,
-        effectiveUrl: result.effectiveUrl || result.candidate.url,
-        hlsBitrate: result.hlsBitrate || 0,
-      };
-    }
     // A warm result has no parsed manifest, so the split audio sibling comes
     // from the captured candidates. Dropping it made a cache-warm FebBox launch
     // play video with no sound while the cold click had audio.
@@ -922,13 +898,39 @@ async function planEntry(result, intent, prefs, options) {
         headers: headerMap(headers),
       };
     }
+    const preparedSubs = intentSubs(intent, result.candidate.url, preparedHeaders);
+    // The prepare worker may have already written the synthesized master into
+    // os.tmpdir(). Use that file instead of re-fetching or re-writing it; the
+    // verified raw playlist is added as the first fallback by buildPlan.
+    const preparedSynthesized = options.verifiedPrimary !== false && result.synthesizedLocalPath
+      ? safeSynthesizedMasterPath(result.synthesizedLocalPath) : "";
+    if (preparedSynthesized) {
+      const embeddedAudioUrls = (result.synthesizedMaster && Array.isArray(result.synthesizedMaster.audioUrls) && result.synthesizedMaster.audioUrls.length > 0)
+        ? result.synthesizedMaster.audioUrls
+        : [];
+      const embeddedAudio = Boolean(result.synthesizedMaster && result.synthesizedMaster.embeddedAudio === true);
+      return {
+        url: preparedSynthesized,
+        localPath: preparedSynthesized,
+        sourceUrl: result.candidate.url,
+        kind: "hls-synthesized",
+        headers: preparedHeaders,
+        start: result.live || !(preparedTime > 0) ? null : preparedTime,
+        subs: preparedSubs,
+        audioFiles: preparedAudio ? [preparedAudio] : [],
+        embeddedAudioUrls,
+        embeddedAudio,
+        effectiveUrl: result.effectiveUrl || result.candidate.url,
+        hlsBitrate: result.hlsBitrate || 0,
+      };
+    }
     return {
       url: result.candidate.url,
       sourceUrl: result.candidate.url,
       kind: result.kind || "stream",
       headers: preparedHeaders,
       start: result.live || !(preparedTime > 0) ? null : preparedTime,
-      subs: intentSubs(intent, result.candidate.url, preparedHeaders),
+      subs: preparedSubs,
       audioFiles: preparedAudio ? [preparedAudio] : [],
       effectiveUrl: result.effectiveUrl || result.candidate.url,
       hlsBitrate: result.hlsBitrate || 0,
@@ -1143,9 +1145,18 @@ function synthesizedRenditions(items, baseUrl, kinds) {
       url,
       language: hlsAttribute(item.language, ""),
       name: hlsAttribute(item.name || item.label, ""),
+      headers: item.headers || {},
     });
   }
   return out;
+}
+
+// #EXT-X-MEDIA:TYPE=SUBTITLES only accepts an HLS subtitle playlist URI.
+// Raw .vtt/.srt/.ass files written there are invalid for FFmpeg/mpv, so keep
+// them as sidecars for the host's sub-add pass instead.
+function sidecarSubtitles(items, baseUrl) {
+  return synthesizedRenditions(items, baseUrl).filter((item) =>
+    !/\.m3u8$/i.test(String(item.url).split(/[?#]/)[0]));
 }
 
 function synthesizedMasterPath() {
@@ -1206,8 +1217,10 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   const audio = synthesizedRenditions(entry.audioFiles, baseUrl);
   // Page <track> URLs are relative to the page, HLS rendition URLs to the
   // manifest; buildPlan already resolves both, this keeps direct callers safe.
-  const subs = synthesizedRenditions(entry.subs, intent.pageUrl || baseUrl, /\.(?:vtt|srt|ass)$/i);
-  if (!audio.length && !subs.length) return null;
+  const subBase = intent.pageUrl || baseUrl;
+  const subtitleRenditions = synthesizedRenditions(entry.subs, subBase, /\.m3u8$/i);
+  const sidecars = sidecarSubtitles(entry.subs, subBase);
+  if (!audio.length && !subtitleRenditions.length) return null;
   const videoUri = absoluteUrl(entry.url, baseUrl);
   if (!videoUri) return null;
 
@@ -1222,7 +1235,7 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
     attrs.push("DEFAULT=" + (index === 0 ? "YES" : "NO"), "AUTOSELECT=YES", 'URI="' + item.url + '"');
     lines.push("#EXT-X-MEDIA:" + attrs.join(","));
   });
-  subs.forEach((item, index) => {
+  subtitleRenditions.forEach((item, index) => {
     const attrs = [
       "TYPE=SUBTITLES",
       'GROUP-ID="subs"',
@@ -1240,7 +1253,7 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   ));
   const streamAttrs = ["BANDWIDTH=" + bandwidth];
   if (audio.length) streamAttrs.push('AUDIO="aud"');
-  if (subs.length) streamAttrs.push('SUBTITLES="subs"');
+  if (subtitleRenditions.length) streamAttrs.push('SUBTITLES="subs"');
   lines.push("#EXT-X-STREAM-INF:" + streamAttrs.join(","), videoUri, "");
 
   const localPath = synthesizedMasterPath();
@@ -1265,13 +1278,22 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
     effectiveUrl: entry.url,
     headers: mergeRequestHeaders(entry.headers, fallbackHeaders),
     start: entry.start || null,
-    audioFiles: [],
-    subs: [],
+    // The master already embeds these, but the raw media playlist fallback
+    // needs them if rung 0 fails over. index.js skips the IPC attach while
+    // embeddedAudioUrls is non-empty, so this never double-adds the audio.
+    audioFiles: audio.map((item) => ({
+      url: item.url,
+      language: item.language || "",
+      name: item.name || "",
+      headers: item.headers || {},
+    })),
+    // Raw sidecars stay here for sub-add; only .m3u8 renditions are embedded.
+    subs: sidecars,
     // What the written master actually embedded. The host trusts the kind alone
     // only when this list is non-empty; a video-only master must still be
     // repaired over IPC instead of launching silent.
     embeddedAudioUrls: audio.map((item) => item.url),
-    embeddedSubUrls: subs.map((item) => item.url),
+    embeddedSubUrls: subtitleRenditions.map((item) => item.url),
   };
 }
 
@@ -1340,6 +1362,36 @@ function signedManifestResult(candidate) {
     elapsedMs: 0,
     probeSkipped: true,
   };
+}
+
+// Reorder the finished ladder by the per-origin bandit memory. Arms are ranked
+// over the rungs that actually exist, and the sort is stable, so a cold origin
+// (all UCB values equal) keeps the planner's order exactly. A router failure is
+// a no-op: playback must never depend on strategy memory.
+function applyOriginStrategy(entries, strategy) {
+  if (!strategy || typeof strategy.rankArms !== "function" || entries.length === 0) return null;
+  try {
+    const hostname = hostnameForPlan({ primary: entries[0], fallbacks: entries.slice(1) });
+    if (!hostname) return null;
+    const available = [];
+    for (const entry of entries) {
+      const arm = armForEntry(entry);
+      if (arm && !available.includes(arm)) available.push(arm);
+    }
+    if (available.length === 0) return null;
+    const ranked = strategy.rankArms(hostname, available);
+    if (!Array.isArray(ranked) || ranked.length === 0) return null;
+    const rank = new Map(ranked.map((arm, index) => [String(arm), index]));
+    const unranked = ranked.length + 1;
+    entries.sort((a, b) => {
+      const aRank = rank.has(armForEntry(a)) ? rank.get(armForEntry(a)) : unranked;
+      const bRank = rank.has(armForEntry(b)) ? rank.get(armForEntry(b)) : unranked;
+      return aRank - bRank;
+    });
+    return { hostname, arm: armForEntry(entries[0]) };
+  } catch {
+    return null;
+  }
 }
 
 // Signed manifests are verified by default: verifyCandidate fetches the
@@ -1438,8 +1490,11 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       kind: "hls-media",
       headers: primary.headers,
       start: primary.start,
-      subs: [],
-      audioFiles: [],
+      subs: primary.subs || [],
+      // The synthesized rung embedded the paired audio; the raw media playlist
+      // fallback does not, so keep the audio files here or a failover to rung 1
+      // plays silent video.
+      audioFiles: primary.audioFiles || [],
       effectiveUrl: primary.sourceUrl,
     });
     if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
@@ -1500,6 +1555,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
     }
   }
+  const strategy = applyOriginStrategy(entries, options.originStrategy);
   return {
     primary: entries[0],
     fallbacks: entries.slice(1),
@@ -1508,6 +1564,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     audioFiles: entries[0].audioFiles || [],
     reasons: [],
     probes: race.results,
+    ...(strategy ? { strategyHost: strategy.hostname, strategyArm: strategy.arm } : {}),
   };
 }
 

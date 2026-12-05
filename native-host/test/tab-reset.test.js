@@ -112,11 +112,11 @@ function seedCandidate(bg, tabId, url) {
   return state;
 }
 
-async function sendToBackground(h, tabId, msg) {
+async function sendToBackground(h, tabId, msg, frameId = 0) {
   const listener = h.onMessageListeners[0];
   assert.ok(listener, "background must register a runtime.onMessage listener");
   let response;
-  listener(msg, { tab: { id: tabId }, frameId: 0 }, (value) => { response = value; });
+  listener(msg, { tab: { id: tabId }, frameId }, (value) => { response = value; });
   await new Promise((resolve) => setImmediate(resolve));
   return response;
 }
@@ -211,5 +211,21 @@ describe("tab state reset", () => {
     assert.notEqual(live, stale);
     assert.equal(live.videos.length, 0);
     assert.equal(live.videos.findIndex((v) => v.verified), -1);
+  });
+
+  it("(f) a sub-frame spaNavigate cannot wipe the main frame captures", async () => {
+    const h = createBackgroundHarness();
+    const state = seedCandidate(h.bg, 7, "https://cdn.example/episode-1.m3u8");
+    state.page.url = "https://www.example.com/show/episode-1";
+
+    const response = await sendToBackground(h, 7, {
+      type: "spaNavigate",
+      url: "https://ads.example.net/iframe-route",
+    }, 3);
+
+    assert.equal(response.ok, true);
+    assert.equal(response.ignored, true);
+    assert.equal(h.bg.getState(7).videos.length, 1, "an ad iframe must not clear tab media");
+    assert.equal(h.bg.getState(7).page.url, "https://www.example.com/show/episode-1");
   });
 });

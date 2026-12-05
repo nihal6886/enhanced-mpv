@@ -55,7 +55,8 @@ test("ended events carry an explicit cause", () => {
 
 test("a health failover marker has the shape the host parser expects", () => {
   assert.match(core, /function self\.on_health_tick\(t, now\)/, "core must expose on_health_tick");
-  assert.match(core, /reason = "health"/, "health failovers must be labelled");
+  assert.match(core, /fail_rung\(self, t, "health"\)/, "health failovers must be labelled");
+  assert.match(core, /reason = reason, position = self\.position/, "the label reaches the marker");
   assert.match(script, /core\.on_health_tick\(/, "stream-controller must drive health ticks");
   assert.match(script, /emit_host_event\(ev\.event, ev\)/, "health events must use the shared marker writer");
   assert.match(script, /io\.stdout:write\("ENHANCED_EVENT " \.\. json/, "markers use the stdout prefix");

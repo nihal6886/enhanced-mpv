@@ -638,4 +638,79 @@ describe("hls.shegu.net end-to-end regressions", () => {
     assert.equal(retried.audioUrl, audioUrl);
     assert.equal(retried.headers.Referer, "https://player.febbox.test/embed/1");
   });
+
+  it("stitches cross-frame audio only when the graph score clears 35", () => {
+    const { bg } = createHarness();
+    const tabId = 120;
+    const state = bg.getState(tabId);
+    state.page.selectedAudioTrack = { language: "en-US" };
+    const video = {
+      url: "https://cdn.example.test/show/ep1/master.m3u8",
+      kind: "hls-video-only",
+      frameId: 5,
+      headers: {},
+      score: 1000,
+    };
+    state.audioStreams = [
+      {
+        url: "https://cdn.example.test/show/ep1/audio/en.m3u8",
+        kind: "hls-audio-only", frameId: 9, audioTrack: { language: "en" },
+        score: 100, headers: {},
+      },
+      {
+        url: "https://cdn.example.test/other/audio.m3u8",
+        kind: "hls-audio-only", frameId: 9, audioTrack: { language: "ja" },
+        score: 900, headers: {},
+      },
+    ];
+
+    const best = bg.bestAudioForVideo(state, video, { language: "en-US" });
+    assert.equal(best.url, "https://cdn.example.test/show/ep1/audio/en.m3u8",
+      "the shared path plus selected language must beat a higher-scored wrong-language dub");
+
+    state.page.selectedAudioTrack = null;
+    const bare = bg.bestAudioForVideo(state, video, null);
+    assert.equal(bare, null,
+      "without language evidence a cross-frame prefix score of 20 is below the 35 threshold");
+  });
+
+  it("records iframe origin, parent, active video and audio language in the frame graph", async () => {
+    const { bg, listeners } = createHarness();
+    const tabId = 121;
+    await new Promise((resolve) => {
+      listeners.message({
+        type: "tracks",
+        page: { title: "Embed", url: "https://player.example.test/embed/9" },
+        videos: [{
+          src: "https://cdn.example.test/show/a.m3u8",
+          currentTime: 12,
+          duration: 60,
+          paused: false,
+          audioLang: "en-US",
+        }],
+        tracks: [{ src: "https://cdn.example.test/show/en.vtt", srclang: "en", label: "English" }],
+        nowPlaying: { audioLang: "en-US", paused: false, currentTime: 12 },
+      }, { tab: { id: tabId, url: "https://www.example.test/watch" }, frameId: 9 }, resolve);
+    });
+    const node = bg.getState(tabId).frameGraph.get("9");
+    assert.ok(node);
+    assert.equal(node.origin, "https://player.example.test");
+    assert.equal(node.parentFrameId, 0);
+    assert.equal(node.activeVideo.url, "https://cdn.example.test/show/a.m3u8");
+    assert.equal(node.audioTrack.language, "en-US");
+    assert.equal(node.tracks[0].language, "en");
+
+    // webRequest still names the origin and parent when no content script can
+    // run inside the player frame.
+    listeners.beforeRequest({
+      tabId,
+      url: "https://cdn.example.test/show/a.m3u8?token=1",
+      frameId: 10,
+      parentFrameId: 0,
+      documentUrl: "https://embed.example.test/player",
+    });
+    const requestNode = bg.getState(tabId).frameGraph.get("10");
+    assert.equal(requestNode.origin, "https://embed.example.test");
+    assert.equal(requestNode.parentFrameId, 0);
+  });
 });

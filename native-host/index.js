@@ -19,6 +19,8 @@ const { convertSubtitle } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
 const resolveCache = require("./resolve-cache");
 const prepareCache = require("./prepare-cache");
+const { openIpcSession } = require("./ipc-batch");
+const strategyRouter = require("./origin-strategy");
 
 const HOST_NAME = "com.enhanced.mpv.host";
 
@@ -238,7 +240,13 @@ async function handle(msg, deps = {}) {
     case "launch":
       return launchThin(msg);
     case "launchPlan":
-      return launchPlanned(msg, deps.emit || writeOut, deps);
+      // The real router is injected only at the host entry point. Unit tests
+      // and embedded callers pass their own fake, so a test run can never touch
+      // the user's ~/.enhanced-mpv profile.
+      return launchPlanned(msg, deps.emit || writeOut, {
+        originStrategy: deps.originStrategy || strategyRouter,
+        ...deps,
+      });
     case "copyCommand":
       return launchThin({ ...msg, action: "launch", mode: "play" });
     default:
@@ -884,7 +892,10 @@ function planPrimaryArgs(entry, cfg = null, promote = [], promotedValues = null)
 }
 
 async function waitForPlanIpc(target, deps = {}) {
-  const ipcSend = deps.sendIpc || sendIpc;
+  const injected = deps.ipcSession && typeof deps.ipcSession.send === "function"
+    ? (command, _target, timeoutMs) => deps.ipcSession.send(command, timeoutMs)
+    : null;
+  const ipcSend = deps.sendIpc || injected || sendIpc;
   const waitMs = Number.isFinite(Number(deps.ipcWaitMs))
     ? Math.max(0, Number(deps.ipcWaitMs)) : PLAN_IPC_TIMEOUT_MS;
   const pollMs = Math.max(10, Number(deps.pollMs) || 75);
@@ -1068,7 +1079,13 @@ async function holdFallbackPlayer(fallback, deps = {}) {
   if (!fallback || fallback.ok !== true || !Number.isInteger(pid) || pid <= 0) return;
   const alive = deps.isProcessAlive || isProcessAlive;
   const pollMs = Math.max(20, Number(deps.fallbackPollMs) || 1000);
-  while (alive(pid)) await sleepUnref(pollMs);
+  // This wait is in-flight work: an unref'd timer lets the event loop drain
+  // while the host still awaits the fallback (Node 20 CI cancelled the test
+  // with "Promise resolution is still pending"). deps.sleep lets tests avoid
+  // the real wall-clock poll.
+  while (alive(pid)) {
+    await (deps.sleep ? deps.sleep(pollMs) : sleep(pollMs));
+  }
 }
 
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
@@ -1164,6 +1181,7 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
 
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
+  const strategy = deps.originStrategy === false ? null : (deps.originStrategy || null);
   const cfg = deps.config || (deps.readConfig || readConfig)();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
   // One id for this launch: every event carries it so a superseded session's
@@ -1223,6 +1241,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       verifiedPrimary: cfg.verifiedPrimary !== false,
       verifySegmentFetch: cfg.verifySegmentFetch !== false,
       synthesizedMasterTtlMs: cfg.synthesizedMasterTtlMs,
+      originStrategy: strategy,
       ...(deps.planOptions || {}),
       prepared,
     });
@@ -1265,6 +1284,32 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
     return { ...fallback, planned: false, events };
   }
+
+  // Strategy memory is keyed by the origin that actually serves the stream and
+  // by the arm that leads the ladder. The planner already wrote both fields;
+  // a ladder supplied by the extension falls back to classifying its primary.
+  let strategyOutcome = null;
+  if (strategy) {
+    try {
+      const hostname = (plan && plan.strategyHost) || strategyRouter.hostnameForPlan(plan);
+      const arm = (plan && plan.strategyArm) || strategyRouter.armForEntry(plan && plan.primary);
+      if (hostname && arm) strategyOutcome = { hostname, arm };
+    } catch {
+      strategyOutcome = null;
+    }
+  }
+  const recordStrategyOutcome = (firstFrame, firstFrameMs, audioOk) => {
+    if (!strategyOutcome || typeof strategy.recordOutcome !== "function") return;
+    try {
+      strategy.recordOutcome(strategyOutcome.hostname, strategyOutcome.arm, {
+        firstFrame,
+        firstFrameMs,
+        audioOk,
+      });
+    } catch {
+      // Memory is an optimization; never let it change a launch result.
+    }
+  };
 
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
 
@@ -1383,6 +1428,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   });
 
   let firstFrameMs = null;
+  let failedOverBeforeFrame = false;
   let stdoutBuffer = "";
   let lastProgressAt = Date.now();
   const stderrLines = [];
@@ -1461,6 +1507,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const key = String(to);
     if (failoverTargets.has(key)) return;
     failoverTargets.add(key);
+    // The bandit evaluates the rung that led the ladder: a failover before any
+    // frame means that rung never delivered, even if a later rung did.
+    if (firstFrameMs === null) failedOverBeforeFrame = true;
     lastProgressAt = Date.now();
     const fromIndex = Number.isFinite(Number(from)) ? Number(from) : currentRung;
     const fromRung = rungs[fromIndex];
@@ -1529,6 +1578,39 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // extension kept the launch in "starting".
   send("started", { pid: child.pid || null, thin: false });
 
+  // One persistent IPC socket for every attach command. The old one-shot
+  // sendIpc stays the fallback when a test injects deps.sendIpc, the session is
+  // explicitly disabled, or the pipe cannot be opened.
+  const openSession = deps.openIpcSession || openIpcSession;
+  let plannedSession = deps.ipcSession || null;
+  let plannedSessionPromise = null;
+  const getPlannedSession = () => {
+    if (deps.sendIpc || deps.ipcSession === false) return Promise.resolve(null);
+    if (plannedSession) return Promise.resolve(plannedSession);
+    if (!plannedSessionPromise) {
+      plannedSessionPromise = Promise.resolve()
+        .then(() => openSession(ipcPipe, deps.ipcBatch || {}))
+        .then((session) => {
+          plannedSession = session;
+          return session;
+        })
+        .catch(() => null);
+    }
+    return plannedSessionPromise;
+  };
+  const attachDepsForSession = async () => {
+    const session = await getPlannedSession();
+    if (!session) return deps;
+    return {
+      ...deps,
+      ipcSession: session,
+      sendIpc: (command, _target, timeoutMs) => session.send(command, timeoutMs),
+    };
+  };
+  exited.then(() => {
+    if (plannedSession) plannedSession.close();
+  });
+
   // HLS start and subtitles are best effort and must never delay or fail the
   // launch: they run behind "started" and only log when they cannot be done.
   // A synthesized master that actually embedded its split audio and subtitle
@@ -1538,14 +1620,19 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // pass over IPC like a plain split-audio entry.
   const embeddedTracks = isSynthesizedEntry(plan.primary) &&
     ((plan.primary.embeddedAudioUrls || []).length > 0 || !(plan.primary.audioFiles || []).length);
+  // Only a failed attach after a real attempt changes the bandit reward. Audio
+  // that was embedded in a synthesized master never sets this flag.
+  let audioAttachFailed = false;
   let loadFailure = null;
   void (async () => {
     try {
       await waitForPlanIpc(ipcPipe, deps);
+      const attachDeps = await attachDepsForSession();
+      const session = attachDeps.ipcSession || null;
       // HLS start is applied here, after the manifest duration is known,
       // instead of in the loadfile options (see planEntryOptions).
       const startSeconds = planEntryStartSeconds(plan.primary);
-      const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, deps);
+      const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, attachDeps);
       if (hlsSeek.sought) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" + String(startSeconds));
       } else if (startSeconds > 0 && hlsSeek.reason === "duration-unknown") {
@@ -1553,9 +1640,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           "] planned HLS start seek=skipped (duration unknown)");
       }
       // A launch with nothing to attach must not wait on file-loaded at all.
-      const attached = !embeddedTracks && Array.isArray(plan.subs) && plan.subs.length
-        ? await waitForPlanFileLoaded(ipcPipe, deps)
-          .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps))
+      // Raw .vtt/.srt/.ass sidecars are never embedded in a synthesized master,
+      // so they attach whenever plan.subs is non-empty, even when the master
+      // already carries its audio.
+      const fileLoadedWaitMs = Number.isFinite(Number(deps.fileLoadedWaitMs))
+        ? Math.max(0, Number(deps.fileLoadedWaitMs)) : PLAN_FILE_LOADED_TIMEOUT_MS;
+      const attached = Array.isArray(plan.subs) && plan.subs.length
+        ? await (session
+          ? session.waitForFileLoadedEvent(fileLoadedWaitMs)
+          : waitForPlanFileLoaded(ipcPipe, attachDeps))
+          .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, attachDeps))
         : [];
       if (attached.length) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
@@ -1588,9 +1682,23 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           return;
         }
         const audioDeadlineMs = Math.max(PLAN_AUDIO_WAIT_MS, 900 * plan.primary.audioFiles.length + 300);
+        const audioDeps = await attachDepsForSession();
+        // Tell the player this rung is meant to have sound: mpv's ladder
+        // supervisor repairs a missing audio track and fails a silent rung over
+        // instead of counting a video-only playback as healthy.
+        const hintUrl = plan.primary.audioFiles[0] && plan.primary.audioFiles[0].url;
+        if (hintUrl && isSafeUrl(hintUrl)) {
+          try {
+            await (audioDeps.sendIpc || sendIpc)(
+              ["script-message-to", "stream_controller", "planned-audio", hintUrl],
+              ipcPipe,
+              400,
+            );
+          } catch { /* the hint is best effort and must never block the attach */ }
+        }
         const attached = await Promise.race([
           attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
-            ...deps,
+            ...audioDeps,
             onAudioError: (error) => {
               const reason = redactMpvStderr(String((error && error.message) || error));
               captureLogLine("audio-add failed: " + reason);
@@ -1602,12 +1710,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         if (attached.length) {
           appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + attached.length);
         } else if (plan.primary.audioFiles.length) {
+          audioAttachFailed = true;
           // Zero attachments after a non-empty audioFiles is a real failure the
           // player must hear about: badge it instead of failing silently.
           captureLogLine("planned split audio attach skipped: no audio attached");
           appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attach skipped");
         }
-      } catch { /* a missing audio track must not touch playback */ }
+      } catch {
+        // A missing audio track must not touch playback, but the bandit should
+        // still learn that this origin's split-audio attach failed.
+        if (plan.primary.audioFiles && plan.primary.audioFiles.length) audioAttachFailed = true;
+      }
     })();
   }
 
@@ -1699,6 +1812,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       stderrTail: stderrTail(),
       rungs: rungSummary(),
     });
+    // No rung ever rendered: the leading arm earns nothing. Audio silence is
+    // already implied, so it is not penalized a second time.
+    recordStrategyOutcome(false, firstFrameMs, true);
     return {
       ok: false,
       error: reason,
@@ -1716,6 +1832,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // disappears is tagged host-lost by the extension, never as a clean eof.
   const endedCause = quitSent ? "quit" : (Number.isFinite(code) && code !== 0 ? "error" : "eof");
   send("ended", { code: Number.isFinite(code) ? code : null, cause: endedCause });
+  // A live frame wins even if a later failover happened; only a rung that
+  // failed before the first frame is recorded as a miss.
+  const primaryFirstFrame = !failedOverBeforeFrame;
+  recordStrategyOutcome(
+    primaryFirstFrame,
+    firstFrameMs,
+    primaryFirstFrame ? !audioAttachFailed : true,
+  );
   return {
     ok: true,
     error: null,
@@ -1897,6 +2021,7 @@ module.exports = {
   registerId,
   launchThin,
   launchPlanned,
+  holdFallbackPlayer,
   prepareStreams,
   planEntryOptions,
   planLaunchArgs,

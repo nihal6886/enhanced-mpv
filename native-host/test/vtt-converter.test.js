@@ -2,7 +2,10 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { vttToSrt, ttmlToSrt, convertSubtitle, isStoryboardVtt, toSrtTime, stripTags } = require("../vtt-converter");
+const {
+  vttToSrt, ttmlToSrt, convertSubtitle, isStoryboardVtt, toSrtTime, stripTags,
+  parseVttCues, timeToSeconds, charEntropy, digitRatio, adRatio, uniformCadence, scoreSubtitleSample,
+} = require("../vtt-converter");
 
 describe("VTT to SRT", () => {
   it("converts timestamps and strips tags", () => {
@@ -101,5 +104,71 @@ https://i.ytimg.com/sb/abc/storyboard3_L0/M0.jpg?sigh=abc#xywh=0,0,160,90
     assert.equal(isStoryboardVtt(sb2), true);
     assert.equal(isStoryboardVtt("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n"), false);
     assert.equal(isStoryboardVtt("not a vtt #xywh=0,0,1,1"), false);
+  });
+});
+
+describe("subtitle sample scoring", () => {
+  const NL = "\n";
+  const grid = [];
+  for (let i = 1; i <= 10; i += 1) {
+    const at = (n) => `00:00:${String(n).padStart(2, "0")}.000`;
+    grid.push(`${at(i * 2 - 2)} --> ${at(i * 2)}${NL}line ${i}`);
+  }
+  const sb2 = `WEBVTT${NL}${NL}${grid.join(NL + NL)}${NL}`;
+  const dialogueVtt = [
+    "WEBVTT",
+    "",
+    "00:00:01.000 --> 00:00:03.500",
+    "Where were you last night?",
+    "",
+    "00:00:04.100 --> 00:00:06.900",
+    "I waited for hours. Nobody called.",
+    "",
+    "00:00:08.000 --> 00:00:09.200",
+    "Come inside.",
+    "",
+  ].join(NL);
+
+  it("parses cue timings into seconds", () => {
+    assert.equal(timeToSeconds("00:00:01.500"), 1.5);
+    assert.equal(timeToSeconds("01:02.500"), 62.5);
+    assert.equal(timeToSeconds("2.5"), 2.5);
+    assert.equal(timeToSeconds("nope"), null);
+    const cues = parseVttCues(dialogueVtt);
+    assert.equal(cues.length, 3);
+    assert.equal(cues[0].start, 1);
+    assert.equal(cues[0].stop, 3.5);
+    assert.match(cues[0].text, /Where were you/);
+    assert.doesNotMatch(cues[0].text, /-->/, "the timing line is not cue text");
+  });
+
+  it("rejects a fixed cue grid as a sprite index", () => {
+    assert.equal(uniformCadence(parseVttCues(sb2)), true);
+    assert.equal(isStoryboardVtt(sb2), true, "a plain sb2 grid is still a storyboard");
+    assert.equal(uniformCadence(parseVttCues(dialogueVtt)), false);
+    assert.equal(isStoryboardVtt(dialogueVtt), false);
+  });
+
+  it("scores character classes and ad slates", () => {
+    const prose = "Where were you last night? I waited for hours.";
+    assert.ok(charEntropy(prose) > 0.4 && charEntropy(prose) < 0.9);
+    assert.ok(charEntropy("0x1f3a9b0c|0x1f3a9b0d") > 0.45);
+    assert.equal(charEntropy(""), 0);
+    assert.ok(digitRatio("0x1f3a9b0c|0x1f3a9b0d") > 0.35);
+    assert.ok(digitRatio(prose) < 0.05);
+    assert.equal(adRatio("Where were you?\nI waited for hours."), 0);
+    assert.equal(adRatio("Subtitles by www.example.com\nSynced by team"), 1);
+    assert.equal(adRatio("Come inside.\nSubtitles by www.example.com\nSit down.\nWhere were you?"), 0.25);
+  });
+
+  it("summarizes one sample the way the Lua evaluator does", () => {
+    const stats = scoreSubtitleSample(parseVttCues(dialogueVtt));
+    assert.equal(stats.coverage, 1);
+    assert.ok(stats.chars_per_sec > 1, "reading speed is characters per second");
+    assert.match(stats.text, /Come inside/);
+    assert.equal(stats.uniform, false);
+    assert.equal(stats.ad_ratio, 0);
+    assert.equal(stats.sprite_hits, 0);
+    assert.equal(scoreSubtitleSample([]), null);
   });
 });

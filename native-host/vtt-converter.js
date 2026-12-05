@@ -130,7 +130,139 @@ function isStoryboardVtt(text) {
   const src = String(text || "");
   if (!/^WEBVTT/m.test(src)) return false;
   if (/#xywh=/.test(src)) return true;
-  return /^Track:.*storyboard/im.test(src);
+  if (/^Track:.*storyboard/im.test(src)) return true;
+  // A fixed-duration, evenly spaced cue grid is a sprite index even when the
+  // header and cue bodies are plain.
+  return uniformCadence(parseVttCues(src));
+}
+
+// A cue timestamp in seconds: 00:01:02.500, 01:02.500 or 62.5.
+function timeToSeconds(raw) {
+  const text = String(raw || "").trim().replace(",", ".");
+  const m = /^(?:\d+:)?(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(text);
+  if (m) {
+    const parts = text.split(":");
+    const secs = parts.length === 3
+      ? Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2])
+      : Number(parts[0]) * 60 + Number(parts[1]);
+    return Number.isFinite(secs) ? secs : null;
+  }
+  const plain = Number(text);
+  return Number.isFinite(plain) ? plain : null;
+}
+
+function parseVttCues(input) {
+  const body = String(input || "").replace(/^\uFEFF/, "").replace(/^WEBVTT[^\n]*\n/, "");
+  const cues = [];
+  for (const block of body.split(/\r?\n(?:\r?\n)+/)) {
+    const lines = block.split(/\r?\n/).filter((line) => line.trim() !== "");
+    if (!lines.length) continue;
+    const timingIndex = lines.findIndex((line) => line.includes("-->") || line.includes("→"));
+    if (timingIndex < 0) continue;
+    const timing = lines[timingIndex];
+    const [startRaw, endPart] = timing.split(/-->|→/).map((part) => (part || "").trim());
+    const start = timeToSeconds(startRaw);
+    const stop = timeToSeconds((endPart || "").split(/\s+/)[0]);
+    if (start === null || stop === null) continue;
+    cues.push({ start, stop, text: stripTags(lines.slice(timingIndex + 1).join("\n")) });
+  }
+  return cues;
+}
+
+// Normalized Shannon entropy over four character classes in [0, 1]:
+// {letter, digit, space, punctuation}. Prose spreads across three of them;
+// a hex id or coordinate dump collapses onto digits and punctuation.
+function charEntropy(text) {
+  const src = String(text || "");
+  const counts = [0, 0, 0, 0];
+  let total = 0;
+  for (const ch of src) {
+    let cls = 3;
+    if (/[\p{L}]/u.test(ch)) cls = 0;
+    else if (/\p{Nd}/u.test(ch)) cls = 1;
+    else if (/\s/u.test(ch)) cls = 2;
+    counts[cls] += 1;
+    total += 1;
+  }
+  if (!total) return 0;
+  let h = 0;
+  for (const count of counts) {
+    const p = count / total;
+    if (p > 0) h -= p * (Math.log(p) / Math.log(2));
+  }
+  return h / 2;
+}
+
+// Share of characters that are digits: ids, timestamps and coordinates are
+// digit-heavy, prose is not.
+function digitRatio(text) {
+  const src = String(text || "");
+  if (!src) return 0;
+  let digits = 0;
+  for (const ch of src) if (/\p{Nd}/u.test(ch)) digits += 1;
+  return digits / [...src].length;
+}
+
+const AD_PATTERNS = [
+  /opensubtitles|addic7ed|subscene|podnapisi|yify/i,
+  /subtitles? by|translated by|synced by|sync by|corrected by|resync/i,
+  /www\.|https?:\/\/|\.com\b|\.net\b|\.org\b/i,
+  /subscribe|telegram|discord\.gg|patreon/i,
+];
+
+// Share of dialogue lines that carry a promotional fingerprint, in [0, 1].
+// One URL in two minutes of dialogue must barely cost anything, which a
+// boolean cannot express.
+function adRatio(text) {
+  const lines = String(text || "").split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !/^\d+$/.test(line) && !line.includes("-->"));
+  if (!lines.length) return 0;
+  const hits = lines.filter((line) => AD_PATTERNS.some((re) => re.test(line))).length;
+  return hits / lines.length;
+}
+
+// Storyboard/sprite files emit cues on a fixed grid: identical durations and
+// evenly spaced starts, which real dialogue never does.
+function uniformCadence(cues) {
+  if (!Array.isArray(cues) || cues.length < 8) return false;
+  let durMin = Infinity, durMax = -Infinity, gapMin = Infinity, gapMax = -Infinity;
+  let previous = null;
+  for (const cue of cues) {
+    if (!Number.isFinite(cue.start) || !Number.isFinite(cue.stop)) return false;
+    const dur = cue.stop - cue.start;
+    durMin = Math.min(durMin, dur);
+    durMax = Math.max(durMax, dur);
+    if (previous !== null) {
+      const gap = cue.start - previous;
+      gapMin = Math.min(gapMin, gap);
+      gapMax = Math.max(gapMax, gap);
+    }
+    previous = cue.start;
+  }
+  if (durMax - durMin > 0.05) return false;
+  return gapMax - gapMin <= 0.05;
+}
+
+// Structural and lexical stats for one subtitle file, mirroring the Lua
+// evaluator's weights so both sides rank a track the same way.
+function scoreSubtitleSample(cues) {
+  const list = Array.isArray(cues) ? cues : parseVttCues(cues);
+  if (!list.length) return null;
+  const dialogue = list.filter((cue) => cue.text && cue.text.trim() !== "");
+  const text = dialogue.map((cue) => cue.text).join("\n");
+  const chars = dialogue.reduce((sum, cue) => sum + cue.text.length, 0);
+  const span = Math.max(1, list[list.length - 1].stop - list[0].start);
+  return {
+    coverage: dialogue.length / list.length,
+    chars_per_sec: chars / span,
+    entropy: charEntropy(text),
+    digit_ratio: digitRatio(text),
+    ad_ratio: adRatio(text),
+    sprite_hits: dialogue.filter((cue) => /#xywh=/.test(cue.text)).length,
+    uniform: uniformCadence(list),
+    text,
+  };
 }
 
 function convertSubtitle(text, url) {
@@ -152,4 +284,11 @@ module.exports = {
   toSrtTime,
   stripTags,
   looksLikeVtt,
+  parseVttCues,
+  timeToSeconds,
+  charEntropy,
+  digitRatio,
+  adRatio,
+  uniformCadence,
+  scoreSubtitleSample,
 };

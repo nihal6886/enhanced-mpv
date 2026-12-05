@@ -448,7 +448,9 @@ test("split hls-video-only + hls-audio-only: probed audio URL is paired onto the
   );
   assert.equal(plan.primary.kind, "hls-synthesized");
   assert.equal(plan.primary.url, plan.primary.localPath);
-  assert.equal(plan.primary.audioFiles.length, 0);
+  assert.equal(plan.primary.audioFiles.length, 1, "the raw fallback keeps its paired audio");
+  assert.equal(plan.primary.audioFiles[0].url, audioUrl);
+  assert.equal(plan.fallbacks[0].audioFiles.length, 1);
   try {
     const master = fs.readFileSync(plan.primary.localPath, "utf8");
     assert.match(master, /#EXT-X-MEDIA:TYPE=AUDIO/);
@@ -565,7 +567,8 @@ test("hls-video-only with the paired audio on the candidate attaches it without 
     try { fs.unlinkSync(plan.primary.localPath); } catch { /* already gone */ }
   }
   assert.equal(plan.fallbacks[0].url, videoUrl);
-  assert.equal(plan.primary.audioFiles.length, 0);
+  assert.equal(plan.primary.audioFiles.length, 1);
+  assert.equal(plan.fallbacks[0].audioFiles.length, 1);
 });
 
 test("a split audio playlist never becomes a video rung", async () => {
@@ -645,8 +648,9 @@ test("a signed manifest with captured browser headers is segment-verified and ke
   } finally {
     try { fs.unlinkSync(plan.primary.localPath); } catch { /* already gone */ }
   }
-  assert.equal(plan.primary.audioFiles.length, 0);
+  assert.equal(plan.primary.audioFiles.length, 1);
   assert.equal(plan.fallbacks[0].url, videoUrl);
+  assert.equal(plan.fallbacks[0].audioFiles.length, 1);
 });
 
 test("a signed manifest without captured browser headers is still probed", async () => {
