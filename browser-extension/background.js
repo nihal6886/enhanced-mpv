@@ -2798,7 +2798,11 @@ function hasSignedQueryParams(value) {
 function isSignedStreamUrl(value) {
   try {
     const parsed = new URL(String(value));
-    if (!/\.m3u8$/i.test(parsed.pathname)) return false;
+    // Proxy manifests (hls.shegu.net/m3u8_proxy/<id>/video) sign the URL without
+    // a .m3u8 path, so the extension has to accept them or a pre-launch probe
+    // spends the single-use token before mpv ever asks for the playlist.
+    const proxy = PROXY_VIDEO_RE.test(String(value)) || PROXY_AUDIO_RE.test(String(value));
+    if (!/\.m3u8$/i.test(parsed.pathname) && !proxy) return false;
     return hasSignedQueryParams(value);
   } catch { /* not a parseable URL */ }
   return false;
