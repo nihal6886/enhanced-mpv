@@ -5,6 +5,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { isSafeUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
+const { armForEntry, hostnameForPlan } = require("./origin-strategy");
 
 const PROBE_TIMEOUT_MS = 1500;
 // Verified-Primary Contract: one request may never block a launch longer than
@@ -1363,6 +1364,36 @@ function signedManifestResult(candidate) {
   };
 }
 
+// Reorder the finished ladder by the per-origin bandit memory. Arms are ranked
+// over the rungs that actually exist, and the sort is stable, so a cold origin
+// (all UCB values equal) keeps the planner's order exactly. A router failure is
+// a no-op: playback must never depend on strategy memory.
+function applyOriginStrategy(entries, strategy) {
+  if (!strategy || typeof strategy.rankArms !== "function" || entries.length === 0) return null;
+  try {
+    const hostname = hostnameForPlan({ primary: entries[0], fallbacks: entries.slice(1) });
+    if (!hostname) return null;
+    const available = [];
+    for (const entry of entries) {
+      const arm = armForEntry(entry);
+      if (arm && !available.includes(arm)) available.push(arm);
+    }
+    if (available.length === 0) return null;
+    const ranked = strategy.rankArms(hostname, available);
+    if (!Array.isArray(ranked) || ranked.length === 0) return null;
+    const rank = new Map(ranked.map((arm, index) => [String(arm), index]));
+    const unranked = ranked.length + 1;
+    entries.sort((a, b) => {
+      const aRank = rank.has(armForEntry(a)) ? rank.get(armForEntry(a)) : unranked;
+      const bRank = rank.has(armForEntry(b)) ? rank.get(armForEntry(b)) : unranked;
+      return aRank - bRank;
+    });
+    return { hostname, arm: armForEntry(entries[0]) };
+  } catch {
+    return null;
+  }
+}
+
 // Signed manifests are verified by default: verifyCandidate fetches the
 // playlist once and proves its first segment with Range: bytes=0-0, so mpv is
 // never the first client to touch a token whose state is unknown.
@@ -1524,6 +1555,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
     }
   }
+  const strategy = applyOriginStrategy(entries, options.originStrategy);
   return {
     primary: entries[0],
     fallbacks: entries.slice(1),
@@ -1532,6 +1564,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     audioFiles: entries[0].audioFiles || [],
     reasons: [],
     probes: race.results,
+    ...(strategy ? { strategyHost: strategy.hostname, strategyArm: strategy.arm } : {}),
   };
 }
 

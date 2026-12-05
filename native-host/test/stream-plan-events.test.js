@@ -1571,6 +1571,46 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
   });
+
+  it("records the leading arm and first-frame outcome once per launch", async () => {
+    const child = new FakeChild();
+    const recorded = [];
+    let spawned = false;
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { spawned = true; return child; },
+      sendIpc: async (command) => ({
+        error: "success",
+        data: command[0] === "get_property" ? 0 : null,
+      }),
+      allowLoopback: true,
+      pollMs: 50,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: { ...entry("http://127.0.0.1:9000/video.mp4"), kind: "hls-master" },
+        fallbacks: [],
+        reasons: [],
+      }),
+      originStrategy: { recordOutcome: (...args) => recorded.push(args) },
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.mp4", kind: "hls-master" }] },
+    }, () => {}, deps);
+    await until(() => spawned);
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":450}\n'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    child.emit("exit", 0);
+    const result = await pending;
+
+    assert.equal(result.ok, true);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0][0], "127.0.0.1");
+    assert.equal(recorded[0][1], "direct-primary");
+    assert.equal(recorded[0][2].firstFrame, true);
+    assert.equal(recorded[0][2].firstFrameMs, 450);
+    assert.equal(recorded[0][2].audioOk, true);
+  });
 });
 
 // The launch polls below are awaited work. They must wait on the ref'd sleep():

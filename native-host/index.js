@@ -20,6 +20,7 @@ const { isWindows, isMacOS } = require("./platform");
 const resolveCache = require("./resolve-cache");
 const prepareCache = require("./prepare-cache");
 const { openIpcSession } = require("./ipc-batch");
+const strategyRouter = require("./origin-strategy");
 
 const HOST_NAME = "com.enhanced.mpv.host";
 
@@ -239,7 +240,13 @@ async function handle(msg, deps = {}) {
     case "launch":
       return launchThin(msg);
     case "launchPlan":
-      return launchPlanned(msg, deps.emit || writeOut, deps);
+      // The real router is injected only at the host entry point. Unit tests
+      // and embedded callers pass their own fake, so a test run can never touch
+      // the user's ~/.enhanced-mpv profile.
+      return launchPlanned(msg, deps.emit || writeOut, {
+        originStrategy: deps.originStrategy || strategyRouter,
+        ...deps,
+      });
     case "copyCommand":
       return launchThin({ ...msg, action: "launch", mode: "play" });
     default:
@@ -1174,6 +1181,7 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
 
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
+  const strategy = deps.originStrategy === false ? null : (deps.originStrategy || null);
   const cfg = deps.config || (deps.readConfig || readConfig)();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
   // One id for this launch: every event carries it so a superseded session's
@@ -1233,6 +1241,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       verifiedPrimary: cfg.verifiedPrimary !== false,
       verifySegmentFetch: cfg.verifySegmentFetch !== false,
       synthesizedMasterTtlMs: cfg.synthesizedMasterTtlMs,
+      originStrategy: strategy,
       ...(deps.planOptions || {}),
       prepared,
     });
@@ -1275,6 +1284,32 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
     return { ...fallback, planned: false, events };
   }
+
+  // Strategy memory is keyed by the origin that actually serves the stream and
+  // by the arm that leads the ladder. The planner already wrote both fields;
+  // a ladder supplied by the extension falls back to classifying its primary.
+  let strategyOutcome = null;
+  if (strategy) {
+    try {
+      const hostname = (plan && plan.strategyHost) || strategyRouter.hostnameForPlan(plan);
+      const arm = (plan && plan.strategyArm) || strategyRouter.armForEntry(plan && plan.primary);
+      if (hostname && arm) strategyOutcome = { hostname, arm };
+    } catch {
+      strategyOutcome = null;
+    }
+  }
+  const recordStrategyOutcome = (firstFrame, firstFrameMs, audioOk) => {
+    if (!strategyOutcome || typeof strategy.recordOutcome !== "function") return;
+    try {
+      strategy.recordOutcome(strategyOutcome.hostname, strategyOutcome.arm, {
+        firstFrame,
+        firstFrameMs,
+        audioOk,
+      });
+    } catch {
+      // Memory is an optimization; never let it change a launch result.
+    }
+  };
 
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
 
@@ -1393,6 +1428,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   });
 
   let firstFrameMs = null;
+  let failedOverBeforeFrame = false;
   let stdoutBuffer = "";
   let lastProgressAt = Date.now();
   const stderrLines = [];
@@ -1471,6 +1507,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const key = String(to);
     if (failoverTargets.has(key)) return;
     failoverTargets.add(key);
+    // The bandit evaluates the rung that led the ladder: a failover before any
+    // frame means that rung never delivered, even if a later rung did.
+    if (firstFrameMs === null) failedOverBeforeFrame = true;
     lastProgressAt = Date.now();
     const fromIndex = Number.isFinite(Number(from)) ? Number(from) : currentRung;
     const fromRung = rungs[fromIndex];
@@ -1581,6 +1620,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // pass over IPC like a plain split-audio entry.
   const embeddedTracks = isSynthesizedEntry(plan.primary) &&
     ((plan.primary.embeddedAudioUrls || []).length > 0 || !(plan.primary.audioFiles || []).length);
+  // Only a failed attach after a real attempt changes the bandit reward. Audio
+  // that was embedded in a synthesized master never sets this flag.
+  let audioAttachFailed = false;
   let loadFailure = null;
   void (async () => {
     try {
@@ -1655,12 +1697,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         if (attached.length) {
           appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attached=" + attached.length);
         } else if (plan.primary.audioFiles.length) {
+          audioAttachFailed = true;
           // Zero attachments after a non-empty audioFiles is a real failure the
           // player must hear about: badge it instead of failing silently.
           captureLogLine("planned split audio attach skipped: no audio attached");
           appendLaunchLog("[" + new Date().toISOString() + "] planned split audio attach skipped");
         }
-      } catch { /* a missing audio track must not touch playback */ }
+      } catch {
+        // A missing audio track must not touch playback, but the bandit should
+        // still learn that this origin's split-audio attach failed.
+        if (plan.primary.audioFiles && plan.primary.audioFiles.length) audioAttachFailed = true;
+      }
     })();
   }
 
@@ -1752,6 +1799,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       stderrTail: stderrTail(),
       rungs: rungSummary(),
     });
+    // No rung ever rendered: the leading arm earns nothing. Audio silence is
+    // already implied, so it is not penalized a second time.
+    recordStrategyOutcome(false, firstFrameMs, true);
     return {
       ok: false,
       error: reason,
@@ -1769,6 +1819,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // disappears is tagged host-lost by the extension, never as a clean eof.
   const endedCause = quitSent ? "quit" : (Number.isFinite(code) && code !== 0 ? "error" : "eof");
   send("ended", { code: Number.isFinite(code) ? code : null, cause: endedCause });
+  // A live frame wins even if a later failover happened; only a rung that
+  // failed before the first frame is recorded as a miss.
+  const primaryFirstFrame = !failedOverBeforeFrame;
+  recordStrategyOutcome(
+    primaryFirstFrame,
+    firstFrameMs,
+    primaryFirstFrame ? !audioAttachFailed : true,
+  );
   return {
     ok: true,
     error: null,
