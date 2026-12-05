@@ -2,10 +2,22 @@ const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
-const conf = fs.readFileSync(path.join(__dirname, "../../mpv-config/mpv.conf"), "utf8");
+// windows-latest checks out with core.autocrlf=true; normalize before every
+// anchored assertion so a CRLF checkout cannot fail the LF-locked regexes.
+const conf = fs.readFileSync(path.join(__dirname, "../../mpv-config/mpv.conf"), "utf8").replace(/\r\n/g, "\n");
 const icon = fs.readFileSync(path.join(__dirname, "../../mpv-config/scripts/window-icon.lua"), "utf8");
 const tokens = JSON.parse(fs.readFileSync(path.join(__dirname, "../../shared/tokens.json"), "utf8"));
 
+test("mpv.conf: CRLF checkout normalizes to plain LF", () => {
+  const raw = fs.readFileSync(path.join(__dirname, "../../mpv-config/mpv.conf"), "utf8");
+  assert.doesNotMatch(raw.replace(/\r\n/g, "\n"), /\r/);
+  // The normalized text must match the same regexes a CRLF checkout would see.
+  assert.match(raw, /^keepaspect=yes\r?$/m);
+});
+test("gitattributes locks conf files to LF", () => {
+  const attrs = fs.readFileSync(path.join(__dirname, "../../.gitattributes"), "utf8");
+  assert.match(attrs.replace(/\r\n/g, "\n"), /^\*\.conf text eol=lf$/m);
+});
 test("mpv.conf: aspect-locked ink frame, no video margin keys", () => {
   assert.match(conf, /^keepaspect=yes$/m);
   assert.match(conf, /^keepaspect-window=yes$/m);
