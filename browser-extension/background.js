@@ -4,8 +4,10 @@
 // Node's golden tests.  importScripts is unavailable in the VM test harness,
 // which preloads the same file on globalThis instead.
 if (typeof globalThis.importScripts === "function") {
-  // player-taxonomy must load before stream-score: the scorer reads its gates.
-  globalThis.importScripts("shared/player-taxonomy.js", "shared/stream-score.js", "shared/token-horizon.js");
+  // player-taxonomy and calibrated-weights must load before stream-score: the
+  // scorer reads the taxonomy gates and the calibrated deltas at load time.
+  globalThis.importScripts("shared/player-taxonomy.js", "shared/calibrated-weights.js",
+    "shared/stream-score.js", "shared/token-horizon.js");
 }
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
 const sharedTokenHorizon = globalThis.EnhancedMpvTokenHorizon || null;

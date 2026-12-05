@@ -19,6 +19,18 @@
   }
   const taxonomy = loadTaxonomy();
 
+  // Offline-calibrated deltas are optional and additive around the frozen
+  // baseline: the default module carries none, so nothing changes out of the box.
+  function loadCalibrated() {
+    try {
+      if (typeof module !== "undefined" && module.exports && typeof require === "function") {
+        return require("./calibrated-weights.js");
+      }
+    } catch { /* fall back to the preloaded global */ }
+    return typeof globalThis !== "undefined" ? globalThis.EnhancedMpvCalibratedWeights || null : null;
+  }
+  const calibratedWeights = loadCalibrated();
+
   const STREAM_SCORE_CONFIG = Object.freeze({
     gates: Object.freeze({
       minVodDurationRatio: 0.2,
@@ -39,6 +51,21 @@
     fastTtfbMs: 300,
     lowBandwidth: 300000,
   });
+
+  // Only keys the baseline actually scores are merged; an unknown calibrated
+  // feature name is inert instead of inventing a scoring term.
+  function effectiveWeights(config, options) {
+    const base = config.weights;
+    if (options && options.useCalibrated === false) return base;
+    const deltas = calibratedWeights && calibratedWeights.weights;
+    if (!deltas || typeof deltas !== "object") return base;
+    const keys = Object.keys(deltas).filter((key) =>
+      Number.isFinite(Number(deltas[key])) && Object.prototype.hasOwnProperty.call(base, key));
+    if (!keys.length) return base;
+    const merged = { ...base };
+    for (const key of keys) merged[key] = Number(base[key]) + Number(deltas[key]);
+    return merged;
+  }
 
   function number(value) { return Number.isFinite(Number(value)) ? Number(value) : 0; }
   function compareStrings(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
@@ -247,7 +274,7 @@
 
   function scoreCandidate(candidate, nowPlaying = {}, _prefs = {}, siteMemory = {}, options = {}) {
     const config = options.config || STREAM_SCORE_CONFIG;
-    const weights = config.weights;
+    const weights = effectiveWeights(config, options);
     const nowMs = number(options.nowMs) || Date.now();
     const item = candidate || {};
     const url = String(item.url || "");
