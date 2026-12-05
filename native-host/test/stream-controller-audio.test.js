@@ -41,3 +41,37 @@ test("file-loaded attaches the paired audio once with audio-add", () => {
   const addIndex = script.indexOf('"audio-add"');
   assert.ok(loadIndex >= 0 && addIndex > loadIndex, "audio-add must run after the loadfile request");
 });
+
+test("the ladder health tick supervises audio, not only video", () => {
+  const input = functionBody("local function health_input()", "local function health_tick");
+  assert.match(input, /aid = mp\.get_property\("aid"\)/, "the selected audio track is health input");
+  assert.match(input, /audio-params\/samplerate/, "a zero samplerate is the silent-video signal");
+  assert.match(input, /audio_expected = audio_url/, "only a rung with paired audio is verified");
+  assert.match(input, /audio_repair_available = audio_url/, "the repair needs the paired URL");
+
+  const tick = functionBody("local function health_tick()", "local function start_health_timer");
+  assert.match(tick, /core\.watch_done/, "the tick keeps running until the AV watch settles");
+  assert.match(tick, /ev\.event == "repair-audio"/, "a repair request must be handled, not emitted");
+  assert.match(tick, /"audio-add", audio_url, "select"/, "the repair re-attaches the paired audio");
+  assert.match(tick, /Repairing audio/, "the repair is announced once");
+  assert.match(tick, /Audio attached/, "success is announced only once the samplerate appears");
+  assert.match(tick, /emit_host_event\(ev\.event, ev\)/, "a real failover still emits a host event");
+  assert.match(tick, /notify_testing\(ev\.to \+ 1/, "a real failover still announces the next rung");
+});
+
+test("the host can announce planned split audio before mpv reports it", () => {
+  assert.match(script, /register_script_message\("planned-audio"/,
+    "the launch plan's audio URL must reach the ladder supervisor");
+  assert.match(script, /state\.planned_audio_url = announced/,
+    "a failover rung can still repair from the planned URL");
+});
+
+test("the host announces planned split audio before attaching it", () => {
+  const host = fs.readFileSync(path.join(ROOT, "native-host", "index.js"), "utf8");
+  assert.match(host, /\["script-message-to", "stream_controller", "planned-audio", hintUrl\]/,
+    "the launch plan's audio URL must reach the ladder supervisor");
+  assert.match(host, /isSafeUrl\(hintUrl\)/, "the hint is validated like every other attach URL");
+  const hintIndex = host.indexOf('"planned-audio"');
+  const attachIndex = host.indexOf("attachPlannedAudio(plan.primary.audioFiles");
+  assert.ok(hintIndex > 0 && attachIndex > hintIndex, "the hint must precede the attach");
+});

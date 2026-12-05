@@ -1683,6 +1683,19 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         }
         const audioDeadlineMs = Math.max(PLAN_AUDIO_WAIT_MS, 900 * plan.primary.audioFiles.length + 300);
         const audioDeps = await attachDepsForSession();
+        // Tell the player this rung is meant to have sound: mpv's ladder
+        // supervisor repairs a missing audio track and fails a silent rung over
+        // instead of counting a video-only playback as healthy.
+        const hintUrl = plan.primary.audioFiles[0] && plan.primary.audioFiles[0].url;
+        if (hintUrl && isSafeUrl(hintUrl)) {
+          try {
+            await (audioDeps.sendIpc || sendIpc)(
+              ["script-message-to", "stream_controller", "planned-audio", hintUrl],
+              ipcPipe,
+              400,
+            );
+          } catch { /* the hint is best effort and must never block the attach */ }
+        }
         const attached = await Promise.race([
           attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
             ...audioDeps,

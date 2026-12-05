@@ -784,6 +784,12 @@ end
 -- A local sidecar is scored from its own cues instead of 300 ms of sub-text
 -- polling: during an opening-credits or logo intro every poll returns "" and a
 -- perfectly good track scored zero coverage.
+local function srt_seconds(stamp)
+  local h, m, s, ms = tostring(stamp or ""):match("(%d+):(%d+):(%d+)[,%.](%d+)")
+  if not h then return nil end
+  return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s) + tonumber(ms) / 1000
+end
+
 local function local_cue_stats(path, evaluator)
   if not path or path == "" then return nil end
   local f = io.open(path, "r")
@@ -792,6 +798,7 @@ local function local_cue_stats(path, evaluator)
   f:close()
   if data == "" then return nil end
   local cues, dialogue, chars, sprite_hits = 0, 0, 0, 0
+  local text_lines, cue_times = {}, {}
   for line in data:gmatch("[^\r\n]+") do
     local text = line:gsub("^%s+", ""):gsub("%s+$", "")
     local header = text == "" or text:match("^%d+$") or text:match("^WEBVTT")
@@ -799,21 +806,32 @@ local function local_cue_stats(path, evaluator)
     if not header then
       if text:find("-->", 1, true) then
         cues = cues + 1
+        local from, to = text:match("([%d:,.]+)%s*%-%->%s*([%d:,.]+)")
+        local start_at, end_at = srt_seconds(from), srt_seconds(to)
+        if start_at and end_at then cue_times[#cue_times + 1] = { start = start_at, stop = end_at } end
       else
         dialogue = dialogue + 1
         chars = chars + #text
+        text_lines[#text_lines + 1] = text
         if evaluator and evaluator.is_sprite_text(text) then sprite_hits = sprite_hits + 1 end
       end
     end
   end
   if cues == 0 and dialogue == 0 then return nil end
   local cue_count = math.max(1, cues)
+  local joined = table.concat(text_lines, "\n")
   return {
     coverage = math.min(1, dialogue / cue_count),
     -- A cue averages a couple of seconds, which makes this a stable stand-in
     -- for characters per second that does not depend on the playback clock.
     chars_per_sec = chars / (cue_count * 2),
     sprite_hits = sprite_hits,
+    text = joined,
+    entropy = evaluator and evaluator.char_entropy and evaluator.char_entropy(joined) or nil,
+    ad_ratio = evaluator and evaluator.ad_ratio and evaluator.ad_ratio(joined) or nil,
+    -- A fixed-duration, evenly spaced grid is a storyboard, not dialogue.
+    uniform = evaluator and evaluator.is_uniform_cadence and evaluator.is_uniform_cadence(cue_times)
+      or false,
   }
 end
 
@@ -851,16 +869,30 @@ local function auto_select_web_subtitle(on_done)
   for _, lang in ipairs(preferred_langs()) do wanted[#wanted + 1] = lang end
 
   local evaluator = load_sub_evaluator()
-  local candidates = {}
+  -- Rank by wanted language BEFORE slicing to three tracks: a multi-language
+  -- stream lists its tracks in provider order, so taking the first three first
+  -- dropped English entirely.
+  local preferred, others = {}, {}
   for _, t in ipairs(mp.get_property_native("track-list") or {}) do
     if t.type == "sub" and t.external and t.id then
       -- mpv exposes external file paths as "external-filename"; the underscore
       -- spelling is always nil, which made rejects() score an empty URL.
       local url = t["external-filename"] or t.src or ""
       if not (evaluator and evaluator.rejects(url, t.title)) then
-        candidates[#candidates + 1] = t
+        local wanted_match = evaluator and evaluator.lang_matches and evaluator.lang_matches(t.lang, wanted)
+          or lang_matches(t.lang, wanted)
+        if wanted_match then
+          preferred[#preferred + 1] = t
+        else
+          others[#others + 1] = t
+        end
       end
-      if #candidates >= 3 then break end
+    end
+  end
+  local candidates = {}
+  for _, list in ipairs({ preferred, others }) do
+    for _, t in ipairs(list) do
+      if #candidates < 3 then candidates[#candidates + 1] = t end
     end
   end
   if #candidates == 0 then release(); return end
@@ -929,19 +961,25 @@ local function auto_select_web_subtitle(on_done)
         return
       end
       local total, spoken, chars, sprite_hits = 0, 0, 0, 0
+      local joined = {}
       for _, text in ipairs(samples) do
         total = total + 1
         if text ~= "" then
           spoken = spoken + 1
           chars = chars + #text
+          joined[#joined + 1] = text
         end
         if evaluator.is_sprite_text(text) then sprite_hits = sprite_hits + 1 end
       end
       if total == 0 then total = 1 end
+      local sample_text = table.concat(joined, " ")
       results[index] = {
         coverage = spoken / total,
         chars_per_sec = chars / 0.3,
         sprite_hits = sprite_hits,
+        text = sample_text,
+        entropy = evaluator.char_entropy and evaluator.char_entropy(sample_text) or nil,
+        ad_ratio = evaluator.ad_ratio and evaluator.ad_ratio(sample_text) or nil,
       }
       next_candidate(index + 1)
     end
