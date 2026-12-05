@@ -786,6 +786,15 @@ if ladder_mode then
     local function start_health_timer()
       stop_health_timer()
       health_timer = mp.add_periodic_timer(0.5, health_tick)
+      -- A split-audio rung whose file is already open must not wait out the
+      -- first 0.5 s period to learn that its audio track is missing. One early
+      -- tick 50 ms after file-loaded starts the supervisor's silence clock (and
+      -- catches an already-displayed failover rung) without changing the
+      -- steady-state cadence.
+      local armed = audio_watch_url()
+      if armed and armed ~= "" then
+        mp.add_timeout(0.05, health_tick)
+      end
     end
 
     -- The host knows from the launch plan that this rung carries a separate

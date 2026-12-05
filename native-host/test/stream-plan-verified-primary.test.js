@@ -388,3 +388,62 @@ test("VERIFY_TIMEOUT_MS is 1000 and verifyCandidates short-circuits grace when n
   );
   assert.equal(delayedRace.winner.candidate.url, "https://b.test/higher-slow.m3u8");
 });
+
+test("an unverified fallback winner still pairs and synthesizes the captured split audio", async () => {
+  // Every probe fails, so the planner falls back to the highest-scored captured
+  // manifest without verifying anything. The audio sibling's own probe failed
+  // too, but the fallback winner proved nothing: dropping the sibling here made
+  // a fallback FebBox launch play silent video with nothing to synthesize.
+  const fetchMock = async (url) => fakeResponse({ status: 500, body: "nope", url: String(url) });
+  const plan = await buildPlan({
+    pageUrl: "https://page.test/watch",
+    candidates: [signedVideo(), signedAudio()],
+  }, {}, { fetch: fetchMock, synthesizedMasterTtlMs: 0 });
+  const localPath = plan.primary.localPath;
+  try {
+    assert.equal(plan.primary.kind, "hls-synthesized");
+    assert.deepEqual(plan.primary.embeddedAudioUrls, [signedAudio().url]);
+    assert.equal(fs.existsSync(localPath), true);
+    const master = fs.readFileSync(localPath, "utf8");
+    assert.match(master, /#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud"/);
+    assert.match(master, /URI="https:\/\/cdn\.test\/audio\.m3u8\?token=audio"/);
+  } finally {
+    try { fs.unlinkSync(localPath); } catch { /* already gone */ }
+  }
+});
+
+test("a warm prepared plan synthesizes a master for audio that arrived after the hover prepare", async () => {
+  // The prepare worker saw only the video-only candidate (no audio sibling, no
+  // synthesized master cached). By click time the capture carries the audio;
+  // the warm entry must pair it and synthesize the master before launch.
+  const plan = await buildPlan({
+    pageUrl: "https://page.test/watch",
+    candidates: [signedVideo(), signedAudio()],
+  }, {}, {
+    prepared: [{
+      candidate: signedVideo(),
+      ok: true,
+      reason: "prepared",
+      kind: "hls-video-only",
+      headers: {},
+      parsed: null,
+      live: false,
+      effectiveUrl: signedVideo().url,
+      status: 200,
+      prepared: true,
+      completedAt: Date.now(),
+    }],
+    synthesizedMasterTtlMs: 0,
+  });
+  const localPath = plan.primary.localPath;
+  try {
+    assert.equal(plan.primary.kind, "hls-synthesized");
+    assert.deepEqual(plan.primary.embeddedAudioUrls, [signedAudio().url]);
+    assert.equal(fs.existsSync(localPath), true);
+    // The raw media playlist fallback keeps the paired audio for failover.
+    assert.equal(plan.fallbacks.length >= 1, true);
+    assert.equal(plan.fallbacks[0].audioFiles.length, 1);
+  } finally {
+    try { fs.unlinkSync(localPath); } catch { /* already gone */ }
+  }
+});

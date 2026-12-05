@@ -75,3 +75,14 @@ test("the host announces planned split audio before attaching it", () => {
   const attachIndex = host.indexOf("attachPlannedAudio(plan.primary.audioFiles");
   assert.ok(hintIndex > 0 && attachIndex > hintIndex, "the hint must precede the attach");
 });
+
+test("file-loaded starts the audio supervisor immediately, not on the first 0.5s period", () => {
+  const lua = fs.readFileSync(path.join(ROOT, "mpv-config", "scripts", "stream-controller.lua"), "utf8");
+  assert.match(lua, /local function start_health_timer\(\)[\s\S]*?add_periodic_timer\(0\.5, health_tick\)/,
+    "the steady-state cadence stays 0.5s");
+  const startFn = lua.slice(lua.indexOf("local function start_health_timer"), lua.indexOf('register_script_message("planned-audio"'));
+  assert.match(startFn, /add_timeout\(0\.05, health_tick\)/,
+    "an armed audio watch gets one 50ms tick right after file-loaded");
+  assert.match(startFn, /armed and armed ~= ""/,
+    "the early tick only fires when a paired audio URL is actually armed");
+});

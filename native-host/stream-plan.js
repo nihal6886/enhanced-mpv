@@ -1066,7 +1066,7 @@ function failedProbeUrls(raceResults) {
   return failed;
 }
 
-function splitAudioFor(winner, intent, raceResults) {
+function splitAudioFor(winner, intent, raceResults, options = {}) {
   if (!winner || !winner.candidate) return null;
   const winnerKind = String(winner.candidate.kind || "").toLowerCase();
   const winnerAudioUrl = winner.candidate.audioUrl;
@@ -1079,6 +1079,12 @@ function splitAudioFor(winner, intent, raceResults) {
   if (!winnerCanPair) return null;
   const results = Array.isArray(raceResults) ? raceResults : [];
   const failed = failedProbeUrls(results);
+  // A verified winner that saw its audio sibling fail a probe should not pair
+  // it: the sibling really is broken. An UNVERIFIED fallback winner proved
+  // nothing at all, so its own 500 is as transient as the sibling's — pair the
+  // captured audio and let the player's supervisor fail a silent rung over
+  // instead of launching video with no sound.
+  const allowFailed = options.allowFailedProbeAudio === true;
   const probed = results.find((result) => result && result.ok && result.candidate &&
     String(result.candidate.kind || "").toLowerCase() === "hls-audio-only");
   if (probed) {
@@ -1092,7 +1098,7 @@ function splitAudioFor(winner, intent, raceResults) {
   }
   const captured = ((intent && intent.candidates) || []).find((candidate) => candidate &&
     String(candidate.kind || "").toLowerCase() === "hls-audio-only" &&
-    candidate.url && isSafeUrl(candidate.url) && !failed.has(String(candidate.url)));
+    candidate.url && isSafeUrl(candidate.url) && (allowFailed || !failed.has(String(candidate.url))));
   if (captured) {
     return {
       url: captured.url,
@@ -1106,7 +1112,7 @@ function splitAudioFor(winner, intent, raceResults) {
   // kept; cross-origin ones are already sanitized by headerMap/headersForUrl.
   if (winnerHasAudio) {
     const audioUrl = String(winnerAudioUrl);
-    if (!failed.has(audioUrl)) {
+    if (allowFailed || !failed.has(audioUrl)) {
       const audioHeaders = winner.candidate.audioHeaders &&
         Object.keys(winner.candidate.audioHeaders).length
         ? winner.candidate.audioHeaders
@@ -1457,7 +1463,9 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   const synthesizedEmbedded = Array.isArray(primary.embeddedAudioUrls) && primary.embeddedAudioUrls.length > 0
     || primary.embeddedAudio === true;
   if (primary.kind !== "hls-synthesized" || !synthesizedEmbedded) {
-    const splitAudio = splitAudioFor(winner, intent, race.results);
+    const splitAudio = splitAudioFor(winner, intent, race.results, {
+      allowFailedProbeAudio: winner && winner.reason === "unverified manifest fallback",
+    });
     if (splitAudio && !(primary.audioFiles || []).some((audio) => audio && audio.url === splitAudio.url)) {
       primary.audioFiles = [...(primary.audioFiles || []), splitAudio];
     }
