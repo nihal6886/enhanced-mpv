@@ -294,17 +294,12 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 | `nativeAudioLanguages` | `["eng","en"]` | Audio languages treated as native |
 | `videoQuality` | `"best"` | Max quality for yt-dlp page launches (`2160`, `1440`, `1080`, `720`) |
 | `ytdlFormat` | `"bestvideo*+bestaudio/best"` | Override the yt-dlp format. The default maps to a non-AV1 chain capped by `videoQuality` |
-| `ytdlExtractorArgs` | `"youtube:player_client=default,web;skip=hls,dash"` | Extractor args for page launches. A failing set is retried once with yt-dlp defaults |
-| `ytdlpUnpackedDir` | empty | Directory of the unpacked yt-dlp build. Empty uses `%LOCALAPPDATA%\EnhancedMPV\yt-dlp`; ignored off Windows |
-| `subtitleLangs` | `"en,en-US,en-GB"` | `--sub-langs` for page launches, plus `--sub-auto=fuzzy` and `--slang` |
 | `keepWarm` | `true` | `Ctrl+Q` parks mpv for a faster relaunch |
 | `queueMode` / `launchMode` | `"replace"` | Replace or queue on launch |
 | `autoIntercept`, `autoInterceptDomains` | `false`, `[]` | Auto-capture on chosen sites |
 | `clipboardWatch` | `false` | Watch the clipboard for URLs |
 | `prepareStreams`, `pointerPrewarm` | `true` | Probe ahead of the click |
 | `verifiedPrimary`, `verifySegmentFetch` | `true` | Only promote streams whose manifest (and first segment) answered |
-| `synthesizedMasterTtlMs` | `30000` | Delete a generated local master this long after the launch |
-| `readaheadRamp`, `startReadaheadSecs`, `playReadaheadSecs` | `false`, `1.5`, `15` | Optional demuxer readahead ramp. Off by default: it measured no first-frame gain |
 | `pageRung` | `true` | Keep the page as the last failover rung |
 | `performanceGovernorTier` | `"auto"` | Scales loader and script work to your machine |
 | `profiles` | Anime Upscale, Battery Saver, Cinema HDR | Switchable from the player menu |
