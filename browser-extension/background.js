@@ -3096,6 +3096,9 @@ function buildLaunchPlanMessage(payload) {
     return {
       url: href,
       kind: String(candidate.kind || candidate.streamType || "stream").slice(0, 40),
+      // The planned launch opens a temp master or a signed manifest, so mpv has
+      // no page title of its own to show. Carry it through the plan.
+      title: typeof candidate.title === "string" ? candidate.title.slice(0, 300) : "",
       headers,
       audioUrl,
       audioHeaders,
@@ -3157,6 +3160,7 @@ function buildLaunchPlanMessage(payload) {
     intent: {
       pageUrl: typeof source.pageUrl === "string" ? source.pageUrl : "",
       tabId: Number.isInteger(source.tabId) ? source.tabId : null,
+      title: typeof source.title === "string" ? source.title.slice(0, 300) : "",
       candidates,
       tracks: subtitles,
       subtitles,

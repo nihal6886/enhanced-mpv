@@ -419,6 +419,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
       url: "https://page.example.test/watch",
       pageUrl: "https://page.example.test/watch",
       tabId: 9,
+      title: "Big Buck Bunny\n(2008)",
       startTime: 42.9,
       duration: 300,
       height: 720,
@@ -427,6 +428,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
         {
           url: "https://cdn.example.test/a/master.m3u8?token=secret-token",
           kind: "hls-master",
+          title: "Big Buck Bunny",
           headers: { Referer: "https://page.example.test/watch", Cookie: "sid=secret-cookie" },
           frameId: 3,
           score: 5040.4,
@@ -453,6 +455,10 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(msg.intent.candidates[0].staticScore, 5040);
     assert.equal(msg.intent.candidates[0].frameId, 3);
     assert.equal(msg.intent.candidates[1].staticScore, 12);
+    // The planned launch names its window from intent.title / candidate.title.
+    assert.equal(msg.intent.title, "Big Buck Bunny\n(2008)");
+    assert.equal(msg.intent.candidates[0].title, "Big Buck Bunny");
+    assert.equal(msg.intent.candidates[1].title, "", "a candidate without a title sends an empty string");
     assert.equal(JSON.stringify(msg).includes("frame-secret"), false);
 
     const empty = h.bg.buildLaunchPlanMessage({ url: "https://page.example.test/watch", candidates: [] });

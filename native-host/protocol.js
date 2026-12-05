@@ -282,6 +282,7 @@ function validateLaunchPlan(msg, options = {}) {
         audioUrl: "",
         audioHeaders: {},
         kind,
+        title: cleanText(raw.title, 300),
         headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
         start: start && start > 0 ? Math.min(start, 86400) : 0,
         height: height && height > 0 ? height : 0,
@@ -303,6 +304,7 @@ function validateLaunchPlan(msg, options = {}) {
       audioUrl,
       audioHeaders: cleanHeaders(raw.audioHeaders, sanitizeHeaderValue),
       kind,
+      title: cleanText(raw.title, 300),
       headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
       start: start && start > 0 ? Math.min(start, 86400) : 0,
       height: height && height > 0 ? height : 0,
@@ -331,6 +333,8 @@ function validateLaunchPlan(msg, options = {}) {
   const intent = {
     pageUrl: isSafePlanUrl(rawIntent.pageUrl, urlPolicy) ? String(rawIntent.pageUrl) : "",
     tabId: finite(rawIntent.tabId),
+    // The planned launch names its window after this, not after the temp master.
+    title: cleanText(rawIntent.title, 300),
     candidates,
     subs,
     currentTime: Math.max(0, finite(rawIntent.currentTime) || 0),

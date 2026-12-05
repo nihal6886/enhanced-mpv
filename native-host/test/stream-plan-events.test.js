@@ -7,7 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
-const { launchPlanned, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart } = require("../index");
+const { launchPlanned, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan } = require("../stream-plan");
 
@@ -126,6 +126,28 @@ describe("launch port validation", () => {
     assert.equal(result.intent.nowPlaying.subLang, "en");
   });
 
+  it("keeps the page title on the intent and every validated rung", () => {
+    const result = validateLaunchPlan({
+      allowLoopback: true,
+      intent: {
+        pageUrl: "http://127.0.0.1:9000/watch",
+        title: "Episode\nFour: \"The End\"",
+        candidates: [entry("http://127.0.0.1:9000/a.mp4")],
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.intent.title, "Episode Four: \"The End\"", "a newline must not survive into the title");
+    const ladder = validateLaunchPlan({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/a.mp4", { title: "Rung Title" })],
+    });
+    assert.equal(ladder.ladder[0].title, "Rung Title", "a validated rung keeps its own title");
+    assert.equal(validateLaunchPlan({
+      allowLoopback: true,
+      ladder: [entry("http://127.0.0.1:9000/a.mp4")],
+    }).ladder[0].title, "", "an absent title normalizes to an empty string");
+  });
+
   it("builds per-entry options with a string IPC header list and force-window immediate args", () => {
     const options = planEntryOptions(entry("https://cdn.example.test/a.mp4", {
       start: 2.5,
@@ -159,6 +181,43 @@ describe("launch port validation", () => {
     // build exists on this machine, so match the prefix rather than the whole arg.
     assert.equal(args.some((arg) => arg.startsWith("--script-opts=stream-controller-ladder=1")), true);
     assert.equal(args.includes("--msg-level=ffmpeg=error,demux=error,cplayer=warn"), true);
+  });
+
+  it("carries the page title into --force-media-title for a planned rung", () => {
+    const titled = entry("http://127.0.0.1:9000/planned.mp4", { title: "Big Buck Bunny (2008)" });
+    assert.equal(planEntryOptions(titled)["force-media-title"], "Big Buck Bunny (2008)");
+    assert.equal(planPrimaryArgs(titled).includes("--force-media-title=Big Buck Bunny (2008)"), true,
+      "the spawn-time per-file group must name the window after the page;");
+    // Without a title the option is absent, so mpv keeps its own default.
+    assert.equal("force-media-title" in planEntryOptions(entry("http://127.0.0.1:9000/a.mp4")), false);
+    // A page title can carry newlines and control characters; mpv gets one line.
+    const dirty = entry("http://127.0.0.1:9000/planned.mp4", { title: "  Line one\n\u0007line two  " });
+    assert.equal(planEntryOptions(dirty)["force-media-title"], "Line one line two");
+    const long = entry("http://127.0.0.1:9000/planned.mp4", { title: "x".repeat(500) });
+    assert.equal(planEntryOptions(long)["force-media-title"].length, 200);
+  });
+
+  it("waitForPlanFileLoaded polls idle-active plus filename, not the file-loaded event", async () => {
+    const commands = [];
+    let loaded = false;
+    const ipcSend = async (command) => {
+      commands.push(command);
+      if (command[1] === "idle-active") return { error: "success", data: !loaded };
+      if (command[1] === "filename") return { error: "success", data: loaded ? "planned.mp4" : "" };
+      return { error: "success", data: null };
+    };
+    const pending = waitForPlanFileLoaded("pipe-t", { sendIpc: ipcSend, fileLoadedPollMs: 10, fileLoadedWaitMs: 500 });
+    await until(() => commands.some((command) => command[1] === "idle-active"));
+    loaded = true;
+    assert.equal(await pending, true, "a loaded file is idle-active=false with a filename");
+    assert.equal(commands.some((command) => command[1] === "file-loaded"), false,
+      "file-loaded is an event; polling it as a property answered \"property not found\"");
+    const never = await waitForPlanFileLoaded("pipe-t", {
+      sendIpc: async (command) => ({ error: "success", data: command[1] === "idle-active" ? true : "" }),
+      fileLoadedPollMs: 10,
+      fileLoadedWaitMs: 30,
+    });
+    assert.equal(never, false, "an idle player never looks loaded");
   });
 
   it("forwards Origin at CLI level and keeps external audio out of loadfile options", () => {
@@ -783,7 +842,11 @@ describe("launchPlanned ladder", () => {
     const ipc = async (command) => {
       calls.push(command);
       if (command[0] === "get_property") {
-        return { error: "success", data: command[1] === "file-loaded" ? true : 0 };
+        // mpv has no readable "file-loaded" property; the wait polls
+        // idle-active=false plus a non-empty filename instead.
+        if (command[1] === "idle-active") return { error: "success", data: false };
+        if (command[1] === "filename") return { error: "success", data: "first.mp4" };
+        return { error: "success", data: 0 };
       }
       return { error: "success", data: null };
     };
@@ -830,7 +893,9 @@ describe("launchPlanned ladder", () => {
     const ipc = async (command) => {
       calls.push(command);
       if (command[0] === "get_property") {
-        return { error: "success", data: command[1] === "file-loaded" ? loaded : 0 };
+        if (command[1] === "idle-active") return { error: "success", data: !loaded };
+        if (command[1] === "filename") return { error: "success", data: loaded ? "first.mp4" : "" };
+        return { error: "success", data: 0 };
       }
       return { error: "success", data: null };
     };
@@ -857,14 +922,14 @@ describe("launchPlanned ladder", () => {
       allowLoopback: true,
       intent: { candidates: [entry("http://127.0.0.1:9000/first.mp4")] },
     }, () => {}, deps);
-    await until(() => calls.some((command) => command[0] === "get_property" && command[1] === "file-loaded"));
+    await until(() => calls.some((command) => command[0] === "get_property" && command[1] === "idle-active"));
     // While mpv is still opening the file there is no track list to add to.
     assert.equal(calls.some((command) => command[0] === "sub-add"), false);
     loaded = true;
     await until(() => calls.some((command) => command[0] === "sub-add"));
     child.emit("exit", 0);
     await pending;
-    const loadedAt = calls.findIndex((command) => command[0] === "get_property" && command[1] === "file-loaded");
+    const loadedAt = calls.findIndex((command) => command[0] === "get_property" && command[1] === "idle-active");
     assert.ok(calls.findIndex((command) => command[0] === "sub-add") > loadedAt);
   });
 

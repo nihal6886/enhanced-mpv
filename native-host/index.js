@@ -682,6 +682,18 @@ function perFileHeaderFields(headers) {
   return joinHeaderFields([origin.name + ": " + origin.value, ...headers.lines]);
 }
 
+// mpv shows this string in its title bar and OSC instead of the temp
+// enhanced-mpv-<hex>.m3u8 name. Clamp it: a page title must never carry
+// newlines, control characters or a path-looking string into the command line.
+function sanitizeTitle(value) {
+  const clean = String(value == null ? "" : value)
+    // eslint-disable-next-line no-control-regex -- control characters are exactly what must be stripped
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean.slice(0, 200);
+}
+
 function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null) {
   // One header truth: the same builder the probe and the thin launcher use.
   // Promoted names are installed once as global flags and left out here, unless
@@ -707,6 +719,10 @@ function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null
   if (rampStart) options["demuxer-readahead-secs"] = rampStart;
   const fields = perFileHeaderFields(headers);
   if (fields) options["http-header-fields"] = fields;
+  // A planned launch opens a signed manifest or an os.tmpdir() master, so mpv
+  // would caption the window with that URL/file name. Carry the page title.
+  const title = sanitizeTitle(entry && entry.title);
+  if (title) options["force-media-title"] = title;
   // Split audio is attached with audio-add after file-loaded. Passing
   // audio-files here as well makes mpv open the external HLS audio playlist a
   // second time and can fail the loadfile.
@@ -905,10 +921,16 @@ async function waitForPlanFileLoaded(target, deps = {}) {
   let wait = Math.min(75, pollMs);
   for (;;) {
     try {
-      const reply = await ipcSend(["get_property", "file-loaded"], target, 500);
-      if (reply && reply.data === true) return true;
-      // An unknown property means this mpv cannot answer; do not stall the launch.
-      if (reply && reply.error && reply.error !== "success") return false;
+      // `file-loaded` is an mpv *event*, not a property: get_property answered
+      // "property not found" and this wait exited on the first poll, so sub-add
+      // fired into an empty track list. idle-active=false plus a filename is the
+      // readable equivalent of the same moment.
+      const idle = await ipcSend(["get_property", "idle-active"], target, 500);
+      if (idle && idle.error && idle.error !== "success") return false;
+      if (idle && idle.data === false) {
+        const file = await ipcSend(["get_property", "filename"], target, 500);
+        if (file && typeof file.data === "string" && file.data.length > 0) return true;
+      }
     } catch {
       return false;
     }
@@ -949,16 +971,15 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
     }
     // Materialize first (one fetch per sub), then attach every file through a
     // small pool: N subs cost ceil(N/4) round trips, not N serial awaits.
-    const pending = [];
-    for (const sub of subs) {
-      if (!sub || !sub.url) continue;
+    const materialized = await mapPool(subs.filter((sub) => sub && sub.url), 4, async (sub) => {
       // Subtitle fetches use the page headers plus the subtitle's own; one map.
       const files = await materialize({
         subtitles: [sub],
         headers: { ...((msg && msg.headers) || {}), ...((sub && sub.headers) || {}) },
       });
-      for (const file of files) pending.push({ file, sub });
-    }
+      return (Array.isArray(files) ? files : []).map((file) => ({ file, sub }));
+    });
+    const pending = materialized.flat();
     await mapPool(pending, 4, async (item) => {
       try {
         await ipcSend(["sub-add", item.file, "auto", item.sub.language || "und",
@@ -1172,7 +1193,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   if (!validated.ok) {
     // Safety: even a rejected plan must not leave the user without a window.
-    const fallbackMsg = thinFallbackMessage(msg, validated);
+    const fallbackMsg = thinFallbackMessage(msg, validated, null);
     if (fallbackMsg) {
       const fallback = await startThinFallback(fallbackMsg);
       if (fallback.ok) {
@@ -1215,6 +1236,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     " primary=" + (plan && plan.primary ? "yes" : "no") +
     " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0));
 
+  // The page title travels inside the plan (protocol keeps it on the intent),
+  // so a rung the planner built itself still gets a readable window title.
+  const intentTitle = sanitizeTitle(validated.intent.title);
+  if (intentTitle && plan && plan.primary && !plan.primary.title) plan.primary.title = intentTitle;
+
   // Never spawn mpv with an empty playlist. A null/URL-less primary exits
   // ~10 ms later with code 0, which the extension reports as a crash. The
   // thin path keeps the window alive (or fails with a real reason).
@@ -1225,7 +1251,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       reasons: (plan && plan.reasons) || ["No playable stream"],
     });
     // Safety: a failed plan must never leave the user without a window.
-    const fallbackMsg = thinFallbackMessage(msg, validated);
+    const fallbackMsg = thinFallbackMessage(msg, validated, plan);
     if (!fallbackMsg) {
       send("failed", { reason: "no playable stream and no page URL to fall back to", code: "BAD_URL" });
       return { ok: false, error: "no playable stream and no page URL to fall back to", code: "BAD_URL", events, command: [] };
@@ -1552,6 +1578,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         const waitMs = Number.isFinite(Number(deps.audioWaitMs))
           ? Math.max(0, Number(deps.audioWaitMs)) : PLAN_AUDIO_WAIT_MS;
         await Promise.race([firstFrameSeen, sleepUnref(waitMs)]);
+        // A rung-0 stall that is already failing over must not receive
+        // audio-add: the command would land on the rung mpv is leaving, and the
+        // attach then reads as "video with no sound".
+        const primaryRung = rungs[0];
+        if (primaryRung && (primaryRung.failed || currentRung > 0)) {
+          appendLaunchLog("[" + new Date().toISOString() +
+            "] planned split audio attach skipped (primary rung failed over)");
+          return;
+        }
         const audioDeadlineMs = Math.max(PLAN_AUDIO_WAIT_MS, 900 * plan.primary.audioFiles.length + 300);
         const attached = await Promise.race([
           attachPlannedAudio(plan.primary.audioFiles, ipcPipe, {
@@ -1866,6 +1901,7 @@ module.exports = {
   planEntryOptions,
   planLaunchArgs,
   planPrimaryArgs,
+  waitForPlanFileLoaded,
   seekPlannedHlsStart,
   attachPlannedSubtitles,
   attachAudioToPlayer,
