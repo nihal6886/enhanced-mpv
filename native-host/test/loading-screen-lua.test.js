@@ -319,3 +319,23 @@ test("odometer paints two-tone clipped digits directly on the canvas", () => {
   assert.match(source, /\\clip\(/);
   assert.match(source, /\\fn%s/); // COUNTER_FONT = Goga
 });
+
+test("every CORE.* helper the loader calls exists in loading-screen-core.lua", () => {
+  // The loader requires this module at startup; a missing field would crash
+  // the first tick with "attempt to call a field (a nil value)" instead of
+  // painting the overlay, so the two files must stay API-compatible.
+  const core = fs.readFileSync(
+    path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
+  const used = new Set([...source.matchAll(/CORE\.([a-z_0-9]+)/g)].map((m) => m[1]));
+  assert.ok(used.size > 0, "the loader must reference CORE helpers");
+  for (const name of used) {
+    assert.match(core, new RegExp(`function M\\.${name}\\b`),
+      `loading-screen-core.lua must define M.${name} (used as CORE.${name})`);
+  }
+  // The pointer-velocity and micro-stage helpers are called every tick; pin
+  // them explicitly so a rename on either side is caught even if the loader
+  // stopped matching the generic pattern.
+  for (const name of ["smooth_velocity", "predict_target", "stage_label"]) {
+    assert.ok(used.has(name), `loading-screen.lua must still call CORE.${name}`);
+  }
+});
