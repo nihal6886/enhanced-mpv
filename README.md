@@ -1,8 +1,6 @@
 <div align="center">
 
-# Enhanced MPV
-
-**Click a video in your browser. It plays in mpv, with a real player UI, auto subtitles, and stream failover.**
+<img src="docs/media/hero.svg" alt="Enhanced MPV: click a video in your browser and it plays in mpv with a real UI, auto subtitles, and stream failover" width="100%" />
 
 [![Release](https://img.shields.io/github/v/release/nihal6886/enhanced-mpv?style=flat-square&color=B6E548&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/nihal6886/enhanced-mpv/ci.yml?branch=main&style=flat-square&label=CI&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/actions/workflows/ci.yml)
@@ -11,7 +9,11 @@
 ![Linux and macOS](https://img.shields.io/badge/Linux%20%7C%20macOS-experimental-EFF3F3?style=flat-square&labelColor=141514)
 ![Browsers](https://img.shields.io/badge/Chrome%20%7C%20Brave%20%7C%20Edge%20%7C%20Firefox-EFF3F3?style=flat-square&labelColor=141514)
 
-[Quick start](#60-second-quick-start) · [Why](#why-enhanced-mpv) · [Architecture](#architecture) · [Keybinds](#keybind-reference) · [Config](#configuration) · [Troubleshooting](#troubleshooting)
+[**Quick start**](#60-second-quick-start) · [Why](#why-enhanced-mpv) · [Architecture](#architecture) · [Keybinds](#keybind-reference) · [Config](#configuration) · [Troubleshooting](#troubleshooting)
+
+<br>
+
+<img src="docs/media/flow.svg" alt="Three steps. 1 Click: popup, Alt+M or context menu. 2 Plan: score streams, probe the top three, build a failover ladder. 3 Play: mpv opens with headers, audio and subtitles, and a loader covers the wait until the first frame." width="100%" />
 
 <br>
 
@@ -44,6 +46,8 @@
 Enhanced MPV wraps stock [mpv](https://mpv.io) with a Manifest V3 browser extension, a small Node native host, and a curated Lua config. Hit a button on any page with a video and the stream opens in mpv with the right headers, the best quality, matching subtitles, and a fallback plan if a stream dies.
 
 mpv is never forked or rebuilt. The project is Lua, `mpv.conf`, JavaScript, and installer scripts, so each layer upgrades on its own.
+
+<img src="docs/media/features.svg" alt="Six features: one-click launch, stream intelligence, protected streams, auto subtitles, real player UI, warm restarts" width="100%" />
 
 ## Why Enhanced MPV
 
@@ -109,6 +113,16 @@ Then open any page with a video, click the extension icon, and hit **Launch in E
 | Stream won't play | Popup: **Copy mpv CLI command**, or **Fallback: Open Page URL via yt-dlp** |
 
 `Alt+M` is a normal browser extension shortcut. Remap it on your browser's extension shortcuts page if it conflicts. mpv never starts on its own, and on launch the tab's `<video>` is paused and muted so the browser stops competing for bandwidth.
+
+### Ten keys worth learning
+
+| Key | Does | Key | Does |
+|---|---|---|---|
+| <kbd>Alt</kbd>+<kbd>M</kbd> | Launch from the browser | <kbd>q</kbd> | Quality menu |
+| <kbd>Shift</kbd>+<kbd>Q</kbd> | Sources and mirrors | <kbd>Alt</kbd>+<kbd>S</kbd> | Search cloud subtitles |
+| <kbd>Alt</kbd>+<kbd>Y</kbd> | Auto-sync subtitles | <kbd>Alt</kbd>+<kbd>R</kbd> | Reload stream at this time |
+| <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Park the player | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | Stream inspector HUD |
+| <kbd>1</kbd> to <kbd>5</kbd> | Speed presets | <kbd>Alt</kbd>+<kbd>1</kbd> to <kbd>6</kbd> | Anime4K presets |
 
 ## Architecture
 
@@ -211,27 +225,27 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 
 | Input | Action |
 |---|---|
-| `Alt+M` (browser) | Launch the active tab's video in Enhanced MPV |
-| Left click / `Space` / `p` | Play / pause |
-| Double-click / middle click / `f` / `Enter` / `Alt+Enter` | Toggle fullscreen (`Esc` exits) |
-| Wheel / `9` / `0` | Volume 5 (`Shift+Wheel` for 10) |
-| `m` | Mute |
-| `Left` / `Right` | Seek 5 s (horizontal wheel too) |
-| `Ctrl+Left` / `Ctrl+Right` / `;` / `l` | Seek 10 s |
-| `Up` / `Down` | Seek 60 s |
-| `Shift+Left` / `Shift+Right` | Exact 1 s seek |
-| `,` / `.` | Frame back / forward |
-| `[` / `]` / `Backspace` / `{` / `}` | Speed x0.91 / x1.1 / reset / x0.5 / x2 |
-| `1` to `5` | Speed presets 0.5x, 1x, 1.25x, 1.5x, 2x |
-| `L` / `Ctrl+Shift+L` | Set A-B loop / clear it |
-| `<` `>` / `PgUp` `PgDn` / `n` `N` | Previous / next playlist item |
-| `e` | Next episode now |
-| `t` | Always on top |
-| `Ctrl+O` / `Ctrl+L` / `Ctrl+Shift+O` | Open file / URL / subtitle |
-| `Ctrl+B` | Save bookmark |
-| `s` / `S` / `Ctrl+S` | Screenshot: video / window / with subtitles (saved to `~/Pictures/mpv-shots`) |
-| `Ctrl+Q` | Warm standby quit (saves position, parks the player when `keepWarm` is on) |
-| `Ctrl+Shift+Q` / `Alt+F4` / `Ctrl+W` | Quit mpv |
+| <kbd>Alt</kbd>+<kbd>M</kbd> (browser) | Launch the active tab's video in Enhanced MPV |
+| Left click / <kbd>Space</kbd> / <kbd>p</kbd> | Play / pause |
+| Double-click / middle click / <kbd>f</kbd> / <kbd>Enter</kbd> / <kbd>Alt</kbd>+<kbd>Enter</kbd> | Toggle fullscreen (`Esc` exits) |
+| Wheel / <kbd>9</kbd> / <kbd>0</kbd> | Volume 5 (`Shift+Wheel` for 10) |
+| <kbd>m</kbd> | Mute |
+| <kbd>Left</kbd> / <kbd>Right</kbd> | Seek 5 s (horizontal wheel too) |
+| <kbd>Ctrl</kbd>+<kbd>Left</kbd> / <kbd>Ctrl</kbd>+<kbd>Right</kbd> / <kbd>;</kbd> / <kbd>l</kbd> | Seek 10 s |
+| <kbd>Up</kbd> / <kbd>Down</kbd> | Seek 60 s |
+| <kbd>Shift</kbd>+<kbd>Left</kbd> / <kbd>Shift</kbd>+<kbd>Right</kbd> | Exact 1 s seek |
+| <kbd>,</kbd> / <kbd>.</kbd> | Frame back / forward |
+| <kbd>[</kbd> / <kbd>]</kbd> / <kbd>Backspace</kbd> / <kbd>{</kbd> / <kbd>}</kbd> | Speed x0.91 / x1.1 / reset / x0.5 / x2 |
+| <kbd>1</kbd> to <kbd>5</kbd> | Speed presets 0.5x, 1x, 1.25x, 1.5x, 2x |
+| <kbd>L</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> | Set A-B loop / clear it |
+| <kbd>&lt;</kbd> <kbd>&gt;</kbd> / <kbd>PgUp</kbd> <kbd>PgDn</kbd> / <kbd>n</kbd> <kbd>N</kbd> | Previous / next playlist item |
+| <kbd>e</kbd> | Next episode now |
+| <kbd>t</kbd> | Always on top |
+| <kbd>Ctrl</kbd>+<kbd>O</kbd> / <kbd>Ctrl</kbd>+<kbd>L</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> | Open file / URL / subtitle |
+| <kbd>Ctrl</kbd>+<kbd>B</kbd> | Save bookmark |
+| <kbd>s</kbd> / <kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>S</kbd> | Screenshot: video / window / with subtitles (saved to `~/Pictures/mpv-shots`) |
+| <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Warm standby quit (saves position, parks the player when `keepWarm` is on) |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd> / <kbd>Alt</kbd>+<kbd>F4</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> | Quit mpv |
 
 </details>
 
@@ -240,18 +254,18 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 
 | Input | Action |
 |---|---|
-| `q` / `Shift+Q` | Quality tiers menu / sources and mirrors menu (note: `q` does not quit) |
-| `Ctrl+Alt+A` / `Ctrl+Alt+S` | Audio menu / subtitle menu |
-| Arrows or `j` `k`, `Enter`, `Esc` | Navigate, select, close an open menu |
-| `A` / `c` / `C` / `v` | Cycle audio / subtitle forward / subtitle back / toggle subtitles |
-| `z` / `x` / `Ctrl+Z` | Subtitle delay -0.1 s / +0.1 s / reset |
-| `Ctrl+Wheel` | Subtitle scale 0.05 |
-| `Ctrl+Up` / `Ctrl+Down` | Secondary subtitle position |
-| `Ctrl+Shift+Left` / `Right` / `Down` | Audio delay -50 ms / +50 ms / reset |
-| `Alt+S` / `/` | Cloud subtitle search / subtitle text search and jump |
-| `Alt+Y` / `Alt+E` / `Alt+D` | Auto-sync (`ffsubsync` or `alass`) / quick editor / dual subtitles |
-| `Alt+N` / `Alt+H` / `Alt+R` | Night mode / hardware decode toggle / reload stream |
-| `Alt+1` to `Alt+6`, `Alt+0` | Anime4K presets A, B, C, A+A, B+B, C+A / clear shaders |
+| <kbd>q</kbd> / <kbd>Shift</kbd>+<kbd>Q</kbd> | Quality tiers menu / sources and mirrors menu (note: `q` does not quit) |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>A</kbd> / <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Audio menu / subtitle menu |
+| Arrows or <kbd>j</kbd> <kbd>k</kbd>, <kbd>Enter</kbd>, <kbd>Esc</kbd> | Navigate, select, close an open menu |
+| <kbd>A</kbd> / <kbd>c</kbd> / <kbd>C</kbd> / <kbd>v</kbd> | Cycle audio / subtitle forward / subtitle back / toggle subtitles |
+| <kbd>z</kbd> / <kbd>x</kbd> / <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Subtitle delay -0.1 s / +0.1 s / reset |
+| <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> | Subtitle scale 0.05 |
+| <kbd>Ctrl</kbd>+<kbd>Up</kbd> / <kbd>Ctrl</kbd>+<kbd>Down</kbd> | Secondary subtitle position |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd> / <kbd>Down</kbd> | Audio delay -50 ms / +50 ms / reset |
+| <kbd>Alt</kbd>+<kbd>S</kbd> / <kbd>/</kbd> | Cloud subtitle search / subtitle text search and jump |
+| <kbd>Alt</kbd>+<kbd>Y</kbd> / <kbd>Alt</kbd>+<kbd>E</kbd> / <kbd>Alt</kbd>+<kbd>D</kbd> | Auto-sync (`ffsubsync` or `alass`) / quick editor / dual subtitles |
+| <kbd>Alt</kbd>+<kbd>N</kbd> / <kbd>Alt</kbd>+<kbd>H</kbd> / <kbd>Alt</kbd>+<kbd>R</kbd> | Night mode / hardware decode toggle / reload stream |
+| <kbd>Alt</kbd>+<kbd>1</kbd> to <kbd>Alt</kbd>+<kbd>6</kbd>, <kbd>Alt</kbd>+<kbd>0</kbd> | Anime4K presets A, B, C, A+A, B+B, C+A / clear shaders |
 
 </details>
 
@@ -260,10 +274,10 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 
 | Input | Action |
 |---|---|
-| `Ctrl+Shift+D` | Stream Inspector HUD: active candidate, stream type, relay URL, forwarded header names, codecs, cache state, recent errors |
-| `i` / `I` | mpv stats / stats page 4 |
-| `` ` `` / `F12` | Console |
-| `F8` / `F9` | Show playlist / track list |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | Stream Inspector HUD: active candidate, stream type, relay URL, forwarded header names, codecs, cache state, recent errors |
+| <kbd>i</kbd> / <kbd>I</kbd> | mpv stats / stats page 4 |
+| <kbd>&#96;</kbd> / <kbd>F12</kbd> | Console |
+| <kbd>F8</kbd> / <kbd>F9</kbd> | Show playlist / track list |
 
 </details>
 
@@ -271,22 +285,32 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 
 `~/.enhanced-mpv/config.json` is shared by the host and the Lua scripts. The extension's **Settings** page edits it, so you rarely touch the file. Set `ENHANCED_MPV_CONFIG_DIR` to relocate it.
 
+<details>
+<summary><strong>All config keys and defaults</strong></summary>
+
 | Key | Default | What it does |
 |---|---|---|
 | `preferredSubtitleLanguages` | `["eng","spa"]` | Subtitle language priority |
 | `nativeAudioLanguages` | `["eng","en"]` | Audio languages treated as native |
 | `videoQuality` | `"best"` | Max quality for yt-dlp page launches (`2160`, `1440`, `1080`, `720`) |
 | `ytdlFormat` | `"bestvideo*+bestaudio/best"` | Override the yt-dlp format. The default maps to a non-AV1 chain capped by `videoQuality` |
+| `ytdlExtractorArgs` | `"youtube:player_client=default,web;skip=hls,dash"` | Extractor args for page launches. A failing set is retried once with yt-dlp defaults |
+| `ytdlpUnpackedDir` | empty | Directory of the unpacked yt-dlp build. Empty uses `%LOCALAPPDATA%\EnhancedMPV\yt-dlp`; ignored off Windows |
+| `subtitleLangs` | `"en,en-US,en-GB"` | `--sub-langs` for page launches, plus `--sub-auto=fuzzy` and `--slang` |
 | `keepWarm` | `true` | `Ctrl+Q` parks mpv for a faster relaunch |
 | `queueMode` / `launchMode` | `"replace"` | Replace or queue on launch |
 | `autoIntercept`, `autoInterceptDomains` | `false`, `[]` | Auto-capture on chosen sites |
 | `clipboardWatch` | `false` | Watch the clipboard for URLs |
 | `prepareStreams`, `pointerPrewarm` | `true` | Probe ahead of the click |
 | `verifiedPrimary`, `verifySegmentFetch` | `true` | Only promote streams whose manifest (and first segment) answered |
+| `synthesizedMasterTtlMs` | `30000` | Delete a generated local master this long after the launch |
+| `readaheadRamp`, `startReadaheadSecs`, `playReadaheadSecs` | `false`, `1.5`, `15` | Optional demuxer readahead ramp. Off by default: it measured no first-frame gain |
 | `pageRung` | `true` | Keep the page as the last failover rung |
 | `performanceGovernorTier` | `"auto"` | Scales loader and script work to your machine |
 | `profiles` | Anime Upscale, Battery Saver, Cinema HDR | Switchable from the player menu |
 | `opensubtitles` | empty | API credentials for hash search |
+
+</details>
 
 Design colors and spacing come from [`shared/tokens.json`](shared/tokens.json). After editing it, run `npm run tokens:build`.
 
@@ -362,3 +386,7 @@ This restores your most recent `mpv.conf` and `input.conf` backups and removes t
 ## Credits and license
 
 MIT, see [LICENSE](LICENSE). This repo vendors configuration, glue, and the Anime4K shader files. [mpv](https://mpv.io), [ModernZ](https://github.com/Samillion/ModernZ), [thumbfast](https://github.com/po5/thumbfast), [mpv-sub-select](https://github.com/CogentRedTester/mpv-sub-select), [Anime4K](https://github.com/bloc97/Anime4K), and [yt-dlp](https://github.com/yt-dlp/yt-dlp) keep their own upstream licenses.
+
+<br>
+
+<img src="docs/media/palette.svg" alt="Design palette: alabaster, lime, cyan, coral, yellow, pink, cream on ink" width="100%" />
