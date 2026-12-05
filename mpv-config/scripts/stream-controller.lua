@@ -852,7 +852,9 @@ if ladder_mode then
       -- catches an already-displayed failover rung) without changing the
       -- steady-state cadence.
       local armed = audio_watch_url()
-      if armed and armed ~= "" then
+      -- Pre-load ticks only judge the manifest open, so the early tick (which
+      -- exists to start the silence clock) waits for a really loaded file.
+      if armed and armed ~= "" and core.file_loaded then
         early_health_tick = mp.add_timeout(0.05, function()
           early_health_tick = nil
           health_tick()
@@ -871,6 +873,15 @@ if ladder_mode then
       if not health_timer and core.first_frame and not core.watch_done then
         start_health_timer()
       end
+    end)
+
+    -- start-file fires before the manifest is open, so a rung that stalls
+    -- during the open never reaches file-loaded and would never arm the health
+    -- timer. Arm it here too: the core fails the rung after 5.5 s.
+    mp.register_event("start-file", function()
+      local position = mp.get_property_number("playlist-pos")
+      core.on_start_file(mp.get_time(), position and position + 1 or nil)
+      start_health_timer()
     end)
 
     mp.register_event("file-loaded", function(event)

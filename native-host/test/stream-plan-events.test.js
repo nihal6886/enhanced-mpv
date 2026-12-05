@@ -501,10 +501,10 @@ describe("launch port validation", () => {
     assert.equal(args.some((arg) => arg.startsWith("--demuxer-lavf-o=")), false);
     const appends = args.filter((arg) => arg.startsWith("--demuxer-lavf-o-append="));
     assert.deepEqual(appends, [
-      "--demuxer-lavf-o-append=rw_timeout=8000000",
+      "--demuxer-lavf-o-append=rw_timeout=4000000",
       "--demuxer-lavf-o-append=reconnect=1",
       "--demuxer-lavf-o-append=reconnect_streamed=1",
-      "--demuxer-lavf-o-append=reconnect_delay_max=2",
+      "--demuxer-lavf-o-append=reconnect_delay_max=1",
       "--demuxer-lavf-o-append=allowed_extensions=ALL",
     ]);
   });
