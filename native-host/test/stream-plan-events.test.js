@@ -7,7 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
-const { launchPlanned, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded } = require("../index");
+const { launchPlanned, holdFallbackPlayer, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan } = require("../stream-plan");
 
@@ -1530,13 +1530,24 @@ test("awaited launch polls use the ref'd sleep, not sleepUnref", () => {
       .filter((index) => index > start);
     return source.slice(start, ends.length ? Math.min(...ends) : start + 2000);
   };
-  for (const name of ["closeHiddenPlayer", "seekPlannedHlsStart", "waitForPlanIpc",
+  for (const name of ["holdFallbackPlayer", "closeHiddenPlayer", "seekPlannedHlsStart", "waitForPlanIpc",
     "waitForPlanFileLoaded", "retirePlannedChild"]) {
     const fn = body(name);
     assert.match(fn, /\bsleep\(/, name + " must wait on the ref'd sleep()");
     assert.ok(!/sleepUnref\(/.test(fn),
       name + " must not use sleepUnref: the loop could drain while a caller awaits it");
   }
+});
+
+test("holdFallbackPlayer keeps its poll injected and uses a ref'd wait", async () => {
+  let alive = 2;
+  const waits = [];
+  await holdFallbackPlayer({ ok: true, pid: 123 }, {
+    isProcessAlive: () => alive-- > 0,
+    sleep: async (ms) => { waits.push(ms); },
+    fallbackPollMs: 25,
+  });
+  assert.deepEqual(waits, [25, 25], "one wait per live poll, then the loop exits");
 });
 
 test("the no-frame stall deadline keeps the loop alive (not unref'd)", () => {

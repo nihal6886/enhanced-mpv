@@ -75,12 +75,24 @@ local function read_file(path)
   return data
 end
 
+-- Create a directory on Windows and POSIX without the `2>nul || mkdir -p`
+-- one-liner: cmd.exe treats `mkdir -p` as two names and creates .\nul, and the
+-- old command broke on spaces or quotes in the path.
+local function make_dir(dir)
+  if package.config:sub(1, 1) == "\\" then
+    os.execute('cmd /c mkdir "' .. dir:gsub('"', '""') .. '" >nul 2>nul')
+  else
+    local quoted = "'" .. dir:gsub("'", "'\\''") .. "'"
+    os.execute("mkdir -p " .. quoted .. " 2>/dev/null")
+  end
+end
+
 local function write_file(path, data)
   local dir = utils.split_path(path)
   if dir and dir ~= "" then
     local info = utils.file_info(dir)
     if not info then
-      os.execute(string.format('mkdir "%s" 2>nul || mkdir -p "%s"', dir, dir))
+      make_dir(dir)
     end
   end
   local f = io.open(path, "wb")

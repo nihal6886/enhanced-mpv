@@ -1068,7 +1068,13 @@ async function holdFallbackPlayer(fallback, deps = {}) {
   if (!fallback || fallback.ok !== true || !Number.isInteger(pid) || pid <= 0) return;
   const alive = deps.isProcessAlive || isProcessAlive;
   const pollMs = Math.max(20, Number(deps.fallbackPollMs) || 1000);
-  while (alive(pid)) await sleepUnref(pollMs);
+  // This wait is in-flight work: an unref'd timer lets the event loop drain
+  // while the host still awaits the fallback (Node 20 CI cancelled the test
+  // with "Promise resolution is still pending"). deps.sleep lets tests avoid
+  // the real wall-clock poll.
+  while (alive(pid)) {
+    await (deps.sleep ? deps.sleep(pollMs) : sleep(pollMs));
+  }
 }
 
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
@@ -1553,7 +1559,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           "] planned HLS start seek=skipped (duration unknown)");
       }
       // A launch with nothing to attach must not wait on file-loaded at all.
-      const attached = !embeddedTracks && Array.isArray(plan.subs) && plan.subs.length
+      // Raw .vtt/.srt/.ass sidecars are never embedded in a synthesized master,
+      // so they attach whenever plan.subs is non-empty, even when the master
+      // already carries its audio.
+      const attached = Array.isArray(plan.subs) && plan.subs.length
         ? await waitForPlanFileLoaded(ipcPipe, deps)
           .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, deps))
         : [];
@@ -1897,6 +1906,7 @@ module.exports = {
   registerId,
   launchThin,
   launchPlanned,
+  holdFallbackPlayer,
   prepareStreams,
   planEntryOptions,
   planLaunchArgs,

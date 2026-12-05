@@ -182,15 +182,21 @@ test("synthesizeMaster writes a master with absolute audio/subtitle URIs and nev
 
     const master = fs.readFileSync(localPath, "utf8");
     assert.match(master, /^#EXTM3U/m);
-    assert.match(master, /#EXT-X-STREAM-INF:BANDWIDTH=\d+,AUDIO="aud",SUBTITLES="subs"/);
+    assert.match(master, /#EXT-X-STREAM-INF:BANDWIDTH=\d+,AUDIO="aud"/);
     assert.match(master, /#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud"/);
-    assert.match(master, /#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs"/);
+    assert.equal(master.includes("#EXT-X-MEDIA:TYPE=SUBTITLES"), false,
+      "a raw .vtt must never be embedded as an HLS subtitle rendition");
+    assert.equal(master.includes("subs/en.vtt"), false);
     assert.match(master, /URI="https:\/\/cdn\.test\/audio\.m3u8\?token=audio"/);
-    assert.match(master, /URI="https:\/\/page\.test\/subs\/en\.vtt"/);
     assert.match(master, /https:\/\/cdn\.test\/video\.m3u8\?KEY2=1796111259&sign=video/);
     // The verified raw media playlist stays behind the synthesized master.
     assert.equal(plan.fallbacks[0].url, signedVideo().url);
-    assert.equal(plan.primary.audioFiles.length, 0, "audio is bound by the local master");
+    // The master embeds the audio, but the fallback rung keeps it for failover.
+    assert.equal(plan.primary.audioFiles.length, 1, "the raw fallback keeps its paired audio");
+    assert.equal(plan.fallbacks[0].audioFiles.length, 1);
+    assert.equal(plan.primary.subs.length, 1, "raw sidecars stay on the entry for sub-add");
+    assert.equal(plan.primary.subs[0].url, "https://page.test/subs/en.vtt");
+    assert.deepEqual(plan.primary.embeddedSubUrls, []);
   } finally {
     try { fs.unlinkSync(localPath); } catch { /* already gone */ }
   }
@@ -264,7 +270,10 @@ test("synthesizeMaster resolves relative URIs, rejects a real master, and leaves
     effectiveUrl: "https://cdn.test/hls/video.m3u8",
     headers: { Referer: "https://page.test/" },
     audioFiles: [{ url: "audio/en.m3u8", language: "en", name: "English" }],
-    subs: [{ url: "subs/en.vtt", language: "en", name: "English" }],
+    subs: [
+      { url: "subs/en.vtt", language: "en", name: "English" },
+      { url: "subs/en.m3u8", language: "en", name: "English HLS" },
+    ],
   };
   const local = synthesizeMaster(entry, { pageUrl: "https://page.test/watch" }, {
     manifestText: MEDIA.toString("utf8"),
@@ -274,7 +283,12 @@ test("synthesizeMaster resolves relative URIs, rejects a real master, and leaves
     assert.notEqual(local, null);
     const master = fs.readFileSync(local.localPath, "utf8");
     assert.match(master, /URI="https:\/\/cdn\.test\/hls\/audio\/en\.m3u8"/);
-    assert.match(master, /URI="https:\/\/page\.test\/subs\/en\.vtt"/);
+    assert.match(master, /URI="https:\/\/page\.test\/subs\/en\.m3u8"/);
+    assert.equal(master.includes("en.vtt"), false,
+      "sidecar WebVTT must not be written into #EXT-X-MEDIA");
+    assert.equal(local.subs.length, 1);
+    assert.equal(local.subs[0].url, "https://page.test/subs/en.vtt");
+    assert.deepEqual(local.embeddedSubUrls, ["https://page.test/subs/en.m3u8"]);
     assert.match(master, /https:\/\/cdn\.test\/hls\/video\.m3u8/);
   } finally {
     if (local) { try { fs.unlinkSync(local.localPath); } catch { /* already gone */ } }
@@ -282,6 +296,9 @@ test("synthesizeMaster resolves relative URIs, rejects a real master, and leaves
 
   assert.equal(synthesizeMaster({ ...entry, kind: "hls-master" }, {}, { manifestText: MASTER.toString("utf8") }), null);
   assert.equal(synthesizeMaster({ ...entry, audioFiles: [], subs: [] }, {}, { manifestText: MEDIA.toString("utf8") }), null);
+  assert.equal(synthesizeMaster({ ...entry, audioFiles: [], subs: [entry.subs[0]] }, {},
+    { manifestText: MEDIA.toString("utf8") }), null,
+    "a lone raw sidecar has nothing to bind, so no master is needed");
   assert.equal(synthesizeMaster(entry, {}, { manifestText: MASTER.toString("utf8") }), null,
     "a fetched real master body must never be wrapped again");
 });

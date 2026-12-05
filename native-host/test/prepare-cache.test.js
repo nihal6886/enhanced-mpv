@@ -212,7 +212,8 @@ describe("prepare cache", () => {
     const masterText = fs.readFileSync(localPath, "utf8");
     assert.equal(masterText.includes(video), true);
     assert.equal(masterText.includes(audio), true);
-    assert.equal(masterText.includes("en.vtt"), true);
+    assert.equal(masterText.includes("en.vtt"), false,
+      "raw WebVTT is a sub-add sidecar, not an HLS subtitle rendition");
 
     // The cache file itself still holds no URL, token or header value.
     const cacheText = fs.readFileSync(prepare.entryFile(cacheDir, prepare.urlHash(video)), "utf8");
@@ -230,9 +231,11 @@ describe("prepare cache", () => {
     });
     assert.equal(plan.primary.kind, "hls-synthesized");
     assert.equal(plan.primary.localPath, localPath);
-    assert.equal(plan.primary.audioFiles.length, 0);
-    assert.equal(plan.primary.subs.length, 0);
+    assert.equal(plan.primary.audioFiles.length, 1);
+    assert.equal(plan.primary.subs.length, 1);
+    assert.equal(plan.primary.subs[0].url, "https://pages.example.test/subs/en.vtt");
     assert.equal(plan.fallbacks[0].url, video);
+    assert.equal(plan.fallbacks[0].audioFiles.length, 1);
     assert.equal(plan.fallbacks.filter((entry) => entry.url === video).length, 1,
       "the raw playlist must appear exactly once behind the master");
     fs.unlinkSync(localPath);

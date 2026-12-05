@@ -2193,6 +2193,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "spaNavigate") {
+      // Only the top frame owns the tab's route. A pushState from an ad or an
+      // embedded player iframe must not wipe the main frame's media captures.
+      if (sender.frameId != null && sender.frameId !== 0) {
+        sendResponse({ ok: true, ignored: true }); return;
+      }
       const state = getState(tabId);
       const url = String(msg.url || "");
       if (url && url !== state.page.url) {
