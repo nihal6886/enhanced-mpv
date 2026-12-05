@@ -1798,6 +1798,8 @@ function qualityPromotionBonus(state, url, metadata, existingVideos) {
   return bestExisting > 0 && height > bestExisting ? QUALITY_PROMOTION_SCORE : 0;
 }
 
+const POLICY_SCORE_SCALE = 10;
+
 function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams = [], frameId = null, metadata = {}) {
   const state = getState(tabId);
   const policy = sharedStreamScore && sharedStreamScore.scoreCandidate({
@@ -1831,7 +1833,7 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     ? legacy
     : {
       ...legacy,
-      score: legacy.score + policy.score,
+      score: legacy.score + policy.score * POLICY_SCORE_SCALE,
       reasons: policy.reasons,
       staticScore: policy.score,
       gated: false,

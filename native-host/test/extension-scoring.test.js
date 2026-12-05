@@ -470,4 +470,21 @@ describe("extension stream scoring: fMP4 initialization segments", () => {
     assert.equal(r.score, -Infinity);
     assert.equal(bg.isJunkVideo(INIT), true);
   });
+
+  it("scales stream-score policy signals into the 1000+ candidate baseline", () => {
+    const baseHeaders = { referer: "https://page.test/", origin: "https://page.test" };
+    const playingDash = bg.scoreStreamCandidate(
+      "https://cdn.example.test/a/manifest.mpd",
+      baseHeaders, 1, [], [], 7,
+      { playing: true, evidence: { playing: true }, width: 1920, height: 1080 },
+    );
+    const staleDash = bg.scoreStreamCandidate(
+      "https://cdn.example.test/b/manifest.mpd",
+      {}, 1, [], [], null,
+      { requiresAuthHeaders: true },
+    );
+    assert.ok(playingDash.score >= 1000, `baseline >= 1000 preserved (${playingDash.score})`);
+    assert.ok(playingDash.score - staleDash.score >= 500,
+      `scaled policy weights must differentiate candidates (${playingDash.score} vs ${staleDash.score})`);
+  });
 });
