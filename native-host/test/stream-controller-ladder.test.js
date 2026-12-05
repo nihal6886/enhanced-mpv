@@ -93,3 +93,26 @@ test("the healthy toast names the rung that was under test", () => {
   assert.match(script, /"Stream " \.\. tostring\(idx\) \.\. " healthy"/,
     "the success toast must print the tested rung");
 });
+
+test("a health failover moves mpv to the next rung", () => {
+  // on_health_tick only emits a marker; without a playlist jump mpv stayed on
+  // the stalled rung while the host advanced its own index.
+  assert.match(script, /mp\.set_property_number, "playlist-pos", ev\.to/,
+    "the health path must set playlist-pos to the failover target");
+  assert.match(script, /mp\.commandv\("playlist-next", "force"\)/,
+    "an mpv that refuses playlist-pos still gets playlist-next");
+  const health = script.slice(script.indexOf("local function health_tick()"), script.indexOf("local function start_health_timer()"));
+  assert.ok(health.indexOf("playlist-pos") > health.indexOf("core.on_health_tick("),
+    "the jump belongs after the health event, not before it");
+});
+
+test("the non-ladder handlers are not registered in ladder mode", () => {
+  const guard = script.indexOf("if not ladder_mode then");
+  assert.ok(guard > 0, "the non-ladder block must be guarded by ladder_mode");
+  const block = script.slice(guard, script.indexOf("-- Handle IPC messages from mpv-launcher.js"));
+  for (const hook of ['mp.register_event("file-loaded"', 'mp.observe_property("video-out-params"',
+    'mp.register_event("playback-restart", mark_stream_ready)', 'mp.observe_property("time-pos"',
+    'mp.register_event("end-file"']) {
+    assert.ok(block.includes(hook), "the guarded block must own " + hook);
+  }
+});
