@@ -704,11 +704,19 @@ if ladder_mode then
     -- video, or an idle cache while not paused). Those never emit end-file, so
     -- the end-file path alone would stall on a dead rung forever.
     local health_timer = nil
+    -- One-shot early tick armed by start_health_timer; it is tracked so an
+    -- end-file, a failover or a quit cancels it instead of letting it land on
+    -- a rung that is already gone.
+    local early_health_tick = nil
 
     local function stop_health_timer()
       if health_timer then
         health_timer:kill()
         health_timer = nil
+      end
+      if early_health_tick then
+        early_health_tick:kill()
+        early_health_tick = nil
       end
     end
 
@@ -793,7 +801,10 @@ if ladder_mode then
       -- steady-state cadence.
       local armed = audio_watch_url()
       if armed and armed ~= "" then
-        mp.add_timeout(0.05, health_tick)
+        early_health_tick = mp.add_timeout(0.05, function()
+          early_health_tick = nil
+          health_tick()
+        end)
       end
     end
 

@@ -1666,6 +1666,71 @@ describe("launchPlanned ladder", () => {
     assert.ok(audioIndex > hintIndex, "the hint precedes the audio-add");
   });
 
+  it("split audio never attaches before the player answers IPC", async () => {
+    // A pipe that does not exist yet reports "not loaded" at once, so the
+    // file-loaded gate alone would let audio-add land in a spawning player and
+    // the launch would end as silent video. Every attach attempt is recorded
+    // with the pipe/file state it was issued in.
+    const child = new FakeChild();
+    const attempts = [];
+    const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
+    let ipcReady = false;
+    let loaded = false;
+    const ipc = async (command) => {
+      attempts.push({ name: command[0], ready: ipcReady, loaded });
+      if (!ipcReady) throw new Error("ENOENT: no such pipe");
+      if (command[0] === "get_property") {
+        if (command[1] === "idle-active") return { error: "success", data: !loaded };
+        if (command[1] === "filename") return { error: "success", data: loaded ? "video.m3u8" : "" };
+        return { error: "success", data: 0 };
+      }
+      return { error: "success", data: null };
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      ipcWaitMs: 800,
+      hlsDurationWaitMs: 50,
+      fileLoadedPollMs: 20,
+      audioWaitMs: 3000,
+      pollMs: 20,
+      noFrameTimeoutMs: 3000,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", {
+          kind: "hls-media",
+          audioFiles: [{ url: audioUrl, headers: { Referer: "https://page.example.test/" } }],
+        }),
+        fallbacks: [],
+        reasons: [],
+        audioFiles: [{ url: audioUrl }],
+      }),
+    });
+    // The player is still spawning: the first plumbing attempts must fail.
+    await until(() => attempts.length > 0);
+    assert.equal(attempts.some((attempt) => attempt.name === "audio-add"), false,
+      "no audio-add while the IPC pipe does not exist yet");
+    ipcReady = true;
+    await until(() => attempts.some((attempt) => attempt.name === "get_property" && attempt.ready));
+    loaded = true;
+    await until(() => attempts.some((attempt) => attempt.name === "audio-add"));
+    child.emit("exit", 0);
+    await pending;
+    const adds = attempts.filter((attempt) => attempt.name === "audio-add");
+    assert.ok(adds.length > 0, "the split audio is still attached once the player is ready");
+    assert.ok(adds.every((attempt) => attempt.ready),
+      "every audio-add is issued on a live IPC pipe");
+    assert.ok(adds.every((attempt) => attempt.loaded),
+      "every audio-add is issued after file-loaded, never into a spawning player");
+  });
+
   it("batches the planned-audio hint and every audio-add in one session write", async () => {
     const child = new FakeChild();
     const sends = [];

@@ -1722,7 +1722,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           ? Math.max(0, Number(deps.audioWaitMs)) : PLAN_AUDIO_WAIT_MS;
         // file-loaded resolves before the first frame is presented, so audio
         // can attach while the video is still opening instead of after it.
-        await Promise.race([getFileLoadedPromise(), firstFrameSeen, sleepUnref(waitMs)]);
+        // A file-loaded sample only means something once the player answers IPC:
+        // without a persistent session a pipe that does not exist yet reports
+        // "not loaded" at once, and audio-add would land in a spawning player.
+        // waitForPlanIpc is bounded by PLAN_IPC_TIMEOUT_MS and falls back to the
+        // first-frame/deadline race when the pipe never comes up.
+        const loadedAfterIpc = waitForPlanIpc(ipcPipe, deps).then(
+          () => getFileLoadedPromise(), () => false);
+        await Promise.race([loadedAfterIpc, firstFrameSeen, sleepUnref(waitMs)]);
         // A rung-0 stall that is already failing over must not receive
         // audio-add: the command would land on the rung mpv is leaving, and the
         // attach then reads as "video with no sound".
