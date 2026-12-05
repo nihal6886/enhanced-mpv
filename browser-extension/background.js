@@ -121,6 +121,67 @@ const PAGE_STREAM_LABEL = "Page Stream via yt-dlp (Best Video + Audio + Captions
 
 const tabState = new Map();
 const sessionRestorePromise = restoreSessionState();
+
+// Per-host outcome feedback for the candidate scorer. Keys are hostnames only
+// and the map is bounded, so no URL, path or query can reach local storage.
+const SITE_MEMORY_KEY = "siteMemory";
+const SITE_MEMORY_MAX_HOSTS = 256;
+const siteMemory = {};
+
+function normalizeSiteHostname(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : "https://" + raw);
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function clampSiteMemory(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-10, Math.min(20, Math.round(n)));
+}
+
+function siteMemoryFor(url) {
+  const host = normalizeSiteHostname(url);
+  if (!host) return {};
+  const score = clampSiteMemory(siteMemory[host]);
+  return score ? { score } : {};
+}
+
+// A finished launch is real feedback: a clean end nudges the host toward +20, a
+// failure toward -10, in roughly three observations.
+function recordSiteOutcome(url, ok) {
+  const host = normalizeSiteHostname(url);
+  if (!host) return null;
+  const previous = clampSiteMemory(siteMemory[host]);
+  const target = ok ? 20 : -10;
+  siteMemory[host] = clampSiteMemory(previous + (target - previous) * 0.34);
+  const hosts = Object.keys(siteMemory);
+  if (hosts.length > SITE_MEMORY_MAX_HOSTS) {
+    for (const stale of hosts.slice(0, hosts.length - SITE_MEMORY_MAX_HOSTS)) delete siteMemory[stale];
+  }
+  try {
+    void chrome.storage.local.set({ [SITE_MEMORY_KEY]: { ...siteMemory } });
+  } catch { /* local storage is best effort */ }
+  return siteMemory[host];
+}
+
+async function restoreSiteMemory() {
+  try {
+    const stored = await chrome.storage.local.get(SITE_MEMORY_KEY);
+    const raw = stored && stored[SITE_MEMORY_KEY];
+    if (!raw || typeof raw !== "object") return;
+    for (const [host, value] of Object.entries(raw)) {
+      const key = normalizeSiteHostname(host);
+      if (key && Number.isFinite(Number(value))) siteMemory[key] = clampSiteMemory(value);
+    }
+  } catch { /* local storage may be unavailable in a constrained browser */ }
+}
+void restoreSiteMemory();
 let launchStatus = null;
 let activeLaunchPort = null;
 const manifestResolution = new Map();
@@ -2062,6 +2123,7 @@ function addVideo(tabId, url, extra) {
       requiresAuthHeaders: extra && extra.requiresAuthHeaders,
       drm: extra && extra.drm,
       manifest: extra && extra.manifest,
+      siteMemory: siteMemoryFor(url),
       time: Date.now(),
     });
   const { score, kind, audioUrl, reasons = [] } = streamScore;
@@ -3737,6 +3799,11 @@ function pruneTabAfterLaunch(tabId, eventName, exitCode = null) {
   const urls = [...(state.videos || []), ...(state.audioStreams || [])]
     .map((item) => item && item.url)
     .filter(Boolean);
+  // Feed the per-host scorer memory from the session that just ended.
+  const launchedUrl = state.lastLaunch && state.lastLaunch.url;
+  const outcomeUrl = launchedUrl || urls[0] || "";
+  const cleanEnd = eventName === "ended" && (exitCode == null || Number(exitCode) === 0);
+  if (outcomeUrl) recordSiteOutcome(outcomeUrl, cleanEnd);
   clearTabLivenessCache(urls);
   if (urls.length) void nativeSend({ action: "invalidatePrepare", urls: urls.slice(0, 8) });
   const videos = Array.isArray(state.videos) ? state.videos : [];

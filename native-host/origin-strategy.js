@@ -11,10 +11,18 @@ const crypto = require("crypto");
 const { configDir, ensureDir } = require("./config");
 
 const STORE_FILE = "origin-strategies.json";
-const STORE_VERSION = 1;
+// v2 adds an archetype bucket (cdn|player) so a hostname with no history can
+// start from what was learned about its CDN/player shape. A v1 store is read
+// as-is: hosts keep their stats and the archetype bucket starts empty.
+const STORE_VERSION = 2;
 const MAX_HOSTS = 256;
+const MAX_ARCHETYPES = 64;
 const GAMMA = 0.9;
 const EXPLORATION = 0.65;
+const ARCHETYPE_PRIOR_STRENGTH = 2.0;
+const COLD_START_PULLS = 3;
+const SITE_MEMORY_MIN = -10;
+const SITE_MEMORY_MAX = 20;
 const ROUND_DIGITS = 6;
 const MAX_HOSTNAME_LENGTH = 253;
 
@@ -64,7 +72,25 @@ function normalizeHostname(value) {
 }
 
 function emptyStore() {
-  return { version: STORE_VERSION, seq: 0, hosts: {} };
+  return { version: STORE_VERSION, seq: 0, hosts: {}, archetypes: {} };
+}
+
+// A bucket key is `<cdn>|<player>`, each side a short canonical token. Anything
+// that is not such a token is dropped, so a caller can never smuggle a hostname,
+// path or query into the archetype bucket.
+const ARCHETYPE_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,60}\|[a-z0-9][a-z0-9._-]{0,60}$/;
+
+function normalizeArchetypeKey(value) {
+  const raw = String(value == null ? "" : value).trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9._-]{0,60}$/.test(raw) ? raw : "";
+}
+
+function archetypeKeyFor(context) {
+  const source = context && typeof context === "object" ? context : {};
+  const cdn = normalizeArchetypeKey(source.cdnArchetype);
+  const player = normalizeArchetypeKey(source.playerArchetype);
+  if (!cdn && !player) return "";
+  return (cdn || "unknown") + "|" + (player || "unknown");
 }
 
 function sanitizeArmStats(raw) {
@@ -76,9 +102,13 @@ function sanitizeArmStats(raw) {
 }
 
 function sanitizeHost(raw) {
-  const node = { lastUsed: 0, arms: {} };
+  const node = { lastUsed: 0, observations: 0, arms: {} };
   const lastUsed = Number(raw && raw.lastUsed);
   if (Number.isFinite(lastUsed) && lastUsed > 0) node.lastUsed = Math.floor(lastUsed);
+  // Raw launch count per host. Discounted pulls converge below 3, so the
+  // cold-start decision cannot use them.
+  const observations = Number(raw && raw.observations);
+  if (Number.isFinite(observations) && observations > 0) node.observations = Math.floor(observations);
   const arms = raw && raw.arms && typeof raw.arms === "object" ? raw.arms : {};
   for (const arm of ARMS) {
     const stats = sanitizeArmStats(arms[arm]);
@@ -96,6 +126,16 @@ function trimHosts(store) {
   const keep = new Set(entries.slice(entries.length - MAX_HOSTS).map(([hostname]) => hostname));
   for (const hostname of Object.keys(store.hosts)) {
     if (!keep.has(hostname)) delete store.hosts[hostname];
+  }
+}
+
+function trimArchetypes(store) {
+  const entries = Object.entries(store.archetypes || {});
+  if (entries.length <= MAX_ARCHETYPES) return;
+  entries.sort((a, b) => (Number(a[1].lastUsed) || 0) - (Number(b[1].lastUsed) || 0));
+  const keep = new Set(entries.slice(entries.length - MAX_ARCHETYPES).map(([key]) => key));
+  for (const key of Object.keys(store.archetypes)) {
+    if (!keep.has(key)) delete store.archetypes[key];
   }
 }
 
@@ -121,7 +161,15 @@ function loadStore(file = storePath()) {
       store.seq = store.hosts[hostname].lastUsed;
     }
   }
+  // v1 stores have no archetypes bucket; an invalid key is ignored rather than
+  // trusted or rewritten.
+  const archetypes = parsed.archetypes && typeof parsed.archetypes === "object" ? parsed.archetypes : {};
+  for (const [rawKey, rawNode] of Object.entries(archetypes)) {
+    if (!ARCHETYPE_KEY_RE.test(rawKey)) continue;
+    store.archetypes[rawKey] = sanitizeHost(rawNode);
+  }
   trimHosts(store);
+  trimArchetypes(store);
   return store;
 }
 
@@ -156,6 +204,17 @@ function touchHost(store, hostname) {
   return node;
 }
 
+function touchArchetype(store, key) {
+  const node = store.archetypes[key];
+  if (!node) {
+    store.archetypes[key] = { lastUsed: Date.now(), arms: {} };
+  } else {
+    node.lastUsed = Date.now();
+  }
+  trimArchetypes(store);
+  return store.archetypes[key];
+}
+
 function totalPulls(node) {
   let total = 0;
   for (const arm of ARMS) {
@@ -172,6 +231,9 @@ function ucbScore(stats, total) {
     EXPLORATION * Math.sqrt(Math.log(total + 2) / (pulls + 1));
 }
 
+// Multi-objective reward: a frame, fast, with sound, on the first rung, at the
+// requested resolution. Clamped to [-0.65, 1.15] so no single launch can
+// dominate the discounted history.
 function rewardFor(outcome = {}) {
   const firstFrame = outcome.firstFrame === true || outcome.firstFrame === 1;
   let reward = 0;
@@ -180,13 +242,35 @@ function rewardFor(outcome = {}) {
     const firstFrameMs = Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0;
     reward = 1 - 0.5 * Math.min(1, firstFrameMs / 4000);
   }
-  if (outcome.audioOk === false) reward -= 0.4;
-  return round(Math.max(-0.4, Math.min(1, reward)));
+  if (outcome.audioOk === false) reward -= 0.45;
+  const failovers = Number(outcome.failoverCount);
+  if (Number.isFinite(failovers) && failovers > 0) reward -= 0.2;
+  const targetHeight = Number(outcome.targetHeight);
+  const actualHeight = Number(outcome.actualHeight);
+  if (Number.isFinite(targetHeight) && targetHeight > 0 &&
+      Number.isFinite(actualHeight) && actualHeight > 0) {
+    reward += 0.15 * Math.min(1, actualHeight / targetHeight);
+  }
+  return round(Math.max(-0.65, Math.min(1.15, reward)));
 }
 
 // Rank only the arms that can actually be used for this origin. With no
 // history every arm has the same UCB value, so the caller's order is kept.
-function rankArms(hostname, availableArms) {
+// Cold-start blend: tau archetype observations weigh as much as the host's own
+// pulls, so a brand-new hostname inherits what its CDN/player shape taught.
+function blendedUcbScore(hostStats, archetypeStats, totalHostPulls) {
+  const pulls = Math.max(0, Number(hostStats && hostStats.pulls) || 0);
+  const reward = Number(hostStats && hostStats.reward) || 0;
+  const archetypePulls = Math.max(0, Number(archetypeStats && archetypeStats.pulls) || 0);
+  const archetypeMean = archetypePulls > 0
+    ? (Number(archetypeStats && archetypeStats.reward) || 0) / archetypePulls
+    : 0;
+  const mean = (ARCHETYPE_PRIOR_STRENGTH * archetypeMean + reward) /
+    (ARCHETYPE_PRIOR_STRENGTH + pulls);
+  return mean + EXPLORATION * Math.sqrt(Math.log(totalHostPulls + 2) / (pulls + 1));
+}
+
+function rankArms(hostname, availableArms, context) {
   const hostnameKey = normalizeHostname(hostname);
   const available = (Array.isArray(availableArms) ? availableArms : ARMS)
     .map((arm) => String(arm || ""))
@@ -195,14 +279,35 @@ function rankArms(hostname, availableArms) {
   const store = loadStore();
   const node = store.hosts[hostnameKey];
   const total = totalPulls(node);
+  const archetypeKey = archetypeKeyFor(context);
+  const archetypeNode = archetypeKey ? store.archetypes[archetypeKey] : null;
+  const coldStart = (Number(node && node.observations) || 0) < COLD_START_PULLS;
   return available
     .map((arm, index) => ({
       arm,
       index,
-      score: ucbScore(node && node.arms && node.arms[arm], total),
+      score: coldStart && archetypeNode
+        ? blendedUcbScore(node && node.arms && node.arms[arm],
+          archetypeNode.arms && archetypeNode.arms[arm], total)
+        : ucbScore(node && node.arms && node.arms[arm], total),
     }))
     .sort((a, b) => (b.score - a.score) || (a.index - b.index))
     .map((item) => item.arm);
+}
+
+// Bounded host feedback for the extension's candidate scorer: an EMA of the
+// discounted mean reward mapped onto the scorer's [-10, +20] site-memory band.
+function siteMemoryScore(hostname) {
+  const hostnameKey = normalizeHostname(hostname);
+  if (!hostnameKey) return 0;
+  const node = loadStore().hosts[hostnameKey];
+  const pulls = totalPulls(node);
+  if (!(pulls > 0)) return 0;
+  let reward = 0;
+  for (const arm of ARMS) reward += Number(node.arms[arm] && node.arms[arm].reward) || 0;
+  const mean = Math.max(-1.15, Math.min(1.15, reward / pulls));
+  const scaled = round(mean * (SITE_MEMORY_MAX / 1.15));
+  return Math.max(SITE_MEMORY_MIN, Math.min(SITE_MEMORY_MAX, scaled));
 }
 
 // Discount every arm's history before adding this outcome, so a CDN that was
@@ -214,6 +319,7 @@ function recordOutcome(hostname, arm, outcome = {}) {
   if (!hostnameKey || !ARM_SET.has(armKey)) return null;
   const store = loadStore();
   const node = touchHost(store, hostnameKey);
+  node.observations = (Number(node.observations) || 0) + 1;
   for (const key of Object.keys(node.arms)) {
     const stats = node.arms[key];
     stats.pulls = round(stats.pulls * GAMMA);
@@ -224,6 +330,21 @@ function recordOutcome(hostname, arm, outcome = {}) {
   stats.pulls = round(stats.pulls + 1);
   stats.reward = round(stats.reward + reward);
   node.arms[armKey] = stats;
+  // The same outcome also teaches the (cdn|player) archetype bucket. The
+  // context comes from the outcome itself, never from the URL.
+  const archetypeKey = archetypeKeyFor(outcome);
+  if (archetypeKey) {
+    const archetypeNode = touchArchetype(store, archetypeKey);
+    for (const key of Object.keys(archetypeNode.arms)) {
+      const arm = archetypeNode.arms[key];
+      arm.pulls = round(arm.pulls * GAMMA);
+      arm.reward = round(arm.reward * GAMMA);
+    }
+    const archetypeStats = archetypeNode.arms[armKey] || { pulls: 0, reward: 0 };
+    archetypeStats.pulls = round(archetypeStats.pulls + 1);
+    archetypeStats.reward = round(archetypeStats.reward + reward);
+    archetypeNode.arms[armKey] = archetypeStats;
+  }
   const saved = saveStore(store);
   return {
     hostname: hostnameKey,
@@ -276,10 +397,17 @@ module.exports = {
   GAMMA,
   EXPLORATION,
   MAX_HOSTS,
+  MAX_ARCHETYPES,
+  STORE_VERSION,
+  ARCHETYPE_PRIOR_STRENGTH,
   storePath,
+  loadStore,
   normalizeHostname,
+  normalizeArchetypeKey,
+  archetypeKeyFor,
   rewardFor,
   rankArms,
+  siteMemoryScore,
   recordOutcome,
   armForEntry,
   hostnameForEntry,

@@ -47,7 +47,7 @@ describe("origin strategy store", () => {
       assert.deepEqual(Object.keys(store.hosts), ["cdn.example.test"]);
       assert.equal(store.hosts["cdn.example.test"].arms["synthesized-master"].pulls, 0.9);
       assert.equal(store.hosts["cdn.example.test"].arms["direct-primary"].pulls, 1);
-      assert.equal(store.hosts["cdn.example.test"].arms["direct-primary"].reward, 0.35);
+      assert.equal(store.hosts["cdn.example.test"].arms["direct-primary"].reward, 0.3);
     });
   });
 
@@ -120,8 +120,11 @@ describe("origin strategy store", () => {
     assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 0, audioOk: true }), 1);
     assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 2000, audioOk: true }), 0.75);
     assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 4000, audioOk: true }), 0.5);
-    assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 4000, audioOk: false }), 0.1);
-    assert.equal(strategy.rewardFor({ firstFrame: false, audioOk: false }), -0.4);
+    // Commit 5: the audio miss weighs -0.45 and the reward clamps to
+    // [-0.65, 1.15]; a failover and a resolution miss subtract further.
+    assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 4000, audioOk: false }), 0.05);
+    assert.equal(strategy.rewardFor({ firstFrame: false, audioOk: false }), -0.45);
+    assert.equal(strategy.rewardFor({ firstFrame: true, firstFrameMs: 2000, failoverCount: 1 }), 0.55);
   });
 
   it("classifies ladder rungs into the four arms", () => {
