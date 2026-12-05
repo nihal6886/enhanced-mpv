@@ -3,8 +3,14 @@
 // Keep stream ranking policy usable by both this classic service worker and
 // Node's golden tests.  importScripts is unavailable in the VM test harness,
 // which preloads the same file on globalThis instead.
-if (typeof globalThis.importScripts === "function") globalThis.importScripts("shared/stream-score.js");
+if (typeof globalThis.importScripts === "function") {
+  globalThis.importScripts("shared/stream-score.js", "shared/token-horizon.js");
+}
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
+const sharedTokenHorizon = globalThis.EnhancedMpvTokenHorizon || null;
+const remainingTokenHorizonMs = sharedTokenHorizon && typeof sharedTokenHorizon.remainingHorizonMs === "function"
+  ? sharedTokenHorizon.remainingHorizonMs
+  : () => null;
 // fMP4 init boxes are never playable on their own; keep one definition in the
 // shared scorer and fall back inline when a test harness preloads only this file.
 const isInitSegment = sharedStreamScore && typeof sharedStreamScore.isInitSegment === "function"
@@ -582,6 +588,8 @@ async function sendPrepareHint(tabId) {
     // The host prepare worker probes the top candidates; for a signed manifest
     // that is another pre-launch request that can spend the token.
     if (skipPreLaunchProbe(planMessage.intent.candidates[0])) return;
+    const horizonMs = remainingTokenHorizonMs(planMessage.intent.candidates[0].url, Date.now());
+    if (horizonMs != null && horizonMs <= TOKEN_PREWARM_HORIZON_MS) return;
     await nativeSend({ ...planMessage, action: "prepare" });
   } catch { /* prepare is best effort; the click still probes */ }
 }
@@ -2807,6 +2815,11 @@ const STALE_STREAM_STATUS = new Set([401, 403, 404]);
 // information. The host planner probes the same URL before spawning mpv anyway,
 // so a dead fresh capture still falls back instead of launching a 403.
 const FRESH_CAPTURE_SKIP_MS = 8000;
+// A URL that carries its own expiry (exp, hdnts, KEY2, X-Amz-Expires, JWT)
+// must be refreshed from the tab before it dies, not launched as a 403.
+const TOKEN_REFRESH_HORIZON_MS = 12000;
+// Do not spend a near-expiry token on a speculative prewarm probe.
+const TOKEN_PREWARM_HORIZON_MS = 15000;
 
 // Tokenized proxy manifests (FebBox / hls.shegu.net style) sign the URL for the
 // page's own player. Every extension probe (liveness, pre-resolve, prepare hint,
@@ -2987,6 +3000,28 @@ async function refreshStaleCandidate(payload) {
   const selected = candidates[0];
   if (!selected || selected.kind === "page" || selected.url === source.pageUrl) {
     return { checked: false, pageLaunch: false };
+  }
+  // A signed URL with a known deadline is refreshed from the live player even
+  // when it was captured seconds ago: freshness of the capture says nothing
+  // about the lifetime of the token inside it.
+  const horizonMs = remainingTokenHorizonMs(selected.url, Date.now());
+  if (horizonMs != null && horizonMs <= TOKEN_REFRESH_HORIZON_MS) {
+    const nearTabId = Number.isInteger(source.tabId) ? source.tabId : 0;
+    const state = nearTabId > 0 ? await getTabVideoState(nearTabId, selected.frameId) : null;
+    const live = liveCandidateFromState(state);
+    if (live && live.url && live.url !== selected.url) {
+      const next = mergeLiveCandidate(nearTabId, selected, live);
+      source.candidates = [next, ...candidates.slice(1).filter((item) => item && item.url !== next.url)];
+      bgLog("stream freshness: near-expiry token replaced by the live player URL");
+      return { checked: true, refreshed: true, nearExpiry: true, pageLaunch: false };
+    }
+    if (source.pageUrl && isYtdlPage(source.pageUrl)) {
+      bgLog("stream freshness: near-expiry token, falling back to the page rung");
+      return { checked: true, refreshed: false, nearExpiry: true, pageLaunch: true };
+    }
+    // No live copy yet: keep the captured URL rather than spending it on a
+    // probe. The host planner still gates it before mpv starts.
+    return { checked: true, refreshed: false, nearExpiry: true, pageLaunch: false };
   }
   const capturedAt = Number(selected.capturedAt) || 0;
   if (capturedAt > 0 && Date.now() - capturedAt < FRESH_CAPTURE_SKIP_MS) {

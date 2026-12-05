@@ -60,6 +60,28 @@ describe("prepare cache", () => {
     }
   });
 
+  it("caps the cache TTL five seconds before a signed URL expires", () => {
+    const now = 1767225600000;
+    const expSeconds = Math.floor(now / 1000) + 20;
+    const url = "https://cdn.example.test/live.m3u8?exp=" + expSeconds;
+    const cacheDir = path.join(tempDir(), "prepare");
+    const entry = prepare.writePrepared(masterProbe(url), { cacheDir, now });
+    assert.equal(entry.expiresAt, expSeconds * 1000 - 5000);
+    assert.ok(prepare.readPrepared(url, { cacheDir, now: expSeconds * 1000 - 6000 }));
+    assert.equal(prepare.readPrepared(url, { cacheDir, now: expSeconds * 1000 - 4000 }), null,
+      "the entry dies with the token, not the 60 s prepare TTL");
+  });
+
+  it("never caches a token that was already expired", () => {
+    const now = 1767225600000;
+    const cacheDir = path.join(tempDir(), "prepare");
+    const url = "https://cdn.example.test/dead.m3u8?exp=" + (Math.floor(now / 1000) - 1);
+    const entry = prepare.entryFromProbe(masterProbe(url), { now });
+    assert.equal(entry.expiresAt < now, true);
+    prepare.writePrepared(masterProbe(url), { cacheDir, now });
+    assert.equal(prepare.readPrepared(url, { cacheDir, now }), null);
+  });
+
   it("evicts a prepared entry whose synthesized master was swept", () => {
     const cacheDir = path.join(tempDir(), "prepare");
     const localPath = path.join(os.tmpdir(),

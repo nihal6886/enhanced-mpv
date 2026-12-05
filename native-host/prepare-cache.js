@@ -13,6 +13,7 @@ const { defaultCacheDir, atomicWriteJson, readJsonSafe } = require("./resolve-ca
 const { verifyCandidates, synthesizeMaster, splitAudioFor, isSignedManifestCandidate,
   sweepSynthesizedMasters, SYNTHESIZED_MASTER_TTL_MS } = require("./stream-plan");
 const { synthesizedMasterPath } = require("./protocol");
+const { parseTokenExpiryMs } = require("./token-horizon");
 
 const PREPARE_TTL_MS = 60 * 1000;
 const PREPARE_TIMEOUT_MS = 1500;
@@ -109,10 +110,16 @@ function entryFromProbe(result, options = {}) {
   const synthesized = result && result.synthesizedMaster;
   const synthesizedPath = synthesizedMasterPath(synthesized && synthesized.localPath);
   const synthesizedExpiresAt = Number(synthesized && synthesized.expiresAt) || 0;
+  // A cached plan is only useful while its signed URL is alive. Cap the TTL
+  // five seconds before the token's own expiry so a click never picks an entry
+  // that mpv would receive as a 403.
+  const candidateUrl = result && result.candidate && result.candidate.url;
+  const expiryMs = parseTokenExpiryMs(candidateUrl, now);
+  const tokenCapMs = expiryMs == null ? Infinity : expiryMs - 5000;
   return {
-    urlHash: urlHash(result && result.candidate && result.candidate.url),
+    urlHash: urlHash(candidateUrl),
     createdAt: now,
-    expiresAt: now + ttlMs,
+    expiresAt: Math.min(now + ttlMs, tokenCapMs),
     verdict: verdictFor(result),
     reason: cleanReason(result && result.reason),
     status: Number(result && result.status) || 0,
