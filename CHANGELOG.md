@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.5.0 — 2026-12-05
+
+### Added
+
+- Token-expiry horizon oracle: `exp`, `Expires`, `e`, `hdnts`, `KEY2`, SigV4 and JWT tokens now yield one absolute expiry, the prepare cache is capped to that expiry minus 5 s, and a near-expiry capture is refreshed from the live tab before a launch or prewarm.
+- Persistent pipelined IPC session for planned launches: one socket, one write per batch, `request_id` demux, forwarded events and an event-driven `file-loaded` wait, with the one-shot `sendIpc` kept as the fallback.
+- Bounded per-tab frame graph with graph-scored cross-frame audio pairing (frame 40 + path prefix 30 + language 30, 35 gate) and a behavioral `autoPrewarm` intent (0.45 active + 0.30 playing + 0.25 hover, 0.70 gate, suppressed in background tabs).
+- Bounded per-origin strategy store: hostname-only keys, 256-host LRU, atomic `0600` writes, discounted UCB1 reordering of the plan ladder and per-launch outcome recording.
+- Closed-loop AV health supervisor for the ladder (BOOT, VIDEO_WAIT, AV_VERIFY, AUDIO_REPAIR, STEADY) driven by `aid` plus `audio-params/samplerate`, one `audio-add` repair after 1.5 s of silence and a no-audio failover 1.5 s later, guarded on paused rungs and the last rung. The host announces the planned audio before the split-audio attach.
+- Lexical/structural subtitle classifier: four-class entropy, digit-ratio gating, an ad-slate ratio penalty, fixed-grid storyboard rejection in Lua and `vtt-converter`, BCP-47/ISO-639 language folding and wanted-language pre-ranking before the top-3 slice.
+- Loading overlay: Paper & Ink micro-stage badge (PROBING, SYNTHESIZING, BUFFERING) and a 110 ms curtain-lift reveal.
+
+### Fixed
+
+- Split-audio attach now happens at `file-loaded` instead of after the first frame, rides in one `batchSend` with the planned-audio hint, and shares a single `file-loaded` wait with subtitles. It never attaches before the player answers IPC, so a pipe that does not exist yet can no longer swallow the `audio-add`.
+- An unverified fallback winner keeps its captured audio sibling even when that sibling's own probe failed, so a fallback launch is no longer silent video.
+- The ladder supervisor takes one 50 ms health tick right after `file-loaded` when a paired audio URL is armed, and cancels it on end-file, failover or quit.
+- Repaired the chat-export identifier corruption in `loading-screen.lua`, restored the `smooth_velocity`, `predict_target` and `stage_label` helpers it calls, and added a `CORE.*` API-parity test that fails on any future drift.
+- CI installs `luacheck` and `luajit` before `npm test` on Linux and macOS, so the five Lua unit tests run instead of skipping.
+- Aligned the extension manifest, Inno Setup `MyAppVersion`, the subtitle-service user agent and `package-lock.json` on 1.5.0.
+
 ## 1.4.1 — 2026-12-04
 
 ### Fixed
