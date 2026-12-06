@@ -2,12 +2,15 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const {
   FAST_START_OPTIONS,
   DEFAULT_YTDL_EXTRACTOR_ARGS,
   escapeMpvListValue,
   buildYtdlRawOptions,
   buildPerFileOptions,
+  LAVF_IO_OPTION_LIST,
 } = require("../mpv-options");
 const { prepareCandidateStreams } = require("../stream-prep");
 
@@ -100,4 +103,12 @@ test("shared video/audio headers let mpv fetch split HLS directly", async () => 
   }, { master: async () => { throw new Error("relay should not be used"); } });
   assert.equal(result.isMasterRelay, false);
   assert.equal(result.playAudioUrl, "https://audio.test/a.m3u8");
+});
+test("lavf options bound probesize and analyzeduration and mpv.conf enables icc-cache", () => {
+  assert.ok(LAVF_IO_OPTION_LIST.includes("probesize=262144"));
+  assert.ok(LAVF_IO_OPTION_LIST.includes("analyzeduration=500000"));
+  assert.ok(LAVF_IO_OPTION_LIST.includes("allowed_extensions=ALL"));
+  const conf = fs.readFileSync(path.join(__dirname, "..", "..", "mpv-config", "mpv.conf"), "utf8");
+  assert.match(conf, /^icc-cache=yes$/m);
+  assert.match(conf, /^icc-cache-dir=~~\/cache\/icc$/m);
 });
