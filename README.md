@@ -20,7 +20,7 @@
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="docs/screenshots/player-ui.gif"alt="Player UI" width="100%" /><br>
+      <img src="docs/screenshots/player-ui.gif" alt="Player UI" width="100%" /><br>
       <strong>The player</strong><br>
       <sub>ModernZ controls · thumbfast previews · Anime4K presets</sub>
     </td>
@@ -56,7 +56,7 @@ mpv is never forked or rebuilt. The project is Lua, `mpv.conf`, JavaScript, and 
 | Capability | Stock mpv | Browser `<video>` | Enhanced MPV |
 |---|---|---|---|
 | **Stream capture and auth** | Copy URLs and headers by hand | Locked in the tab | Cross-frame sniffer that keeps per-iframe `Referer`, `Origin`, `Cookie`, `User-Agent` |
-| **Split-audio HLS** | Manual `--audio-file` | In-tab only | Audio paired automatically, attached with `audio-add`, relayed locally when protected (`stream-relay.js`) |
+| **Split audio & disguised segments** | Manual `--audio-file` | In-tab only | Video-only HLS, DASH, and progressive streams pair with audio-only or extensionless tracks, attach with `audio-add`, relay locally when protected, and strip fake PNG/JPEG/GIF/BMP headers (`stream-relay.js`) |
 | **Expiring signed URLs** | 403 once the token dies | Tab-bound | `token-horizon.js` reads the expiry already inside the URL and skips preparing manifests about to die. The page stays as the last failover rung to mint a fresh signature |
 | **Origin routing** | None | Single CDN | `player-taxonomy.js` classifies CDN/player archetypes and feeds a contextual UCB1 bandit (`origin-strategy.js`) that ranks winning origins higher |
 | **Startup and IPC** | Cold process per URL | Instant | Speculative `prewarm` / `prepare`, hover-triggered probing, one persistent pipelined IPC session (`ipc-batch.js`) |
@@ -204,13 +204,13 @@ sequenceDiagram
 
 ### Stream selection
 
-A deterministic scorer ranks every captured stream, with offline weight calibration via `node scripts/train-scorer.js`. Live traffic is the strongest signal: if the browser is downloading segments for a manifest, that manifest beats stubs and dead playlists. Muxed masters beat proxy wrappers, `player-taxonomy.js` identifies CDN/player archetypes for cold-start priors, and pages yt-dlp supports (YouTube, Vimeo, Twitch, Reddit, X, Dailymotion, Bilibili) use the clean page URL instead of raw chunk URLs.
+A deterministic scorer ranks every captured stream, with offline weight calibration via `node scripts/train-scorer.js`. Live traffic is the strongest signal: if the browser is downloading segments for a manifest, that manifest beats stubs and dead playlists. Muxed masters beat proxy wrappers, `player-taxonomy.js` identifies CDN/player archetypes for cold-start priors, and pages yt-dlp supports (YouTube, Vimeo, Twitch, Reddit, X, Dailymotion, Bilibili) use the clean page URL instead of raw chunk URLs. Ad/tracker URLs, DOM ad containers, and VAST/SSAI ad pods are filtered out, progressive captures require `Accept-Ranges: bytes` and a 256 KB floor, and the popup dedupes wrapped/same-path playlists.
 
-Limits: 50 tracked streams per tab (LRU), one in-flight manifest probe per URL, 2.5 s manifest and 1.5 s liveness timeouts, no polling loops. If a stream dies, mpv moves to the next rung of the ladder.
+Limits: 50 tracked streams per tab (LRU), one in-flight manifest probe per URL, 3 video probe slots reserved alongside up to 2 split-audio probes, 2.5 s manifest and 1.5 s liveness timeouts, no polling loops. If a stream dies, mpv moves to the next rung of the ladder.
 
 ### Split audio and protected streams
 
-A video-only HLS playlist is paired with the best audio-only playlist from the same tab, and the pair survives verification, promotion, demotion, and MSE quality switches (re-binding split audio on quality upgrades). If the audio is protected, the host starts an authenticated localhost relay and attaches the audio with `audio-add` after `file-loaded`. The relay includes an in-memory segment ring (32 MiB, or 8 MiB under 8 GiB RAM) for protected playlists and first segments.
+A video-only HLS, DASH, or progressive stream is paired with the best audio-only or extensionless `Content-Type` audio track from the same tab, and the pair survives verification, promotion, demotion, and MSE quality switches (re-binding split audio on quality upgrades). If the audio or video is protected or uses disguised segments (fake `PNG`, `JPEG`, `GIF`, or `BMP` headers prepended to MPEG-TS/fMP4), the host starts an authenticated localhost relay (`stream-relay.js`) that strips fake headers and attaches header-gated audio with `audio-add` after `file-loaded` (and during `AUDIO_REPAIR`). The relay includes an in-memory segment ring (32 MiB, or 8 MiB under 8 GiB RAM) for protected playlists and first segments.
 
 ### Subtitles
 
@@ -296,14 +296,20 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 | `nativeAudioLanguages` | `["eng","en"]` | Audio languages treated as native |
 | `videoQuality` | `"best"` | Max quality for yt-dlp page launches (`2160`, `1440`, `1080`, `720`) |
 | `ytdlFormat` | `"bestvideo*+bestaudio/best"` | Override the yt-dlp format. The default maps to a non-AV1 chain capped by `videoQuality` |
+| `ytdlExtractorArgs` | `"youtube:player_client=default,web;skip=hls,dash"` | Extractor arguments passed to `yt-dlp` |
+| `subtitleLangs` | `"en,en-US,en-GB"` | Subtitle language filter for `yt-dlp` launches |
 | `keepWarm` | `true` | `Ctrl+Q` parks mpv for a faster relaunch |
 | `queueMode` / `launchMode` | `"replace"` | Replace or queue on launch |
 | `autoIntercept`, `autoInterceptDomains` | `false`, `[]` | Auto-capture on chosen sites |
 | `clipboardWatch` | `false` | Watch the clipboard for URLs |
 | `prepareStreams`, `pointerPrewarm` | `true` | Probe ahead of the click |
 | `verifiedPrimary`, `verifySegmentFetch` | `true` | Only promote streams whose manifest (and first segment) answered |
+| `synthesizedMasterTtlMs` | `30000` | TTL (ms) before generated local master playlists are removed |
 | `pageRung` | `true` | Keep the page as the last failover rung |
 | `performanceGovernorTier` | `"auto"` | Scales loader and script work to your machine |
+| `readaheadRamp` | `false` | Ramp demuxer readahead from `startReadaheadSecs` to `playReadaheadSecs` |
+| `startReadaheadSecs`, `playReadaheadSecs` | `1.5`, `15` | Initial and steady-state readahead seconds when `readaheadRamp` is on |
+| `ytdlpUnpackedDir` | `""` | Custom unpacked `yt-dlp` directory on Windows (empty uses `%LOCALAPPDATA%\EnhancedMPV\yt-dlp`) |
 | `profiles` | Anime Upscale, Battery Saver, Cinema HDR | Switchable from the player menu |
 | `opensubtitles` | empty | API credentials for hash search |
 
@@ -355,7 +361,7 @@ This project avoids numbers it can't back up.
 
 ```bash
 npm ci
-npm test                 # node --test, about 500 tests
+npm test                 # node --test, 580+ tests
 npm run tokens:check     # token parity across CSS, Lua, HTML, and Inno Setup
 npm run lint:js          # ESLint over extension, host, and scripts
 npm run lint:manifest    # manifest and icon checks
