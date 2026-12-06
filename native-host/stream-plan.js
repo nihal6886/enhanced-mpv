@@ -1124,51 +1124,54 @@ function pathDirectories(rawUrl) {
   }
 }
 
-// A sibling audio playlist usually lives under the same signed proxy path as
-// the video (e.g. /proxy/video/1/.../audio.m3u8 beside .../video.m3u8), while
-// an unrelated root-level audio URL shares none of those directories.
+// A sibling audio playlist usually lives under the same directory path as the
+// video, while an unrelated root-level audio URL shares none of those
+// directories. Compare the leading directory segments and normalize by the
+// longer path so nested sibling variants still rank above strangers.
 function pathPrefixScore(url, winnerUrl) {
   const left = pathDirectories(url);
   const right = pathDirectories(winnerUrl);
+  const longest = Math.max(left.length, right.length);
+  if (!longest) return 0;
   let shared = 0;
   while (shared < left.length && shared < right.length && left[shared] === right[shared]) {
     shared += 1;
   }
-  return Math.min(15, shared * 5);
+  return (shared / longest) * 15;
 }
 
-function signedQueryKeySet(rawUrl) {
+function queryKeys(rawUrl) {
   try {
-    const keys = new Set();
-    for (const key of new URL(rawUrl).searchParams.keys()) {
-      if (SIGNED_QUERY_RE.test(key)) keys.add(key.toLowerCase());
-    }
-    return keys;
+    return new Set(new URL(rawUrl).searchParams.keys());
   } catch {
     return new Set();
   }
 }
 
-// KEY0/KEY2/sign are minted as one token family for the video and its paired
-// audio. An unrelated audio URL may share the host but not these keys.
-function signedQueryKeyScore(url, winnerUrl) {
-  const left = signedQueryKeySet(url);
-  if (!left.size) return 0;
-  for (const key of signedQueryKeySet(winnerUrl)) {
-    if (left.has(key)) return 10;
+// Query parameter names are a generic signature of a stream family: paired
+// renditions normally repeat the same names even when their values differ.
+// Jaccard similarity rewards overlap and penalizes unrelated parameter sets.
+function queryKeyScore(url, winnerUrl) {
+  const left = queryKeys(url);
+  const right = queryKeys(winnerUrl);
+  const union = new Set([...left, ...right]);
+  if (!union.size) return 0;
+  let shared = 0;
+  for (const key of left) {
+    if (right.has(key)) shared += 1;
   }
-  return 0;
+  return (shared / union.size) * 10;
 }
 
 // Two audio candidates can both be playable (a DASH audio adaptation and the
 // page's own .m4a). Prefer the one on the winner's host and path, the track the
-// page is playing, and a matching signed token family before falling back to
-// the first candidate.
+// page is playing, and a matching query-key shape before falling back to the
+// first candidate.
 function audioPairScore(url, language, winnerUrl, wantedLanguage) {
   let score = 0;
   if (sameOriginHost(url, winnerUrl)) score += 20;
   score += pathPrefixScore(url, winnerUrl);
-  score += signedQueryKeyScore(url, winnerUrl);
+  score += queryKeyScore(url, winnerUrl);
   const languageKey = String(language || "").toLowerCase().split(/[-_]/)[0];
   const wantedKey = String(wantedLanguage || "").toLowerCase().split(/[-_]/)[0];
   if (languageKey && wantedKey && languageKey === wantedKey) score += 10;

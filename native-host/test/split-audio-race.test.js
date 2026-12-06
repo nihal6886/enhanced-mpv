@@ -264,10 +264,10 @@ test("buildPlan carries split audio onto non-synthesized progressive fallback ru
     "non-synthesized progressive fallback must keep the split audio");
 });
 
-test("splitAudioFor prefers the audio sibling sharing the video path and signed keys", () => {
-  const videoUrl = "https://hls.shegu.net/a/b/c/video.m3u8?KEY0=1&KEY2=2&sign=x";
-  const siblingUrl = "https://hls.shegu.net/a/b/c/d/e/f/audio.m3u8?KEY0=1&KEY2=2&sign=x";
-  const unrelatedUrl = "https://hls.shegu.net/root.m3u8?IP=1&audio=1";
+test("splitAudioFor prefers the audio sibling sharing the video path and query-key shape", () => {
+  const videoUrl = "https://cdn.example.test/media/show/video.m3u8?alpha=1&beta=2&gamma=3";
+  const siblingUrl = "https://cdn.example.test/media/show/renditions/audio.m3u8?alpha=1&beta=2&gamma=3";
+  const unrelatedUrl = "https://cdn.example.test/root.m3u8?delta=4";
   const winner = {
     candidate: { url: videoUrl, kind: "hls-video-only", headers: { ...HEADERS } },
     ok: true,
@@ -282,7 +282,7 @@ test("splitAudioFor prefers the audio sibling sharing the video path and signed 
   }, [winner]);
   assert.ok(split, "a split-audio sibling must be paired");
   assert.equal(split.url, siblingUrl,
-    "the shared proxy path and signed token family must beat the unrelated root audio");
+    "shared directories and query parameter names must beat the unrelated root audio");
 });
 
 class FakeChild extends EventEmitter {
