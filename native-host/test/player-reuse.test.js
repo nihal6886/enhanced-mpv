@@ -401,6 +401,65 @@ describe("standby player reuse", () => {
     assert.equal(reused.kind, "planned", "the reused player is no longer a standby");
   });
 
+  it("reuses a live standby for an hls-synthesized primary master", async () => {
+    const pipe = writeStandby();
+    const localPath = path.join(dir, "enhanced-mpv-synthesized.m3u8");
+    fs.writeFileSync(localPath, "#EXTM3U\n");
+    const sent = [];
+    const session = {
+      send(command) {
+        sent.push(command);
+        const name = command[0] === "get_property" ? command[1] : "";
+        if (name === "pid") return Promise.resolve({ error: "success", data: 7001 });
+        if (name === "time-pos") return Promise.resolve({ error: "success", data: 3.5 });
+        if (name === "idle-active") return Promise.resolve({ error: "success", data: true });
+        return Promise.resolve({ error: "success", data: null });
+      },
+      batchSend(commands) {
+        sent.push(...commands);
+        return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
+      },
+      close() { /* the standby keeps running */ },
+    };
+    let spawns = 0;
+    const res = await launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "https://cdn.example.test/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, {
+      registryFile,
+      lockTimeoutMs: 500,
+      retireTimeoutMs: 0,
+      pollMs: 5,
+      idleQuitGraceMs: 0,
+      noFrameTimeoutMs: 2000,
+      config: { keepWarm: true, synthesizedMasterTtlMs: 0 },
+      standbyPipe: pipe,
+      openIpcSession: () => session,
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { spawns += 1; throw new Error("a live standby must not be replaced by a spawn"); },
+      isProcessAlive: (pid) => pid === 7001,
+      buildPlan: async () => ({
+        primary: {
+          url: localPath,
+          localPath,
+          kind: "hls-synthesized",
+          title: "Synthesized Video",
+          headers: {},
+        },
+        fallbacks: [],
+        subs: [],
+        reasons: [],
+      }),
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.standbyReused, true);
+    assert.equal(spawns, 0, "the standby must be reused, not replaced");
+    const loads = sent.filter((command) => command[0] === "loadfile");
+    assert.equal(loads.length, 1);
+    assert.equal(loads[0][1], localPath, "the local synthesized master must load over the standby pipe");
+  });
+
   it("relays header-bearing audio when a standby is reused without global headers", async () => {
     const pipe = writeStandby();
     const sent = [];

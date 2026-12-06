@@ -1392,7 +1392,7 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   // requested offset instead of decoding the playlist from segment 0.
   const resumeStart = Number(entry.start);
   if (Number.isFinite(resumeStart) && resumeStart > 0) {
-    lines.push("#EXT-X-START:TIME-OFFSET=" + Math.floor(resumeStart) + ",PRECISE=YES");
+    lines.push("#EXT-X-START:TIME-OFFSET=" + Math.floor(resumeStart));
   }
   audio.forEach((item, index) => {
     const attrs = [

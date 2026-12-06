@@ -1262,6 +1262,11 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
         "--sub-auto=fuzzy",
         ...(slangs ? ["--slang=" + slangs] : []),
         ...LAVF_IO_OPTION_LIST.map((option) => "--demuxer-lavf-o-append=" + option),
+        // A reused standby can be handed a host-owned hls-synthesized master in
+        // os.tmpdir(); allow that playlist shape and let ffmpeg read the local
+        // master plus its remote children after the IPC loadfile.
+        "--load-unsafe-playlists=yes",
+        "--demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto",
         "--script-opts=" + buildScriptOptsValue({ ladder: true, ytdlPath: planYtdlPath(cfg, deps) }),
       ], {
         stdio: "ignore",
@@ -1862,10 +1867,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const ladderEntries = [plan.primary, ...plan.fallbacks].filter((rung) => rung && rung.url);
   const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
   // A pre-warmed standby player is already running and only needs the ladder
-  // loaded over its pipe. A synthesized master is a local temp file, so the
-  // pipe may only be handed it when the entry really is a local/plain URL.
-  const standbyUsable = cfg.keepWarm !== false && !primaryRelayToken &&
-    (!isSynthesizedEntry(plan.primary) || isSafeUrl(plan.primary.url) || isLoopbackUrl(plan.primary.url));
+  // loaded over its pipe. An hls-synthesized master is a host-owned local file
+  // in os.tmpdir(): the standby is spawned with load-unsafe-playlists and the
+  // file+http protocol whitelist, so it can open that master and its remote
+  // children exactly like a cold planned spawn.
+  const standbyUsable = cfg.keepWarm !== false && !primaryRelayToken;
   if (standbyUsable && (!deps.spawn || deps.standbyPipe)) {
     // Read the standby under the registry lock: a concurrent prewarm or launch
     // must not hand back a record that is already being retired.

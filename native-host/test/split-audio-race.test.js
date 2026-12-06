@@ -429,10 +429,10 @@ test("synthesizeMaster resumes at the planned offset with EXT-X-START", () => {
   };
   const resumed = make(45);
   assert.ok(resumed && resumed.localPath, "a resume entry still synthesizes a master");
-  assert.match(read(resumed), /^#EXT-X-START:TIME-OFFSET=45,PRECISE=YES$/m);
+  assert.match(read(resumed), /^#EXT-X-START:TIME-OFFSET=45$/m);
   // A fractional offset is floored so the tag stays an integer second.
   const rounded = make(44.9);
-  assert.match(read(rounded), /^#EXT-X-START:TIME-OFFSET=44,PRECISE=YES$/m);
+  assert.match(read(rounded), /^#EXT-X-START:TIME-OFFSET=44$/m);
   for (const start of [0, null, undefined]) {
     const master = make(start);
     assert.ok(master && master.localPath);
