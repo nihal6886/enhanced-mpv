@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.6.0 — 2026-12-06
+
+### Added
+
+- `icc-cache` in `mpv-config/mpv.conf`, a `1.5 s` VOD / `0.5 s` live pre-reveal buffer in `loading-screen.lua`, a live-traffic direct fast-path with lazy standby `mpv` prewarm (`superviseStandbyPlayback`), SSAI ad-pod stripping (`stripSsaiAdPods`) with an `EXTINF` budget and `#EXT-X-DISCONTINUITY` termination, `1.025x` live-edge catchup in `stream-controller.lua`, and generic `open-menu` routing in `player-menus.lua` for ModernZ.
+- Legacy `uosc` menu callers in `enhanced-mpv.lua` and `smart-sub-manager.lua` now target `player_menus`, so `/`, `Ctrl+Shift+B`, the profiles menu, subtitle delay and cloud subtitle menus open in the ModernZ UI, with item hints shown inline.
+
+### Fixed
+
+- Removed `#EXT-X-START` from `synthesizeMaster` (resumed HLS seeks now run post-`file-loaded` concurrently with subtitle attachment), paused the `2.5 s` post-load stall clock during active `seeking`, raised `LAVF_IO_OPTIONS` (`probesize=2097152,analyzeduration=2000000`), skipped redundant pre-launch probes on `liveBoosted` candidates, parallelized `cookiesForUrl` hops, and cancelled pending audio probes immediately when the winning video candidate already carries `audioUrl`.
+
+### Docs & UI
+
+- Updated `README.md` installer details to match `installer/setup.iss` (`scripts/build-release.ps1`), cleaned up `uosc` references, and tightened `browser-extension/popup.html` above-the-fold layout.
+
 ## 1.5.0 — 2026-12-05
 
 ### Added

@@ -27,6 +27,7 @@ local HOVER_BG = TOKENS.ass.surfaceHover
 
 local menu_overlay = mp.create_osd_overlay("ass-events")
 local active_menu = nil
+local custom_title = nil
 local menu_items = {}
 local selected_index = 1
 local performance_tier = 0
@@ -277,6 +278,10 @@ local function build_menu_ass(title, items, selected)
       "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c%s\\3c%s\\alpha&H10&}{\\p1}" ..
       "m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
        x - 8, row_y - 4, ass_rgb(bg_color), ass_rgb(border), w - 20, w - 20, row_h - 6, row_h - 6))
+    if item.hint and item.hint ~= "" then
+      display_label = display_label .. "  [" .. item.hint .. "]"
+    end
+
     table.insert(ass, string.format("{\\an7\\pos(%d,%d)\\fs22\\bord0\\shad0\\1c%s}%s%s", x + 6,
        row_y + 2, ass_rgb(text_color), prefix, safe_ass_text(display_label)))
   end
@@ -311,6 +316,7 @@ end
 
 local function show_menu(menu_type)
   active_menu = menu_type
+  custom_title = nil
   selected_index = 1
 
   if menu_type == "quality" then
@@ -392,6 +398,7 @@ hide_menu = function()
   unbind_menu_nav()
   if not active_menu then return end
   active_menu = nil
+  custom_title = nil
   menu_overlay.data = ""
   menu_overlay:remove()
 end
@@ -401,7 +408,8 @@ navigate_menu = function(direction)
   selected_index = selected_index + direction
   if selected_index < 1 then selected_index = #menu_items end
   if selected_index > #menu_items then selected_index = 1 end
-  local title = active_menu == "sources" and "Scraped Sources" or (active_menu:sub(1,1):upper() .. active_menu:sub(2))
+  local title = custom_title or (active_menu == "sources" and "Scraped Sources"
+    or (active_menu:sub(1, 1):upper() .. active_menu:sub(2)))
   menu_overlay.data = build_menu_ass(title, menu_items, selected_index)
   menu_overlay:update()
 end
@@ -410,6 +418,15 @@ activate_menu_item = function()
   if not active_menu then return end
   local item = menu_items[selected_index]
   if not item then hide_menu(); return end
+  if item.command == "ignore" then return end
+
+  if type(item.command) == "table" and #item.command > 0 then
+    local cmd = item.command
+    hide_menu()
+    local unpack_fn = rawget(table, "unpack") or unpack
+    mp.commandv(unpack_fn(cmd))
+    return
+  end
 
   if item.action == "open-sources" then
     show_menu("sources")
@@ -480,11 +497,37 @@ end)
 
 mp.register_script_message("player-menu-activate", activate_menu_item)
 
+mp.register_script_message("open-menu", function(raw)
+  local ok, menu = pcall(utils.parse_json, raw)
+  if not ok or type(menu) ~= "table" or type(menu.items) ~= "table" then return end
+  active_menu = menu.type or "custom"
+  custom_title = menu.title or "Menu"
+  menu_items = {}
+  selected_index = 1
+  for i, it in ipairs(menu.items) do
+    local cmd = type(it.value) == "table" and it.value or nil
+    local is_info = (it.value == "ignore") or (it.muted == true and not cmd)
+    table.insert(menu_items, {
+      label = tostring(it.title or ""),
+      hint = it.hint and tostring(it.hint) or "",
+      selected = it.active == true,
+      info = is_info,
+      command = cmd,
+    })
+    if it.active == true then selected_index = i end
+  end
+  menu_overlay.res_x = 1920
+  menu_overlay.res_y = 1080
+  menu_overlay.data = build_menu_ass(custom_title, menu_items, selected_index)
+  menu_overlay:update()
+  bind_menu_nav()
+end)
+
 local function set_performance_tier(value)
   performance_tier = tonumber(value) or 0
   if active_menu then
-    local title = active_menu == "sources" and "Scraped Sources"
-      or (active_menu:sub(1, 1):upper() .. active_menu:sub(2))
+    local title = custom_title or (active_menu == "sources" and "Scraped Sources"
+      or (active_menu:sub(1, 1):upper() .. active_menu:sub(2)))
     menu_overlay.data = build_menu_ass(title, menu_items, selected_index)
     menu_overlay:update()
   end

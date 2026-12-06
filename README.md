@@ -74,7 +74,7 @@ Pick one.
 
 #### Windows: Smart Web Installer (recommended)
 
-Download `EnhancedMPV-Setup.exe` from the [latest release](https://github.com/nihal6886/enhanced-mpv/releases/latest) and run it. It bundles the mpv config, native host, extension, `yt-dlp`, and a portable `node.exe`, and registers Chrome, Chromium, Edge, Brave, and Firefox.
+Download `EnhancedMPV-Setup.exe` from the [latest release](https://github.com/nihal6886/enhanced-mpv/releases/latest) and run it. It installs the compiled native host (`enhanced-mpv-host.exe`), mpv config, and extension, resolves `mpv` and `yt-dlp` on demand via `winget` (with a direct GitHub release download fallback), and registers Chrome, Chromium, Edge, Brave, and Firefox. (`installer/enhanced-mpv.iss` + `scripts/build-installer.ps1` remain in the repo as the legacy self-contained installer.)
 
 #### Windows: PowerShell one-liner
 
@@ -128,7 +128,7 @@ Then open any page with a video, click the extension icon, and hit **Launch in E
 | Launch the page's video | Popup button **Launch in Enhanced MPV**, or `Alt+M` |
 | Play a specific link | Right-click it, **Play Link in Enhanced MPV** |
 | Play or queue from the page | Context menu: **Play Now in Enhanced MPV** or **Queue in MPV** |
-| Stream won't play | Popup: **Copy mpv CLI command**, or **Fallback: Open Page URL via yt-dlp** |
+| Stream won't play | Popup: **Copy mpv CLI command**, or **Fallback via yt-dlp** |
 
 Good to know:
 

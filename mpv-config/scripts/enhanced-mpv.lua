@@ -1,6 +1,6 @@
 --[[
   enhanced-mpv.lua
-  uosc menus, dual subs, night mode, bookmarks, next-episode HUD,
+  ASS menus, dual subs, night mode, bookmarks, next-episode HUD,
   drag-drop playlists, clipboard watch, speed, A-B loop, profiles.
 ]]
 
@@ -121,7 +121,7 @@ end
 local function open_uosc_menu(menu)
   local json = utils.format_json(menu)
   if json then
-    mp.commandv("script-message-to", "uosc", "open-menu", json)
+    mp.commandv("script-message-to", "player_menus", "open-menu", json)
   end
 end
 

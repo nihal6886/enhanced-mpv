@@ -521,7 +521,7 @@ end
 local function open_uosc_menu(menu)
   local json = utils.format_json(menu)
   if not json then return end
-  mp.commandv("script-message-to", "uosc", "open-menu", json)
+  mp.commandv("script-message-to", "player_menus", "open-menu", json)
 end
 
 local function show_candidates(candidates)

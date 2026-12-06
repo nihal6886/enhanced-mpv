@@ -912,11 +912,6 @@
       font-size: 12px;
     }
 
-    .secondary-actions #fallback,
-    .secondary-actions #copyDiagnostics {
-      grid-column: 1 / -1;
-    }
-
     button {
       height: 24px;
       padding: 0 10px;
@@ -1069,23 +1064,19 @@
         <span id="platformStatus">Enhanced MPV</span>
         <img id="stickerPop" class="sticker-sprite-pop" data-src="icons/stickers/sticker-04.png" alt="" hidden aria-hidden="true" />
       </div>
-      <span class="tty-dims" aria-hidden="true">⌘⏎</span>
     </div>
 
     <div class="terminal-body">
       <header class="term-header">
         <div class="header-top">
           <div class="header-left">
-            <div class="login-banner" aria-hidden="true">native host: ipc socket</div>
             <div class="eyebrow">active tab probe</div>
           </div>
           <div class="header-right">
-            <span class="ready-pill" aria-hidden="true">READY</span>
             <span id="count" class="badge">0</span>
           </div>
         </div>
         <div class="title-row">
-          <h1>Enhanced MPV</h1>
           <div class="signal-bars" aria-hidden="true" title="Stream sniffer active">
             <i></i><i></i><i></i><i></i>
           </div>
@@ -1160,20 +1151,13 @@
       </div>
 
       <div class="row secondary-actions">
-        <button id="fallback" type="button">Fallback: Open Page URL via yt-dlp</button>
+        <button id="fallback" type="button">Fallback via yt-dlp</button>
         <button id="copyDiagnostics" type="button">Copy diagnostics</button>
       </div>
 
       <div class="row link-footer">
         <button id="linkExtension" type="button">Link Extension</button>
         <span id="linkStatus" class="muted"><span id="linkDot" class="dot"></span><span id="linkText"></span></span>
-      </div>
-
-      <div class="shell-footer" aria-hidden="true">
-        <div>
-          <span class="status-prompt">ipc</span> enhanced-mpv
-        </div>
-        <span>UTF-8</span>
       </div>
     </div>
   </main>
