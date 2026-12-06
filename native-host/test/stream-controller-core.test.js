@@ -209,6 +209,14 @@ check("audio: the last rung still attempts one repair", lev ~= nil and lev.event
 check("audio: the last rung never fails over", lastrung.on_health_tick(last_silent, 4.0) == nil)
 check("audio: the last rung stops watching", lastrung.watch_done == true)
 
+-- An active seek decodes nothing until the target segment arrives, so it must
+-- pause the 2.5 s post-load stall clock instead of killing a healthy rung.
+local seek = core.create()
+seek.on_file_loaded(1)
+check("seeking pauses the 2.5 s post-load stall clock",
+  seek.on_health_tick({ video_expected = true, decoded_vf = 0, seeking = true, playlist_count = 2 }, 1.0) == nil and
+  seek.on_health_tick({ video_expected = true, decoded_vf = 0, seeking = true, playlist_count = 2 }, 5.0) == nil)
+
 -- Pre-load stalls: a rung whose manifest never opens is failed over after
 -- 8.5 s even though file-loaded (and therefore every post-load rule) never ran.
 local pre = core.create()

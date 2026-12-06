@@ -35,7 +35,7 @@ const LAVF_ALLOW_ALL_EXTENSIONS = "allowed_extensions=ALL";
 // 4 s per read (two attempts inside the host's 12 s no-frame ceiling) and a
 // 1 s reconnect delay, so a stalled open fails forward instead of hanging.
 const LAVF_IO_OPTIONS = "rw_timeout=4000000,reconnect=1,reconnect_streamed=1,reconnect_delay_max=1," +
-  "probesize=262144,analyzeduration=500000," +
+  "probesize=2097152,analyzeduration=2000000," +
   LAVF_ALLOW_ALL_EXTENSIONS;
 // mpv's KV list options append exactly one pair per -append flag; a packed
 // comma value stays a single unparsed item.

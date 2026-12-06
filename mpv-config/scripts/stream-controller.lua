@@ -743,6 +743,7 @@ if ladder_mode then
         decoded_vf = decoded,
         cache_idle = mp.get_property_bool("paused-for-cache") or false,
         paused = mp.get_property_bool("pause") or false,
+        seeking = mp.get_property_bool("seeking") or false,
         playlist_count = mp.get_property_number("playlist-count") or 0,
         -- Silence is only a fault when this rung was supposed to carry sound.
         aid = mp.get_property("aid"),

@@ -251,9 +251,10 @@ function M.create()
     end
     -- Once a frame is displayed the video side is settled for this rung; a
     -- paused rung has no decoded frames by definition, which is user intent and
-    -- must neither start nor accumulate a stall.
+    -- must neither start nor accumulate a stall. An active seek has no decoded
+    -- frame until the target segment arrives, so it must pause the clock too.
     local video_settled = self.first_frame and (t.decoded_vf or 0) > 0
-    if video_settled or t.paused then
+    if video_settled or t.paused or t.seeking then
       self._stall_since = nil
     else
       local bad = (t.video_expected and ((t.width or 0) <= 0 or (t.decoded_vf or 0) == 0))

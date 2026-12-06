@@ -505,8 +505,8 @@ describe("launch port validation", () => {
       "--demuxer-lavf-o-append=reconnect=1",
       "--demuxer-lavf-o-append=reconnect_streamed=1",
       "--demuxer-lavf-o-append=reconnect_delay_max=1",
-      "--demuxer-lavf-o-append=probesize=262144",
-      "--demuxer-lavf-o-append=analyzeduration=500000",
+      "--demuxer-lavf-o-append=probesize=2097152",
+      "--demuxer-lavf-o-append=analyzeduration=2000000",
       "--demuxer-lavf-o-append=allowed_extensions=ALL",
     ]);
   });
