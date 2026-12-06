@@ -478,9 +478,61 @@ function isRelayedUri(uri) {
   return /^https?:\/\/127\.0\.0\.1:\d+\//.test(uri);
 }
 
+// Server-side ad insertion splices its own segments into the live playlist and
+// brackets them with SCTE-35 cue tags or an ad DATERANGE. Handing those to mpv
+// means the ad plays and the live edge drifts by the pod whole duration, so the
+// pod segments are dropped before any URI is rewritten. Content is never
+// touched: only the tags and the segment lines inside a bracketed pod go.
+function stripSsaiAdPods(text) {
+  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let inCueAd = false;
+  let inDateRangeAd = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (/^#EXT-X-CUE-OUT(?::|$)/i.test(trimmed)) {
+      inCueAd = true;
+      continue;
+    }
+    if (/^#EXT-X-CUE-IN(?::|$)/i.test(trimmed)) {
+      inCueAd = false;
+      continue;
+    }
+    if (/^#EXT-X-CUE-OUT-CONT(?::|$)/i.test(trimmed)) {
+      inCueAd = true;
+      continue;
+    }
+    if (/^#EXT-X-DATERANGE:/i.test(trimmed) &&
+        /(?:twitch-stitched-ad|SCTE35-OUT=|CLASS="[^"]*ad[^"]*"|ID="[^"]*ad[^"]*")/i.test(trimmed)) {
+      inDateRangeAd = true;
+      continue;
+    }
+    if (inDateRangeAd && /^#EXT-X-DISCONTINUITY$/i.test(trimmed)) {
+      inDateRangeAd = false;
+      continue;
+    }
+    if (inCueAd || inDateRangeAd) {
+      // A pod that runs to the end of a VOD-style playlist must not swallow
+      // the terminator, or mpv treats the playlist as live forever.
+      if (/^#EXT-X-ENDLIST$/i.test(trimmed)) {
+        inCueAd = false;
+        inDateRangeAd = false;
+        out.push(line);
+      }
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
 function rewriteManifestUrls(text, base, manifestBaseUrl) {
   // CRLF playlists would otherwise never match the line-anchored patterns.
   text = String(text).replace(/\r\n?/g, "\n");
+  // Drop SSAI ad-pod segments before any URI is rewritten: a rewritten ad
+  // segment would otherwise survive as a playable relay URL.
+  text = stripSsaiAdPods(text);
   // URI lines (segments, variant playlists): absolute or relative, resolved
   // against the playlist URL and routed through the relay.
   text = text.replace(/^([^#\s][^\s]*)$/gm, (match) => {
@@ -1039,6 +1091,7 @@ module.exports = {
   fetchWithHeaders,
   cleanupOldRelays,
   rewriteManifestUrls,
+  stripSsaiAdPods,
   activeRelays,
   prefetchStreamSegments,
   prefetchCache,

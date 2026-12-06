@@ -13,6 +13,7 @@ const {
   stopRelay,
   parseM3U8,
   rewriteManifestUrls,
+  stripSsaiAdPods,
   activeRelays,
   prefetchStreamSegments,
   prefetchCache,
@@ -664,4 +665,36 @@ test("startRelay strips a prepended fake PNG header from a .png-served TS segmen
     if (typeof server.closeAllConnections === "function") server.closeAllConnections();
     server.close();
   }
+});
+test("stripSsaiAdPods removes CUE-OUT/CUE-IN and stitched-ad segments while preserving content", () => {
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-TARGETDURATION:4",
+    "#EXTINF:4.0,",
+    "https://cdn.example.test/seg0.ts",
+    "#EXT-X-CUE-OUT:30",
+    "#EXTINF:4.0,",
+    "https://ad.example.test/ad0.ts",
+    "#EXT-X-CUE-OUT-CONT:4/30",
+    "#EXTINF:4.0,",
+    "https://ad.example.test/ad1.ts",
+    "#EXT-X-CUE-IN",
+    "#EXT-X-DATERANGE:ID=\"ad-1\",CLASS=\"twitch-stitched-ad\",DURATION=15.0",
+    "#EXTINF:4.0,",
+    "https://ad.example.test/stitched0.ts",
+    "#EXT-X-DISCONTINUITY",
+    "#EXTINF:4.0,",
+    "https://cdn.example.test/seg1.ts",
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+  const cleaned = stripSsaiAdPods(playlist);
+  assert.ok(cleaned.includes("https://cdn.example.test/seg0.ts"));
+  assert.ok(cleaned.includes("https://cdn.example.test/seg1.ts"));
+  assert.ok(!cleaned.includes("ad0.ts"));
+  assert.ok(!cleaned.includes("ad1.ts"));
+  assert.ok(!cleaned.includes("stitched0.ts"));
+  assert.ok(!cleaned.includes("EXT-X-CUE-OUT"));
+  assert.ok(cleaned.includes("#EXT-X-ENDLIST"));
 });
