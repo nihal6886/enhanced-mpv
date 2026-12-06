@@ -2812,6 +2812,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       updateFrameGraphFromTracks(state, msg, sender);
       applyPlayerGraphs(tabId, msg.playerGraphs, sender.frameId);
+      for (const inlineUrl of msg.inlineStreams || []) {
+        if (typeof inlineUrl === "string" && /^https?:\/\//i.test(inlineUrl)) {
+          addVideo(tabId, inlineUrl, { type: "inline-config", frameId: sender.frameId });
+        }
+      }
       persist(tabId);
       sendResponse({ ok: true });
       return;

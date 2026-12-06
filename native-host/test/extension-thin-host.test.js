@@ -1496,3 +1496,31 @@ describe("Phase 3: live player introspection", () => {
     );
   });
 });
+
+describe("Phase 4: inline config streams", () => {
+  it("tracks.inlineStreams registers pre-play manifest candidates before video playback", async () => {
+    const h = createBackgroundHarness();
+    const tabId = 51;
+    const tab = { id: tabId, url: "https://page.example.test/watch", title: "Movie" };
+
+    const ack = await messageBackground(
+      h,
+      {
+        type: "tracks",
+        page: { title: "Movie", url: "https://page.example.test/watch" },
+        videos: [],
+        tracks: [],
+        inlineStreams: ["https://cdn.example.test/preplay/master.m3u8"],
+      },
+      { tab, frameId: 0 },
+    );
+    assert.equal(ack.ok, true);
+
+    const payload = await h.bg.buildPayload(tab);
+    assert.equal(
+      payload.candidates.some((c) => c.url === "https://cdn.example.test/preplay/master.m3u8"),
+      true,
+      "an inline config manifest must be a pre-play candidate",
+    );
+  });
+});

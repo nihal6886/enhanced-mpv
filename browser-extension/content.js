@@ -401,6 +401,46 @@ function isAdVideo(video, primary, adSources) {
     area > 0 && primaryArea > area * 4);
 }
 
+const INLINE_STREAM_RE = /https?:\\?\/\\?\/[^\s"'`<>\\]+?\.(?:m3u8|mpd)(?:\\?\/[^\s"'`<>\\]*)?(?:\?[^\s"'`<>\\]*)?/gi;
+
+function scrapeInlineMediaUrls() {
+  const found = [];
+  const seen = new Set();
+  const pushUrl = (raw) => {
+    if (!raw || typeof raw !== "string") return;
+    const clean = raw.replace(/\\\//g, "/").replace(/&amp;/g, "&").trim();
+    if (!/^https?:\/\//i.test(clean) || seen.has(clean)) return;
+    if (/(?:^|[/?_.-])(?:ads?|doubleclick|googlesyndication|thumbs?|storyboard)(?:$|[/?_.-])/i.test(clean)) return;
+    seen.add(clean);
+    found.push(clean);
+  };
+  try {
+    for (const el of document.querySelectorAll("video, source")) {
+      for (const attr of ["src", "data-src", "data-url", "data-hls", "data-stream"]) {
+        const val = el.getAttribute && el.getAttribute(attr);
+        if (val && /\.(?:m3u8|mpd|mp4|webm)(?:$|[?#])/i.test(val)) pushUrl(val);
+      }
+    }
+  } catch { /* restricted DOM */ }
+  try {
+    const scripts = document.querySelectorAll("script");
+    const limit = Math.min(scripts.length, 30);
+    for (let i = 0; i < limit; i++) {
+      const s = scripts[i];
+      if (!s || s.src) continue;
+      const text = s.textContent || "";
+      if (!text || text.length > 131072) continue;
+      if (text.indexOf(".m3u8") === -1 && text.indexOf(".mpd") === -1) continue;
+      const matches = text.match(INLINE_STREAM_RE) || [];
+      for (const m of matches) {
+        pushUrl(m);
+        if (found.length >= 10) return found;
+      }
+    }
+  } catch { /* restricted DOM */ }
+  return found.slice(0, 10);
+}
+
 async function collect() {
   const media = await videoState();
   const nowPlaying = nowPlayingFor(activeVideo(media));
@@ -451,16 +491,18 @@ async function collect() {
   }
   const adUrls = [...adUrlSet].slice(0, 20);
 
+  const inlineStreams = scrapeInlineMediaUrls();
   return {
     type: "tracks",
     page: { title: document.title, url: location.href, referer: document.referrer, userAgent: navigator.userAgent },
     videos,
     tracks,
-    playerGraphs,
     adUrls,
     nowPlaying,
     pageResources,
     frames: frameData,
+    playerGraphs,
+    inlineStreams,
   };
 }
 

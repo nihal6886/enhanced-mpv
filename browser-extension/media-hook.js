@@ -250,6 +250,67 @@
     return /^https?:\/\//i.test(s) ? s : "";
   }
 
+  const trackedPlayers = new Set();
+
+  function trackPlayerInstance(inst) {
+    if (!inst || typeof inst !== "object") return;
+    if (trackedPlayers.size >= 16 && !trackedPlayers.has(inst)) {
+      const oldest = trackedPlayers.values().next().value;
+      if (oldest !== undefined) trackedPlayers.delete(oldest);
+    }
+    trackedPlayers.add(inst);
+  }
+
+  function patchHlsClass(HlsCtor) {
+    if (!HlsCtor || !HlsCtor.prototype || HlsCtor.prototype.__empvPatched) return;
+    HlsCtor.prototype.__empvPatched = true;
+    for (const method of ["loadSource", "attachMedia"]) {
+      const orig = HlsCtor.prototype[method];
+      if (typeof orig === "function") {
+        HlsCtor.prototype[method] = function (...args) {
+          trackPlayerInstance(this);
+          return orig.apply(this, args);
+        };
+      }
+    }
+  }
+
+  function patchShakaNamespace(shakaObj) {
+    const Player = shakaObj && shakaObj.Player;
+    if (!Player || !Player.prototype || Player.prototype.__empvPatched) return;
+    Player.prototype.__empvPatched = true;
+    for (const method of ["load", "attach"]) {
+      const orig = Player.prototype[method];
+      if (typeof orig === "function") {
+        Player.prototype[method] = function (...args) {
+          trackPlayerInstance(this);
+          return orig.apply(this, args);
+        };
+      }
+    }
+  }
+
+  function installGlobalClassTrap(prop, onSet) {
+    try {
+      if (window[prop]) onSet(window[prop]);
+      const desc = Object.getOwnPropertyDescriptor(window, prop);
+      if (desc && !desc.configurable) return;
+      let current = window[prop];
+      Object.defineProperty(window, prop, {
+        configurable: true,
+        enumerable: true,
+        get() { return current; },
+        set(val) {
+          current = val;
+          try { onSet(val); } catch { /* ignore */ }
+        },
+      });
+    } catch { /* ignore non-configurable global */ }
+  }
+
+  installGlobalClassTrap("Hls", patchHlsClass);
+  installGlobalClassTrap("shaka", patchShakaNamespace);
+
   function extractHlsGraph(inst) {
     if (!inst || !Array.isArray(inst.levels) || !inst.levels.length) return null;
     const masterUrl = normalizeHttpUrl(inst.url) ||
@@ -326,6 +387,7 @@
 
   function collectPlayerGraphs(mediaEls) {
     const candidates = new Set();
+    for (const inst of trackedPlayers) candidates.add(inst);
     for (const el of (mediaEls || [])) {
       if (!el || typeof el !== "object") continue;
       for (const prop of ["hls", "_hls", "player", "shaka", "shakaPlayer", "dashPlayer"]) {
