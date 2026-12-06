@@ -7,7 +7,7 @@
   "type": "commonjs",
   "main": "native-host/index.js",
   "scripts": {
-    "test": "node --test native-host/test",
+    "test": "node --test \"native-host/test/*.test.js\"",
     "lint:js": "eslint browser-extension native-host scripts/package-extension.js scripts/mpv-frame-sample.js --max-warnings 0",
     "lint:lua": "luacheck mpv-config/scripts",
     "lint": "npm run lint:js && npm run lint:lua && npm run lint:manifest",
