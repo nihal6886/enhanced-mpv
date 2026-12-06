@@ -1299,15 +1299,26 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
 // closed here when the batch is rejected, and null tells the caller to fall
 // through to a normal spawn.
 async function reuseStandbyPlayer(options) {
-  const { standby, ladderEntries, plan, cfg, deps } = options;
+  const { standby, ladderEntries, plan, cfg, deps, promoteValues = {} } = options;
   const openSession = deps.openIpcSession || openIpcSession;
   let session = null;
   try {
     session = openSession(standby.pipe, deps.ipcBatch || {});
     const pidReply = await session.send(["get_property", "pid"], STANDBY_REUSE_TIMEOUT_MS);
     if (!pidReply || pidReply.error !== "success") throw new Error("standby pid query failed");
+    // The standby was spawned without this launch's global header flags. Set
+    // the promotable session headers before loadfile so the initial manifest
+    // and every nested HLS child playlist inherit them.
+    const promotedCommands = [];
+    if (promoteValues["user-agent"]) {
+      promotedCommands.push(["set_property", "user-agent", promoteValues["user-agent"]]);
+    }
+    if (promoteValues.referer) {
+      promotedCommands.push(["set_property", "referrer", promoteValues.referer]);
+    }
     const commands = [
       ["set_property", "force-window", "yes"],
+      ...promotedCommands,
       ["set_property", "title", sanitizeTitle(plan.primary.title) || "Enhanced MPV"],
       ...ladderEntries.map((rung, index) => [
         "loadfile",
@@ -1337,6 +1348,9 @@ async function reuseStandbyPlayer(options) {
 // audio are attached here because the standby was spawned without them.
 async function superviseStandbyPlayback(options) {
   const { session, standby, plan, msg, deps, startedAt, send } = options;
+  const audioFiles = Array.isArray(options.audioFiles)
+    ? options.audioFiles
+    : (plan.primary && Array.isArray(plan.primary.audioFiles) ? plan.primary.audioFiles : []);
   const ipcSend = (command) => {
     try {
       return Promise.resolve(session.send(command, 500)).catch(() => null);
@@ -1358,8 +1372,8 @@ async function superviseStandbyPlayback(options) {
     // A resume seek or a subtitle must never block or fail playback.
   }
   try {
-    if (plan.primary && Array.isArray(plan.primary.audioFiles) && plan.primary.audioFiles.length) {
-      await attachPlannedAudio(plan.primary.audioFiles, standby.pipe, attachDeps);
+    if (audioFiles.length) {
+      await attachPlannedAudio(audioFiles, standby.pipe, attachDeps);
     }
   } catch {
     // A missing audio track must not end the session; the in-player ladder
@@ -1769,6 +1783,74 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     : sharedHeaderPromotion([plan.primary, ...plan.fallbacks]);
   const promoteValues = promotedHeaderValues(plan.primary, promotion);
   const planDeps = { ...deps, promote: promotion, promoteValues };
+
+  // Per-launch header-relayed audio files. An audio URL whose headers mpv's
+  // global flags cannot reproduce (Cookie/Authorization, a rung-specific
+  // Referer/Origin, or a custom header) is served from one local relay for the
+  // lifetime of this player, then closed on exit. The bookkeeping lives above
+  // the standby branch because a reused standby was spawned without this
+  // launch's global header flags and must relay its audio against an empty
+  // promotion map.
+  const audioRelayTokens = primaryRelayToken ? [primaryRelayToken] : [];
+  const relayedAudioByUrl = new Map();
+  let childExited = false;
+  const stopAudioRelay = deps.stopAudioRelay || relay.stopRelay;
+  const stopAudioRelays = () => {
+    while (audioRelayTokens.length) {
+      const token = audioRelayTokens.pop();
+      try { stopAudioRelay(token); } catch { /* already closed */ }
+    }
+    relayedAudioByUrl.clear();
+  };
+
+  // Replace any audio URL that needs per-request headers with a local relay
+  // URL. mpv's `audio-add` (and stream-controller.lua's AUDIO_REPAIR) only
+  // inherit the global CLI header flags, so a Cookie/Authorization or a
+  // differing Referer/Origin would otherwise 401/403 on the audio request.
+  const relayAudioFiles = async (files, effectivePromoteValues = promoteValues) => {
+    if (!Array.isArray(files) || !files.length) return [];
+    const startAudioRelay = deps.startAudioRelay || relay.startAudioRelay;
+    const out = [];
+    for (const audio of files) {
+      if (!audio || !audio.url) continue;
+      if (typeof startAudioRelay !== "function" || isLoopbackUrl(audio.url) ||
+          !relay.needsHeaderRelay(audio.headers, effectivePromoteValues)) {
+        out.push(audio);
+        continue;
+      }
+      const cached = relayedAudioByUrl.get(audio.url);
+      if (cached) {
+        out.push({ ...audio, url: cached });
+        continue;
+      }
+      try {
+        const relayed = await startAudioRelay(audio.url, audio.headers);
+        const relayUrl = relayed && typeof relayed === "object" ? relayed.relayUrl : relayed;
+        const token = relayed && typeof relayed === "object" ? relayed.token : null;
+        if (childExited) {
+          if (token) {
+            try { stopAudioRelay(token); } catch { /* already closed */ }
+          }
+          out.push(audio);
+          continue;
+        }
+        if (!relayUrl) {
+          out.push(audio);
+          continue;
+        }
+        if (token) audioRelayTokens.push(token);
+        relayedAudioByUrl.set(audio.url, relayUrl);
+        appendLaunchLog("[" + new Date().toISOString() + "] audio relay active for header-gated split audio");
+        out.push({ ...audio, url: relayUrl });
+      } catch {
+        // A relay failure must not drop the audio: try the direct URL so the
+        // player can still report a real HTTP status instead of silence.
+        out.push(audio);
+      }
+    }
+    return out;
+  };
+
   const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, planDeps);
   // The whole ladder is on the command line, each rung in its own per-file
   // group. Alternates appended over IPC lose the race: a rejected primary
@@ -1793,7 +1875,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       deps,
     ).catch(() => null);
     const reused = standby
-      ? await reuseStandbyPlayer({ standby, ladderEntries, plan, cfg, deps })
+      ? await reuseStandbyPlayer({ standby, ladderEntries, plan, cfg, deps, promoteValues })
       : null;
     if (reused) {
       await players.withLock(registryFile, async () => {
@@ -1810,13 +1892,25 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned launch reused standby pid=" +
         standby.pid + " in " + (Date.now() - startedAt) + "ms");
       send("started", { pid: reused.pid, thin: false, standbyReused: true });
+      // The standby was spawned without this launch's global header args, so
+      // judge every audio header against an empty promotion map: even a
+      // Referer matching the video needs the localhost relay here.
+      const standbyAudioFiles = await relayAudioFiles(plan.primary.audioFiles, {});
       // The reuse path owns the session until the player is really done: the
       // launch port must stay open (a close here reads as host-lost in
       // background.js while it is still "starting") and the same ended/failed
       // contract a spawned player emits must be reported.
-      const supervised = await superviseStandbyPlayback({
-        session: reused.session, standby, plan, msg, deps, startedAt, send,
-      });
+      let supervised;
+      try {
+        supervised = await superviseStandbyPlayback({
+          session: reused.session, standby, plan, msg, deps, startedAt, send,
+          audioFiles: standbyAudioFiles,
+        });
+      } finally {
+        // The relay lives for the standby playback only, exactly like the
+        // spawned-player path closes its relays on child exit.
+        stopAudioRelays();
+      }
       try { reused.session.close(); } catch { /* already closed */ }
       if (supervised.firstFrameMs === null) {
         // A standby that never rendered is dead weight in the registry: retire
@@ -1887,21 +1981,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
     return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
   }
-  // Per-launch header-relayed audio files. An audio URL whose headers mpv's
-  // global flags cannot reproduce (Cookie/Authorization, a rung-specific
-  // Referer/Origin, or a custom header) is served from one local relay for the
-  // lifetime of this player, then closed on exit.
-  const audioRelayTokens = primaryRelayToken ? [primaryRelayToken] : [];
-  const relayedAudioByUrl = new Map();
-  let childExited = false;
-  const stopAudioRelay = deps.stopAudioRelay || relay.stopRelay;
-  const stopAudioRelays = () => {
-    while (audioRelayTokens.length) {
-      const token = audioRelayTokens.pop();
-      try { stopAudioRelay(token); } catch { /* already closed */ }
-    }
-    relayedAudioByUrl.clear();
-  };
   // Attach the exit/first-frame listeners before the first await. A player that
   // exits immediately (rejected URL, missing binary) would otherwise emit its
   // "exit" into the void and the launch would wait out the whole no-frame
@@ -2187,54 +2266,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         ...attachDeps,
         fileLoadedWaitMs: PLAN_AUDIO_WAIT_MS,
       });
-  };
-
-  // Replace any audio URL that needs per-request headers with a local relay
-  // URL. mpv's `audio-add` (and stream-controller.lua's AUDIO_REPAIR) only
-  // inherit the global CLI header flags, so a Cookie/Authorization or a
-  // differing Referer/Origin would otherwise 401/403 on the audio request.
-  const relayAudioFiles = async (files) => {
-    if (!Array.isArray(files) || !files.length) return [];
-    const startAudioRelay = deps.startAudioRelay || relay.startAudioRelay;
-    const out = [];
-    for (const audio of files) {
-      if (!audio || !audio.url) continue;
-      if (typeof startAudioRelay !== "function" || isLoopbackUrl(audio.url) ||
-          !relay.needsHeaderRelay(audio.headers, promoteValues)) {
-        out.push(audio);
-        continue;
-      }
-      const cached = relayedAudioByUrl.get(audio.url);
-      if (cached) {
-        out.push({ ...audio, url: cached });
-        continue;
-      }
-      try {
-        const relayed = await startAudioRelay(audio.url, audio.headers);
-        const relayUrl = relayed && typeof relayed === "object" ? relayed.relayUrl : relayed;
-        const token = relayed && typeof relayed === "object" ? relayed.token : null;
-        if (childExited) {
-          if (token) {
-            try { stopAudioRelay(token); } catch { /* already closed */ }
-          }
-          out.push(audio);
-          continue;
-        }
-        if (!relayUrl) {
-          out.push(audio);
-          continue;
-        }
-        if (token) audioRelayTokens.push(token);
-        relayedAudioByUrl.set(audio.url, relayUrl);
-        appendLaunchLog("[" + new Date().toISOString() + "] audio relay active for header-gated split audio");
-        out.push({ ...audio, url: relayUrl });
-      } catch {
-        // A relay failure must not drop the audio: try the direct URL so the
-        // player can still report a real HTTP status instead of silence.
-        out.push(audio);
-      }
-    }
-    return out;
   };
 
   // Split audio for a failover rung. Rung 0's attach gives up when the primary

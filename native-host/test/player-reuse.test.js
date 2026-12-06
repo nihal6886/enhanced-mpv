@@ -400,4 +400,81 @@ describe("standby player reuse", () => {
     const reused = registry.launches.find((entry) => entry.pid === 7001);
     assert.equal(reused.kind, "planned", "the reused player is no longer a standby");
   });
+
+  it("relays header-bearing audio when a standby is reused without global headers", async () => {
+    const pipe = writeStandby();
+    const sent = [];
+    const relayCalls = [];
+    const stopped = [];
+    const session = {
+      send(command) {
+        sent.push(command);
+        const name = command[0] === "get_property" ? command[1] : "";
+        if (name === "pid") return Promise.resolve({ error: "success", data: 7001 });
+        if (name === "time-pos") return Promise.resolve({ error: "success", data: 3.5 });
+        if (name === "idle-active") return Promise.resolve({ error: "success", data: true });
+        return Promise.resolve({ error: "success", data: null });
+      },
+      batchSend(commands) {
+        sent.push(...commands);
+        return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
+      },
+      close() { /* the standby keeps running */ },
+    };
+    const relayUrl = "http://127.0.0.1:34567/audio/playlist.m3u8";
+    const res = await launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "https://cdn.example.test/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, {
+      registryFile,
+      lockTimeoutMs: 500,
+      retireTimeoutMs: 0,
+      pollMs: 5,
+      idleQuitGraceMs: 0,
+      noFrameTimeoutMs: 2000,
+      config: { keepWarm: true, synthesizedMasterTtlMs: 0 },
+      standbyPipe: pipe,
+      openIpcSession: () => session,
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { throw new Error("a live standby must not be replaced by a spawn"); },
+      isProcessAlive: (pid) => pid === 7001,
+      startAudioRelay: async (url, headers) => {
+        relayCalls.push({ url, headers });
+        return { relayUrl, token: "audio-token" };
+      },
+      stopAudioRelay: (token) => stopped.push(token),
+      buildPlan: async () => ({
+        primary: {
+          url: "https://cdn.example.test/video.m3u8",
+          kind: "hls-video-only",
+          title: "Test Video",
+          headers: { Referer: "https://site.test/" },
+          audioFiles: [{
+            url: "https://cdn.example.test/audio.m3u8",
+            language: "en",
+            name: "English",
+            headers: { Referer: "https://site.test/" },
+          }],
+        },
+        fallbacks: [],
+        subs: [],
+        reasons: [],
+      }),
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.standbyReused, true);
+    assert.equal(relayCalls.length, 1, "matching Referer still needs a relay on a standby");
+    assert.equal(relayCalls[0].url, "https://cdn.example.test/audio.m3u8");
+    assert.deepEqual(relayCalls[0].headers, { Referer: "https://site.test/" });
+    assert.ok(sent.some((command) => command[0] === "audio-add" && command[1] === relayUrl),
+      "the relayed 127.0.0.1 URL must be handed to audio-add");
+    assert.equal(sent.some((command) => command[0] === "audio-add" &&
+      command[1] === "https://cdn.example.test/audio.m3u8"), false,
+    "the direct header-bearing URL must not be attached");
+    assert.ok(sent.some((command) => command[0] === "set_property" &&
+      command[1] === "referrer" && command[2] === "https://site.test/"),
+    "the standby session must inherit the launch Referer");
+    assert.deepEqual(stopped, ["audio-token"], "the relay must close when playback ends");
+  });
 });
