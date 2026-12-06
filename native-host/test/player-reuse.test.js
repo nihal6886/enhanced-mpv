@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { launchThin, pageUrlForState } = require("../index");
+const { launchThin, pageUrlForState, launchPlanned } = require("../index");
 const players = require("../players");
 
 const PAGE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw&token=SECRET";
@@ -268,5 +268,107 @@ describe("launchThin player registry", () => {
     assert.equal(pageUrlForState(PAGE_URL), "https://www.youtube.com/watch");
     assert.equal(pageUrlForState("https://example.com/a/b?token=x#frag"), "https://example.com/a/b");
     assert.equal(pageUrlForState("not a url"), "");
+  });
+});
+
+describe("standby player reuse", () => {
+  let dir;
+  let registryFile;
+
+  beforeEach(() => {
+    dir = makeTempDir();
+    registryFile = path.join(dir, "players.json");
+  });
+
+  afterEach(() => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch { /* Windows may still hold the file */ }
+  });
+
+  const STANDBY_PIPE = String.raw`\\.\pipe\enhanced-mpv-standby-7001`;
+
+  function writeStandby(pid = 7001, pipe = STANDBY_PIPE) {
+    const registry = {
+      launches: [
+        { id: "standby-" + pid, pid, pipe, kind: "standby", pageUrl: "https://example.com/watch", startedAt: new Date(Date.now() - 1000).toISOString() },
+        { id: "old-planned", pid: 6001, pipe: String.raw`\\.\pipe\enhanced-mpv-old`, kind: "planned", pageUrl: "", startedAt: new Date(Date.now() - 5000).toISOString() },
+      ],
+    };
+    fs.writeFileSync(registryFile, JSON.stringify(registry, null, 2));
+    return pipe;
+  }
+
+  it("findStandby returns a live standby and ignores dead or planned entries", () => {
+    const pipe = writeStandby();
+    const live = players.findStandby(players.readRegistry(registryFile), { isProcessAlive: () => true });
+    assert.ok(live, "a live standby must be found");
+    assert.equal(live.pid, 7001);
+    assert.equal(live.pipe, pipe);
+
+    const dead = players.findStandby(players.readRegistry(registryFile), { isProcessAlive: () => false });
+    assert.equal(dead, null, "a dead standby must never be reused");
+
+    // A registry holding only a real launch has nothing to reuse.
+    fs.writeFileSync(registryFile, JSON.stringify({
+      launches: [{ id: "planned-1", pid: 6002, pipe: String.raw`\\.\pipe\enhanced-mpv-p1`, kind: "planned", startedAt: new Date().toISOString() }],
+    }));
+    assert.equal(players.findStandby(players.readRegistry(registryFile), { isProcessAlive: () => true }), null);
+  });
+
+  it("launchPlanned loads the ladder into a live standby pipe instead of spawning", async () => {
+    const pipe = writeStandby();
+    const sent = [];
+    const session = {
+      send(command) {
+        sent.push(command);
+        return Promise.resolve({ error: "success", data: 7001 });
+      },
+      batchSend(commands) {
+        sent.push(...commands);
+        return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
+      },
+      close() { /* the standby keeps running */ },
+    };
+    let spawns = 0;
+    const events = [];
+    const res = await launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "https://cdn.example.test/video.m3u8", kind: "hls-video-only" }] },
+    }, (event) => events.push(event), {
+      registryFile,
+      lockTimeoutMs: 500,
+      retireTimeoutMs: 0,
+      // Hermetic: never read the maintainer's real ~/.enhanced-mpv profile.
+      config: { keepWarm: true, synthesizedMasterTtlMs: 0 },
+      standbyPipe: pipe,
+      openIpcSession: () => session,
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => { spawns += 1; throw new Error("a live standby must not be replaced by a spawn"); },
+      isProcessAlive: (pid) => pid === 7001,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: { url: "https://cdn.example.test/video.m3u8", kind: "hls-video-only", title: "Test Video", headers: {} },
+        fallbacks: [{ url: "https://cdn.example.test/fallback.m3u8", kind: "hls-video-only", headers: {} }],
+        reasons: [],
+      }),
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.standbyReused, true);
+    assert.equal(spawns, 0, "the standby must be reused, not replaced");
+    assert.ok(sent.some((command) => command[0] === "set_property" && command[1] === "force-window" && command[2] === "yes"),
+      "the reused window must be shown");
+    const loads = sent.filter((command) => command[0] === "loadfile");
+    assert.deepEqual(loads.map((command) => command[2]), ["replace", "append"]);
+    assert.deepEqual(loads.map((command) => command[1]), [
+      "https://cdn.example.test/video.m3u8",
+      "https://cdn.example.test/fallback.m3u8",
+    ]);
+    assert.ok(events.some((event) => event.event === "started" && event.standbyReused === true),
+      "the reuse must be reported as a started event");
+    const registry = players.readRegistry(registryFile);
+    const reused = registry.launches.find((entry) => entry.pid === 7001);
+    assert.equal(reused.kind, "planned", "the reused player is no longer a standby");
   });
 });

@@ -654,6 +654,9 @@ const PLAN_NO_FRAME_TIMEOUT_MS = 12000;
 // long to actually exit, so its force-window=immediate window cannot linger
 // beside the new player (FebBox left pid 13384 dark on screen).
 const PLAN_RETIRE_TIMEOUT_MS = 1500;
+// A standby pipe that does not answer a pid query within this window is not
+// worth waiting for: a cold mpv spawn answers in about the same time.
+const STANDBY_REUSE_TIMEOUT_MS = 400;
 const STALL = Symbol("plan-no-frame");
 
 // Verified-Primary Contract: a synthesized master is a temporary local file in
@@ -1201,10 +1204,107 @@ async function holdFallbackPlayer(fallback, deps = {}) {
 
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
 // three candidates; the click path then reads only non-secret cache data.
+// Bounded standby sequence: one pipe per pre-warmed player, unique per host run.
+let standbySeq = 0;
+
+// Lazy prewarm: while the user is actively watching, the extension asks the
+// host to have one hidden, idling mpv ready so the next click only needs a
+// loadfile over its pipe instead of a cold spawn. Every failure is silent; the
+// click still takes the normal launch path.
+async function prewarmStandbyPlayer(msg, deps = {}) {
+  const cfg = deps.config || readConfig();
+  if (cfg.keepWarm === false) return { ok: false, error: null, skipped: "disabled", command: [] };
+  if (!msg || msg.prewarmPlayer !== true) return { ok: false, error: null, skipped: "not_requested", command: [] };
+  const registryFile = players.registryPath(deps);
+  const mpvBin = (deps.findMpv || findMpv)();
+  if (!mpvBin) return { ok: false, error: null, skipped: "no_mpv", command: [] };
+  const standbyPipe = deps.standbyPipe || resolveCache.uniqueIpcPipe(process.pid, ++standbySeq);
+  let spawnError = null;
+  const result = await players.withLock(registryFile, async () => {
+    const registry = players.readRegistry(registryFile);
+    // Any live player (thin, planned or standby) already serves the next click.
+    if (players.newestLive(registry, deps)) return { ok: true, error: null, reused: true, command: [] };
+    let child;
+    try {
+      child = (deps.spawn || spawn)(mpvBin, [
+        "--force-window=no",
+        "--idle=yes",
+        "--no-terminal",
+        "--input-ipc-server=" + standbyPipe,
+        "--resume-playback=no",
+        "--script-opts=" + buildScriptOptsValue({ ladder: true, ytdlPath: planYtdlPath(cfg, deps) }),
+      ], {
+        stdio: "ignore",
+        windowsHide: true,
+        shell: false,
+        detached: true,
+      });
+      if (child && typeof child.unref === "function") child.unref();
+    } catch (error) {
+      spawnError = error;
+      return { ok: false, error: String((error && error.message) || error), command: [] };
+    }
+    if (!Number.isInteger(child.pid) || child.pid <= 0) return { ok: false, error: null, skipped: "no_pid", command: [] };
+    players.recordLaunch(registry, {
+      id: "standby-" + child.pid,
+      pid: child.pid,
+      pipe: standbyPipe,
+      kind: "standby",
+      pageUrl: pageUrlForState((msg && (msg.pageUrl || msg.url)) || ""),
+      startedAt: new Date().toISOString(),
+    });
+    players.writeRegistry(registryFile, registry);
+    return { ok: true, error: null, standbyPid: child.pid, command: [] };
+  }, deps);
+  if (spawnError) {
+    appendLaunchLog("[" + new Date().toISOString() + "] standby prewarm failed: " +
+      String((spawnError && spawnError.message) || spawnError));
+  }
+  return result;
+}
+
+// Reuse a pre-warmed standby over its existing pipe: set the window up and hand
+// it the whole ladder as one replace plus appends. Returns null on any failure
+// so the caller falls through to a normal spawn.
+async function reuseStandbyPlayer(options) {
+  const { standby, ladderEntries, plan, cfg, deps } = options;
+  const openSession = deps.openIpcSession || openIpcSession;
+  let session = null;
+  try {
+    session = openSession(standby.pipe, deps.ipcBatch || {});
+    const pidReply = await session.send(["get_property", "pid"], STANDBY_REUSE_TIMEOUT_MS);
+    if (!pidReply || pidReply.error !== "success") return null;
+    const commands = [
+      ["set_property", "force-window", "yes"],
+      ["set_property", "title", sanitizeTitle(plan.primary.title) || "Enhanced MPV"],
+      ...ladderEntries.map((rung, index) => [
+        "loadfile",
+        rung.url,
+        index === 0 ? "replace" : "append",
+        -1,
+        planEntryOptions(rung, cfg, [], null),
+      ]),
+    ];
+    const replies = await session.batchSend(commands, STANDBY_REUSE_TIMEOUT_MS);
+    const failed = (replies || []).some((reply) => !reply || reply.error !== "success");
+    if (failed) return null;
+    return { pid: standby.pid, pipe: standby.pipe };
+  } catch {
+    return null;
+  } finally {
+    if (session) {
+      try { session.close(); } catch { /* already closed */ }
+    }
+  }
+}
+
 function prepareStreams(msg, deps = {}) {
   const startedAt = Date.now();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
   if (!validated.ok) return { ok: false, error: validated.error, code: "BAD_PLAN", command: [] };
+  // A prepare hint is the only moment the host learns the user is actively
+  // watching, so it is also where a standby player is pre-spawned.
+  void prewarmStandbyPlayer(msg, deps).catch(() => {});
   const cfg = deps.config || readConfig();
   if (cfg.prepareStreams === false) {
     return { ok: true, error: null, code: "OK", skipped: true, reason: "disabled", command: [] };
@@ -1541,6 +1641,37 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // and the failover audio attach both index into this same array.
   const ladderEntries = [plan.primary, ...plan.fallbacks].filter((rung) => rung && rung.url);
   const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
+  // A pre-warmed standby player is already running and only needs the ladder
+  // loaded over its pipe. A synthesized master is a local temp file, so the
+  // pipe may only be handed it when the entry really is a local/plain URL.
+  const standbyUsable = cfg.keepWarm !== false && !primaryRelayToken &&
+    (!isSynthesizedEntry(plan.primary) || isSafeUrl(plan.primary.url) || isLoopbackUrl(plan.primary.url));
+  if (standbyUsable && (!deps.spawn || deps.standbyPipe)) {
+    const standby = players.findStandby(players.readRegistry(registryFile), deps);
+    const reused = standby
+      ? await reuseStandbyPlayer({ standby, ladderEntries, plan, cfg, deps })
+      : null;
+    if (reused) {
+      await players.withLock(registryFile, async () => {
+        const registry = players.readRegistry(registryFile);
+        // The reused player is now the launch: retire every other recorded
+        // player so two windows still never coexist, and keep this one.
+        await players.retireAll(registry, { ...deps, keepIds: [standby.id] });
+        players.updateLaunch(registry, standby.id, {
+          kind: "planned",
+          pageUrl: pageUrlForState(msg.pageUrl || msg.url || ""),
+        });
+        players.writeRegistry(registryFile, registry);
+      }, deps).catch(() => {});
+      appendLaunchLog("[" + new Date().toISOString() + "] planned launch reused standby pid=" +
+        standby.pid + " in " + (Date.now() - startedAt) + "ms");
+      send("started", { pid: reused.pid, thin: false, standbyReused: true });
+      return {
+        ok: true, error: null, code: "OK", pid: reused.pid, planned: true,
+        standbyReused: true, events, command: [],
+      };
+    }
+  }
   // A planned launch is the only player the user asked for: retire every
   // recorded player so two windows can never coexist. By default the retire
   // runs while the replacement spawns, so the user does not wait out the

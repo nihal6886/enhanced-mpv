@@ -784,7 +784,8 @@ async function sendPrepareHint(tabId) {
   try {
     const tab = await chrome.tabs.get(tabId);
     if (!tab || !tab.url || !/^https?:/i.test(tab.url)) return;
-    if (!getState(tabId).videos.length) return;
+    const tabState = getState(tabId);
+    if (!tabState.videos.length) return;
     const payload = await buildPayload(tab, tab.url, { action: "play" });
     const planMessage = buildLaunchPlanMessage(payload);
     if (!planMessage.intent.candidates.length) return;
@@ -793,7 +794,10 @@ async function sendPrepareHint(tabId) {
     if (skipPreLaunchProbe(planMessage.intent.candidates[0])) return;
     const horizonMs = remainingTokenHorizonMs(planMessage.intent.candidates[0].url, Date.now());
     if (horizonMs != null && horizonMs <= TOKEN_PREWARM_HORIZON_MS) return;
-    await nativeSend({ ...planMessage, action: "prepare" });
+    // The host only pre-spawns a standby player while the user is actually
+    // watching; a paused or idle tab must not leave an mpv idling behind it.
+    const prewarmPlayer = Boolean(tabState.nowPlaying && !tabState.nowPlaying.paused);
+    await nativeSend({ ...planMessage, action: "prepare", prewarmPlayer });
   } catch { /* prepare is best effort; the click still probes */ }
 }
 

@@ -170,6 +170,9 @@ function sanitizeEvent(event, options = {}) {
     out.pid = finite(event.pid);
     // Only a host-internal retry says so; a planned player keeps the old shape.
     if (event.thin === true) out.thin = true;
+    // A launch served by a pre-warmed standby player, so the extension can
+    // tell a warm reveal from a cold start.
+    if (event.standbyReused === true) out.standbyReused = true;
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);
   } else if (name === "failover") {

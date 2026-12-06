@@ -167,6 +167,18 @@ function newestLive(registry, deps = {}) {
     live[0]);
 }
 
+// A pre-warmed, idling player is the only launch a click may reuse instead of
+// spawning: its pipe is already up, so a loadfile over IPC skips the cold
+// mpv start. Dead records and real launches are never handed back here.
+function findStandby(registry, deps = {}) {
+  const launches = registry && Array.isArray(registry.launches) ? registry.launches : [];
+  const standbys = launches.filter((entry) => entry.kind === "standby" && isLive(entry, deps));
+  if (!standbys.length) return null;
+  return standbys.reduce((best, entry) =>
+    (Date.parse(entry.startedAt) || 0) >= (Date.parse(best.startedAt) || 0) ? entry : best,
+    standbys[0]);
+}
+
 function recordLaunch(registry, launch) {
   const clean = normalizeLaunch(launch);
   if (!clean) return null;
@@ -212,6 +224,7 @@ module.exports = {
   retireLaunch,
   retireAll,
   newestLive,
+  findStandby,
   recordLaunch,
   updateLaunch,
   removeLaunch,
