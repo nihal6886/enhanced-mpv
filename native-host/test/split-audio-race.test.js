@@ -6,8 +6,10 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("events");
 const fs = require("fs");
 
+const { launchPlanned } = require("../index");
 const { verifyCandidates, selectVerifyCandidates, splitAudioFor, buildPlan, probeCandidate,
   isSignedManifestCandidate } = require("../stream-plan");
 
@@ -260,6 +262,117 @@ test("buildPlan carries split audio onto non-synthesized progressive fallback ru
   assert.equal(plan.fallbacks[0].url, fallbackVideo);
   assert.ok((plan.fallbacks[0].audioFiles || []).some((file) => file.url === audioUrl),
     "non-synthesized progressive fallback must keep the split audio");
+});
+
+test("splitAudioFor prefers the audio sibling sharing the video path and signed keys", () => {
+  const videoUrl = "https://hls.shegu.net/a/b/c/video.m3u8?KEY0=1&KEY2=2&sign=x";
+  const siblingUrl = "https://hls.shegu.net/a/b/c/d/e/f/audio.m3u8?KEY0=1&KEY2=2&sign=x";
+  const unrelatedUrl = "https://hls.shegu.net/root.m3u8?IP=1&audio=1";
+  const winner = {
+    candidate: { url: videoUrl, kind: "hls-video-only", headers: { ...HEADERS } },
+    ok: true,
+    effectiveUrl: videoUrl,
+  };
+  const split = splitAudioFor(winner, {
+    audioLang: "en",
+    candidates: [
+      { url: unrelatedUrl, kind: "hls-audio-only", language: "en", headers: { ...HEADERS } },
+      { url: siblingUrl, kind: "hls-audio-only", headers: { ...HEADERS } },
+    ],
+  }, [winner]);
+  assert.ok(split, "a split-audio sibling must be paired");
+  assert.equal(split.url, siblingUrl,
+    "the shared proxy path and signed token family must beat the unrelated root audio");
+});
+
+class FakeChild extends EventEmitter {
+  constructor(pid = 5321) {
+    super();
+    this.pid = pid;
+    this.stdout = new EventEmitter();
+    this.stderr = new EventEmitter();
+    this.killed = false;
+  }
+  kill() { this.killed = true; }
+}
+
+async function until(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("condition not met in time");
+}
+
+test("a failover rung waits for its own file-loaded before audio-add", async () => {
+  const child = new FakeChild();
+  const batches = [];
+  let waitCalls = 0;
+  let releaseRungOne;
+  const rungOneLoaded = new Promise((resolve) => { releaseRungOne = resolve; });
+  const session = {
+    closed: false,
+    send() { return Promise.resolve({ error: "success", data: null }); },
+    batchSend(commands) {
+      batches.push(commands);
+      return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
+    },
+    waitForFileLoadedEvent() {
+      waitCalls += 1;
+      return waitCalls === 1 ? Promise.resolve(true) : rungOneLoaded;
+    },
+    close() { this.closed = true; },
+  };
+  const firstAudio = "https://hls.shegu.net/m3u8_proxy/8700/audio_a.m3u8";
+  const secondAudio = "https://hls.shegu.net/m3u8_proxy/8700/audio_b.m3u8";
+  const audioAdds = () => batches.flat()
+    .filter((command) => command[0] === "audio-add")
+    .map((command) => command[1]);
+  const pending = launchPlanned({
+    action: "launchPlan",
+    intent: { candidates: [{ url: "https://cdn.example.test/video.m3u8", kind: "hls-video-only" }] },
+  }, () => {}, {
+    findMpv: () => "C:/mpv/mpv.exe",
+    spawn: () => child,
+    ipcSession: session,
+    ipcWaitMs: 50,
+    hlsDurationWaitMs: 50,
+    fileLoadedWaitMs: 50,
+    pollMs: 150,
+    noFrameTimeoutMs: 2000,
+    retireTimeoutMs: 10,
+    isProcessAlive: () => false,
+    launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+    buildPlan: async () => ({
+      primary: {
+        url: "https://cdn.example.test/video.m3u8",
+        kind: "hls-video-only",
+        headers: {},
+        audioFiles: [{ url: firstAudio }],
+      },
+      fallbacks: [{
+        url: "https://cdn.example.test/fallback.m3u8",
+        kind: "hls-video-only",
+        headers: {},
+        audioFiles: [{ url: secondAudio }],
+      }],
+      reasons: [],
+    }),
+  });
+
+  await until(() => audioAdds().includes(firstAudio));
+  child.stdout.emit("data", Buffer.from(
+    'ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"health"}\n'));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(waitCalls >= 2, "the failover rung must start a fresh file-loaded wait");
+  assert.equal(audioAdds().includes(secondAudio), false,
+    "rung 1 audio must not ride rung 0's already-resolved wait");
+  releaseRungOne(true);
+  await until(() => audioAdds().includes(secondAudio));
+  child.emit("exit", 0);
+  await pending;
+  assert.equal(session.closed, true);
 });
 
 test("selectVerifyCandidates and verifyCandidates probe all 3 video rungs alongside split audio", async () => {

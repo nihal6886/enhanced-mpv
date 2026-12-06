@@ -1864,6 +1864,20 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     return fileLoadedPromise;
   };
 
+  // A failover is a new load. The launch-scoped promise above is already
+  // resolved for the rung mpv just left, so reusing it would fire audio-add
+  // into a rung that has not opened yet. Wait for a fresh file-loaded and give
+  // the new rung the same audio attach budget as the primary.
+  const waitForNextFileLoaded = async () => {
+    const attachDeps = await attachDepsForSession();
+    return attachDeps.ipcSession
+      ? attachDeps.ipcSession.waitForFileLoadedEvent(PLAN_AUDIO_WAIT_MS)
+      : waitForPlanFileLoaded(ipcPipe, {
+        ...attachDeps,
+        fileLoadedWaitMs: PLAN_AUDIO_WAIT_MS,
+      });
+  };
+
   // Replace any audio URL that needs per-request headers with a local relay
   // URL. mpv's `audio-add` (and stream-controller.lua's AUDIO_REPAIR) only
   // inherit the global CLI header flags, so a Cookie/Authorization or a
@@ -1944,8 +1958,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (!rungEntry) return;
     void (async () => {
       try {
-        await Promise.race([getFileLoadedPromise(), sleepUnref(PLAN_AUDIO_WAIT_MS)]);
-        if (index !== currentRung) return;
+        const loaded = await Promise.race([
+          waitForNextFileLoaded(),
+          sleepUnref(PLAN_AUDIO_WAIT_MS).then(() => false),
+        ]);
+        if (!loaded || index !== currentRung) return;
         await attachRungAudio(rungEntry);
       } catch {
         // A missing audio track must never disturb the video that is playing.

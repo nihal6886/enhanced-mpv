@@ -1114,12 +1114,61 @@ function sameOriginHost(a, b) {
   }
 }
 
+function pathDirectories(rawUrl) {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    const parts = pathname.split("/").filter(Boolean);
+    return pathname.endsWith("/") ? parts : parts.slice(0, -1);
+  } catch {
+    return [];
+  }
+}
+
+// A sibling audio playlist usually lives under the same signed proxy path as
+// the video (e.g. /proxy/video/1/.../audio.m3u8 beside .../video.m3u8), while
+// an unrelated root-level audio URL shares none of those directories.
+function pathPrefixScore(url, winnerUrl) {
+  const left = pathDirectories(url);
+  const right = pathDirectories(winnerUrl);
+  let shared = 0;
+  while (shared < left.length && shared < right.length && left[shared] === right[shared]) {
+    shared += 1;
+  }
+  return Math.min(15, shared * 5);
+}
+
+function signedQueryKeySet(rawUrl) {
+  try {
+    const keys = new Set();
+    for (const key of new URL(rawUrl).searchParams.keys()) {
+      if (SIGNED_QUERY_RE.test(key)) keys.add(key.toLowerCase());
+    }
+    return keys;
+  } catch {
+    return new Set();
+  }
+}
+
+// KEY0/KEY2/sign are minted as one token family for the video and its paired
+// audio. An unrelated audio URL may share the host but not these keys.
+function signedQueryKeyScore(url, winnerUrl) {
+  const left = signedQueryKeySet(url);
+  if (!left.size) return 0;
+  for (const key of signedQueryKeySet(winnerUrl)) {
+    if (left.has(key)) return 10;
+  }
+  return 0;
+}
+
 // Two audio candidates can both be playable (a DASH audio adaptation and the
-// page's own .m4a). Prefer the one on the winner's host and the track the page
-// is playing before falling back to the first candidate.
+// page's own .m4a). Prefer the one on the winner's host and path, the track the
+// page is playing, and a matching signed token family before falling back to
+// the first candidate.
 function audioPairScore(url, language, winnerUrl, wantedLanguage) {
   let score = 0;
   if (sameOriginHost(url, winnerUrl)) score += 20;
+  score += pathPrefixScore(url, winnerUrl);
+  score += signedQueryKeyScore(url, winnerUrl);
   const languageKey = String(language || "").toLowerCase().split(/[-_]/)[0];
   const wantedKey = String(wantedLanguage || "").toLowerCase().split(/[-_]/)[0];
   if (languageKey && wantedKey && languageKey === wantedKey) score += 10;
