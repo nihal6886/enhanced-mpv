@@ -1,19 +1,29 @@
 # Changelog
 
+## 1.7.0 — 2026-12-07
+
+### Added
+
+- Zero-probe browser manifest handoff: `media-hook.js` captures `.m3u8`/`.mpd` bodies from `fetch()` and `XMLHttpRequest` into a non-persisted per-tab heap cache, `protocol.js` forwards bounded `manifestBody` strings, and `stream-plan.js` (`manifestResultFromBody`) parses HLS/DASH manifests in memory with zero HTTP re-fetch.
+- Live player introspection & closure tracking: `media-hook.js` hooks `window.Hls` / `window.shaka` prototypes and reads `levels`, `audioTracks`, and `subtitleTracks` to promote `AUDIO+VIDEO` (`hls-master`) rungs on the first click, while `content.js` scans inline `<script>` / `<video>` configs pre-play.
+- Zero-idle non-DRM `SourceBuffer.appendBuffer` fallback relay: `startMseStreamRelay` in `native-host/stream-relay.js`, `mseStart`/`mseChunk`/`mseStop` in `native-host/index.js`, and on-demand chunk streaming in `media-hook.js`/`content.js`/`background.js` when no HTTP/manifest candidate exists and no `mediaKeys` are present.
+- Generic `open-menu` handler in `mpv-config/scripts/player-menus.lua` and `player_menus` routing in `enhanced-mpv.lua` and `smart-sub-manager.lua`, restoring `/`, `Ctrl+Shift+B`, and the subtitle/profile/delay menus under ModernZ.
+
+### Fixed
+
+- Parallelized `seekPlannedHlsStart` and `attachPlannedSubtitles` in `native-host/index.js`, skipped redundant click-time probes on `liveBoosted` candidates, parallelized `cookiesForUrl` lookups in `buildPayload`, and aborted pending audio probes immediately in `stream-plan.js` when the winning video candidate already carries `audioUrl`.
+- Filtered `<track kind="metadata|chapters|descriptions|thumbnails">` and `/thumbs`/`storyboard`/`sprite`/`bif` URLs out of subtitle capture (`content.js` and `background.js`).
+- Tightened `browser-extension/popup.html` above the fold, updated `README.md` installer docs to match `installer/setup.iss`, and removed stale `uosc` descriptions from `package.json` and `options.html`.
+
 ## 1.6.0 — 2026-12-06
 
 ### Added
 
-- `icc-cache` in `mpv-config/mpv.conf`, a `1.5 s` VOD / `0.5 s` live pre-reveal buffer in `loading-screen.lua`, a live-traffic direct fast-path with lazy standby `mpv` prewarm (`superviseStandbyPlayback`), SSAI ad-pod stripping (`stripSsaiAdPods`) with an `EXTINF` budget and `#EXT-X-DISCONTINUITY` termination, `1.025x` live-edge catchup in `stream-controller.lua`, and generic `open-menu` routing in `player-menus.lua` for ModernZ.
-- Legacy `uosc` menu callers in `enhanced-mpv.lua` and `smart-sub-manager.lua` now target `player_menus`, so `/`, `Ctrl+Shift+B`, the profiles menu, subtitle delay and cloud subtitle menus open in the ModernZ UI, with item hints shown inline.
+- `icc-cache` in `mpv-config/mpv.conf`, a `1.5 s` VOD / `0.5 s` live pre-reveal buffer in `loading-screen.lua`, a live-traffic direct fast-path with lazy standby `mpv` prewarm (`superviseStandbyPlayback`), SSAI ad-pod stripping (`stripSsaiAdPods`) with an `EXTINF` budget and `#EXT-X-DISCONTINUITY` termination, and `1.025x` live-edge catchup in `stream-controller.lua`.
 
 ### Fixed
 
-- Removed `#EXT-X-START` from `synthesizeMaster` (resumed HLS seeks now run post-`file-loaded` concurrently with subtitle attachment), paused the `2.5 s` post-load stall clock during active `seeking`, raised `LAVF_IO_OPTIONS` (`probesize=2097152,analyzeduration=2000000`), skipped redundant pre-launch probes on `liveBoosted` candidates, parallelized `cookiesForUrl` hops, and cancelled pending audio probes immediately when the winning video candidate already carries `audioUrl`.
-
-### Docs & UI
-
-- Updated `README.md` installer details to match `installer/setup.iss` (`scripts/build-release.ps1`), cleaned up `uosc` references, and tightened `browser-extension/popup.html` above-the-fold layout.
+- Removed `#EXT-X-START` from `synthesizeMaster` (resumed HLS seeks now run post-`file-loaded` concurrently with subtitle attachment), paused the `2.5 s` post-load stall clock during active `seeking`, and raised `LAVF_IO_OPTIONS` (`probesize=2097152,analyzeduration=2000000`).
 
 ## 1.5.0 — 2026-12-05
 
