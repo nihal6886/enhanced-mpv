@@ -637,7 +637,7 @@ test("a signed manifest with captured browser headers is segment-verified and ke
   for (const call of manifestCalls) assert.equal(call.headers.Range, undefined);
   const segmentCalls = calls.filter((call) => call.url.endsWith(".ts"));
   assert.ok(segmentCalls.length >= 1);
-  for (const call of segmentCalls) assert.equal(call.headers.Range, "bytes=0-0");
+  for (const call of segmentCalls) assert.equal(call.headers.Range, "bytes=0-2047");
   assert.equal(plan.primary.kind, "hls-synthesized");
   assert.equal(plan.primary.start, 2589);
   assert.equal(plan.primary.headers.Origin, "https://www.febbox.com");

@@ -1118,7 +1118,7 @@ async function attachPlannedAudio(audioFiles, target, deps = {}) {
       replies = await deps.ipcSession.batchSend([
         ["script-message-to", "stream_controller", "planned-audio", hintUrl],
         ...wanted.map((url) => ["audio-add", url, "select"]),
-      ], 900);
+      ], 2500);
     } catch (error) {
       // Report the reason (redacted, never the URL) into launch diagnostics: a
       // silent failure here is exactly the "video with no sound" symptom.
@@ -1146,7 +1146,7 @@ async function attachPlannedAudio(audioFiles, target, deps = {}) {
   const attached = [];
   for (const url of wanted) {
     try {
-      await ipcSend(["audio-add", url, "select"], target, 900);
+      await ipcSend(["audio-add", url, "select"], target, 2500);
       attached.push(url);
     } catch (error) {
       // Report the reason (redacted, never the URL) into launch diagnostics: a
@@ -1173,7 +1173,7 @@ async function attachAudioToPlayer(msg, deps = {}) {
     return { ok: false, error: "no live player", code: "NO_PLAYER", command: [] };
   }
   try {
-    await (deps.sendIpc || sendIpc)(["audio-add", url, "select"], live.pipe, 900);
+    await (deps.sendIpc || sendIpc)(["audio-add", url, "select"], live.pipe, 2500);
     return { ok: true, error: null, code: "OK", pid: live.pid, ipcPipe: live.pipe, command: [] };
   } catch (err) {
     return { ok: false, error: String((err && err.message) || err), code: "AUDIO_ATTACH_FAILED", command: [] };
@@ -2003,7 +2003,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Split audio (FebBox-style external HLS audio playlist) is attached in the
   // background once the video frame is up: a slow or rejected audio manifest
   // must never delay or fail the video start. The attach runs against one
-  // overall deadline derived from the file count (per-file IPC timeout is 900 ms),
+  // overall deadline derived from the file count (per-file IPC timeout is 2500 ms),
   // so N files cannot each burn the full first-frame wait.
   if (!embeddedTracks && plan.primary.audioFiles && plan.primary.audioFiles.length) {
     (async () => {
@@ -2029,7 +2029,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
             "] planned split audio attach skipped (primary rung failed over)");
           return;
         }
-        const audioDeadlineMs = Math.max(PLAN_AUDIO_WAIT_MS, 900 * plan.primary.audioFiles.length + 300);
+        const audioDeadlineMs = Math.max(PLAN_AUDIO_WAIT_MS, 2500 * plan.primary.audioFiles.length + 300);
         const audioDeps = await attachDepsForSession();
         const audioFiles = await relayAudioFiles(plan.primary.audioFiles);
         if (!audioFiles.length) return;

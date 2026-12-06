@@ -25,7 +25,9 @@ const PROBE_RANGE_BYTES = 1024;      // first attempt: Range bytes=0-1023
 const PROBE_READ_CAP = 4096;         // never buffer more than 4 KB per probe
 const MEDIA_PLAYLIST_CAP = 65536;    // media playlists can be large; 1 KB truncates them
 const RETRY_STATUSES = new Set([400, 403, 405, 416, 501]); // Range/HEAD blocked -> plain GET
-const VERIFY_SEGMENT_RANGE = "bytes=0-0";
+// 2 KB is enough for detectDisguisedMediaOffset's fake-image scan, so a signed
+// segment proves both liveness and a PNG/JPEG/GIF/BMP header in one request.
+const VERIFY_SEGMENT_RANGE = "bytes=0-2047";
 const SYNTHESIZED_MASTER_TTL_MS = 30000;
 
 // A race-budget deadline is not in-flight work: abortLosers() cancels the
@@ -548,8 +550,8 @@ async function fetchPlaylistText(url, headers, options = {}) {
 
 // Signed manifests are verified without spending the playlist token twice:
 // fetch the playlist text once, then prove the first media segment answers
-// with Range: bytes=0-0. The fetched text travels back to buildPlan so
-// synthesizeMaster never has to request the playlist again.
+// with a 2 KB ranged read (enough to detect a fake-image header). The fetched
+// text travels back to buildPlan so synthesizeMaster never re-requests it.
 async function verifySignedCandidate(candidate, options = {}) {
   const startedAt = Date.now();
   const timeoutMs = Math.min(VERIFY_TIMEOUT_MS, Math.max(1, Number(options.timeoutMs) || VERIFY_TIMEOUT_MS));
@@ -1473,8 +1475,10 @@ function strategyContextFor(primary, intent) {
 // Reorder the finished ladder by the per-origin bandit memory. Arms are ranked
 // over the rungs that actually exist, and the sort is stable, so a cold origin
 // (all UCB values equal) keeps the planner's order exactly. A router failure is
-// a no-op: playback must never depend on strategy memory.
-function applyOriginStrategy(entries, strategy, intent) {
+// a no-op: playback must never depend on strategy memory. With pinFirst the
+// caller keeps rung 0 fixed (a synthesized master must not be demoted behind
+// its raw playlist, which would force an IPC audio-add on the same token).
+function applyOriginStrategy(entries, strategy, intent, options = {}) {
   if (!strategy || typeof strategy.rankArms !== "function" || entries.length === 0) return null;
   try {
     const hostname = hostnameForPlan({ primary: entries[0], fallbacks: entries.slice(1) });
@@ -1490,11 +1494,18 @@ function applyOriginStrategy(entries, strategy, intent) {
     if (!Array.isArray(ranked) || ranked.length === 0) return null;
     const rank = new Map(ranked.map((arm, index) => [String(arm), index]));
     const unranked = ranked.length + 1;
-    entries.sort((a, b) => {
+    const byRank = (a, b) => {
       const aRank = rank.has(armForEntry(a)) ? rank.get(armForEntry(a)) : unranked;
       const bRank = rank.has(armForEntry(b)) ? rank.get(armForEntry(b)) : unranked;
       return aRank - bRank;
-    });
+    };
+    if (options.pinFirst === true && entries.length > 1) {
+      const pinned = entries.shift();
+      entries.sort(byRank);
+      entries.unshift(pinned);
+    } else {
+      entries.sort(byRank);
+    }
     return { hostname, arm: armForEntry(entries[0]) };
   } catch {
     return null;
@@ -1502,8 +1513,8 @@ function applyOriginStrategy(entries, strategy, intent) {
 }
 
 // Signed manifests are verified by default: verifyCandidate fetches the
-// playlist once and proves its first segment with Range: bytes=0-0, so mpv is
-// never the first client to touch a token whose state is unknown.
+// playlist once and proves its first segment with a 2 KB ranged read, so mpv
+// is never the first client to touch a token whose state is unknown.
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // Prepared results (fresh prepare-cache entries) replace the probe race; they
   // are not a separate plan. Everything below builds the ladder identically.
@@ -1679,7 +1690,9 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       if (entries.length > MAX_LADDER_RUNGS) entries.length = MAX_LADDER_RUNGS;
     }
   }
-  const strategy = applyOriginStrategy(entries, options.originStrategy, intent);
+  const strategy = applyOriginStrategy(entries, options.originStrategy, intent, {
+    pinFirst: entries[0] && entries[0].kind === "hls-synthesized",
+  });
   return {
     primary: entries[0],
     fallbacks: entries.slice(1),

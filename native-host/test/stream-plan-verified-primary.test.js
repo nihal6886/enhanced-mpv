@@ -110,7 +110,7 @@ test("verifyCandidates probes the top 3 distinct candidates at once and aborts s
   assert.equal(calls[0].headers.Cookie, "sid=1");
 });
 
-test("signed manifest: one playlist fetch, first segment verified with Range bytes=0-0", async () => {
+test("signed manifest: one playlist fetch, first segment verified with a 2 KB range", async () => {
   const calls = [];
   const fetchMock = async (url, init) => {
     calls.push({ url, headers: init.headers });
@@ -129,7 +129,30 @@ test("signed manifest: one playlist fetch, first segment verified with Range byt
   assert.equal(calls[0].url, "https://cdn.test/video.m3u8?KEY2=1796111259&sign=video");
   assert.equal(calls[0].headers.Range, undefined, "a signed playlist must never get a Range request");
   assert.equal(calls[1].url, "https://cdn.test/seg-0.ts");
-  assert.equal(calls[1].headers.Range, "bytes=0-0");
+  assert.equal(calls[1].headers.Range, "bytes=0-2047");
+});
+
+test("a 2 KB signed-segment probe still detects a disguised PNG+TS header", async () => {
+  // The fake-image strip needs at least 12 bytes, and the TS sync scan needs a
+  // full 188-byte packet. A one-byte range hid both, so a signed segment that
+  // starts with a PNG header looked clean.
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ts = Buffer.alloc(376);
+  ts[0] = 0x47;
+  ts[188] = 0x47;
+  const segmentBody = Buffer.concat([png, Buffer.alloc(8), ts]);
+  const calls = [];
+  const result = await verifyCandidate(signedVideo(), {
+    fetch: async (url, init) => {
+      calls.push({ url, headers: init.headers });
+      if (/\.m3u8/.test(url)) return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+      return fakeResponse({ status: 206, body: segmentBody, headers: { "content-type": "image/png" }, url });
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.disguisedSegment, true);
+  assert.equal(calls[1].headers.Range, "bytes=0-2047");
 });
 
 test("an extensionless signed HLS proxy takes the segment-only path too", async () => {
@@ -148,7 +171,7 @@ test("an extensionless signed HLS proxy takes the segment-only path too", async 
   assert.equal(result.ok, true);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].headers.Range, undefined);
-  assert.equal(calls[1].headers.Range, "bytes=0-0");
+  assert.equal(calls[1].headers.Range, "bytes=0-2047");
 });
 
 test("synthesizeMaster writes a master with absolute audio/subtitle URIs and never re-fetches", async () => {

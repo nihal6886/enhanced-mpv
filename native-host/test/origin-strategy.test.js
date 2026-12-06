@@ -142,7 +142,7 @@ describe("origin strategy store", () => {
 });
 
 describe("buildPlan origin routing", () => {
-  it("lets the router move the raw playlist ahead of the synthesized master", async () => {
+  it("pins the synthesized master ahead of a raw playlist the router prefers", async () => {
     const videoUrl = "https://hls.example.test/proxy/1/video_720.m3u8";
     const audioUrl = "https://hls.example.test/proxy/1/audio_128.m3u8";
     const calls = [];
@@ -181,11 +181,15 @@ describe("buildPlan origin routing", () => {
       assert.deepEqual(calls[0].arms, ["synthesized-master", "ipc-audio-add"]);
       assert.equal(calls[0].context.playerArchetype, "hls-js");
       assert.ok(typeof calls[0].context.cdnArchetype === "string" && calls[0].context.cdnArchetype.length > 0);
-      assert.equal(plan.primary.kind, "hls-media");
-      assert.equal(plan.primary.url, videoUrl);
+      // The local master embeds the split audio and must stay rung 0 even when
+      // memory prefers ipc-audio-add: demoting it makes the host open the raw
+      // playlist and attach the same token twice.
+      assert.equal(plan.primary.kind, "hls-synthesized");
+      assert.equal(plan.primary.localPath, plan.primary.url);
       assert.equal(plan.strategyHost, "hls.example.test");
-      assert.equal(plan.strategyArm, "ipc-audio-add");
-      assert.equal(plan.fallbacks[0].kind, "hls-synthesized");
+      assert.equal(plan.strategyArm, "synthesized-master");
+      assert.equal(plan.fallbacks[0].kind, "hls-media");
+      assert.equal(plan.fallbacks[0].url, videoUrl);
       assert.equal(plan.fallbacks[0].audioFiles[0].url, audioUrl);
     } finally {
       for (const rung of [plan.primary, ...plan.fallbacks]) {
