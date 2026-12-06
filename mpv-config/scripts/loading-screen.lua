@@ -785,7 +785,7 @@ arm_cold = function(restart)
         file_loaded, tracks_ready, current_frame_ready = false, false, false
         playback_restarted, has_video_track, fade_started = false, true, nil
         playback_restart_at, fallback_traced = nil, false
-        minimum_visible_until = mp.get_time() + 0.240
+        minimum_visible_until = mp.get_time() + 0.060
         max_visible_deadline = mp.get_time() + MAX_VISIBLE_SECONDS
         if was_revealing then
             local cx, cy = center_and_scale()
@@ -799,8 +799,8 @@ arm_cold = function(restart)
     end
     cleanup()
     cold_armed, visible = true, true
-    minimum_visible_until = mp.get_time() + 0.240
-    trace("armed; minimum 240ms")
+    minimum_visible_until = mp.get_time() + 0.060
+    trace("armed; minimum 60ms")
     reset_progress(restart and 4 or 0)
     dimensions()
     local cx, cy = center_and_scale()
