@@ -1219,6 +1219,11 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
   const mpvBin = (deps.findMpv || findMpv)();
   if (!mpvBin) return { ok: false, error: null, skipped: "no_mpv", command: [] };
   const standbyPipe = deps.standbyPipe || resolveCache.uniqueIpcPipe(process.pid, ++standbySeq);
+  // A reused standby must be option-identical to a cold spawn: the same subtitle
+  // auto-selection and the same lavf fast-start appends, or a warm click would
+  // play without subtitles and without the bounded probesize/analyzeduration
+  // and the disguised-extension allow-list.
+  const slangs = String((cfg && cfg.subtitleLangs) || "").trim();
   let spawnError = null;
   const result = await players.withLock(registryFile, async () => {
     const registry = players.readRegistry(registryFile);
@@ -1232,6 +1237,10 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
         "--no-terminal",
         "--input-ipc-server=" + standbyPipe,
         "--resume-playback=no",
+        "--sid=auto",
+        "--sub-auto=fuzzy",
+        ...(slangs ? ["--slang=" + slangs] : []),
+        ...LAVF_IO_OPTION_LIST.map((option) => "--demuxer-lavf-o-append=" + option),
         "--script-opts=" + buildScriptOptsValue({ ladder: true, ytdlPath: planYtdlPath(cfg, deps) }),
       ], {
         stdio: "ignore",
@@ -1264,8 +1273,10 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
 }
 
 // Reuse a pre-warmed standby over its existing pipe: set the window up and hand
-// it the whole ladder as one replace plus appends. Returns null on any failure
-// so the caller falls through to a normal spawn.
+// it the whole ladder as one replace plus appends. The session is handed back on
+// success because the launch is supervised through it afterwards; it is only
+// closed here when the batch is rejected, and null tells the caller to fall
+// through to a normal spawn.
 async function reuseStandbyPlayer(options) {
   const { standby, ladderEntries, plan, cfg, deps } = options;
   const openSession = deps.openIpcSession || openIpcSession;
@@ -1273,7 +1284,7 @@ async function reuseStandbyPlayer(options) {
   try {
     session = openSession(standby.pipe, deps.ipcBatch || {});
     const pidReply = await session.send(["get_property", "pid"], STANDBY_REUSE_TIMEOUT_MS);
-    if (!pidReply || pidReply.error !== "success") return null;
+    if (!pidReply || pidReply.error !== "success") throw new Error("standby pid query failed");
     const commands = [
       ["set_property", "force-window", "yes"],
       ["set_property", "title", sanitizeTitle(plan.primary.title) || "Enhanced MPV"],
@@ -1287,15 +1298,96 @@ async function reuseStandbyPlayer(options) {
     ];
     const replies = await session.batchSend(commands, STANDBY_REUSE_TIMEOUT_MS);
     const failed = (replies || []).some((reply) => !reply || reply.error !== "success");
-    if (failed) return null;
-    return { pid: standby.pid, pipe: standby.pipe };
+    if (failed) throw new Error("standby loadfile rejected");
+    return { pid: standby.pid, pipe: standby.pipe, session };
   } catch {
-    return null;
-  } finally {
     if (session) {
       try { session.close(); } catch { /* already closed */ }
     }
+    return null;
   }
+}
+
+// A reused standby is not this host's child: it has no stdio pipes and no exit
+// event, so the session is supervised over its IPC instead. The contract is the
+// same as a spawned player (started -> first-frame -> ended) and the launch port
+// stays open until this returns, so background.js never sees the port close
+// while it is still in "starting". Subtitles, the HLS resume seek and the paired
+// audio are attached here because the standby was spawned without them.
+async function superviseStandbyPlayback(options) {
+  const { session, standby, plan, msg, deps, startedAt, send } = options;
+  const ipcSend = (command) => {
+    try {
+      return Promise.resolve(session.send(command, 500)).catch(() => null);
+    } catch {
+      return Promise.resolve(null);
+    }
+  };
+  const attachDeps = { sendIpc: (command) => ipcSend(command), ipcSession: session };
+  if (typeof deps.materializeSubtitles === "function") attachDeps.materializeSubtitles = deps.materializeSubtitles;
+  if (Number.isFinite(Number(deps.hlsDurationWaitMs))) attachDeps.hlsDurationWaitMs = Number(deps.hlsDurationWaitMs);
+  if (Number.isFinite(Number(deps.hlsDurationPollMs))) attachDeps.hlsDurationPollMs = Number(deps.hlsDurationPollMs);
+  try {
+    // Only a planned resume point needs the seek; a live rung has no start.
+    await seekPlannedHlsStart(plan.primary, standby.pipe, attachDeps);
+    if (Array.isArray(plan.subs) && plan.subs.length) {
+      await attachPlannedSubtitles(msg, plan.subs, standby.pipe, attachDeps);
+    }
+  } catch {
+    // A resume seek or a subtitle must never block or fail playback.
+  }
+  try {
+    if (plan.primary && Array.isArray(plan.primary.audioFiles) && plan.primary.audioFiles.length) {
+      await attachPlannedAudio(plan.primary.audioFiles, standby.pipe, attachDeps);
+    }
+  } catch {
+    // A missing audio track must not end the session; the in-player ladder
+    // supervisor still repairs or fails the rung over.
+  }
+
+  const pollMs = Math.max(75, Number(deps.pollMs) || 250);
+  const stallMs = Number.isFinite(Number(deps.noFrameTimeoutMs))
+    ? Math.max(0, Number(deps.noFrameTimeoutMs)) : PLAN_NO_FRAME_TIMEOUT_MS;
+  const graceMs = Number.isFinite(Number(deps.idleQuitGraceMs))
+    ? Number(deps.idleQuitGraceMs) : PLAN_IDLE_QUIT_GRACE_MS;
+  const alive = deps.isProcessAlive || isProcessAlive;
+  const deadline = Date.now() + stallMs;
+  let firstFrameMs = null;
+  let lastProgressAt = Date.now();
+  let idleStreak = 0;
+  let cause = "";
+  for (;;) {
+    await sleep(pollMs);
+    let running = false;
+    try { running = alive(standby.pid) === true; } catch { running = false; }
+    if (!running) {
+      cause = firstFrameMs === null ? "exit" : "eof";
+      break;
+    }
+    const timeReply = await ipcSend(["get_property", "time-pos"]);
+    const position = Number(timeReply && timeReply.data);
+    if (firstFrameMs === null && Number.isFinite(position) && position > 0) {
+      firstFrameMs = Math.max(0, Date.now() - startedAt);
+      lastProgressAt = Date.now();
+      send("first-frame", { ms: firstFrameMs });
+    }
+    if (firstFrameMs === null) {
+      if (stallMs > 0 && Date.now() >= deadline) { cause = "no-frame"; break; }
+      continue;
+    }
+    // Same grace window as a spawned player: the in-player ladder supervisor can
+    // still be advancing rungs, so idle is only accepted twice in a row.
+    if (Date.now() - lastProgressAt >= graceMs) {
+      const idleReply = await ipcSend(["get_property", "idle-active"]);
+      if (idleReply && idleReply.data === true) {
+        idleStreak += 1;
+        if (idleStreak >= 2) { cause = "quit"; break; }
+      } else {
+        idleStreak = 0;
+      }
+    }
+  }
+  return { firstFrameMs, cause };
 }
 
 function prepareStreams(msg, deps = {}) {
@@ -1648,7 +1740,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const standbyUsable = cfg.keepWarm !== false && !primaryRelayToken &&
     (!isSynthesizedEntry(plan.primary) || isSafeUrl(plan.primary.url) || isLoopbackUrl(plan.primary.url));
   if (standbyUsable && (!deps.spawn || deps.standbyPipe)) {
-    const standby = players.findStandby(players.readRegistry(registryFile), deps);
+    // Read the standby under the registry lock: a concurrent prewarm or launch
+    // must not hand back a record that is already being retired.
+    const standby = await players.withLock(
+      registryFile,
+      async () => players.findStandby(players.readRegistry(registryFile), deps),
+      deps,
+    ).catch(() => null);
     const reused = standby
       ? await reuseStandbyPlayer({ standby, ladderEntries, plan, cfg, deps })
       : null;
@@ -1667,10 +1765,46 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       appendLaunchLog("[" + new Date().toISOString() + "] planned launch reused standby pid=" +
         standby.pid + " in " + (Date.now() - startedAt) + "ms");
       send("started", { pid: reused.pid, thin: false, standbyReused: true });
+      // The reuse path owns the session until the player is really done: the
+      // launch port must stay open (a close here reads as host-lost in
+      // background.js while it is still "starting") and the same ended/failed
+      // contract a spawned player emits must be reported.
+      const supervised = await superviseStandbyPlayback({
+        session: reused.session, standby, plan, msg, deps, startedAt, send,
+      });
+      try { reused.session.close(); } catch { /* already closed */ }
+      if (supervised.firstFrameMs === null) {
+        // A standby that never rendered is dead weight in the registry: retire
+        // it so the next click spawns a clean player instead of reusing it.
+        await players.withLock(registryFile, async () => {
+          const registry = players.readRegistry(registryFile);
+          await players.retireAll(registry, { ...deps, keepIds: [] });
+          players.writeRegistry(registryFile, registry);
+        }, deps).catch(() => {});
+        const reason = supervised.cause === "no-frame"
+          ? "standby produced no frame within " + (Number(deps.noFrameTimeoutMs) || PLAN_NO_FRAME_TIMEOUT_MS) + " ms"
+          : "standby player exited before playback";
+        send("failed", { reason, code: "PLAN_NO_FRAME" });
+        return {
+          ok: false, error: reason, code: "PLAN_NO_FRAME", pid: standby.pid,
+          planned: true, standbyReused: true, firstFrameMs: 0, events, command: [],
+        };
+      }
+      send("ended", { code: 0, cause: supervised.cause === "eof" ? "eof" : "quit", thin: false });
       return {
         ok: true, error: null, code: "OK", pid: reused.pid, planned: true,
-        standbyReused: true, events, command: [],
+        standbyReused: true, firstFrameMs: supervised.firstFrameMs, events, command: [],
       };
+    }
+    if (standby) {
+      // The pipe answered nothing useful: a stale standby must not linger in the
+      // registry and get picked up by the next click.
+      await players.withLock(registryFile, async () => {
+        const registry = players.readRegistry(registryFile);
+        await players.retireLaunch(standby, deps).catch(() => false);
+        players.removeLaunch(registry, standby.id);
+        players.writeRegistry(registryFile, registry);
+      }, deps).catch(() => {});
     }
   }
   // A planned launch is the only player the user asked for: retire every

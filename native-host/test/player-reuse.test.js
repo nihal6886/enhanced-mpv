@@ -316,13 +316,17 @@ describe("standby player reuse", () => {
     assert.equal(players.findStandby(players.readRegistry(registryFile), { isProcessAlive: () => true }), null);
   });
 
-  it("launchPlanned loads the ladder into a live standby pipe instead of spawning", async () => {
+  it("launchPlanned supervises a reused standby, attaching subs and audio before ended", async () => {
     const pipe = writeStandby();
     const sent = [];
     const session = {
       send(command) {
         sent.push(command);
-        return Promise.resolve({ error: "success", data: 7001 });
+        const name = command[0] === "get_property" ? command[1] : "";
+        if (name === "pid") return Promise.resolve({ error: "success", data: 7001 });
+        if (name === "time-pos") return Promise.resolve({ error: "success", data: 3.5 });
+        if (name === "idle-active") return Promise.resolve({ error: "success", data: true });
+        return Promise.resolve({ error: "success", data: null });
       },
       batchSend(commands) {
         sent.push(...commands);
@@ -339,6 +343,9 @@ describe("standby player reuse", () => {
       registryFile,
       lockTimeoutMs: 500,
       retireTimeoutMs: 0,
+      pollMs: 5,
+      idleQuitGraceMs: 0,
+      noFrameTimeoutMs: 2000,
       // Hermetic: never read the maintainer's real ~/.enhanced-mpv profile.
       config: { keepWarm: true, synthesizedMasterTtlMs: 0 },
       standbyPipe: pipe,
@@ -346,10 +353,18 @@ describe("standby player reuse", () => {
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => { spawns += 1; throw new Error("a live standby must not be replaced by a spawn"); },
       isProcessAlive: (pid) => pid === 7001,
+      materializeSubtitles: async () => ["C:/tmp/enhanced-mpv-sub-0.srt"],
       launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
       buildPlan: async () => ({
-        primary: { url: "https://cdn.example.test/video.m3u8", kind: "hls-video-only", title: "Test Video", headers: {} },
+        primary: {
+          url: "https://cdn.example.test/video.m3u8",
+          kind: "hls-video-only",
+          title: "Test Video",
+          headers: {},
+          audioFiles: [{ url: "https://cdn.example.test/audio.m3u8", language: "en", name: "English" }],
+        },
         fallbacks: [{ url: "https://cdn.example.test/fallback.m3u8", kind: "hls-video-only", headers: {} }],
+        subs: [{ url: "https://cdn.example.test/subs.vtt", language: "en", label: "English" }],
         reasons: [],
       }),
     });
@@ -365,8 +380,22 @@ describe("standby player reuse", () => {
       "https://cdn.example.test/video.m3u8",
       "https://cdn.example.test/fallback.m3u8",
     ]);
-    assert.ok(events.some((event) => event.event === "started" && event.standbyReused === true),
-      "the reuse must be reported as a started event");
+    // A reused window was never given -sub-files/-audio-file on a command line,
+    // so both have to arrive over its pipe or the warm click plays bare video.
+    assert.ok(sent.some((command) => command[0] === "sub-add"),
+      "plan.subs must be attached over the standby pipe");
+    assert.ok(sent.some((command) => command[0] === "audio-add"),
+      "plan.primary.audioFiles must be attached over the standby pipe");
+
+    // The full lifecycle, in order: a port that closes after "started" reads as
+    // host-lost in background.js while it is still waiting for a frame.
+    const names = events.map((event) => event.event);
+    assert.deepEqual(names.filter((name) => ["started", "first-frame", "ended"].includes(name)),
+      ["started", "first-frame", "ended"]);
+    assert.equal(events.find((event) => event.event === "started").standbyReused, true);
+    assert.ok(events.find((event) => event.event === "first-frame").ms >= 0);
+    assert.equal(events.find((event) => event.event === "ended").cause, "quit");
+    assert.equal(res.firstFrameMs >= 0, true);
     const registry = players.readRegistry(registryFile);
     const reused = registry.launches.find((entry) => entry.pid === 7001);
     assert.equal(reused.kind, "planned", "the reused player is no longer a standby");
