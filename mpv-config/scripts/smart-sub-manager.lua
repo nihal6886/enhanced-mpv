@@ -1274,15 +1274,6 @@ end)
 mp.add_key_binding("alt+y", "autosync", autosync)
 mp.add_key_binding(nil, "subtitle_menu", subtitle_menu)
 
--- Reroute uosc's bottom-bar subtitles button to our one-click subtitle menu.
--- Sent once uosc reports it has loaded, with a timer as a fallback.
-local function install_subtitle_button()
-  mp.commandv("script-message-to", "uosc", "overwrite-binding", "subtitles",
-    "script-binding smart_sub_manager/subtitle_menu")
-end
-mp.register_script_message("uosc-version", install_subtitle_button)
-mp.add_timeout(1.5, install_subtitle_button)
-
 mp.register_script_message("download-id", function(file_id)
   toast("Downloading subtitle...", 2)
   download_os_file(file_id, function(link)

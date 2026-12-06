@@ -615,7 +615,6 @@ local function poll_clipboard()
     last_clip = clip
     if looks_like_media_url(clip) then
       toast("Clipboard URL — press Ctrl+L to open", 3)
-      mp.commandv("script-message-to", "uosc", "flash-ui")
     end
   end)
 end

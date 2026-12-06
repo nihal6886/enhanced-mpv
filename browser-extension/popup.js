@@ -824,6 +824,11 @@ bindList($("subs"));
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
+    // popup.html ships #geminiBgCanvas as display:none. Rendering it with a
+    // requestAnimationFrame loop burns a frame callback on every popup repaint
+    // while nothing is ever visible.
+    const hiddenByCss = typeof window.getComputedStyle === "function" &&
+      window.getComputedStyle(canvas).display === "none";
 
     const prefersReduced =
       window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -931,15 +936,17 @@ bindList($("subs"));
       }
     }
 
-    resizeCanvas();
-    renderFrame(performance.now());
-
-    window.addEventListener("resize", function handleResize() {
+    if (!hiddenByCss) {
       resizeCanvas();
-      if (prefersReduced) {
-        renderFrame(0);
-      }
-    });
+      renderFrame(performance.now());
+
+      window.addEventListener("resize", function handleResize() {
+        resizeCanvas();
+        if (prefersReduced) {
+          renderFrame(0);
+        }
+      });
+    }
 
     // Easter egg: clicking the EM header badge cycles real decoded pop-art stickers
     const emBadge = document.getElementById("emBadge");

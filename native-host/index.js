@@ -1411,6 +1411,17 @@ async function superviseStandbyPlayback(options) {
   if (typeof deps.materializeSubtitles === "function") attachDeps.materializeSubtitles = deps.materializeSubtitles;
   if (Number.isFinite(Number(deps.hlsDurationWaitMs))) attachDeps.hlsDurationWaitMs = Number(deps.hlsDurationWaitMs);
   if (Number.isFinite(Number(deps.hlsDurationPollMs))) attachDeps.hlsDurationPollMs = Number(deps.hlsDurationPollMs);
+  // A reused standby gets a fresh loadfile right before this runs. Subtitles and
+  // paired audio must not attach to the file mpv is still tearing down, so give
+  // the new load a bounded moment to answer file-loaded first.
+  if (typeof session.waitForFileLoadedEvent === "function") {
+    try {
+      await Promise.race([
+        session.waitForFileLoadedEvent().catch(() => null),
+        sleep(1500),
+      ]);
+    } catch { /* ignore */ }
+  }
   try {
     // Only a planned resume point needs the seek; a live rung has no start.
     await Promise.all([

@@ -28,6 +28,9 @@ local HOVER_BG = TOKENS.ass.surfaceHover
 local menu_overlay = mp.create_osd_overlay("ass-events")
 local active_menu = nil
 local custom_title = nil
+local menu_stack = {}
+local scroll_offset = 0
+local MAX_VISIBLE_ROWS = 18
 local menu_items = {}
 local selected_index = 1
 local performance_tier = 0
@@ -52,6 +55,13 @@ local QUALITY_OPTIONS = {
 
 local function safe_ass_text(text)
   return tostring(text or ""):gsub("[\r\n]+", " "):gsub("{", "("):gsub("}", ")")
+end
+
+-- Quality ramps use literal ASS line breaks (\N). A paginated row has a fixed
+-- height, so flatten them to " · " instead of letting lines overlap the next row.
+local function flatten_ass_label(text)
+  local flat = tostring(text or ""):gsub("\\[Nn]", " \xC2\xB7 "):gsub("[\r\n]+", " ")
+  return safe_ass_text(flat)
 end
 
 local function extract_host(url)
@@ -216,28 +226,63 @@ local function ass_rgb(rgb)
   return string.format("&H%s&", rgb)
 end
 
+local function convert_open_menu_items(raw_items, include_back)
+  local converted = {}
+  local initial_idx = 1
+  if include_back then
+    table.insert(converted, { label = "<- Back", action = "menu-back", hint = "" })
+  end
+  for _, it in ipairs(raw_items or {}) do
+    local cmd = type(it.value) == "table" and it.value or nil
+    local sub = type(it.items) == "table" and #it.items > 0 and it.items or nil
+    local is_info = (it.value == "ignore") or (it.muted == true and not cmd and not sub)
+    table.insert(converted, {
+      label = tostring(it.title or ""),
+      hint = it.hint and tostring(it.hint) or "",
+      selected = it.active == true,
+      info = is_info,
+      keep_open = it.keep_open == true,
+      command = cmd,
+      subitems = sub,
+    })
+    if it.active == true then initial_idx = #converted end
+  end
+  return converted, initial_idx
+end
+
 local function build_menu_ass(title, items, selected)
   local ass = {}
   local x, y, w, row_h = 70, 90, 620, 40
-  local panel_h = 84 + (math.max(1, #items) * row_h)
+  local max_offset = math.max(0, #items - MAX_VISIBLE_ROWS)
+  if scroll_offset < 0 then scroll_offset = 0 end
+  if scroll_offset > max_offset then scroll_offset = max_offset end
+  local start_idx = math.max(1, scroll_offset + 1)
+  local end_idx = math.min(#items, scroll_offset + MAX_VISIBLE_ROWS)
+  local visible_count = math.max(1, end_idx - start_idx + 1)
+  local panel_h = 84 + (visible_count * row_h)
   table.insert(ass, string.format(
     "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c%s\\3c%s\\alpha&H18&}{\\p1}" ..
     "m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
      x - 18, y - 16, ass_rgb(DARK_BG), ass_rgb(BORDER_COLOR), w, w, panel_h, panel_h))
   table.insert(ass, string.format("{\\an7\\pos(%d,%d)\\fs30\\b1\\bord0\\shad0\\1c%s}%s", x, y,
      ass_rgb(NEON_GREEN), safe_ass_text(title)))
+  local hint = "Up/Down or j/k \xC2\xB7 Enter select \xC2\xB7 Esc close"
+  if #items > MAX_VISIBLE_ROWS then
+    hint = hint .. string.format(" \xC2\xB7 %d-%d/%d", start_idx, end_idx, #items)
+  end
   table.insert(ass, string.format("{\\an7\\pos(%d,%d)\\fs16\\bord0\\shad0\\1c%s}%s", x, y + 36,
-     ass_rgb(TEXT_MUTED), "Up/Down or j/k \xC2\xB7 Enter select \xC2\xB7 Esc close"))
+     ass_rgb(TEXT_MUTED), hint))
 
   if #items == 0 then
     table.insert(ass, string.format("{\\an7\\pos(%d,%d)\\fs22\\bord0\\shad0\\1c%s}No options available",
        x + 6, y + 68, ass_rgb(TEXT_MUTED)))
   end
 
-  for i, item in ipairs(items) do
+  for i = start_idx, end_idx do
+    local item = items[i]
     local is_selected = (i == selected)
     local is_active = item.selected or (item.height and item.height == get_current_quality())
-    local row_y = y + 66 + (i - 1) * row_h
+    local row_y = y + 66 + (i - start_idx) * row_h
     local bg_color = is_selected and HOVER_BG or DARK_CARD
     local border = is_selected and NEON_GREEN or BORDER_COLOR
     local text_color = is_active and NEON_GREEN or TEXT_WHITE
@@ -283,10 +328,17 @@ local function build_menu_ass(title, items, selected)
     end
 
     table.insert(ass, string.format("{\\an7\\pos(%d,%d)\\fs22\\bord0\\shad0\\1c%s}%s%s", x + 6,
-       row_y + 2, ass_rgb(text_color), prefix, safe_ass_text(display_label)))
+       row_y + 2, ass_rgb(text_color), prefix, flatten_ass_label(display_label)))
   end
 
   return table.concat(ass, "\n")
+end
+
+local function active_menu_title()
+  if custom_title and custom_title ~= "" then return custom_title end
+  if not active_menu then return "" end
+  if active_menu == "sources" then return "Scraped Sources" end
+  return active_menu:sub(1, 1):upper() .. active_menu:sub(2)
 end
 
 local nav_bound = false
@@ -317,6 +369,8 @@ end
 local function show_menu(menu_type)
   active_menu = menu_type
   custom_title = nil
+  menu_stack = {}
+  scroll_offset = 0
   selected_index = 1
 
   if menu_type == "quality" then
@@ -386,7 +440,10 @@ local function show_menu(menu_type)
     selected_index = (#menu_items > 1) and 2 or 1
   end
 
-  local title = menu_type == "sources" and "Scraped Sources" or (menu_type:sub(1,1):upper() .. menu_type:sub(2))
+  local title = active_menu_title()
+  if selected_index > scroll_offset + MAX_VISIBLE_ROWS then
+    scroll_offset = selected_index - MAX_VISIBLE_ROWS
+  end
   menu_overlay.res_x = 1920
   menu_overlay.res_y = 1080
   menu_overlay.data = build_menu_ass(title, menu_items, selected_index)
@@ -395,6 +452,8 @@ local function show_menu(menu_type)
 end
 
 hide_menu = function()
+  menu_stack = {}
+  scroll_offset = 0
   unbind_menu_nav()
   if not active_menu then return end
   active_menu = nil
@@ -408,9 +467,12 @@ navigate_menu = function(direction)
   selected_index = selected_index + direction
   if selected_index < 1 then selected_index = #menu_items end
   if selected_index > #menu_items then selected_index = 1 end
-  local title = custom_title or (active_menu == "sources" and "Scraped Sources"
-    or (active_menu:sub(1, 1):upper() .. active_menu:sub(2)))
-  menu_overlay.data = build_menu_ass(title, menu_items, selected_index)
+  if selected_index <= scroll_offset then
+    scroll_offset = math.max(0, selected_index - 1)
+  elseif selected_index > scroll_offset + MAX_VISIBLE_ROWS then
+    scroll_offset = selected_index - MAX_VISIBLE_ROWS
+  end
+  menu_overlay.data = build_menu_ass(active_menu_title(), menu_items, selected_index)
   menu_overlay:update()
 end
 
@@ -418,11 +480,43 @@ activate_menu_item = function()
   if not active_menu then return end
   local item = menu_items[selected_index]
   if not item then hide_menu(); return end
-  if item.command == "ignore" then return end
+
+  if item.action == "menu-back" then
+    local prev = table.remove(menu_stack)
+    if prev then
+      custom_title = prev.title
+      menu_items = prev.items
+      selected_index = prev.index
+      scroll_offset = prev.scroll
+      menu_overlay.data = build_menu_ass(active_menu_title(), menu_items, selected_index)
+      menu_overlay:update()
+    else
+      hide_menu()
+    end
+    return
+  end
+
+  if type(item.subitems) == "table" and #item.subitems > 0 then
+    table.insert(menu_stack, {
+      title = active_menu_title(),
+      items = menu_items,
+      index = selected_index,
+      scroll = scroll_offset,
+    })
+    custom_title = item.label ~= "" and item.label or "Submenu"
+    local converted, idx = convert_open_menu_items(item.subitems, true)
+    menu_items = converted
+    selected_index = idx
+    scroll_offset = math.max(0, selected_index - MAX_VISIBLE_ROWS)
+    menu_overlay.data = build_menu_ass(active_menu_title(), menu_items, selected_index)
+    menu_overlay:update()
+    return
+  end
 
   if type(item.command) == "table" and #item.command > 0 then
     local cmd = item.command
-    hide_menu()
+    local keep = item.keep_open == true
+    if not keep then hide_menu() end
     local unpack_fn = rawget(table, "unpack") or unpack
     mp.commandv(unpack_fn(cmd))
     return
@@ -502,20 +596,12 @@ mp.register_script_message("open-menu", function(raw)
   if not ok or type(menu) ~= "table" or type(menu.items) ~= "table" then return end
   active_menu = menu.type or "custom"
   custom_title = menu.title or "Menu"
-  menu_items = {}
-  selected_index = 1
-  for i, it in ipairs(menu.items) do
-    local cmd = type(it.value) == "table" and it.value or nil
-    local is_info = (it.value == "ignore") or (it.muted == true and not cmd)
-    table.insert(menu_items, {
-      label = tostring(it.title or ""),
-      hint = it.hint and tostring(it.hint) or "",
-      selected = it.active == true,
-      info = is_info,
-      command = cmd,
-    })
-    if it.active == true then selected_index = i end
-  end
+  menu_stack = {}
+  scroll_offset = 0
+  local converted, initial_idx = convert_open_menu_items(menu.items, false)
+  menu_items = converted
+  selected_index = initial_idx
+  scroll_offset = math.max(0, selected_index - MAX_VISIBLE_ROWS)
   menu_overlay.res_x = 1920
   menu_overlay.res_y = 1080
   menu_overlay.data = build_menu_ass(custom_title, menu_items, selected_index)
@@ -526,9 +612,7 @@ end)
 local function set_performance_tier(value)
   performance_tier = tonumber(value) or 0
   if active_menu then
-    local title = custom_title or (active_menu == "sources" and "Scraped Sources"
-      or (active_menu:sub(1, 1):upper() .. active_menu:sub(2)))
-    menu_overlay.data = build_menu_ass(title, menu_items, selected_index)
+    menu_overlay.data = build_menu_ass(active_menu_title(), menu_items, selected_index)
     menu_overlay:update()
   end
 end
