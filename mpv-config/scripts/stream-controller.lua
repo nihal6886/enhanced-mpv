@@ -756,6 +756,48 @@ if ladder_mode then
     -- toast(success) only when the samplerate really appears.
     local repair_toast_pending = false
 
+    -- Live streams report no duration, so a lagging reader silently falls
+    -- further behind the edge. A tiny speed-up catches up without an audible
+    -- pitch change, and the 5.0 s / 2.5 s band keeps it from oscillating.
+    local live_edge_timer = nil
+    local live_catching_up = false
+
+    local function stop_live_edge_timer()
+      if live_edge_timer then
+        live_edge_timer:kill()
+        live_edge_timer = nil
+      end
+      if live_catching_up then
+        live_catching_up = false
+        pcall(mp.set_property_number, "speed", 1.0)
+      end
+    end
+
+    local function live_edge_tick()
+      if mp.get_property_bool("pause") then return end
+      local duration = mp.get_property_number("duration") or 0
+      if duration > 0 or not mp.get_property_bool("demuxer-via-network") then
+        stop_live_edge_timer()
+        return
+      end
+      local cache_dur = mp.get_property_number("demuxer-cache-duration") or 0
+      if cache_dur > 5.0 and not live_catching_up then
+        live_catching_up = true
+        pcall(mp.set_property_number, "speed", 1.025)
+      elseif cache_dur <= 2.5 and live_catching_up then
+        live_catching_up = false
+        pcall(mp.set_property_number, "speed", 1.0)
+      end
+    end
+
+    local function start_live_edge_timer()
+      stop_live_edge_timer()
+      local duration = mp.get_property_number("duration") or 0
+      if duration <= 0 and mp.get_property_bool("demuxer-via-network") then
+        live_edge_timer = mp.add_periodic_timer(1.0, live_edge_tick)
+      end
+    end
+
     -- Ground truth for the host: one compact marker per rung once the first
     -- frame is on screen and the audio side has settled (or 2.5 s passed when
     -- this rung was never expected to carry a separate audio playlist).
@@ -896,6 +938,7 @@ if ladder_mode then
       end
       reset_telemetry()
       start_health_timer()
+      start_live_edge_timer()
     end)
 
     mp.register_event("end-file", function(reason)
@@ -904,6 +947,7 @@ if ladder_mode then
       repair_toast_pending = false
       emit_telemetry()
       stop_health_timer()
+      stop_live_edge_timer()
       local event = core.on_end_file(reason, mp.get_property_number("playlist-count") or 0)
       if event then emit_host_event(event.event, event) end
     end)

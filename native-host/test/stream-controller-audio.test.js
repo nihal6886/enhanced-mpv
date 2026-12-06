@@ -101,3 +101,11 @@ test("start-file and end-file clear repair_toast_pending across rungs", () => {
   assert.match(startBody, /repair_toast_pending\s*=\s*false/);
   assert.match(endBody, /repair_toast_pending\s*=\s*false/);
 });
+test("live-edge catchup uses 5.0s/2.5s hysteresis at 1.025x and resets on end-file", () => {
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "..", "mpv-config", "scripts", "stream-controller.lua"), "utf8");
+  assert.match(source, /cache_dur\s*>\s*5\.0\s+and\s+not\s+live_catching_up/);
+  assert.match(source, /mp\.set_property_number,\s*"speed",\s*1\.025/);
+  assert.match(source, /cache_dur\s*<=\s*2\.5\s+and\s+live_catching_up/);
+  assert.match(source, /stop_live_edge_timer\(\)/);
+});
