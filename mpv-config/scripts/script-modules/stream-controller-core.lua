@@ -31,7 +31,7 @@ end
 -- A rung that has not reached file-loaded inside this window is treated as a
 -- dead manifest open: libavformat's own timeout plus reconnect can block far
 -- longer than the 2.5 s post-load stall rule would ever allow.
-local PRE_LOAD_STALL_SECONDS = 5.5
+local PRE_LOAD_STALL_SECONDS = 8.5
 
 -- One failover per rung, never from the last entry: the same rule the end-file
 -- path follows, shared by the video and the audio supervision.

@@ -457,7 +457,7 @@ sequenceDiagram
     Note over User,MPV: Phase 4 · Attach in parallel
     Host->>MPV: Open one persistent IPC session
     par Resume
-      Host->>MPV: Wait for file-loaded, then seek to EXT-X-START for instant HLS resume
+      Host->>MPV: After file-loaded and a known duration, seek to the planned resume offset over IPC
     and Subtitles
       Host->>MPV: Convert VTT/TTML to SRT, batch sub-add, pool of 4
     and Audio

@@ -1388,12 +1388,6 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   if (!videoUri) return null;
 
   const lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"];
-  // A resume timestamp becomes #EXT-X-START so mpv/FFmpeg begins at the
-  // requested offset instead of decoding the playlist from segment 0.
-  const resumeStart = Number(entry.start);
-  if (Number.isFinite(resumeStart) && resumeStart > 0) {
-    lines.push("#EXT-X-START:TIME-OFFSET=" + Math.floor(resumeStart));
-  }
   audio.forEach((item, index) => {
     const attrs = [
       "TYPE=AUDIO",

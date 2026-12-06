@@ -210,12 +210,12 @@ check("audio: the last rung never fails over", lastrung.on_health_tick(last_sile
 check("audio: the last rung stops watching", lastrung.watch_done == true)
 
 -- Pre-load stalls: a rung whose manifest never opens is failed over after
--- 5.5 s even though file-loaded (and therefore every post-load rule) never ran.
+-- 8.5 s even though file-loaded (and therefore every post-load rule) never ran.
 local pre = core.create()
 pre.on_start_file(0)
-check("pre-load: under 5.5 s returns nil", pre.on_health_tick({ playlist_count = 2 }, 5.4) == nil)
-local pev = pre.on_health_tick({ playlist_count = 2 }, 5.6)
-check("pre-load: 5.5 s fails over to the next rung", pev ~= nil and pev.event == "failover"
+check("pre-load: under 8.5 s returns nil", pre.on_health_tick({ playlist_count = 2 }, 8.4) == nil)
+local pev = pre.on_health_tick({ playlist_count = 2 }, 8.6)
+check("pre-load: 8.5 s fails over to the next rung", pev ~= nil and pev.event == "failover"
   and pev.from == 0 and pev.to == 1 and pev.reason == "pre-load-stall")
 check("pre-load: one failover per rung", pre.on_health_tick({ playlist_count = 2 }, 9.0) == nil)
 local pre_single = core.create()

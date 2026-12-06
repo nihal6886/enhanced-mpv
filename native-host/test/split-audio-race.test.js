@@ -414,7 +414,7 @@ test("selectVerifyCandidates and verifyCandidates probe all 3 video rungs alongs
   assert.equal(race.results.length, 5);
 });
 
-test("synthesizeMaster resumes at the planned offset with EXT-X-START", () => {
+test("synthesizeMaster keeps the resume offset on the entry without EXT-X-START", () => {
   const make = (start) => synthesizeMaster({
     url: "https://cdn.example.test/v1080/index.m3u8",
     kind: "hls-video-only",
@@ -427,16 +427,19 @@ test("synthesizeMaster resumes at the planned offset with EXT-X-START", () => {
     try { fs.unlinkSync(master.localPath); } catch { /* already gone */ }
     return text;
   };
+  // The seek is applied over IPC after file-loaded, so opening the master must
+  // not make FFmpeg scan both playlists for #EXT-X-START.
   const resumed = make(45);
   assert.ok(resumed && resumed.localPath, "a resume entry still synthesizes a master");
-  assert.match(read(resumed), /^#EXT-X-START:TIME-OFFSET=45$/m);
-  // A fractional offset is floored so the tag stays an integer second.
-  const rounded = make(44.9);
-  assert.match(read(rounded), /^#EXT-X-START:TIME-OFFSET=44$/m);
+  assert.equal(resumed.start, 45);
+  assert.doesNotMatch(read(resumed), /#EXT-X-START/);
+  const fractional = make(44.9);
+  assert.equal(fractional.start, 44.9);
+  assert.doesNotMatch(read(fractional), /#EXT-X-START/);
   for (const start of [0, null, undefined]) {
     const master = make(start);
     assert.ok(master && master.localPath);
-    assert.doesNotMatch(read(master), /#EXT-X-START:/);
+    assert.doesNotMatch(read(master), /#EXT-X-START/);
   }
 });
 
