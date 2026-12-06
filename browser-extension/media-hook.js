@@ -143,15 +143,41 @@
     };
   }
 
+  const MAX_MANIFEST_BYTES = 262144;
+  const observedBodies = new Set();
+
   function mediaLookingUrl(value) {
     const url = String(value || "");
     return /\.(?:m3u8|mpd|mp4|webm|mkv|mov|m4a|aac|vtt|srt|ass|ts|m4s)(?:$|[?#])/i.test(url) ||
       /[?&](?:format|type)=m3u8\b/i.test(url);
   }
 
-  function observeMedia(url, kind) {
+  function manifestLookingUrl(value) {
+    const url = String(value || "");
+    return /\.(?:m3u8|mpd)(?:$|[?#])/i.test(url) || /[?&](?:format|type)=m3u8\b/i.test(url);
+  }
+
+  function looksLikeManifestText(text) {
+    if (typeof text !== "string" || !text.length || text.length > MAX_MANIFEST_BYTES) return false;
+    const head = text.replace(/^\uFEFF/, "").trimStart();
+    return /^#EXTM3U/i.test(head) || /^<MPD\b/i.test(head);
+  }
+
+  function observeMedia(url, kind, manifestBody) {
     const value = String(url || "");
-    if (!value || (kind !== "mse" && !mediaLookingUrl(value))) return;
+    const hasBody = looksLikeManifestText(manifestBody);
+    if (!value || (!hasBody && kind !== "mse" && !mediaLookingUrl(value))) return;
+    if (hasBody) {
+      if (observedBodies.has(value)) return;
+      if (observedBodies.size >= 100) observedBodies.clear();
+      observedBodies.add(value);
+      try {
+        document.dispatchEvent(new CustomEvent(MEDIA, {
+          detail: JSON.stringify({ url: value, kind, manifestBody }),
+        }));
+      } catch { /* ignore */ }
+      return;
+    }
     const now = Date.now();
     const last = observedUrls.get(value) || 0;
     if (now - last < 2000) return;
@@ -164,14 +190,49 @@
     window.fetch = function fetch(input, init) {
       const url = typeof input === "string" ? input : input && input.url;
       observeMedia(url, "fetch");
-      return nativeFetch.call(this, input, init);
+      const pending = nativeFetch.call(this, input, init);
+      try {
+        if (pending && typeof pending.then === "function") {
+          pending.then((res) => {
+            if (!res || !res.ok || typeof res.clone !== "function") return;
+            const resUrl = res.url || url || "";
+            const ct = String((res.headers && res.headers.get && res.headers.get("content-type")) || "");
+            if (!manifestLookingUrl(resUrl) && !/mpegurl|dash\+xml/i.test(ct)) return;
+            res.clone().text().then((text) => {
+              if (looksLikeManifestText(text)) observeMedia(resUrl, "fetch", text);
+            }).catch(() => {});
+          }).catch(() => {});
+        }
+      } catch { /* ignore */ }
+      return pending;
     };
   }
 
   const nativeOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function open(method, url, ...rest) {
-    observeMedia(url, "xhr");
+    this.__empvUrl = typeof url === "string" ? url : String(url || "");
+    observeMedia(this.__empvUrl, "xhr");
     return nativeOpen.call(this, method, url, ...rest);
+  };
+
+  const nativeSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function send(...args) {
+    if (!this.__empvHookedLoad) {
+      this.__empvHookedLoad = true;
+      this.addEventListener("load", () => {
+        try {
+          if (this.status < 200 || this.status >= 300) return;
+          if (this.responseType && this.responseType !== "text") return;
+          const text = this.responseText;
+          if (!looksLikeManifestText(text)) return;
+          const resUrl = this.responseURL || this.__empvUrl || "";
+          const ct = String(this.getResponseHeader("content-type") || "");
+          if (!manifestLookingUrl(resUrl) && !/mpegurl|dash\+xml/i.test(ct)) return;
+          observeMedia(resUrl, "xhr", text);
+        } catch { /* ignore */ }
+      });
+    }
+    return nativeSend.apply(this, args);
   };
 
   if (typeof MediaSource !== "undefined") {

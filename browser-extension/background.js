@@ -510,6 +510,38 @@ async function restoreSessionState() {
   } catch { /* session storage may be unavailable in a constrained browser */ }
 }
 
+// Phase 2: manifest text the page already fetched. It lives only in the
+// service-worker heap, is bounded per tab, and never reaches storage.session.
+const MANIFEST_BODY_TTL_MS = 300000;
+const manifestBodyCache = new Map();
+
+function storeManifestBody(tabId, url, body) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !url) return;
+  if (typeof body !== "string" || !body.length || body.length > 262144) return;
+  let tabMap = manifestBodyCache.get(tabId);
+  if (!tabMap) {
+    tabMap = new Map();
+    manifestBodyCache.set(tabId, tabMap);
+  }
+  if (tabMap.size >= 20 && !tabMap.has(url)) {
+    const oldestKey = tabMap.keys().next().value;
+    if (oldestKey !== undefined) tabMap.delete(oldestKey);
+  }
+  tabMap.set(url, { body, at: Date.now() });
+}
+
+function readManifestBody(tabId, url) {
+  const tabMap = manifestBodyCache.get(tabId);
+  if (!tabMap || !url) return "";
+  const entry = tabMap.get(url);
+  if (!entry) return "";
+  if (Date.now() - entry.at > MANIFEST_BODY_TTL_MS) {
+    tabMap.delete(url);
+    return "";
+  }
+  return entry.body;
+}
+
 function getState(tabId) {
   if (!tabState.has(tabId)) tabState.set(tabId, emptyState());
   return tabState.get(tabId);
@@ -2724,6 +2756,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.nowPlaying && typeof msg.nowPlaying === "object") state.nowPlaying = msg.nowPlaying;
       if (msg.kind === "mse") state.mse = true;
       const url = String(msg.url || "");
+      if (typeof msg.manifestBody === "string" && msg.manifestBody.length > 0) {
+        storeManifestBody(tabId, url, msg.manifestBody);
+      }
       const classification = classifyStreamCandidate(url);
       if (classification === "segment") recordSegmentEvidence(tabId, url, {}, sender.frameId);
       else if (["hls", "dash", "progressive", "audio"].includes(classification)) {
@@ -2754,6 +2789,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const url = String(msg.url || "");
       if (url && url !== state.page.url) {
         resetTabState(tabId, { reason: "spa-route", preserveTelemetry: { url, origin: safeOrigin(url) } });
+        manifestBodyCache.delete(tabId);
         void maybePrewarmYoutubeUrl(url);
       }
       sendResponse({ ok: true }); return;
@@ -3329,8 +3365,11 @@ async function buildPayload(tab, url, extra) {
       c.cookies ? Promise.resolve(c.cookies) : (lookupCookies ? cookiesForUrl(c.url) : Promise.resolve("")),
       c.audioUrl && lookupCookies ? cookiesForUrl(c.audioUrl) : Promise.resolve(""),
     ]);
+    const tabIdNum = tab && Number.isInteger(tab.id) ? tab.id : 0;
+    const manifestBody = (!audioOnly && lookupCookies) ? readManifestBody(tabIdNum, c.url) : "";
     return {
       ...c,
+      ...(manifestBody ? { manifestBody } : {}),
       headers: withCookie(c.headers, urlCookies),
       audioHeaders: c.audioUrl ? withCookie(c.audioHeaders, audioCookies) : (c.audioHeaders || {}),
     };
@@ -3753,6 +3792,9 @@ function buildLaunchPlanMessage(payload) {
       headers,
       audioUrl,
       audioHeaders,
+      // A browser-captured manifest lets the host plan without re-fetching it.
+      ...(typeof candidate.manifestBody === "string" && candidate.manifestBody.length > 0 &&
+        candidate.manifestBody.length <= 262144 ? { manifestBody: candidate.manifestBody } : {}),
       capturedAt: Number.isFinite(Number(candidate.capturedAt)) ? Number(candidate.capturedAt) : 0,
       frameId: Number.isInteger(candidate.frameId) ? candidate.frameId : null,
       staticScore: Number.isFinite(Number(candidate.score)) ? Math.round(Number(candidate.score)) : 0,
@@ -3809,6 +3851,16 @@ function buildLaunchPlanMessage(payload) {
   // the cleaned copy the plan needs.
   const fallbackPayload = buildThinLaunchMessage(source);
   delete fallbackPayload.nowPlaying;
+  // The intent already carries each captured manifest once, and the thin
+  // fallback never reads a body, so do not ship a second copy of up to 256 KB.
+  if (Array.isArray(fallbackPayload.candidates)) {
+    fallbackPayload.candidates = fallbackPayload.candidates.map((candidate) => {
+      if (!candidate || typeof candidate !== "object" || !("manifestBody" in candidate)) return candidate;
+      const thinCandidate = { ...candidate };
+      delete thinCandidate.manifestBody;
+      return thinCandidate;
+    });
+  }
   return {
     ...fallbackPayload,
     action: "launchPlan",
@@ -4388,6 +4440,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
   clearTabHotAttached(tabId);
   tabState.delete(tabId);
+  manifestBodyCache.delete(tabId);
   liveTraffic.delete(tabId);
   chunkManifestMap.delete(tabId);
   clearPrepareHint(tabId);

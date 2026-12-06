@@ -656,6 +656,79 @@ async function verifySignedCandidate(candidate, options = {}) {
   }
 }
 
+// Phase 2 zero-probe handoff: the page already downloaded the manifest, so the
+// planner parses that text instead of spending a request on the same file.
+function manifestResultFromBody(candidate) {
+  const body = candidate && typeof candidate.manifestBody === "string" ? candidate.manifestBody : "";
+  const url = candidate && candidate.url;
+  if (!body || !isSafeUrl(url)) return null;
+  const trimmed = body.replace(/^\uFEFF/, "").trimStart();
+  const startedAt = Date.now();
+  if (/^#EXTM3U/i.test(trimmed)) {
+    const parsed = parseHls(body, url);
+    if (parsed.drm) {
+      return {
+        candidate,
+        ok: false,
+        reason: "DRM protected",
+        status: 200,
+        kind: parsed.kind,
+        parsed,
+        manifestText: body,
+        effectiveUrl: url,
+        fromBrowserCache: true,
+        elapsedMs: Date.now() - startedAt,
+        completedAt: Date.now(),
+      };
+    }
+    return {
+      candidate,
+      ok: true,
+      reason: "browser manifest (probe skipped)",
+      status: 200,
+      kind: parsed.kind,
+      parsed,
+      manifestText: body,
+      headers: headerMap(candidate.headers),
+      effectiveUrl: url,
+      fromBrowserCache: true,
+      elapsedMs: Date.now() - startedAt,
+      completedAt: Date.now(),
+    };
+  }
+  if (/^<MPD\b/i.test(trimmed)) {
+    const drm = /<ContentProtection\b/i.test(body);
+    if (drm) {
+      return {
+        candidate,
+        ok: false,
+        reason: "DRM protected",
+        status: 200,
+        kind: "dash",
+        manifestText: body,
+        effectiveUrl: url,
+        fromBrowserCache: true,
+        elapsedMs: Date.now() - startedAt,
+        completedAt: Date.now(),
+      };
+    }
+    return {
+      candidate,
+      ok: true,
+      reason: "browser manifest (probe skipped)",
+      status: 200,
+      kind: "dash",
+      manifestText: body,
+      headers: headerMap(candidate.headers),
+      effectiveUrl: url,
+      fromBrowserCache: true,
+      elapsedMs: Date.now() - startedAt,
+      completedAt: Date.now(),
+    };
+  }
+  return null;
+}
+
 // The Verified-Primary Contract entry point: signed manifests get the
 // segment-only check; every other URL keeps the existing manifest/media probe.
 async function verifyCandidate(candidate, options = {}) {
@@ -663,6 +736,8 @@ async function verifyCandidate(candidate, options = {}) {
     const result = await options.probe(candidate);
     return { candidate, ...result, completedAt: (result && result.completedAt) || Date.now() };
   }
+  const fromBody = manifestResultFromBody(candidate);
+  if (fromBody) return fromBody;
   if (isSignedManifestCandidateUrl(candidate)) return verifySignedCandidate(candidate, options);
   return probeCandidate(candidate, {
     ...options,
@@ -1617,18 +1692,24 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // are not a separate plan. Everything below builds the ladder identically.
   const prepared = Array.isArray(options.prepared) ? options.prepared.filter(Boolean) : [];
   const candidates = Array.isArray(intent.candidates) ? intent.candidates : [];
-  const skipSignedProbe = prepared.length === 0 &&
+  const browserManifest = prepared.length === 0 && typeof options.probe !== "function" &&
+    candidates[0] && candidates[0].manifestBody
+    ? manifestResultFromBody(candidates[0])
+    : null;
+  const skipSignedProbe = prepared.length === 0 && !browserManifest &&
     (options.verifiedPrimary === false || options.verifySegmentFetch === false) &&
     isSignedManifestCandidate(candidates[0]);
-  const skipLiveDirectProbe = prepared.length === 0 &&
+  const skipLiveDirectProbe = prepared.length === 0 && !browserManifest &&
     options.verifiedPrimary !== false && isLiveDirectCandidate(candidates[0]);
   const race = prepared.length
     ? { results: prepared.slice(), winner: prepared[0] }
-    : skipLiveDirectProbe
-      ? { results: [liveDirectResult(candidates[0])], winner: null, elapsedMs: 0 }
-      : skipSignedProbe
-        ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
-        : await verifyCandidates(candidates, options);
+    : browserManifest
+      ? { results: [browserManifest], winner: browserManifest.ok ? browserManifest : null, elapsedMs: 0 }
+      : skipLiveDirectProbe
+        ? { results: [liveDirectResult(candidates[0])], winner: null, elapsedMs: 0 }
+        : skipSignedProbe
+          ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
+          : await verifyCandidates(candidates, options);
   const playable = race.results.filter((result) => result.ok && !isAudioOnlyResult(result) && !previewGate(result, intent));
   let winner = race.winner && !isAudioOnlyResult(race.winner) && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {

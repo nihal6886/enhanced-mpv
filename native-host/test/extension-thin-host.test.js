@@ -1395,3 +1395,29 @@ describe("Card O5-8: pointer prewarm on the Launch button", () => {
     assert.equal(p.runtimeMessages.filter((msg) => msg && msg.type === "prewarmHint").length, 0);
   });
 });
+
+describe("Phase 2: browser manifest handoff", () => {
+  it("stores manifestBody in memory and attaches it without persisting to storage.session", async () => {
+    const h = createBackgroundHarness();
+    const url = "https://cdn.example.test/master.m3u8";
+    const body = "#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n";
+    const tab = { id: 5, url: "https://page.example.test/watch", title: "Test page" };
+    const ack = await messageBackground(
+      h,
+      { type: "mediaObserved", url, kind: "fetch", manifestBody: body },
+      { tab, frameId: 0 },
+    );
+    assert.equal(ack.ok, true);
+    const payload = await h.bg.buildPayload(tab, url, {});
+    const candidate = payload.candidates.find((item) => item.url === url);
+    assert.ok(candidate, "the observed manifest must be a candidate");
+    assert.equal(candidate.manifestBody, body, "the planner needs the captured body");
+    const planMsg = h.bg.buildLaunchPlanMessage(payload);
+    const planCandidate = planMsg.intent.candidates.find((item) => item.url === url);
+    assert.equal(planCandidate.manifestBody, body, "the launchPlan intent must carry the body");
+    assert.equal(planMsg.candidates.some((item) => item.manifestBody), false,
+      "the thin fallback copy must not ship a second body");
+    assert.equal(JSON.stringify(h.sessionStore).includes("#EXTM3U"), false,
+      "a manifest body must never be persisted to storage.session");
+  });
+});

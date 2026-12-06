@@ -465,10 +465,14 @@ document.addEventListener(HOOK_MEDIA, (event) => {
   let observation;
   try { observation = JSON.parse(String(event.detail || "{}")); } catch { return; }
   if (!observation || !observation.kind) return;
+  const manifestBody = typeof observation.manifestBody === "string" &&
+    observation.manifestBody.length > 0 && observation.manifestBody.length <= 262144
+    ? observation.manifestBody : undefined;
   void videoState().then((media) => safeRuntimeSendMessage({
     type: "mediaObserved",
     url: observation.url || "",
     kind: observation.kind,
+    ...(manifestBody ? { manifestBody } : {}),
     nowPlaying: nowPlayingFor(activeVideo(media)),
   }));
 });

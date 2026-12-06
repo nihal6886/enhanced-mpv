@@ -13,6 +13,7 @@ const path = require("path");
 const prepareCache = require("../prepare-cache");
 
 const { launchPlanned } = require("../index");
+const { validateLaunchPlan } = require("../protocol");
 const { verifyCandidates, selectVerifyCandidates, splitAudioFor, buildPlan, probeCandidate,
   isSignedManifestCandidate, synthesizeMaster } = require("../stream-plan");
 
@@ -549,5 +550,40 @@ test("prepare-cache keeps the disguised and SSAI relay flags on a warm hit", () 
     assert.equal(results[0].ssaiAds, true, "ssaiAds must survive the cache");
   } finally {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may still hold it */ }
+  }
+});
+
+test("buildPlan uses browser-captured manifestBody with zero fetch calls and pairs split audio", async () => {
+  const video = videoCandidate({ manifestBody: MEDIA.toString("utf8") });
+  const audio = audioCandidate();
+  const validated = validateLaunchPlan({
+    action: "launchPlan",
+    intent: { pageUrl: "https://page.example.test/watch", candidates: [video, audio] },
+  });
+  assert.equal(validated.ok, true);
+  assert.equal(validated.intent.candidates[0].manifestBody, video.manifestBody,
+    "the host must keep the captured body across the protocol boundary");
+  let fetchCount = 0;
+  const plan = await buildPlan(
+    { pageUrl: "https://page.example.test/watch", candidates: [video, audio] },
+    {},
+    {
+      scoreGraceMs: 0,
+      synthesizedMasterTtlMs: 0,
+      fetch: () => { fetchCount += 1; throw new Error("fetch must not be called when manifestBody is present"); },
+    }
+  );
+  const localPath = plan.primary && plan.primary.localPath;
+  try {
+    assert.equal(fetchCount, 0, "the browser body must replace every probe request");
+    assert.equal(plan.probes[0].fromBrowserCache, true,
+      "the primary probe result must come from the captured body");
+    assert.equal(plan.primary.kind, "hls-synthesized");
+    assert.ok(plan.primary.embeddedAudioUrls.includes(AUDIO_URL),
+      "the synthesized master must still embed the split audio");
+  } finally {
+    if (localPath) {
+      try { fs.unlinkSync(localPath); } catch { /* already gone */ }
+    }
   }
 });

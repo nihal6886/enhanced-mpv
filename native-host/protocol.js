@@ -318,6 +318,10 @@ function validateLaunchPlan(msg, options = {}) {
       height: height && height > 0 ? height : 0,
       audioFiles: (Array.isArray(raw.audioFiles) ? raw.audioFiles : []).map(audioEntry).filter(Boolean).slice(0, 20),
       subs: (Array.isArray(raw.subs) ? raw.subs : []).map(subEntry).filter(Boolean).slice(0, 20),
+      // A browser-captured manifest body lets the planner answer without an HTTP
+      // probe. It is bounded here and never written to disk or logs.
+      manifestBody: typeof raw.manifestBody === "string" && raw.manifestBody.length > 0 &&
+        raw.manifestBody.length <= 262144 ? raw.manifestBody : "",
       // Liveness and probe verdicts decide whether the host may skip the
       // click-time probe race, so they have to survive sanitizing.
       liveBoosted: raw.liveBoosted === true,
