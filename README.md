@@ -59,7 +59,7 @@ mpv is never forked or rebuilt. The project is Lua, `mpv.conf`, JavaScript, and 
 | **Split audio & disguised segments** | Manual `--audio-file` | In-tab only | Video-only HLS, DASH, and progressive streams pair with audio-only or extensionless tracks, attach with `audio-add`, relay locally when protected, and strip fake PNG/JPEG/GIF/BMP headers (`stream-relay.js`) |
 | **Expiring signed URLs** | 403 once the token dies | Tab-bound | `token-horizon.js` reads the expiry already inside the URL and skips preparing manifests about to die. The page stays as the last failover rung to mint a fresh signature |
 | **Origin routing** | None | Single CDN | `player-taxonomy.js` classifies CDN/player archetypes and feeds a contextual UCB1 bandit (`origin-strategy.js`) that ranks winning origins higher |
-| **Startup and IPC** | Cold process per URL | Instant | Speculative `prewarm` / `prepare`, hover-triggered probing, one persistent pipelined IPC session (`ipc-batch.js`) |
+| **Startup and IPC** | Cold process per URL | Instant | Speculative `prewarm` / `prepare`, lazy standby mpv reuse, persistent pipelined IPC (`ipc-batch.js`), icc-cache, and bounded lavf probes |
 | **Subtitles** | Manual load | Site-dependent | Local scan, OpenSubtitles hash lookup, and a scorer (`sub-evaluator.lua`) that weighs coverage, reading speed, character entropy, and language |
 | **UI and loading** | Minimal OSC | Site player | ModernZ, thumbfast, and a custom loader that follows your display refresh rate (60 to 144 Hz) |
 
@@ -142,14 +142,14 @@ flowchart LR
   subgraph L2["2. Native host (native-host/)"]
     TH["token-horizon.js<br/>(expiry guard)"]
     PC["prepare-cache.js + resolve-cache.js"]
-    SP["stream-plan.js + origin-strategy.js<br/>(UCB1-style router)"]
+    SP["stream-plan.js + players.js + origin-strategy.js<br/>(ladder, standby reuse, UCB1 router)"]
     IPC["ipc-batch.js<br/>(pipelined JSON IPC)"]
-    SR["stream-relay.js<br/>(127.0.0.1 auth relay, header strip, RAM ring)"]
+    SR["stream-relay.js<br/>(127.0.0.1 auth relay, SSAI + header strip, RAM ring)"]
   end
 
   subgraph L3["3. mpv runtime (mpv-config/)"]
     LD["loading-screen.lua<br/>(refresh-rate loader)"]
-    SC["stream-controller.lua<br/>(AV watch + AUDIO_REPAIR + failover)"]
+    SC["stream-controller.lua<br/>(AV watch, 1.025x live catchup, failover)"]
     SUB["smart-sub-manager.lua + sub-evaluator.lua"]
     UI["modernz.lua + thumbfast.lua + player-menus.lua"]
   end
@@ -181,21 +181,21 @@ sequenceDiagram
   participant MPV as mpv (loading-screen.lua, stream-controller.lua)
 
   User->>Ext: Hover Launch button or active playback
-  Ext->>Host: "prepare" hint (skipped if token expiry is near)
+  Ext->>Host: "prepare" hint (skipped if token expiry is near; optional standby mpv pre-warm)
   Host->>Plan: Detached worker probes top candidates, caches plan facts for 60 s
   User->>Ext: Click Launch (or Alt+M)
   Ext->>Ext: TAKEOVER_PAUSE (pause and mute the tab video)
   Ext->>Host: "launchPlan"
   Host->>Plan: Reuse fresh plan, or probe race (3 video + 2 audio), ranked with origin bandit
   Plan-->>Host: Ladder + paired audio (HLS/DASH/MP4) + subtitles
-  Host->>MPV: Spawn mpv with --force-window=immediate and the failover ladder
+  Host->>MPV: Reuse a live standby mpv over IPC, or cold-spawn with --force-window=immediate and icc-cache/lavf probe bounds
   MPV->>MPV: Loader appears on the first tick
   Host-->>Ext: event "started"
   Host->>MPV: Open one persistent IPC session
   par Attach in parallel
-    Host->>MPV: Wait for file-loaded, then HLS start seek
+    Host->>MPV: Wait for file-loaded, then seek #EXT-X-START for instant HLS resume
     Host->>MPV: Convert VTT/TTML to SRT, batch sub-add (pool of 4)
-    Host->>MPV: audio-add for split HLS / DASH / MP4 (via 127.0.0.1 relay if header-gated)
+    Host->>MPV: audio-add for split HLS / DASH / MP4 (via 127.0.0.1 relay for header-gated, SSAI, or disguised streams)
   end
   MPV-->>Host: first real frame
   MPV->>MPV: Loader fades out
@@ -210,7 +210,7 @@ Limits: 50 tracked streams per tab (LRU), one in-flight manifest probe per URL, 
 
 ### Split audio and protected streams
 
-A video-only HLS, DASH, or progressive stream is paired with the best audio-only or extensionless `Content-Type` audio track from the same tab, and the pair survives verification, promotion, demotion, and MSE quality switches (re-binding split audio on quality upgrades). If the audio or video is protected or uses disguised segments (fake `PNG`, `JPEG`, `GIF`, or `BMP` headers prepended to MPEG-TS/fMP4), the host starts an authenticated localhost relay (`stream-relay.js`) that strips fake headers and attaches header-gated audio with `audio-add` after `file-loaded` (and during `AUDIO_REPAIR`). The relay includes an in-memory segment ring (32 MiB, or 8 MiB under 8 GiB RAM) for protected playlists and first segments.
+A video-only HLS, DASH, or progressive stream is paired with the best audio-only or extensionless `Content-Type` audio track from the same tab, and the pair survives verification, promotion, demotion, and MSE quality switches (re-binding split audio on quality upgrades). If the audio or video is protected or uses disguised segments (fake `PNG`, `JPEG`, `GIF`, or `BMP` headers prepended to MPEG-TS/fMP4), the host starts an authenticated localhost relay (`stream-relay.js`) that strips fake headers and attaches header-gated audio with `audio-add` after `file-loaded` (and during `AUDIO_REPAIR`). The relay includes an in-memory segment ring (32 MiB, or 8 MiB under 8 GiB RAM) for protected playlists and first segments. SSAI ad pods marked by `#EXT-X-CUE-OUT` or `#EXT-X-DATERANGE` are stripped within an `EXTINF` duration budget and closed at `#EXT-X-DISCONTINUITY`, so an unclosed marker cannot swallow real content. On live streams, `stream-controller.lua` applies `1.025x` hysteresis catchup: speed up above `5.0 s` of demuxer cache and return to `1.0x` at or below `2.5 s`.
 
 ### Subtitles
 
@@ -361,7 +361,7 @@ This project avoids numbers it can't back up.
 
 ```bash
 npm ci
-npm test                 # node --test, 580+ tests
+npm test                 # node --test, 600+ tests
 npm run tokens:check     # token parity across CSS, Lua, HTML, and Inno Setup
 npm run lint:js          # ESLint over extension, host, and scripts
 npm run lint:manifest    # manifest and icon checks
