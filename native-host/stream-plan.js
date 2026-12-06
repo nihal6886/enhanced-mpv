@@ -286,7 +286,7 @@ function headersForUrl(headers, fromUrl, toUrl) {
 // is the relay's manifest rewrite. Flagging the playlist here is what routes an
 // otherwise direct-to-mpv primary through that rewrite.
 function hasSsaiAdMarkers(text) {
-  return /(?:^|\n)#EXT-X-CUE-OUT(?::|\b)|#EXT-X-DATERANGE:[^\n]*(?:twitch-stitched-ad|SCTE35-OUT=)/i
+  return /(?:^|\n)#EXT-X-CUE-OUT(?:-CONT)?(?::|\b)|#EXT-X-DATERANGE:[^\n]*(?:twitch-stitched-ad|SCTE35-OUT=|CLASS="[^"]*ad[^"]*")/i
     .test(String(text || ""));
 }
 
@@ -879,7 +879,15 @@ async function readHlsMedia(url, headers, options = {}) {
       if (response.status !== 200 && response.status !== 206) return null;
       const { buffer, truncated } = await readProbeBody(response, MEDIA_PLAYLIST_CAP);
       if (classifyBody(buffer, response.headers && response.headers.get("content-type")) !== "hls") return null;
-      return parseHls(buffer, response.url || url, { truncated });
+      const parsedMedia = parseHls(buffer, response.url || url, { truncated });
+      // A master's ad pod and disguised-segment evidence only exist in the
+      // variant playlist, which this fetch just read. Carry both onto the parsed
+      // media so planEntry can preserve them for an hls-master launch.
+      const flags = {
+        ...(detectDisguisedMediaOffset(buffer) ? { disguisedSegment: true } : {}),
+        ...(hasSsaiAdMarkers(buffer.toString("utf8")) ? { ssaiAds: true } : {}),
+      };
+      return Object.keys(flags).length ? { ...parsedMedia, ...flags } : parsedMedia;
     } catch {
       return null;
     } finally {
@@ -1029,8 +1037,9 @@ async function planEntry(result, intent, prefs, options) {
     audioFiles,
     subs,
     effectiveUrl: baseUrl,
-    ...(result.disguisedSegment === true ? { disguisedSegment: true } : {}),
-    ...(result.ssaiAds === true ? { ssaiAds: true } : {}),
+    ...(result.disguisedSegment === true || (media && media.disguisedSegment === true)
+      ? { disguisedSegment: true } : {}),
+    ...(result.ssaiAds === true || (media && media.ssaiAds === true) ? { ssaiAds: true } : {}),
   };
 }
 

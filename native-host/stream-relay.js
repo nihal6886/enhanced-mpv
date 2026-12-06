@@ -694,6 +694,14 @@ function detectDisguisedMediaOffset(buffer) {
 
 function pipeWithHeaderStrip(upstream, res, statusCode, upstreamHeaders, fallbackContentType) {
   const headers = upstreamHeaders || {};
+  // A JPEG/PNG signature needs at least 12 bytes before detectDisguisedMediaOffset
+  // can rule it out. TCP can deliver the first frame in smaller pieces, so the
+  // verdict waits (bounded) instead of deciding on a stub and streaming the fake
+  // header through as media.
+  const MIN_PROBE_BYTES = 12;
+  const MAX_PROBE_BYTES = 2048;
+  let pending = Buffer.alloc(0);
+  let settled = false;
   const writeUnstrippedHeaders = () => {
     res.setHeader("Content-Type", headers["content-type"] || fallbackContentType);
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -701,30 +709,41 @@ function pipeWithHeaderStrip(upstream, res, statusCode, upstreamHeaders, fallbac
       if (headers[h]) res.setHeader(h, headers[h]);
     }
   };
-  const onEmptyEnd = () => {
-    upstream.removeListener("data", onFirstChunk);
-    writeUnstrippedHeaders();
-    res.writeHead(statusCode);
-    res.end();
-  };
-  const onFirstChunk = (firstChunk) => {
-    upstream.removeListener("end", onEmptyEnd);
-    const disguised = detectDisguisedMediaOffset(firstChunk);
+  const writeBody = () => {
+    const disguised = detectDisguisedMediaOffset(pending);
     if (disguised) {
       res.setHeader("Content-Type", disguised.contentType);
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.writeHead(statusCode);
-      const stripped = firstChunk.subarray(disguised.offset);
+      const stripped = pending.subarray(disguised.offset);
       if (stripped.length) res.write(stripped);
     } else {
       writeUnstrippedHeaders();
       res.writeHead(statusCode);
-      res.write(firstChunk);
+      if (pending.length) res.write(pending);
+    }
+  };
+  const settle = (final) => {
+    if (settled) return;
+    settled = true;
+    upstream.removeListener("data", onData);
+    upstream.removeListener("end", onEnd);
+    writeBody();
+    pending = Buffer.alloc(0);
+    if (final) {
+      res.end();
+      return;
     }
     upstream.pipe(res);
   };
-  upstream.once("end", onEmptyEnd);
-  upstream.once("data", onFirstChunk);
+  const onData = (chunk) => {
+    pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+    if (pending.length < MIN_PROBE_BYTES && pending.length < MAX_PROBE_BYTES) return;
+    settle(false);
+  };
+  const onEnd = () => settle(true);
+  upstream.on("data", onData);
+  upstream.once("end", onEnd);
   upstream.on("error", () => { if (!res.destroyed) res.destroy(); });
   res.on("close", () => upstream.destroy());
 }

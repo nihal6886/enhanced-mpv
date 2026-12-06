@@ -598,6 +598,52 @@ test("startAudioRelay proxies binary audio with Cookie, Referer, Origin, and Ran
   }
 });
 
+test("startRelay strips a fake PNG header when TCP splits the signature across frames", async () => {
+  const tsPayload = Buffer.alloc(188 * 2, 0x22);
+  tsPayload[0] = 0x47;
+  tsPayload[188] = 0x47;
+  const fakePngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  const disguisedSeg = Buffer.concat([fakePngHeader, tsPayload]);
+  const rest = disguisedSeg.subarray(4);
+
+  const { server, url: base } = await createTestServer((req, res) => {
+    if (req.url === "/video.m3u8") {
+      res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" });
+      res.end("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg0.png\n#EXT-X-ENDLIST\n");
+      return;
+    }
+    if (req.url === "/seg0.png") {
+      res.writeHead(200, { "Content-Type": "image/png", "Content-Length": String(disguisedSeg.length) });
+      // A 4-byte first frame is too short to judge: the verdict must wait for
+      // the remaining bytes instead of streaming the fake signature as media.
+      res.write(disguisedSeg.subarray(0, 4));
+      setTimeout(() => res.end(rest), 20);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const relayUrl = await startRelay(base + "/video.m3u8", {});
+  const token = relayUrl.match(/\/([a-f0-9]+)\//)[1];
+  try {
+    const manifestText = await (await fetch(relayUrl)).text();
+    const segLine = manifestText.split("\n").find((line) => line.includes("http://"));
+    assert.ok(segLine);
+    const segRes = await fetch(segLine.trim());
+    assert.strictEqual(segRes.status, 200);
+    assert.strictEqual(segRes.headers.get("content-type"), "video/mp2t",
+      "a split signature must still be stripped and re-typed");
+    const body = Buffer.from(await segRes.arrayBuffer());
+    assert.strictEqual(body.length, tsPayload.length);
+    assert.strictEqual(body[0], 0x47, "the fake PNG header must not survive the split");
+  } finally {
+    stopRelay(token);
+    if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+    server.close();
+  }
+});
+
 test("detectDisguisedMediaOffset detects PNG+TS and JPEG+fMP4 and ignores plain media or real PNG", () => {
   const pngTs = Buffer.alloc(16 + 188 + 4, 0x00);
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngTs, 0);

@@ -152,6 +152,11 @@ function entryFromProbe(result, options = {}) {
     duration: Number(parsed && parsed.duration) || 0,
     live: Boolean(parsed && parsed.live),
     drm: Boolean((result && result.drm) || (parsed && parsed.drm)),
+    // Relay routing decisions do not depend on the URL, so they must survive the
+    // cache: a warm hit that dropped them played the ad pod and the disguised
+    // segment straight to mpv.
+    disguisedSegment: Boolean(result && result.disguisedSegment),
+    ssaiAds: Boolean(result && result.ssaiAds),
     elapsedMs: Math.max(0, Number(result && result.elapsedMs) || 0),
     ...(synthesizedPath && synthesizedExpiresAt > 0
       ? { synthesizedMaster: {
@@ -291,6 +296,8 @@ function preparedResults(intent = {}, prefs = {}, options = {}) {
       completedAt: Number(entry.createdAt) || now,
       // A master plays as-is: mpv picks the variant, capped by cached metadata.
       hlsBitrate: master ? hlsBitrateCap(entry.variants, currentHeight, prefs.maxHeight) : 0,
+      ...(entry.disguisedSegment === true ? { disguisedSegment: true } : {}),
+      ...(entry.ssaiAds === true ? { ssaiAds: true } : {}),
       ...(synthesizedLocalPath ? { synthesizedLocalPath, synthesizedMaster: entry.synthesizedMaster || null } : {}),
     });
   }

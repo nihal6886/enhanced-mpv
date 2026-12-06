@@ -8,6 +8,9 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const prepareCache = require("../prepare-cache");
 
 const { launchPlanned } = require("../index");
 const { verifyCandidates, selectVerifyCandidates, splitAudioFor, buildPlan, probeCandidate,
@@ -495,4 +498,37 @@ test("buildPlan flags an SSAI ad-pod playlist so the host routes it through the 
   );
   assert.ok(plan.primary, "a mid-roll SSAI playlist must still plan a primary");
   assert.equal(plan.primary.ssaiAds, true, "the SSAI marker must reach the planned entry");
+});
+
+test("prepare-cache keeps the disguised and SSAI relay flags on a warm hit", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-prepare-flags-"));
+  try {
+    const candidate = {
+      url: "https://cdn.example.test/hls/index.m3u8",
+      kind: "hls-media",
+      headers: { Referer: "https://page.example.test/watch" },
+    };
+    const now = Date.now();
+    prepareCache.writePrepared({
+      candidate,
+      ok: true,
+      reason: "playable",
+      kind: "hls-media",
+      status: 200,
+      parsed: null,
+      effectiveUrl: candidate.url,
+      elapsedMs: 5,
+      disguisedSegment: true,
+      ssaiAds: true,
+    }, { cacheDir: dir, now, ttlMs: 600000 });
+
+    const results = prepareCache.preparedResults({ candidates: [candidate] }, {}, { cacheDir: dir, now: now + 1000 });
+    assert.equal(results.length, 1, "the warm entry must still answer the click");
+    // Without these the warm click skipped the relay and played the ad pod and
+    // the disguised segment straight to mpv.
+    assert.equal(results[0].disguisedSegment, true, "disguisedSegment must survive the cache");
+    assert.equal(results[0].ssaiAds, true, "ssaiAds must survive the cache");
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may still hold it */ }
+  }
 });

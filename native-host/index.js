@@ -714,6 +714,27 @@ function synthesizedMasterPathsForPlan(plan) {
     .filter(Boolean);
 }
 
+// A generated master is a local file this host owns, so pointing its variant
+// URI at a relay is a rewrite rather than a re-synthesis. Returns false when the
+// file never referenced the source (nothing was changed).
+function rewriteSynthesizedMasterUri(localPath, fromUrl, toUrl) {
+  try {
+    const before = fs.readFileSync(localPath, "utf8");
+    const lines = before.split(/\r?\n/);
+    let replaced = false;
+    const next = lines.map((line) => {
+      if (line.trim() !== fromUrl) return line;
+      replaced = true;
+      return toUrl;
+    });
+    if (!replaced) return false;
+    fs.writeFileSync(localPath, next.join("\n"), "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // A pending deadline must never keep the host process (and the launch port)
 // alive on its own.
 function sleepUnref(ms) {
@@ -1676,8 +1697,32 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
 
   let primaryRelayToken = null;
-  if ((plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true) &&
-      plan.primary.kind !== "hls-synthesized" &&
+  const primaryNeedsManifestRelay =
+    plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true;
+  if (primaryNeedsManifestRelay && isSynthesizedEntry(plan.primary) &&
+      isSafeUrl(plan.primary.sourceUrl || "")) {
+    // A synthesized master wraps the raw media playlist, so ad pods and
+    // disguised segments are only reachable through that source. Relay it and
+    // point the local master's variant URI at the relay, so mpv reads a
+    // stripped playlist instead of the stitched one.
+    try {
+      const relayedUrl = await (deps.startRelay || relay.startRelay)(
+        plan.primary.sourceUrl, plan.primary.headers);
+      const match = relayedUrl && /^https?:\/\/[^/]+\/([a-f0-9]+)\//i.exec(String(relayedUrl));
+      const rewritten = match && plan.primary.localPath
+        ? rewriteSynthesizedMasterUri(plan.primary.localPath, String(plan.primary.sourceUrl), String(relayedUrl))
+        : false;
+      if (rewritten) {
+        primaryRelayToken = match[1];
+      } else if (match) {
+        // The master never referenced its source: do not leave a relay running
+        // that nothing will fetch.
+        try { (deps.stopRelay || relay.stopRelay)(match[1]); } catch { /* already closed */ }
+      }
+    } catch {
+      // Fall back to the synthesized master as written if relay startup fails.
+    }
+  } else if (primaryNeedsManifestRelay && plan.primary.kind !== "hls-synthesized" &&
       isSafeUrl(plan.primary.url)) {
     try {
       const relayedUrl = await (deps.startRelay || relay.startRelay)(plan.primary.url, plan.primary.headers);

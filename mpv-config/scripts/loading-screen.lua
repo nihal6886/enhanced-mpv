@@ -275,7 +275,10 @@ local function is_frame_truly_ready()
         local duration = mp.get_property_number("duration", 0) or 0
         local time_pos = mp.get_property_number("time-pos", 0) or 0
         local cache_dur = mp.get_property_number("demuxer-cache-duration", 0) or 0
-        if not eof and (duration <= 0 or (duration - time_pos) > 1.5) and cache_dur < 1.5 then
+        -- A live stream (no duration) never fills the VOD buffer: requiring 1.5 s
+        -- there held the curtain to the ceiling on a slow edge.
+        local min_cache = duration > 0 and 1.5 or 0.5
+        if not eof and (duration <= 0 or (duration - time_pos) > 1.5) and cache_dur < min_cache then
             return false
         end
     end
@@ -868,7 +871,9 @@ mp.observe_property("seeking", "bool", function(_, value)
 end)
 mp.observe_property("demuxer-cache-duration", "number", function(_, value)
     cached_demuxer_duration = tonumber(value) or 0
-    if cached_demuxer_duration >= 1.0 then frame_arrived() end
+    -- is_frame_truly_ready() owns the real floor (1.5 s VOD / 0.5 s live), so a
+    -- low threshold here only decides when to re-check, never when to reveal.
+    if cached_demuxer_duration >= 0.5 then frame_arrived() end
 end)
 mp.observe_property("mouse-pos", "native", function(_, value) cached_mouse = value end)
 -- The window can resize or move to another monitor mid-load. Neither touches
