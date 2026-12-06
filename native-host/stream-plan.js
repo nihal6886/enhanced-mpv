@@ -657,17 +657,30 @@ async function verifyCandidate(candidate, options = {}) {
   });
 }
 
+const MAX_AUDIO_PROBE_CANDIDATES = 2;
+
 function selectVerifyCandidates(candidates) {
   const selected = [];
   const seen = new Set();
+  let videoCount = 0;
+  let audioCount = 0;
   for (const candidate of (Array.isArray(candidates) ? candidates : [])) {
     if (!candidate || !candidate.url) continue;
     if (isInitSegmentUrl(candidate.url) || isSegmentCandidate(candidate)) continue;
     const key = ladderKey({ effectiveUrl: candidate.url });
     if (seen.has(key)) continue;
-    seen.add(key);
-    selected.push(candidate);
-    if (selected.length >= MAX_CANDIDATES) break;
+    if (isAudioOnlyCandidate(candidate)) {
+      if (audioCount >= MAX_AUDIO_PROBE_CANDIDATES) continue;
+      seen.add(key);
+      audioCount += 1;
+      selected.push(candidate);
+    } else {
+      if (videoCount >= MAX_CANDIDATES) continue;
+      seen.add(key);
+      videoCount += 1;
+      selected.push(candidate);
+    }
+    if (videoCount >= MAX_CANDIDATES && audioCount >= MAX_AUDIO_PROBE_CANDIDATES) break;
   }
   return selected;
 }
@@ -1703,6 +1716,7 @@ module.exports = {
   probeCandidate,
   verifyCandidate,
   verifyCandidates,
+  selectVerifyCandidates,
   probeRace,
   pickVariant,
   previewGate,

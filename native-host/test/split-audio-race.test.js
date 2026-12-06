@@ -8,7 +8,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 
-const { verifyCandidates, splitAudioFor, buildPlan, probeCandidate,
+const { verifyCandidates, selectVerifyCandidates, splitAudioFor, buildPlan, probeCandidate,
   isSignedManifestCandidate } = require("../stream-plan");
 
 const VIDEO_URL = "https://cdn.example.test/hls/v1080/index.m3u8";
@@ -260,4 +260,40 @@ test("buildPlan carries split audio onto non-synthesized progressive fallback ru
   assert.equal(plan.fallbacks[0].url, fallbackVideo);
   assert.ok((plan.fallbacks[0].audioFiles || []).some((file) => file.url === audioUrl),
     "non-synthesized progressive fallback must keep the split audio");
+});
+
+test("selectVerifyCandidates and verifyCandidates probe all 3 video rungs alongside split audio", async () => {
+  const video1 = videoCandidate({ url: "https://cdn.example.test/v1080/index.m3u8" });
+  const audio1 = audioCandidate({ url: "https://cdn.example.test/audio-en/index.m3u8" });
+  const audio2 = audioCandidate({ url: "https://cdn.example.test/audio-es/index.m3u8" });
+  const video2 = videoCandidate({ url: "https://cdn.example.test/v720/index.m3u8", staticScore: 2500 });
+  const video3 = videoCandidate({ url: "https://cdn.example.test/v480/index.m3u8", staticScore: 2000 });
+  const video4 = videoCandidate({ url: "https://cdn.example.test/v360/index.m3u8", staticScore: 1500 });
+  const audio3 = audioCandidate({ url: "https://cdn.example.test/audio-fr/index.m3u8" });
+
+  const selected = selectVerifyCandidates([video1, audio1, audio2, video2, video3, video4, audio3]);
+  assert.deepEqual(selected.map((c) => c.url), [
+    video1.url,
+    audio1.url,
+    audio2.url,
+    video2.url,
+    video3.url,
+  ]);
+
+  const probedUrls = [];
+  const race = await verifyCandidates([video1, audio1, audio2, video2, video3], {
+    scoreGraceMs: 40,
+    audioGraceMs: 40,
+    fetch: async (url) => {
+      probedUrls.push(url);
+      return fakeResponse({ status: 200, body: MEDIA, headers: HLS_TYPE, url });
+    },
+  });
+  assert.equal(probedUrls.length, 5);
+  assert.ok(probedUrls.includes(video1.url));
+  assert.ok(probedUrls.includes(video2.url));
+  assert.ok(probedUrls.includes(video3.url));
+  assert.ok(probedUrls.includes(audio1.url));
+  assert.ok(probedUrls.includes(audio2.url));
+  assert.equal(race.results.length, 5);
 });
