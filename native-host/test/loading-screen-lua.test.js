@@ -64,8 +64,12 @@ test("loading-screen keeps the reference layout: clean minimal canvas and 2-digi
   assert.match(source, /local REFERENCE_FPS = 60/);
   assert.doesNotMatch(source, /TRAIL_CADENCE/, "the fixed 60 Hz cadence is replaced by display pacing");
   assert.match(source, /local count = #stickers/, "all 12 stickers stay in the trail");
-  assert.match(source, /local mouse = mp\.get_property_native\("mouse-pos"\)/,
-    "the real cursor is polled every frame, not only at high tier");
+  assert.match(source, /mp\.observe_property\("mouse-pos", "native", function\(_, value\) cached_mouse = value end\)/,
+    "the real cursor arrives as an observed property, not a per-frame poll");
+  assert.match(source, /local mouse = cached_mouse/,
+    "tick reads the cached pointer");
+  assert.doesNotMatch(source, /mp\.get_property_native\("mouse-pos"\)/,
+    "tick must never synchronously poll mouse-pos");
   assert.match(source, /tx = cx \+ math\.min\(w, h\) \* 0\.34 \* math\.sin\(angle\)/,
     "idle/outside cursor falls back to a Lissajous path");
   // Exactly two digit columns, ones first, tens second, drawn from clipped glyphs.
@@ -301,18 +305,40 @@ test("expired badges retire into the head; reveal flings them off-screen", () =>
   assert.match(source, /gx, gy = head and head\.x or cache_x, head and head\.y or cache_y/,
     "retiring badges are pulled into the newest live badge (or the follower)");
   assert.match(source, /local function begin_reveal\(live, cx, cy, w, h\)/);
-  assert.match(source, /if fade_started then begin_reveal\(live, cx, cy, w, h\) end/);
+  assert.match(source, /if fade_started and not reveal_pinned then\s*\n\s*begin_reveal\(live, cx, cy, w, h\)\s*\n\s*reveal_pinned = true\s*\n\s*end/,
+    "the reveal choreography is pinned on its first frame");
   assert.match(source, /b\.exit_at = fade_started \+ \(rank - 1\) \* EXIT_STAGGER/, "newest leaves first");
   assert.match(source, /if fade_started and now - fade_started >= REVEAL_TOTAL then cleanup\(\); return end/);
   assert.match(source, /if not fade_started then\s*\n\s*if intro_spawned < count/,
     "no new badges may pop in while the reveal is running");
   assert.match(source, /local REVEAL_TOTAL = clamp\(tonumber\(opts\.reveal\) or 0\.45, 0\.15, 2\)/);
+  assert.match(source, /local CURTAIN_LIFT = 0\.26/, "the curtain lift no longer snaps off in 110 ms");
+  assert.match(source, /local REVEAL_FADE = math\.min\(REVEAL_TOTAL \* 0\.66, 0\.28\)/,
+    "canvas dissolve eases over 280 ms alongside the sticker exit");
   assert.match(source, /local EXIT_OMEGA, EXIT_STAGGER = 14, 0\.008/, "peel clears every badge inside REVEAL_TOTAL");
+});
+
+test("a fully transparent reveal stops rebuilding ASS canvas bytes", () => {
+  assert.match(source, /if fade_started and alpha >= 255 then/);
+  const skip = source.slice(source.indexOf("if fade_started and alpha >= 255 then"),
+    source.indexOf("local alpha_hex ="));
+  assert.match(skip, /render_sticker_overlays\(active, #active\)/,
+    "BGRA stickers keep gliding after the canvas is invisible");
+  assert.match(skip, /update_titlebar_stage\(\)/);
+  assert.match(skip, /return/, "the ASS canvas/odometer build and overlay:update are skipped");
 });
 
 test("counter creeps between real milestones and sprints on the first frame", () => {
   const core = fs.readFileSync(
     path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
+  assert.match(source, /local PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX = 24, 600/,
+    "the odometer reaches 99 during the longer reveal");
+  assert.match(source, /mp\.observe_property\("demuxer-cache-duration", "number", function\(_, value\)\s*\n\s*cached_demuxer_duration = tonumber\(value\) or 0/,
+    "cache duration arrives through an observer");
+  const counterBody = source.slice(source.indexOf("local function update_counter"),
+    source.indexOf("local function tick"));
+  assert.match(counterBody, /local cache = cached_demuxer_duration/);
+  assert.doesNotMatch(counterBody, /get_property_number/, "the hot counter tick never polls a property");
   assert.match(source, /CORE\.creep\(target_progress, now - target_changed_at\)/);
   assert.match(source, /CORE\.progress_ease\(shown_progress, goal, dt\)/);
   assert.match(source, /CORE\.progress_ease\(shown_progress, 99, dt, PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX\)/);
@@ -324,6 +350,16 @@ test("counter creeps between real milestones and sprints on the first frame", ()
   assert.match(core, /M\.next_milestone\(target\) - target - 3/, "creep stays 3+ points short of the next real milestone");
   assert.match(core, /function M\.tens_position\(ones_pos\)/);
   assert.match(core, /function M\.progress\(shown, target, dt\)/, "legacy progress API is kept");
+});
+
+test("cache and reveal state reset on cleanup and start-file", () => {
+  const cleanupBody = source.slice(source.indexOf("local function cleanup()"),
+    source.indexOf("local function on_end_file"));
+  assert.match(cleanupBody, /cached_demuxer_duration = 0/);
+  assert.match(cleanupBody, /reveal_pinned = false/);
+  const startBody = source.slice(source.indexOf('mp.register_event("start-file"'),
+    source.indexOf('mp.register_event("file-loaded"'));
+  assert.match(startBody, /cached_demuxer_duration = 0/);
 });
 
 test("a failover during the reveal restores the whole scene", () => {

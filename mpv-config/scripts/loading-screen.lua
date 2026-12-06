@@ -80,6 +80,10 @@ local mouse_x, mouse_y, last_mouse_time = 0, 0, 0
 local previous_mouse_x, previous_mouse_y = 0, 0
 local mouse_vx, mouse_vy = 0, 0
 local mouse_blend = 0
+-- Property observers keep the hot tick free of synchronous get_property calls.
+local cached_demuxer_duration = 0
+local cached_mouse = nil
+local reveal_pinned = false
 local target_changed_at = 0
 local raw_stage_status = ""
 -- Stage telemetry lives in the window titlebar instead of an ASS pill.
@@ -136,7 +140,7 @@ local POINTER_VEL_TAU, POINTER_LEAD_S, POINTER_LEAD_MAX_PX = 0.045, 0.018, 42
 -- Odometer ones column: a crisp ~0.25 s roll per digit with a tiny settle. The
 -- tens column is derived from it (CORE.tens_position) so both roll together.
 local ODO_ONES = { omega = 22, zeta = 0.9 }
-local PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX = 14, 600
+local PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX = 24, 600
 for i = 1, 12 do stickers[i] = { x = 0, y = 0, vx = 0, vy = 0, angle = 0, asset = i } end
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
@@ -176,10 +180,11 @@ end
 -- a cold remote start on slow links and short enough not to look hung.
 local MAX_VISIBLE_SECONDS = clamp(tonumber(opts.max_visible) or 20, 2, 300)
 local END_FILE_GRACE = clamp(tonumber(opts.end_file_grace) or 1.5, 0.1, 10)
--- Reveal: seamless 110 ms curtain-lift alpha dissolve while stickers peel out.
+-- Reveal: 260 ms curtain lift and a 280 ms cubic alpha dissolve let the canvas,
+-- odometer and sticker exit glide together instead of snapping away in 110 ms.
 local REVEAL_TOTAL = clamp(tonumber(opts.reveal) or 0.45, 0.15, 2)
-local CURTAIN_LIFT = 0.11
-local REVEAL_FADE = math.min(REVEAL_TOTAL * 0.66, CURTAIN_LIFT)
+local CURTAIN_LIFT = 0.26
+local REVEAL_FADE = math.min(REVEAL_TOTAL * 0.66, 0.28)
 local CREEP = opts.creep ~= false and opts.creep ~= "no"
 local fallback_traced = false
 local end_file_timer
@@ -376,6 +381,8 @@ local function cleanup()
     last_spawn_x, last_spawn_y = 0, 0
     img_position, z_index, intro_spawned = 0, 1, 0
     mouse_vx, mouse_vy, mouse_blend = 0, 0, 0
+    cached_demuxer_duration = 0
+    reveal_pinned = false
     raw_stage_status = ""
 end
 local function on_end_file(event)
@@ -463,7 +470,7 @@ local function begin_reveal(live, cx, cy, w, h)
     end
 end
 -- ASS alpha: 0 is opaque. The canvas eases in (0.16 s, quadratic) at arm time and
--- dissolves with a 110 ms cubic curtain-lift ease-out during the reveal.
+-- dissolves with a 280 ms cubic curtain-lift ease-out during the reveal.
 local function canvas_alpha(now)
     local opacity = 1
     if started then
@@ -539,7 +546,10 @@ local function step_badges(now, dt, w, h, cx, cy, count, idle)
         if stickers[i].active then live[#live + 1] = stickers[i] end
     end
     table.sort(live, function(a, b) return a.spawn_order > b.spawn_order end)
-    if fade_started then begin_reveal(live, cx, cy, w, h) end
+    if fade_started and not reveal_pinned then
+        begin_reveal(live, cx, cy, w, h)
+        reveal_pinned = true
+    end
     local head
     for _, b in ipairs(live) do
         if now - b.born < TRAIL_LIFETIME then head = b; break end
@@ -594,7 +604,7 @@ local function update_counter(now, dt, scale)
     -- (never reaching) the next one so a slow link reads as slow, not frozen.
     if file_loaded then set_progress(32) end
     if tracks_ready then set_progress(55) end
-    local cache = mp.get_property_number("demuxer-cache-duration", 0) or 0
+    local cache = cached_demuxer_duration
     if file_loaded and cache >= 2 then set_progress(78) end
     if current_frame_ready then
         -- First frame: sprint the counter to 99 while the reveal plays.
@@ -644,10 +654,10 @@ local function tick(now)
     local w, h = width, height
     local cx, cy, scale = center_and_scale()
     local count = #stickers
-    -- Poll the real pointer every frame. mpv reports hover=false when the
-    -- pointer leaves the window; with no movement there is no mousePos delta,
-    -- so drive the same cursor along the established Lissajous idle path.
-    local mouse = mp.get_property_native("mouse-pos")
+    -- The pointer arrives through the mouse-pos observer. mpv reports
+    -- hover=false when the pointer leaves the window; with no movement there is
+    -- no mousePos delta, so drive the same cursor along the Lissajous idle path.
+    local mouse = cached_mouse
     local hover = mouse and mouse.hover == true
     local inv_dt = dt > 0 and 1 / dt or 0
     if mouse and mouse.x and mouse.y then
@@ -716,6 +726,13 @@ local function tick(now)
     update_counter(now, dt, scale)
 
     local alpha = canvas_alpha(now)
+    if fade_started and alpha >= 255 then
+        -- The ASS canvas and odometer are already invisible. Stop rebuilding
+        -- their bytes; the sticker overlays are separate ids and keep gliding.
+        render_sticker_overlays(active, #active)
+        update_titlebar_stage()
+        return
+    end
     local alpha_hex = string.format("%02X", alpha)
     local lift_px = curtain_lift_offset(now, h)
     local curtain_h = math.max(0, h - lift_px)
@@ -759,6 +776,7 @@ end
 arm_cold = function(restart)
     cold_armed = true
     if visible and timer and not restart then return end
+    reveal_pinned = false
     if visible and restart then
         -- A failover or replacement while the loader is up. If it had already
         -- begun revealing, bring the whole scene back (badges, counter) rather
@@ -809,6 +827,7 @@ mp.register_event("start-file", function()
     file_loaded, tracks_ready, current_frame_ready = false, false, false
     playback_restarted, has_video_track = false, true
     playback_restart_at, fallback_traced = nil, false
+    cached_demuxer_duration = 0
     -- start-file fires before mpv waits for network data or a --start seek.
     -- Arm here so a fresh CLI launch and an IPC replacement both draw while
     -- the window is visible but no video frame exists yet.
@@ -848,8 +867,10 @@ mp.observe_property("seeking", "bool", function(_, value)
     if value == false then frame_arrived() end
 end)
 mp.observe_property("demuxer-cache-duration", "number", function(_, value)
-    if (tonumber(value) or 0) >= 1.0 then frame_arrived() end
+    cached_demuxer_duration = tonumber(value) or 0
+    if cached_demuxer_duration >= 1.0 then frame_arrived() end
 end)
+mp.observe_property("mouse-pos", "native", function(_, value) cached_mouse = value end)
 -- The window can resize or move to another monitor mid-load. Neither touches
 -- the sticker overlays: positions are recomputed from the new size on the next
 -- tick, and unchanged integer state is never re-sent.
