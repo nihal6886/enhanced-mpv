@@ -430,11 +430,23 @@ async function collect() {
   const pageResources = scrapePerformanceResources();
   const frameData = scrapeFrames();
 
+  const adUrlSet = new Set();
+  for (const src of adSources) {
+    if (src && !src.startsWith("blob:")) adUrlSet.add(src);
+  }
+  for (const v of media) {
+    if (v && v.src && !v.src.startsWith("blob:") && isAdVideo(v, primary, adSources)) {
+      adUrlSet.add(v.src);
+    }
+  }
+  const adUrls = [...adUrlSet].slice(0, 20);
+
   return {
     type: "tracks",
     page: { title: document.title, url: location.href, referer: document.referrer, userAgent: navigator.userAgent },
     videos,
     tracks,
+    adUrls,
     nowPlaying,
     pageResources,
     frames: frameData,

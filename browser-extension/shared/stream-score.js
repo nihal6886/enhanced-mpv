@@ -317,6 +317,10 @@
         (pageDuration <= 0 || pageDuration > config.gates.minClipSeconds)) {
       return gate("gate: short preview clip");
     }
+    const contentLength = number(item.contentLength);
+    if (contentLength > 0 && contentLength < 256 * 1024 && !strongPlaying && classifyKind(item) === "progressive") {
+      return { id: item.id || url, gated: true, score: 0, reasons: ["gate: tiny progressive asset"], candidate: item };
+    }
 
     let score = 0;
     if (strongPlaying) { score += weights.playingEvidence; reason(reasons, "+60 playing evidence"); }

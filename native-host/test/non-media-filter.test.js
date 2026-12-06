@@ -163,4 +163,69 @@ describe("site-agnostic non-media junk filter", () => {
     listeners.beforeRequest({ tabId, url: "https://cdn.example/streams/master.m3u8", frameId: 0 });
     assert.ok(stateReads > 0, "media requests must still reach the state path");
   });
+
+  it("does not classify small Accept-Ranges: bytes octet-stream blobs as progressive", () => {
+    const { bg } = loadBackground();
+    assert.equal(bg.classifyStreamCandidate("https://cdn.test/blob.bin", {
+      "accept-ranges": "bytes",
+      "content-type": "application/octet-stream",
+      "content-length": "4096",
+    }), "unknown");
+    assert.equal(bg.classifyStreamCandidate("https://cdn.test/blob.bin", {
+      "accept-ranges": "bytes",
+      "content-type": "application/octet-stream",
+      "content-length": String(512 * 1024),
+    }), "progressive");
+    const gated = shared.scoreCandidate({
+      url: "https://cdn.test/tiny.mp4",
+      kind: "progressive",
+      contentLength: 128 * 1024,
+    });
+    assert.equal(gated.gated, true);
+    assert.equal(gated.score, 0);
+  });
+
+  it("blocks and removes adUrls reported by tracks from viewState", async () => {
+    const { bg, listeners } = loadBackground();
+    const tabId = 44;
+    bg.getState(tabId).page.url = "https://example.test/watch";
+    const adUrl = "https://cdn.test/video/bumper.mp4?token=1";
+    const mainUrl = "https://cdn.test/feature/movie.mp4";
+    bg.addVideo(tabId, adUrl, { type: "mp4" });
+    bg.addVideo(tabId, mainUrl, { type: "mp4" });
+    assert.equal(bg.viewState(tabId).videos.length, 2);
+
+    await new Promise((resolve) => {
+      listeners.message({
+        type: "tracks",
+        tabId,
+        adUrls: [adUrl],
+        videos: [],
+        tracks: [],
+      }, { tab: { id: tabId }, frameId: 0 }, resolve);
+    });
+
+    const urls = Array.from(bg.viewState(tabId).videos.map((v) => v.url));
+    assert.deepEqual(urls, [mainUrl]);
+    bg.addVideo(tabId, "https://cdn.test/video/bumper.mp4?token=2", { type: "mp4" });
+    assert.deepEqual(Array.from(bg.viewState(tabId).videos.map((v) => v.url)), [mainUrl]);
+  });
+
+  it("filters unknown/zero-score/ad items and deduplicates same-path query variants in viewState", () => {
+    const { bg } = loadBackground();
+    const tabId = 45;
+    const state = bg.getState(tabId);
+    state.page.url = "https://example.test/watch";
+    state.videos = [
+      { url: "https://cdn.test/unknown.bin", kind: "unknown", score: 100 },
+      { url: "https://cdn.test/zero.mp4", kind: "progressive", score: 0 },
+      { url: "https://cdn.test/ad.mp4", kind: "progressive", score: 500, isAd: true },
+      { url: "https://cdn.test/hls/master.m3u8?token=old", kind: "hls-master", verified: true, score: 800 },
+      { url: "https://cdn.test/hls/master.m3u8?token=new", kind: "hls-master", verified: true, score: 950 },
+      { url: "https://cdn.test/hls/720p.m3u8", kind: "hls", verified: false, score: 400 },
+    ];
+
+    const visible = bg.viewState(tabId).videos;
+    assert.deepEqual(Array.from(visible.map((v) => v.url)), ["https://cdn.test/hls/master.m3u8?token=new"]);
+  });
 });

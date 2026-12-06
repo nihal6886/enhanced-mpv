@@ -295,7 +295,13 @@ function classifyStreamCandidate(url, responseHeaders = {}) {
   if (/^audio\//i.test(contentType) || AUDIO_RE.test(value) || isAudioPlaylistUrl(value)) return "audio";
   if (/mpegurl|application\/vnd\.apple\.mpegurl/i.test(contentType) || /\.m3u8?(?:$|[?#])/i.test(value) || /(?:[?&](?:format|type)=m3u8\b|\/(?:master|playlist)(?:[/?#]|$))/i.test(lower)) return "hls";
   if (/dash\+xml/i.test(contentType) || /\.mpd(?:$|[?#])/i.test(value)) return "dash";
-  if (/^video\/(?:mp4|webm|x-matroska|quicktime)/i.test(contentType) || /\.(?:mp4|webm|mkv|mov)(?:$|[?#])/i.test(value) || acceptRanges === "bytes") return "progressive";
+  if (/^video\/(?:mp4|webm|x-matroska|quicktime)/i.test(contentType) || /\.(?:mp4|webm|mkv|mov)(?:$|[?#])/i.test(value)) return "progressive";
+  if (acceptRanges === "bytes") {
+    const contentLength = Number(headerValue(responseHeaders, "content-length") || 0);
+    if (VIDEO_RE.test(value) || ((!contentType || /^application\/octet-stream\b/i.test(contentType)) && contentLength >= 512 * 1024)) {
+      return "progressive";
+    }
+  }
   return "unknown";
 }
 
@@ -467,6 +473,7 @@ function emptyState() {
     frameResources: new Map(),
     frameGraph: new Map(),
     pageResources: [],
+    adUrls: new Set(),
   };
 }
 
@@ -497,6 +504,7 @@ async function restoreSessionState() {
       restored.audioStreams = Array.isArray(value.audioStreams) ? value.audioStreams : [];
       restored.subs = Array.isArray(value.subs) ? value.subs : [];
       restored.pageResources = Array.isArray(value.pageResources) ? value.pageResources : [];
+      restored.adUrls = new Set(Array.isArray(value.adUrls) ? value.adUrls : []);
       tabState.set(tabId, restored);
     }
   } catch { /* session storage may be unavailable in a constrained browser */ }
@@ -803,9 +811,33 @@ function pageStreamItem(url) {
 
 function isDisplayVideo(v) {
   if (!v) return false;
+  if (v.kind === "unknown" || v.gated === true || v.isAd === true) return false;
+  if (!Number.isFinite(Number(v.score)) || Number(v.score) <= 0) return false;
   if (v.kind === "hls-audio-only" || v.kind === "junk" || v.kind === "segment" || v.kind === "chunk" || v.kind === "segment-init") return false;
   if (isAudioPlaylistUrl(v.url)) return false;
   return true;
+}
+
+function canonicalPathKey(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.origin + parsed.pathname;
+  } catch {
+    return String(url || "").split("?")[0];
+  }
+}
+
+function masterWrapsCandidate(master, candidate) {
+  const height = Number(candidate && candidate.height) || 0;
+  if (!height) return true;
+  const variants = master && master.manifestInfo && Array.isArray(master.manifestInfo.variants)
+    ? master.manifestInfo.variants
+    : null;
+  if (variants && variants.length) {
+    return variants.some((variant) => Number(variant && variant.height) === height);
+  }
+  const masterHeight = Number(master && master.height) || 0;
+  return !masterHeight || masterHeight === height;
 }
 
 function isYoutubeMediaUrl(value) {
@@ -821,7 +853,36 @@ function viewState(tabId, pageUrl) {
   const base = item
     ? state.videos.filter((v) => v.url.split("?")[0] !== item.url.split("?")[0])
     : state.videos;
-  const videos = base.filter(isDisplayVideo);
+  const display = base.filter(isDisplayVideo);
+  const verifiedMastersByPrefix = new Map();
+  for (const v of display) {
+    if (v.kind === "hls-master" && v.verified === true) {
+      const prefix = manifestPrefixKey(v.url);
+      if (prefix) {
+        if (!verifiedMastersByPrefix.has(prefix)) verifiedMastersByPrefix.set(prefix, []);
+        verifiedMastersByPrefix.get(prefix).push(v);
+      }
+    }
+  }
+  const collapsed = verifiedMastersByPrefix.size
+    ? display.filter((v) => {
+      if (v.kind === "hls-master" && v.verified === true) return true;
+      if (v.qualityPromoted === true) return true;
+      const prefix = manifestPrefixKey(v.url);
+      const masters = prefix ? verifiedMastersByPrefix.get(prefix) : null;
+      if (!masters || !masters.length) return true;
+      return !masters.some((master) => masterWrapsCandidate(master, v));
+    })
+    : display;
+  const byPath = new Map();
+  for (const v of collapsed) {
+    const key = canonicalPathKey(v.url);
+    const existing = byPath.get(key);
+    if (!existing || Number(v.score) > Number(existing.score)) {
+      byPath.set(key, v);
+    }
+  }
+  const videos = [...byPath.values()];
   return {
     videos: item ? [item, ...videos] : videos,
     subs: state.subs,
@@ -1821,6 +1882,7 @@ function scoreStreamCandidate(url, headers, tabId, allVideos = [], audioStreams 
     frameId,
     status: metadata.status || (metadata.response && metadata.response.status),
     contentType: headerValue(headers, "content-type"),
+    contentLength: Number(metadata.contentLength ?? headerValue(headers, "content-length") ?? 0) || undefined,
     duration: metadata.duration,
     width: metadata.width,
     height: metadata.height,
@@ -2161,6 +2223,12 @@ function addVideo(tabId, url, extra) {
   if (!["hls", "dash", "progressive", "audio"].includes(classification) && !VIDEO_RE.test(url) && !extractedYoutubeMedia) return;
   if (isJunkVideo(url, extra)) return;
   const state = getState(tabId);
+  const normalizedUrl = String(url || "").split("?")[0];
+  if (state.adUrls && state.adUrls.has(normalizedUrl)) return;
+  const rawContentLength = headerValue(extra && extra.responseHeaders, "content-length")
+    || headerValue(extra && extra.response && extra.response.headers, "content-length");
+  const contentLength = Number(rawContentLength || 0);
+  if (classification === "progressive" && contentLength > 0 && contentLength < 256 * 1024 && !(extra && extra.playing)) return;
   const requestHeaders = state.requestHeaders.get(url) || {};
   const merged = Object.keys(requestHeaders).length
     ? mergeCapturedHeaders(extra && extra.headers, requestHeaders)
@@ -2591,6 +2659,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       for (const t of msg.tracks || []) {
         addSub(tabId, t.src, { language: t.srclang, label: t.label });
+      }
+      if (Array.isArray(msg.adUrls) && msg.adUrls.length) {
+        if (!state.adUrls) state.adUrls = new Set();
+        for (const u of msg.adUrls) {
+          const normalized = String(u || "").split("?")[0];
+          if (normalized) state.adUrls.add(normalized);
+        }
+        state.videos = (state.videos || []).filter((v) => {
+          if (!v || !state.adUrls.has(String(v.url || "").split("?")[0])) return true;
+          v.isAd = true;
+          return false;
+        });
       }
       for (const v of msg.videos || []) {
         if (v.src) addVideo(tabId, v.src, { type: "media", frameId: sender.frameId ?? v.frameId, currentTime: v.currentTime, duration: v.duration });
@@ -4097,6 +4177,7 @@ async function persist(tabId) {
     segmentEvidence: Object.fromEntries(state.segmentEvidence || []),
     frameResources: Object.fromEntries(state.frameResources || []),
     frameGraph: Object.fromEntries(state.frameGraph || []),
+    adUrls: [...(state.adUrls || [])],
   };
   try {
     await chrome.storage.session.set({ ["tab:" + tabId]: durable });

@@ -170,9 +170,10 @@ describe("extension stream scoring: m3u8_proxy audio pairing", () => {
   });
 
   it("excludes audio-only entries from the displayed video list", () => {
-    assert.equal(bg.isDisplayVideo({ kind: "hls-audio-only", url: AUDIO_PROXY }), false);
-    assert.equal(bg.isDisplayVideo({ kind: "hls-video-only", url: VIDEO_PROXY }), true);
-    assert.equal(bg.isDisplayVideo({ kind: "junk", url: "https://ads.example/x.m3u8" }), false);
+    assert.equal(bg.isDisplayVideo({ kind: "hls-audio-only", url: AUDIO_PROXY, score: 100 }), false);
+    assert.equal(bg.isDisplayVideo({ kind: "hls-video-only", url: VIDEO_PROXY, score: 500 }), true);
+    assert.equal(bg.isDisplayVideo({ kind: "hls-video-only", url: VIDEO_PROXY, score: 0 }), false);
+    assert.equal(bg.isDisplayVideo({ kind: "junk", url: "https://ads.example/x.m3u8", score: 100 }), false);
   });
 
   it("classifies a generic master.m3u8 as hls-video-only until verified", () => {
