@@ -344,8 +344,8 @@ flowchart LR
   OUT(["Onboarding page<br/>Installer"])
 
   subgraph L1["Layer 1 · Extension (browser-extension/)"]
-    CE["content-extractor.js<br/>media-hook.js<br/><i>MAIN world</i>"]
-    CS["content.js<br/><i>DOM, iframes, ad filter</i>"]
+    CE["content-extractor.js<br/>media-hook.js<br/><i>playerGraphs, manifestBody, MSE init</i>"]
+    CS["content.js<br/><i>DOM, inline configs, iframes, ad filter</i>"]
     BG["background.js<br/><i>sniffer, scorer, dedupe, pre-warm</i>"]
     POP["popup.js<br/>options.js"]
   end
@@ -355,7 +355,7 @@ flowchart LR
     PC["prepare-cache.js<br/>resolve-cache.js"]
     SP["stream-plan.js<br/>players.js<br/>origin-strategy.js<br/><i>ladder, standby reuse, UCB1 router</i>"]
     IPC["ipc-batch.js<br/><i>pipelined JSON IPC</i>"]
-    SR["stream-relay.js<br/><i>127.0.0.1 auth relay<br/>SSAI + header strip, RAM ring</i>"]
+    SR["stream-relay.js<br/><i>127.0.0.1 auth relay<br/>SSAI, header strip, MSE tee, RAM ring</i>"]
   end
 
   subgraph L3["Layer 3 · mpv runtime (mpv-config/)"]
@@ -436,10 +436,12 @@ sequenceDiagram
     Ext->>Host: launchPlan
     alt Fresh cached plan
       Host->>Plan: Reuse cached plan
+    else Browser manifestBody or live direct
+      Host->>Plan: Parse in-memory (0 ms HTTP probe)
     else No usable cache
       Host->>Plan: Probe race, 3 video + 2 audio, ranked by origin bandit
     end
-    Plan-->>Host: Ladder + paired audio (HLS, DASH, MP4) + subtitles
+    Plan-->>Host: Ladder + paired audio (HLS, DASH, MP4, or non-DRM MSE relay) + subtitles
   end
 
   rect rgba(217,130,0,0.10)
@@ -479,6 +481,7 @@ A deterministic scorer ranks every captured stream. Weights can be calibrated of
 
 **What ranks higher**
 
+- **Live player graphs.** Active `HLS.js`/`Shaka` instances supply exact master URLs, levels, paired audio, and real subtitle tracks directly.
 - **Live traffic**, the strongest signal. If the browser is downloading segments for a manifest, that manifest beats stubs and dead playlists.
 - **Muxed masters** over proxy wrappers.
 - **Archetype priors.** `player-taxonomy.js` identifies CDN/player archetypes for cold starts.
@@ -489,6 +492,7 @@ A deterministic scorer ranks every captured stream. Weights can be calibrated of
 - Ad and tracker URLs, DOM ad containers, and VAST/SSAI ad pods.
 - Progressive captures that lack `Accept-Ranges: bytes` or fall under a 256 KB floor.
 - Wrapped or same-path duplicate playlists (the popup dedupes them).
+- Thumbnail and metadata `<track>` entries (`/thumbs`, `storyboard`, `sprites`, `metadata`, `chapters`).
 
 **Limits**
 
@@ -512,6 +516,7 @@ A video-only HLS, DASH, or progressive stream is paired with the best audio-only
 | Protected playlists and first segments | Held in an in-memory segment ring in the relay: 32 MiB, or 8 MiB under 8 GiB RAM |
 | SSAI ad pods marked by `#EXT-X-CUE-OUT` or `#EXT-X-DATERANGE` | Stripped within an `EXTINF` duration budget and closed at `#EXT-X-DISCONTINUITY`, so an unclosed marker cannot swallow real content |
 | Live streams | `stream-controller.lua` applies `1.025x` hysteresis catchup: speed up above `5.0 s` of demuxer cache, return to `1.0x` at or below `2.5 s` |
+| Custom non-DRM MSE (`SourceBuffer.appendBuffer` with zero HTTP URLs and no `mediaKeys`) | `media-hook.js` tees init + chunks on demand through a chunked `127.0.0.1` progressive relay (`startMseStreamRelay`) |
 
 ### Subtitles
 
