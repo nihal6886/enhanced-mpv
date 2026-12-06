@@ -11,7 +11,7 @@ const fs = require("fs");
 
 const { launchPlanned } = require("../index");
 const { verifyCandidates, selectVerifyCandidates, splitAudioFor, buildPlan, probeCandidate,
-  isSignedManifestCandidate } = require("../stream-plan");
+  isSignedManifestCandidate, synthesizeMaster } = require("../stream-plan");
 
 const VIDEO_URL = "https://cdn.example.test/hls/v1080/index.m3u8";
 const AUDIO_URL = "https://cdn.example.test/hls/audio/index.m3u8";
@@ -409,4 +409,58 @@ test("selectVerifyCandidates and verifyCandidates probe all 3 video rungs alongs
   assert.ok(probedUrls.includes(audio1.url));
   assert.ok(probedUrls.includes(audio2.url));
   assert.equal(race.results.length, 5);
+});
+
+test("synthesizeMaster resumes at the planned offset with EXT-X-START", () => {
+  const make = (start) => synthesizeMaster({
+    url: "https://cdn.example.test/v1080/index.m3u8",
+    kind: "hls-video-only",
+    headers: { ...HEADERS },
+    start,
+    audioFiles: [{ url: "https://cdn.example.test/audio/index.m3u8", language: "en", name: "English", headers: { ...HEADERS } }],
+  }, {}, { synthesizedMasterTtlMs: 0 });
+  const read = (master) => {
+    const text = fs.readFileSync(master.localPath, "utf8");
+    try { fs.unlinkSync(master.localPath); } catch { /* already gone */ }
+    return text;
+  };
+  const resumed = make(45);
+  assert.ok(resumed && resumed.localPath, "a resume entry still synthesizes a master");
+  assert.match(read(resumed), /^#EXT-X-START:TIME-OFFSET=45,PRECISE=YES$/m);
+  // A fractional offset is floored so the tag stays an integer second.
+  const rounded = make(44.9);
+  assert.match(read(rounded), /^#EXT-X-START:TIME-OFFSET=44,PRECISE=YES$/m);
+  for (const start of [0, null, undefined]) {
+    const master = make(start);
+    assert.ok(master && master.localPath);
+    assert.doesNotMatch(read(master), /#EXT-X-START:/);
+  }
+});
+
+test("buildPlan skips the click-time probe race for a live verified non-HLS candidate", async () => {
+  for (const kind of ["dash", "progressive"]) {
+    const probed = [];
+    const plan = await buildPlan(
+      {
+        pageUrl: "https://page.example.test/watch",
+        candidates: [{
+          url: "https://cdn.example.test/stream/index." + (kind === "dash" ? "mpd" : "mp4"),
+          kind,
+          staticScore: 3000,
+          liveBoosted: true,
+          verified: true,
+          headers: { ...HEADERS },
+        }],
+      },
+      {},
+      {
+        synthesizedMasterTtlMs: 0,
+        fetch: (url) => { probed.push(url); throw new Error("should not probe a live verified candidate"); },
+      }
+    );
+    assert.equal(probed.length, 0, kind + " must not be probed on click");
+    assert.ok(plan.primary, kind + " still plans a primary entry");
+    assert.equal(plan.primary.kind, kind);
+    assert.equal(plan.probes[0].probeSkipped, true);
+  }
 });

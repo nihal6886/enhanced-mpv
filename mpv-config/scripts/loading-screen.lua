@@ -275,7 +275,7 @@ local function is_frame_truly_ready()
         local duration = mp.get_property_number("duration", 0) or 0
         local time_pos = mp.get_property_number("time-pos", 0) or 0
         local cache_dur = mp.get_property_number("demuxer-cache-duration", 0) or 0
-        if not eof and (duration <= 0 or (duration - time_pos) > 1.5) and cache_dur < 1.0 then
+        if not eof and (duration <= 0 or (duration - time_pos) > 1.5) and cache_dur < 1.5 then
             return false
         end
     end
@@ -785,7 +785,7 @@ arm_cold = function(restart)
         file_loaded, tracks_ready, current_frame_ready = false, false, false
         playback_restarted, has_video_track, fade_started = false, true, nil
         playback_restart_at, fallback_traced = nil, false
-        minimum_visible_until = mp.get_time() + 0.060
+        minimum_visible_until = mp.get_time() + 0.140
         max_visible_deadline = mp.get_time() + MAX_VISIBLE_SECONDS
         if was_revealing then
             local cx, cy = center_and_scale()
@@ -799,8 +799,8 @@ arm_cold = function(restart)
     end
     cleanup()
     cold_armed, visible = true, true
-    minimum_visible_until = mp.get_time() + 0.060
-    trace("armed; minimum 60ms")
+    minimum_visible_until = mp.get_time() + 0.140
+    trace("armed; minimum 140ms")
     reset_progress(restart and 4 or 0)
     dimensions()
     local cx, cy = center_and_scale()

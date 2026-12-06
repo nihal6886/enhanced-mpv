@@ -1365,6 +1365,12 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   if (!videoUri) return null;
 
   const lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"];
+  // A resume timestamp becomes #EXT-X-START so mpv/FFmpeg begins at the
+  // requested offset instead of decoding the playlist from segment 0.
+  const resumeStart = Number(entry.start);
+  if (Number.isFinite(resumeStart) && resumeStart > 0) {
+    lines.push("#EXT-X-START:TIME-OFFSET=" + Math.floor(resumeStart) + ",PRECISE=YES");
+  }
   audio.forEach((item, index) => {
     const attrs = [
       "TYPE=AUDIO",
@@ -1504,6 +1510,25 @@ function signedManifestResult(candidate) {
   };
 }
 
+// A live, already-verified dash/progressive candidate needs no manifest
+// body, so the click does not have to spend the probe budget on it.
+// HLS keeps probing: synthesizeMaster and the variant pick read the
+// playlist text, which only a fetch can supply.
+function isLiveDirectCandidate(candidate) {
+  if (!candidate || candidate.liveBoosted !== true || candidate.verified !== true) return false;
+  const kind = String(candidate.kind || "");
+  if (/^(?:hls|hls-master|hls-media|hls-video-only)$/i.test(kind)) return false;
+  return !/^hls-/i.test(kind) && Boolean(candidate.url);
+}
+
+function liveDirectResult(candidate) {
+  return {
+    ...signedManifestResult(candidate),
+    reason: "live direct (probe skipped)",
+    kind: candidate.kind,
+  };
+}
+
 function strategyContextFor(primary, intent) {
   let cdnArchetype = "";
   try {
@@ -1575,11 +1600,15 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   const skipSignedProbe = prepared.length === 0 &&
     (options.verifiedPrimary === false || options.verifySegmentFetch === false) &&
     isSignedManifestCandidate(candidates[0]);
+  const skipLiveDirectProbe = prepared.length === 0 &&
+    options.verifiedPrimary !== false && isLiveDirectCandidate(candidates[0]);
   const race = prepared.length
     ? { results: prepared.slice(), winner: prepared[0] }
-    : skipSignedProbe
-      ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
-      : await verifyCandidates(candidates, options);
+    : skipLiveDirectProbe
+      ? { results: [liveDirectResult(candidates[0])], winner: null, elapsedMs: 0 }
+      : skipSignedProbe
+        ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
+        : await verifyCandidates(candidates, options);
   const playable = race.results.filter((result) => result.ok && !isAudioOnlyResult(result) && !previewGate(result, intent));
   let winner = race.winner && !isAudioOnlyResult(race.winner) && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {

@@ -3747,6 +3747,10 @@ function buildLaunchPlanMessage(payload) {
       capturedAt: Number.isFinite(Number(candidate.capturedAt)) ? Number(candidate.capturedAt) : 0,
       frameId: Number.isInteger(candidate.frameId) ? candidate.frameId : null,
       staticScore: Number.isFinite(Number(candidate.score)) ? Math.round(Number(candidate.score)) : 0,
+      // The host skips the click-time probe race only for a candidate that
+      // is both live and already verified, so both verdicts must travel.
+      liveBoosted: candidate.liveBoosted === true,
+      verified: candidate.verified === true,
     };
   };
   // Only sniffed candidates enter the plan. A page URL with no captured stream
