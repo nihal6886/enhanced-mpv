@@ -1159,6 +1159,7 @@ function startMseStreamRelay(options = {}) {
   const channels = {
     video: {
       mime: (videoTrack && videoTrack.mime) || "video/mp4",
+      initBuffer: Buffer.alloc(0),
       queue: [],
       queuedBytes: 0,
       res: null,
@@ -1166,6 +1167,7 @@ function startMseStreamRelay(options = {}) {
     },
     audio: {
       mime: (audioTrack && audioTrack.mime) || "audio/mp4",
+      initBuffer: Buffer.alloc(0),
       queue: [],
       queuedBytes: 0,
       res: null,
@@ -1175,17 +1177,11 @@ function startMseStreamRelay(options = {}) {
 
   if (videoTrack && typeof videoTrack.initBase64 === "string" && videoTrack.initBase64) {
     const buf = Buffer.from(videoTrack.initBase64, "base64");
-    if (buf.length) {
-      channels.video.queue.push(buf);
-      channels.video.queuedBytes += buf.length;
-    }
+    if (buf.length) channels.video.initBuffer = buf;
   }
   if (audioTrack && typeof audioTrack.initBase64 === "string" && audioTrack.initBase64) {
     const buf = Buffer.from(audioTrack.initBase64, "base64");
-    if (buf.length) {
-      channels.audio.queue.push(buf);
-      channels.audio.queuedBytes += buf.length;
-    }
+    if (buf.length) channels.audio.initBuffer = buf;
   }
 
   let closed = false;
@@ -1207,6 +1203,9 @@ function startMseStreamRelay(options = {}) {
       "Cache-Control": "no-store",
     });
     ch.res = res;
+    if (ch.initBuffer.length && !res.writableEnded) {
+      res.write(ch.initBuffer);
+    }
     while (ch.queue.length) {
       const chunk = ch.queue.shift();
       ch.queuedBytes = Math.max(0, ch.queuedBytes - chunk.length);
@@ -1231,8 +1230,8 @@ function startMseStreamRelay(options = {}) {
       ch.res.write(buf);
       return true;
     }
-    while (ch.queuedBytes + buf.length > MSE_MAX_QUEUED_BYTES && ch.queue.length > 1) {
-      const dropped = ch.queue.splice(1, 1)[0]; // preserve init segment at index 0
+    while (ch.queuedBytes + buf.length > MSE_MAX_QUEUED_BYTES && ch.queue.length > 0) {
+      const dropped = ch.queue.shift();
       ch.queuedBytes = Math.max(0, ch.queuedBytes - dropped.length);
     }
     ch.queue.push(buf);

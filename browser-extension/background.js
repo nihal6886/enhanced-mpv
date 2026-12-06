@@ -678,6 +678,10 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
     }
   }
   tabState.set(tabId, fresh);
+  // The old page's MSE relay and captured manifest bodies cannot describe the
+  // page that just replaced it.
+  stopMseRelay(tabId);
+  manifestBodyCache.delete(tabId);
   // Shared cleanup parity with tabs.onRemoved (lines 3547-3564):
   liveTraffic.delete(tabId); chunkManifestMap.delete(tabId); clearPrepareHint(tabId);
   for (const [k] of manifestResolution) if (k.startsWith(tabId + "|")) manifestResolution.delete(k);
@@ -2703,10 +2707,11 @@ function applyPlayerGraphs(tabId, graphs, frameId) {
     const activeAudio = audioTracks.find((a) => a && a.active && a.url) || audioTracks.find((a) => a && a.url) || null;
     const hasEmbeddedAudio = levels.some((l) => l && l.audioCodec) && audioTracks.length === 0;
     if (g.masterUrl && /^https?:\/\//i.test(g.masterUrl)) {
+      const masterKind = g.engine === "shaka" && /\.mpd(?:$|[?#])/i.test(g.masterUrl) ? "dash" : "hls-master";
       addVideo(tabId, g.masterUrl, {
         type: "player-graph",
         frameId,
-        kind: "hls-master",
+        kind: masterKind,
         verified: true,
         isMuxedMaster: hasEmbeddedAudio,
         score: hasEmbeddedAudio ? SCORE_MUXED_MASTER : SCORE_HLS_MASTER + 500,
@@ -2717,7 +2722,7 @@ function applyPlayerGraphs(tabId, graphs, frameId) {
       );
       if (masterIdx >= 0) {
         const master = state.videos[masterIdx];
-        master.kind = "hls-master";
+        master.kind = masterKind;
         master.verified = true;
         master.isVerifiedMaster = true;
         if (hasEmbeddedAudio) master.isMuxedMaster = true;
@@ -2748,6 +2753,7 @@ function applyPlayerGraphs(tabId, graphs, frameId) {
     }
   }
   if (Array.isArray(state.videos)) state.videos.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+  void persist(tabId);
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -2880,7 +2886,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const url = String(msg.url || "");
       if (url && url !== state.page.url) {
         resetTabState(tabId, { reason: "spa-route", preserveTelemetry: { url, origin: safeOrigin(url) } });
-        manifestBodyCache.delete(tabId);
         void maybePrewarmYoutubeUrl(url);
       }
       sendResponse({ ok: true }); return;
@@ -4219,6 +4224,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
           } else if (message.event === "failed") {
             const wasSettled = settled;
             closePort();
+            if (Number.isInteger(plannedTabId) && activeMseTabs.has(plannedTabId)) stopMseRelay(plannedTabId);
             pruneTabAfterLaunch(plannedTabId, "failed");
             const failure = { ok: false, error: message.reason || "launch failed", code: message.code || "LAUNCH_FAILED", command: [] };
             settle({ result: failure });
@@ -4232,6 +4238,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
             }
           } else if (message.event === "ended") {
             closePort();
+            if (Number.isInteger(plannedTabId) && activeMseTabs.has(plannedTabId)) stopMseRelay(plannedTabId);
             pruneTabAfterLaunch(plannedTabId, "ended",
               Number.isFinite(Number(message.code)) ? Number(message.code) : null);
             settle({ result: { ok: status.state !== "failed", error: null, code: "OK", planned: true, command: [] } });
@@ -4249,6 +4256,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
       port.onDisconnect.addListener(() => {
         const lastError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
         if (activeLaunchPort === port) activeLaunchPort = null;
+        if (Number.isInteger(plannedTabId) && activeMseTabs.has(plannedTabId)) stopMseRelay(plannedTabId);
         const pending = launchStatus && (launchStatus.state === "planning" || launchStatus.state === "planned" || launchStatus.state === "starting");
         if (!settled) {
           if (!sawEvent) settle({ portFailed: true, error: lastError || "native host disconnected" });
@@ -4281,16 +4289,24 @@ function hasRelayableCandidate(payload) {
     String(c.kind || "").toLowerCase() !== "page");
 }
 
+function sendMseStop(tabId, frameId) {
+  try {
+    // A frame-targeted stop keeps a hook armed in a sibling frame untouched.
+    // Frame 0 means "not resolved": broadcast to every frame as before.
+    const pending = Number.isInteger(frameId) && frameId > 0
+      ? chrome.tabs.sendMessage(tabId, { type: "mseStop" }, { frameId })
+      : chrome.tabs.sendMessage(tabId, { type: "mseStop" });
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch { /* tab gone */ }
+}
+
 function stopMseRelay(tabId) {
   const entry = activeMseTabs.get(tabId);
   if (entry) {
     activeMseTabs.delete(tabId);
     try { entry.port.disconnect(); } catch { /* already closed */ }
   }
-  try {
-    const pending = chrome.tabs.sendMessage(tabId, { type: "mseStop" });
-    if (pending && typeof pending.catch === "function") pending.catch(() => {});
-  } catch { /* tab gone */ }
+  sendMseStop(tabId, entry && Number.isInteger(entry.frameId) ? entry.frameId : 0);
 }
 
 // Last-resort click path: a DRM-free MediaSource player that exposes no
@@ -4304,8 +4320,16 @@ async function tryMseFallbackLaunch(tabId, payload) {
   const state = getState(tabId);
   if (!state || state.mse !== true) return null;
   if (typeof chrome.runtime.connectNative !== "function") return null;
+  const activeFrameId = Number.isInteger(payload.frameId) ? payload.frameId
+    : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : 0);
   stopMseRelay(tabId);
-  const hook = await chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null);
+  let hook = null;
+  if (activeFrameId > 0) {
+    hook = await chrome.tabs.sendMessage(tabId, { type: "mseStart" }, { frameId: activeFrameId }).catch(() => null);
+  }
+  // A page may have armed its hook before the frame id was known; broadcast is
+  // the old behaviour and stays the fallback.
+  if (!hook) hook = await chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null);
   if (!hook || hook.ok !== true || hook.hasDrm === true) return null;
   const tracks = Array.isArray(hook.tracks) ? hook.tracks.slice(0, 4) : [];
   if (!tracks.length) return null;
@@ -4344,6 +4368,9 @@ async function tryMseFallbackLaunch(tabId, payload) {
       port.onDisconnect.addListener(() => {
         const current = activeMseTabs.get(tabId);
         if (current && current.port === port) activeMseTabs.delete(tabId);
+        // The tee must never stay armed after the host that owned the relay is
+        // gone, even when the start handshake never completed.
+        sendMseStop(tabId, activeFrameId);
         finish(null);
       });
     }
@@ -4355,10 +4382,10 @@ async function tryMseFallbackLaunch(tabId, payload) {
   });
   if (!ready || !ready.videoRelayUrl) {
     try { port.disconnect(); } catch { /* already closed */ }
-    void chrome.tabs.sendMessage(tabId, { type: "mseStop" }).catch(() => {});
+    sendMseStop(tabId, activeFrameId);
     return null;
   }
-  activeMseTabs.set(tabId, { port, token: ready.token });
+  activeMseTabs.set(tabId, { port, token: ready.token, frameId: activeFrameId });
   const relayPayload = {
     ...payload,
     url: ready.videoRelayUrl,
@@ -4371,9 +4398,13 @@ async function tryMseFallbackLaunch(tabId, payload) {
       kind: "progressive",
       type: "mp4",
       headers: {},
+      // A relay URL must not be probed: the request would steal the init
+      // segment from the player and the response is raw fragmented MP4, not a
+      // sniffable manifest. liveBoosted + verified is the planner's skip gate.
+      liveBoosted: true,
       verified: true,
       score: 1,
-      audioFiles: ready.audioRelayUrl ? [{ url: ready.audioRelayUrl, headers: {} }] : [],
+      ...(ready.audioRelayUrl ? { audioUrl: ready.audioRelayUrl, audioHeaders: {} } : {}),
     }],
   };
   // The relay lives on loopback, which plans reject unless they opt in.
@@ -4648,6 +4679,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
   clearTabHotAttached(tabId);
   tabState.delete(tabId);
+  stopMseRelay(tabId);
   manifestBodyCache.delete(tabId);
   liveTraffic.delete(tabId);
   chunkManifestMap.delete(tabId);

@@ -9,6 +9,7 @@ const assert = require("node:assert/strict");
 const http = require("http");
 
 const { startMseStreamRelay } = require("../stream-relay");
+const { buildPlan } = require("../stream-plan");
 const { handle } = require("../index");
 
 function readRelay(url, onResponse) {
@@ -42,6 +43,59 @@ test("mse relay replays the init segment before the first teed chunk", async () 
   } finally {
     relay.close();
   }
+});
+
+test("mse relay replays the init segment to a second connection", async () => {
+  const relay = await startMseStreamRelay({
+    tracks: [{ kind: "video", mime: "video/mp4", initBase64: Buffer.from("INIT").toString("base64") }],
+  });
+  try {
+    assert.equal(relay.pushChunk("video", Buffer.from("CHUNK1")), true);
+    // First client behaves like a probe: it reads the stream and keeps the
+    // connection open, which is exactly how the init segment used to be eaten.
+    let firstConnected;
+    const firstConnectedPromise = new Promise((resolve) => { firstConnected = resolve; });
+    const firstPromise = readRelay(relay.videoRelayUrl, () => firstConnected());
+    await firstConnectedPromise;
+    // The second connect ends the first response on the server side.
+    const second = await readRelay(relay.videoRelayUrl, () => relay.endStream());
+    const first = await firstPromise;
+    assert.equal(first.body, "INITCHUNK1", "the first client gets init plus the queued chunk");
+    assert.equal(second.body, "INIT", "the init segment is replayed, not consumed by the first client");
+  } finally {
+    relay.close();
+  }
+});
+
+test("mse relay candidate shape skips the click-time probe and keeps paired audio", async () => {
+  const videoRelayUrl = "http://127.0.0.1:45678/token/video";
+  const audioRelayUrl = "http://127.0.0.1:45678/token/audio";
+  let fetches = 0;
+  const plan = await buildPlan({
+    pageUrl: "https://page.example.test/watch",
+    candidates: [{
+      url: videoRelayUrl,
+      kind: "progressive",
+      type: "mp4",
+      headers: {},
+      // tryMseFallbackLaunch's exact shape: the relay is live and already
+      // verified, so a probe would steal the init segment from the player.
+      liveBoosted: true,
+      verified: true,
+      score: 1,
+      audioUrl: audioRelayUrl,
+      audioHeaders: {},
+    }],
+  }, {}, {
+    allowLoopback: true,
+    fetch: () => {
+      fetches += 1;
+      throw new Error("the relay candidate must not be probed");
+    },
+  });
+  assert.equal(fetches, 0, "liveBoosted + verified must skip probeCandidate");
+  assert.equal(plan.primary.url, videoRelayUrl);
+  assert.equal(plan.primary.audioFiles[0].url, audioRelayUrl, "audioUrl must survive as a split-audio file");
 });
 
 test("mse relay only serves its own token and path", async () => {

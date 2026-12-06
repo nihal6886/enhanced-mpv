@@ -88,7 +88,7 @@ function hydrateLazySticker(el) {
   el.classList.add(spec.cls);
 }
 
-function renderList(el, items, empty) {
+function renderList(el, items, empty, radioName = "stream") {
   if (!el) return;
   if (!items || items.length === 0) {
     el.textContent = empty;
@@ -105,7 +105,7 @@ function renderList(el, items, empty) {
     const fpsInfo = it.fps ? ` · ${it.fps}fps` : "";
     const extraInfo = bitrateInfo + codecInfo + fpsInfo;
     return '<div class="stream-row' + (it.primary ? " primary" : "") + '">'
-      + '<input type="radio" name="stream" value="' + i + '"' + (i === 0 ? " checked" : "") + " />"
+      + '<input type="radio" name="' + radioName + '" value="' + i + '"' + (i === 0 ? " checked" : "") + " />"
       + '<span class="stream-text" title="' + escapeHtml(it.url) + '">' + escapeHtml(text) + "</span>"
       + (it.primary && tag ? '<span class="muted small">' + escapeHtml(tag) + "</span>" : "")
       + (extraInfo ? '<span class="muted small" style="margin-left:8px;">' + escapeHtml(extraInfo) + "</span>" : "")
@@ -266,8 +266,8 @@ let lastState = null;
 function applyPopupState(state) {
   const videos = (state && Array.isArray(state.videos)) ? state.videos : [];
   const subs = (state && Array.isArray(state.subs)) ? state.subs : [];
-  renderList($("videos"), videos, "None yet. Play the page video once.");
-  renderList($("subs"), subs, "None captured.");
+  renderList($("videos"), videos, "None yet. Play the page video once.", "video-stream");
+  renderList($("subs"), subs, "None captured.", "sub-stream");
   if ($("count")) $("count").textContent = String(videos.length + subs.length);
 }
 
@@ -564,7 +564,7 @@ function resetLaunchProgress(progressEl, primaryActions) {
 async function selectedStream(tabOverride = null) {
   const tab = tabOverride || await activeTab();
   const state = lastState || await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
-  const radio = document.querySelector("input[name=stream]:checked");
+  const radio = document.querySelector("input[name=video-stream]:checked") || document.querySelector("input[name=stream]:checked");
   const idx = radio ? Number(radio.value) : 0;
   const candidate = state && state.videos && state.videos[idx] || null;
   return { url: candidate ? candidate.url : tab.url, candidate };

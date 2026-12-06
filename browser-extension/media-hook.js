@@ -525,12 +525,29 @@
   });
 
   // SPA route changes never emit a tab URL update, so bridge history changes to
-  // the isolated world (which cannot patch page history itself).
+  // the isolated world (which cannot patch page history itself). A new route may
+  // belong to a different stream: drop the old page's relay state with it.
+  function resetRouteState() {
+    mseRelayActive = false;
+    mseTracks.length = 0;
+    observedBodies.clear();
+  }
+
   for (const fn of ["pushState", "replaceState"]) {
     const orig = history[fn];
-    history[fn] = function (...args) { const r = orig.apply(this, args);
-      dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } })); return r; };
+    history[fn] = function (...args) {
+      const r = orig.apply(this, args);
+      resetRouteState();
+      dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } }));
+      return r;
+    };
   }
-  addEventListener("popstate", () => dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } })));
-  addEventListener("hashchange", () => dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } })));
+  addEventListener("popstate", () => {
+    resetRouteState();
+    dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } }));
+  });
+  addEventListener("hashchange", () => {
+    resetRouteState();
+    dispatchEvent(new CustomEvent("empv-route", { detail: { url: location.href } }));
+  });
 })();

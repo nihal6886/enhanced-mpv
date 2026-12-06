@@ -9,7 +9,7 @@ const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
 const { launchPlanned, holdFallbackPlayer, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
-const { buildPlan } = require("../stream-plan");
+const { buildPlan, manifestResultFromBody, probeCandidate } = require("../stream-plan");
 
 const LOOPBACK = { allowLoopback: true };
 
@@ -2044,6 +2044,36 @@ describe("launchPlanned ladder", () => {
       ["audio-add", audioUrl, "select"],
     ]]);
   });
+});
+
+test("probeCandidate rejects a redirect to loopback when not allowed", async () => {
+  let cancelled = false;
+  const result = await probeCandidate(
+    { url: "https://cdn.example.test/video.mp4", kind: "mp4", headers: {} },
+    {
+      fetch: async () => ({
+        status: 200,
+        url: "http://127.0.0.1/secret.mp4",
+        headers: { get: () => "video/mp4" },
+        body: { cancel: async () => { cancelled = true; } },
+        arrayBuffer: async () => Buffer.from("not read"),
+      }),
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "unsafe redirect");
+  assert.equal(cancelled, true, "the redirected body must be cancelled, never read");
+});
+
+test("manifestResultFromBody flags SSAI ad markers from the browser capture", () => {
+  const result = manifestResultFromBody({
+    url: "https://cdn.example.test/master.m3u8",
+    kind: "hls-master",
+    headers: {},
+    manifestBody: "#EXTM3U\n#EXT-X-CUE-OUT:30\n#EXTINF:6,\nseg1.ts\n",
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.ssaiAds, true);
 });
 
 // The launch polls below are awaited work. They must wait on the ref'd sleep():

@@ -240,6 +240,16 @@ function registerId(extensionId) {
 // `mseChunk`/`mseStop` can address them on the same native port.
 const activeMseRelays = new Map();
 
+// A native port can disappear (browser closed, host restarted) without an
+// mseStop. Every loopback server this process owns must still be closed so a
+// stale relay never keeps the process or a port alive.
+function closeAllMseRelays() {
+  for (const entry of activeMseRelays.values()) {
+    try { entry.close(); } catch { /* already closed */ }
+  }
+  activeMseRelays.clear();
+}
+
 async function handle(msg, deps = {}) {
   if (!msg || typeof msg !== "object") {
     return { ok: false, error: "invalid payload", code: "BAD_URL", command: [] };
@@ -2757,8 +2767,12 @@ function main() {
   process.stdin.on("data", (chunk) => framer.push(chunk));
   process.stdin.on("end", () => {
     stdinEnded = true;
+    closeAllMseRelays();
     maybeExit();
   });
+  process.on("exit", closeAllMseRelays);
+  process.on("SIGINT", () => { closeAllMseRelays(); process.exit(0); });
+  process.on("SIGTERM", () => { closeAllMseRelays(); process.exit(0); });
 }
 
 if (require.main === module) {

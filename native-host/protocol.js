@@ -233,6 +233,9 @@ function validateLaunchPlan(msg, options = {}) {
   if (!msg || typeof msg !== "object") return { ok: false, error: "invalid plan message" };
   const allowLoopback = options.allowLoopback === true || msg.allowLoopback === true;
   const urlPolicy = { allowLoopback };
+  // An inbound message may opt into loopback for its own fixture candidates, but
+  // that flag must never let a page point subtitle or page URLs at this machine.
+  const strictUrlPolicy = { allowLoopback: options.allowLoopback === true };
 
   // Subtitles arrive from page <track> elements and from HLS renditions found
   // by stream-plan.js. Validate the URL with the same policy as candidates and
@@ -240,7 +243,7 @@ function validateLaunchPlan(msg, options = {}) {
   const subEntry = (raw) => {
     if (!raw || typeof raw !== "object") return null;
     const rawUrl = raw.url || raw.src;
-    if (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, urlPolicy)) return null;
+    if (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, strictUrlPolicy)) return null;
     const kind = /^(subtitles|captions|vtt|srt|ass)$/i.test(String(raw.kind || "")) ? String(raw.kind) : "subtitles";
     return {
       url: String(rawUrl),
@@ -347,7 +350,7 @@ function validateLaunchPlan(msg, options = {}) {
   const subs = rawSubs.map(subEntry).filter(Boolean).slice(0, 20);
 
   const intent = {
-    pageUrl: isSafePlanUrl(rawIntent.pageUrl, urlPolicy) ? String(rawIntent.pageUrl) : "",
+    pageUrl: isSafePlanUrl(rawIntent.pageUrl, strictUrlPolicy) ? String(rawIntent.pageUrl) : "",
     tabId: finite(rawIntent.tabId),
     // The planned launch names its window after this, not after the temp master.
     title: cleanText(rawIntent.title, 300),

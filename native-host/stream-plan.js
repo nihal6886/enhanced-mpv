@@ -3,7 +3,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const { isSafeUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
+const { isSafeUrl, isSafePlanUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 const { armForEntry, hostnameForPlan } = require("./origin-strategy");
 const { detectDisguisedMediaOffset } = require("./stream-relay");
@@ -472,7 +472,7 @@ async function probeCandidate(candidate, options = {}) {
   const deadline = startedAt + timeoutMs; // ONE ceiling across both attempts
   const url = candidate && candidate.url;
   const fail = (reason, extra = {}) => ({ candidate, ok: false, reason, elapsedMs: Date.now() - startedAt, completedAt: Date.now(), ...extra });
-  if (!isSafeUrl(url)) return fail("unsafe URL");
+  if (!isSafePlanUrl(url, { allowLoopback: options.allowLoopback === true })) return fail("unsafe URL");
   if (isInitSegmentUrl(url)) return fail("init segment");
   if (isSegmentCandidate(candidate)) return fail("media segment");
   const fetchImpl = options.fetch || globalThis.fetch;
@@ -488,6 +488,10 @@ async function probeCandidate(candidate, options = {}) {
       if (attempt === 0 && !manifestRequest) headers.Range = `bytes=0-${PROBE_RANGE_BYTES - 1}`;
       const response = await fetchImpl(url, { method: "GET", headers, signal: link.signal });
       const ttfbMs = Date.now() - startedAt;
+      if (response.url && !isSafePlanUrl(response.url, { allowLoopback: options.allowLoopback === true })) {
+        try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
+        return fail("unsafe redirect");
+      }
       lastStatus = response.status;
       if (attempt === 0 && RETRY_STATUSES.has(response.status)) {
         // Range/HEAD blocked: degrade to a plain GET, abort after the first 4 KB.
@@ -538,9 +542,15 @@ async function probeCandidate(candidate, options = {}) {
 // of asking the CDN for the same playlist a second time.
 async function fetchPlaylistText(url, headers, options = {}) {
   const fetchImpl = options.fetchImpl || options.fetch || globalThis.fetch;
+  const allowLoopback = options.allowLoopback === true;
+  if (!isSafePlanUrl(url, { allowLoopback })) return { ok: false, status: 403 };
   const link = linkedAbort(options.timeoutMs || VERIFY_TIMEOUT_MS, options.signal);
   try {
     const response = await fetchImpl(url, { method: "GET", headers, signal: link.signal });
+    if (response.url && !isSafePlanUrl(response.url, { allowLoopback })) {
+      try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
+      return { ok: false, status: 403 };
+    }
     if (response.status !== 200 && response.status !== 206) {
       try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
       return { ok: false, status: response.status };
@@ -571,7 +581,7 @@ async function verifySignedCandidate(candidate, options = {}) {
     elapsedMs: Date.now() - startedAt, completedAt: Date.now(), ...extra,
   });
   const url = candidate && candidate.url;
-  if (!isSafeUrl(url)) return fail("unsafe URL");
+  if (!isSafePlanUrl(url, { allowLoopback: options.allowLoopback === true })) return fail("unsafe URL");
   try {
     const manifest = await fetchPlaylistText(url, baseHeaders, { ...options, timeoutMs });
     if (!manifest.ok) return fail("not playable", { status: manifest.status || undefined });
@@ -692,6 +702,7 @@ function manifestResultFromBody(candidate) {
       headers: headerMap(candidate.headers),
       effectiveUrl: url,
       fromBrowserCache: true,
+      ...(hasSsaiAdMarkers(body) ? { ssaiAds: true } : {}),
       elapsedMs: Date.now() - startedAt,
       completedAt: Date.now(),
     };
@@ -1919,6 +1930,7 @@ module.exports = {
   synthesizeMaster,
   sweepSynthesizedMasters,
   buildPlan,
+  manifestResultFromBody,
   headersForUrl,
   pickAudioRendition,
   orderLadder,
