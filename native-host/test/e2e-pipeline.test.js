@@ -12,15 +12,34 @@ const { buildLaunchArgs } = require("../resolve-cache");
 
 // --------------------------------------------------------------- helpers --
 
+const testServers = new Set();
+
 function createTestServer(handler) {
   return new Promise((resolve) => {
     const server = http.createServer(handler);
     server.listen(0, "127.0.0.1", () => {
       const port = server.address().port;
       server.unref();
+      testServers.add(server);
       resolve({ server, port, url: `http://127.0.0.1:${port}` });
     });
   });
+}
+
+// fetchWithHeaders() uses the global HTTP agent, whose keep-alive sockets
+// outlive server.close(). Close them explicitly so the test worker drains.
+function closeTestServers() {
+  for (const server of testServers) {
+    try {
+      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+    } catch { /* ignore */ }
+    if (server.listening) {
+      try {
+        server.close();
+      } catch { /* ignore */ }
+    }
+  }
+  testServers.clear();
 }
 
 async function fetchWithHeaders(url, headers, timeoutMs = 10000) {
@@ -47,6 +66,7 @@ test.afterEach(() => {
     } catch { /* ignore */ }
   }
   activeRelays.clear();
+  closeTestServers();
 });
 
 // -------------------------------------------------------- test server ----
@@ -115,6 +135,7 @@ test("e2e: authenticated split HLS master relay returns 200 OK with headers pres
     .replace("audio-seg-2.ts", baseUrl + "/audio-seg-2.ts");
 
   // Re-create server with patched manifests
+  if (typeof server.server.closeAllConnections === "function") server.server.closeAllConnections();
   server.server.close();
   activeRelays.clear();
 
@@ -158,6 +179,7 @@ test("e2e: upstream requires auth headers; relay forwards them correctly", async
   const server = await createAuthHlsServer(MASTER_MANIFEST);
   const baseUrl = server.url;
 
+  if (typeof server.server.closeAllConnections === "function") server.server.closeAllConnections();
   server.server.close();
   activeRelays.clear();
 
@@ -251,6 +273,7 @@ test("e2e: relay daemon starts and stops cleanly on Windows named pipe", async (
   const server = await createAuthHlsServer(MASTER_MANIFEST);
   const baseUrl = server.url;
 
+  if (typeof server.server.closeAllConnections === "function") server.server.closeAllConnections();
   server.server.close();
   activeRelays.clear();
 
@@ -274,8 +297,4 @@ test("e2e: relay daemon starts and stops cleanly on Windows named pipe", async (
   // Relay should still be accessible immediately after creation
   const resp = await fetchWithHeaders(masterRelayUrl, TEST_HEADERS);
   assert.equal(resp.statusCode, 200, "relay should serve master manifest immediately after start");
-});
-
-test.after(() => {
-  setTimeout(() => process.exit(0), 50).unref();
 });

@@ -19,15 +19,34 @@ const {
   getPrefetchCacheStats,
 } = require("../stream-relay");
 
+const testServers = new Set();
+
 function createTestServer(handler) {
   return new Promise((resolve) => {
     const server = http.createServer(handler);
     server.listen(0, "127.0.0.1", () => {
       const port = server.address().port;
       server.unref();
+      testServers.add(server);
       resolve({ server, port, url: `http://127.0.0.1:${port}` });
     });
   });
+}
+
+// Keep-alive sockets from fetch() survive server.close() on Node 20. Closing
+// them explicitly lets node --test flush and exit without a process.exit timer.
+function closeTestServers() {
+  for (const server of testServers) {
+    try {
+      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+    } catch { /* ignore */ }
+    if (server.listening) {
+      try {
+        server.close();
+      } catch { /* ignore */ }
+    }
+  }
+  testServers.clear();
 }
 
 function createM3U8Server(videoManifest, audioManifest = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10,\naudio-seg.ts\n", segmentContent = "segment-data") {
@@ -76,6 +95,7 @@ test.afterEach(() => {
     }
   }
   activeRelays.clear();
+  closeTestServers();
 });
 
 test("parseM3U8 correctly identifies master vs media playlists", () => {
@@ -325,6 +345,7 @@ seg2.ts`
     stopRelay(tokenMatch[1]);
   }
 
+  if (typeof server.closeAllConnections === "function") server.closeAllConnections();
   server.close();
 });
 
@@ -370,6 +391,7 @@ test("prefetches split audio and video concurrently and serves a ring hit", asyn
     for (const [token, relay] of activeRelays.entries()) {
       if (relay.manifestUrl === videoUrl) stopRelay(token);
     }
+    if (typeof server.closeAllConnections === "function") server.closeAllConnections();
     server.close();
   }
 });
@@ -639,10 +661,7 @@ test("startRelay strips a prepended fake PNG header from a .png-served TS segmen
     assert.strictEqual(body.length, tsPayload.length);
   } finally {
     stopRelay(token);
+    if (typeof server.closeAllConnections === "function") server.closeAllConnections();
     server.close();
   }
-});
-
-test.after(() => {
-  setTimeout(() => process.exit(0), 50).unref();
 });

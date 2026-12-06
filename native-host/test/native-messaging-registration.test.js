@@ -1,6 +1,6 @@
 "use strict";
 
-const { describe, it, after } = require("node:test");
+const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -77,9 +77,5 @@ describe("native messaging registration", () => {
     assert.match(installPs1, /SHChangeNotify/);
     assert.match(installPs1, /where node 2\^>nul/);
     assert.doesNotMatch(installPs1, /enhanced-mpv-host\.bat/);
-  });
-
-  after(() => {
-    setTimeout(() => process.exit(0), 50).unref();
   });
 });

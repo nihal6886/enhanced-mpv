@@ -224,8 +224,3 @@ describe("resume bounds and per-file option mapping", () => {
     assert.equal(plan.options.sid, "auto");
   });
 });
-
-const { after } = require("node:test");
-after(() => {
-  setTimeout(() => process.exit(0), 50).unref();
-});

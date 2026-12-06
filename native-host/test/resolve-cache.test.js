@@ -1,6 +1,6 @@
 "use strict";
 
-const { describe, it, beforeEach, afterEach, after } = require("node:test");
+const { describe, it, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
@@ -602,9 +602,5 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
     assert.ok(calls[2].args.includes("--ytdl=no"));
     assert.ok(calls[2].args.includes("--audio-file=https://cdn.example.com/live/audio.m4a"));
     assert.ok(calls[2].args.some((a) => a.startsWith("--http-header-fields=") && a.includes("Referer: https://player.example/")));
-  });
-
-  after(() => {
-    setTimeout(() => process.exit(0), 50).unref();
   });
 });
