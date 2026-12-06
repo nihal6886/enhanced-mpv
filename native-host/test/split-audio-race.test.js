@@ -99,6 +99,22 @@ test("an audio probe cancelled by the pair-grace window is not a failed probe", 
   assert.equal(split.url, AUDIO_URL);
 });
 
+test("verifyCandidates cancels pending audio probes immediately when the winner already carries audioUrl", async () => {
+  const video = videoCandidate({ audioUrl: AUDIO_URL });
+  const audio = audioCandidate();
+  const startedAt = Date.now();
+  const race = await verifyCandidates([video, audio], {
+    scoreGraceMs: 0,
+    audioGraceMs: 500,
+    fetch: respondLater((url) => (/audio/i.test(url) ? 5000 : 2)),
+  });
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed < 200, "a paired winner must not wait out the audio grace window (took " + elapsed + " ms)");
+  const audioResult = race.results.find((result) => result.candidate.url === AUDIO_URL);
+  assert.ok(audioResult && !audioResult.ok, "the pending audio probe must have been cancelled");
+  assert.equal(audioResult.reason, "probe aborted");
+});
+
 test("an extensionless signed proxy manifest counts as a signed manifest candidate", () => {
   const url = "https://hls.shegu.net/m3u8_proxy/video/abc123?KEY2=1796111259&sign=deadbeef";
   assert.equal(isSignedManifestCandidate({ url, kind: "hls-video-only", headers: { ...HEADERS } }), true);

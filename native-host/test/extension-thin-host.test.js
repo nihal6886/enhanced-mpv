@@ -686,6 +686,26 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(h.fetchCalls.length, 0);
   });
 
+  it("does not probe a liveBoosted candidate on click", async () => {
+    const h = createBackgroundHarness({
+      fetchImpl: () => { throw new Error("a live-boosted candidate must not be probed"); },
+    });
+    const result = await h.bg.refreshStaleCandidate({
+      action: "play",
+      tabId: 7,
+      pageUrl: "https://page.example.test/watch",
+      candidates: [{
+        url: "https://cdn.example.test/live/video.m3u8",
+        kind: "hls-media",
+        liveBoosted: true,
+        capturedAt: Date.now() - 60000,
+      }],
+    });
+    assert.equal(result.skipped, "signed");
+    assert.equal(result.pageLaunch, false);
+    assert.equal(h.fetchCalls.length, 0);
+  });
+
   it("routes a YouTube watch page straight to the thin ytdl launch", async () => {
     const h = createBackgroundHarness();
     const result = await h.bg.launchPlanDispatch({

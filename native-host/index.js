@@ -1369,10 +1369,12 @@ async function superviseStandbyPlayback(options) {
   if (Number.isFinite(Number(deps.hlsDurationPollMs))) attachDeps.hlsDurationPollMs = Number(deps.hlsDurationPollMs);
   try {
     // Only a planned resume point needs the seek; a live rung has no start.
-    await seekPlannedHlsStart(plan.primary, standby.pipe, attachDeps);
-    if (Array.isArray(plan.subs) && plan.subs.length) {
-      await attachPlannedSubtitles(msg, plan.subs, standby.pipe, attachDeps);
-    }
+    await Promise.all([
+      seekPlannedHlsStart(plan.primary, standby.pipe, attachDeps),
+      Array.isArray(plan.subs) && plan.subs.length
+        ? attachPlannedSubtitles(msg, plan.subs, standby.pipe, attachDeps)
+        : Promise.resolve([]),
+    ]);
   } catch {
     // A resume seek or a subtitle must never block or fail playback.
   }
@@ -2340,21 +2342,23 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       // HLS start is applied here, after the manifest duration is known,
       // instead of in the loadfile options (see planEntryOptions).
       const startSeconds = planEntryStartSeconds(plan.primary);
-      const hlsSeek = await seekPlannedHlsStart(plan.primary, ipcPipe, attachDeps);
+      // A launch with nothing to attach must not wait on file-loaded at all.
+      // Raw .vtt/.srt/.ass sidecars are never embedded in a synthesized master,
+      // so they attach whenever plan.subs is non-empty, even when the master
+      // already carries its audio.
+      const subsPromise = Array.isArray(plan.subs) && plan.subs.length
+        ? getFileLoadedPromise().then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, attachDeps))
+        : Promise.resolve([]);
+      const [hlsSeek, attached] = await Promise.all([
+        seekPlannedHlsStart(plan.primary, ipcPipe, attachDeps),
+        subsPromise,
+      ]);
       if (hlsSeek.sought) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" + String(startSeconds));
       } else if (startSeconds > 0 && hlsSeek.reason === "duration-unknown") {
         appendLaunchLog("[" + new Date().toISOString() +
           "] planned HLS start seek=skipped (duration unknown)");
       }
-      // A launch with nothing to attach must not wait on file-loaded at all.
-      // Raw .vtt/.srt/.ass sidecars are never embedded in a synthesized master,
-      // so they attach whenever plan.subs is non-empty, even when the master
-      // already carries its audio.
-      const attached = Array.isArray(plan.subs) && plan.subs.length
-        ? await getFileLoadedPromise()
-          .then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, attachDeps))
-        : [];
       if (attached.length) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
       }

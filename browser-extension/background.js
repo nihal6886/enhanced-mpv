@@ -3319,11 +3319,16 @@ async function buildPayload(tab, url, extra) {
   // positions let two audio entries occupy slots 1-2 and starved every
   // fallback rung of its origin cookies.
   let cookieVideoSlots = 0;
-  const enrichedCandidates = await Promise.all(candidates.map(async (c) => {
+  const playCookiesPromise = requestHeaders.cookie
+    ? Promise.resolve(requestHeaders.cookie)
+    : cookiesForUrl(playUrl).then((c) => c || (playUrl === pageUrl ? cookies : ""));
+  const enrichedCandidatesPromise = Promise.all(candidates.map(async (c) => {
     const audioOnly = String(c.kind || "").toLowerCase() === "hls-audio-only";
     const lookupCookies = audioOnly ? cookieVideoSlots < 3 : cookieVideoSlots++ < 3;
-    const urlCookies = c.cookies || (lookupCookies ? await cookiesForUrl(c.url) : "");
-    const audioCookies = c.audioUrl && lookupCookies ? await cookiesForUrl(c.audioUrl) : "";
+    const [urlCookies, audioCookies] = await Promise.all([
+      c.cookies ? Promise.resolve(c.cookies) : (lookupCookies ? cookiesForUrl(c.url) : Promise.resolve("")),
+      c.audioUrl && lookupCookies ? cookiesForUrl(c.audioUrl) : Promise.resolve(""),
+    ]);
     return {
       ...c,
       headers: withCookie(c.headers, urlCookies),
@@ -3332,7 +3337,7 @@ async function buildPayload(tab, url, extra) {
   }));
   // A stream captured before webRequest had headers may have none; backfill the
   // three always-safe values so the thin launch is not header-less.
-  const playCookies = requestHeaders.cookie || await cookiesForUrl(playUrl) || (playUrl === pageUrl ? cookies : "");
+  const [enrichedCandidates, playCookies] = await Promise.all([enrichedCandidatesPromise, playCookiesPromise]);
   const launchHeaderMap = withCookie(
     backfillStreamHeaders(headers, playUrl, "", pageUrl),
     playCookies,
@@ -3466,7 +3471,7 @@ function skipPreLaunchProbe(candidate) {
   // A verified rung already passed a liveness/playability probe (or came from
   // the page's live player). Probing it again on the click path is one more
   // round trip before mpv can start, so treat it like a signed manifest.
-  if (candidate && candidate.verified === true) return true;
+  if (candidate && (candidate.verified === true || candidate.liveBoosted === true)) return true;
   if (!candidate || !isSignedStreamUrl(candidate.url) || !hasCapturedBrowserHeaders(candidate)) return false;
   // Never promote a backfilled, never-answered candidate blind: that is how a
   // stale sign got handed to mpv and came back 403 in about two seconds.

@@ -737,7 +737,7 @@ async function verifyCandidates(candidates, options = {}) {
     aborted = true;
     try { controller.abort(); } catch { /* already aborted */ }
     if (!pendingAudio()) return;
-    if (audioGraceMs === 0) {
+    if (audioGraceMs === 0 || (bestVerified && bestVerified.candidate && bestVerified.candidate.audioUrl && !options.preferredAudioLang)) {
       abortAudio();
       return;
     }
