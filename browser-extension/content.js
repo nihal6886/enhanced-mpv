@@ -199,6 +199,22 @@ function hookRequest(op, extra) {
   });
 }
 
+// The MAIN-world hook tees SourceBuffer appends into this event only while a
+// relay is armed, so the bridge stays silent on every other page.
+document.addEventListener("__empv_mse_chunk", (event) => {
+  try {
+    const detail = JSON.parse(String(event.detail || "{}"));
+    if (!detail || typeof detail.dataBase64 !== "string" || !detail.dataBase64) return;
+    safeRuntimeSendMessage({
+      type: "mseChunk",
+      kind: detail.kind === "audio" ? "audio" : "video",
+      dataBase64: detail.dataBase64,
+    });
+  } catch {
+    // malformed chunk: dropping it beats breaking the page
+  }
+});
+
 // Every <video> in the document and in open shadow roots (closed roots are
 // covered by the MAIN-world hook).
 function deepVideos(root, out) {
@@ -614,6 +630,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "pauseVideos") {
     pauseAllMedia().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (msg.type === "mseStart" || msg.type === "mseStop") {
+    void hookRequest(msg.type).then((res) => {
+      try { sendResponse(res || { ok: false }); } catch { /* channel closed */ }
+    });
     return true;
   }
   if (msg.type === "getVideoState") {

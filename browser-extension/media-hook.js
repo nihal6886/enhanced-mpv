@@ -245,6 +245,77 @@
     } catch { /* URL.createObjectURL may be non-writable */ }
   }
 
+  // MSE fallback capture: the init segment of every SourceBuffer is kept (it is
+  // the only way mpv can decode the stream at all), while media chunks are only
+  // copied out when a relay is armed. Idle pages therefore pay nothing.
+  const MSE_CHUNK_EVENT = "__empv_mse_chunk";
+  const MSE_MAX_INIT_BYTES = 131072;
+  const MSE_SLICE_BYTES = 393216;
+  const sourceBufferMeta = new WeakMap();
+  const mseTracks = [];
+  let mseRelayActive = false;
+
+  function toUint8Slice(data) {
+    if (!data) return null;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return null;
+  }
+
+  function bytesToBase64(bytes) {
+    let bin = "";
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(bin);
+  }
+
+  if (typeof MediaSource !== "undefined" && typeof SourceBuffer !== "undefined") {
+    const nativeAddSB = MediaSource.prototype.addSourceBuffer;
+    if (typeof nativeAddSB === "function") {
+      MediaSource.prototype.addSourceBuffer = function addSourceBuffer(mime) {
+        const sb = nativeAddSB.call(this, mime);
+        const info = {
+          kind: /^audio/i.test(String(mime || "")) ? "audio" : "video",
+          mime: String(mime || "video/mp4"),
+          initBase64: null,
+        };
+        sourceBufferMeta.set(sb, info);
+        if (mseTracks.length < 4) mseTracks.push(info);
+        return sb;
+      };
+    }
+
+    const nativeAppend = SourceBuffer.prototype.appendBuffer;
+    if (typeof nativeAppend === "function") {
+      SourceBuffer.prototype.appendBuffer = function appendBuffer(data) {
+        try {
+          const info = sourceBufferMeta.get(this);
+          if (info) {
+            const bytes = toUint8Slice(data);
+            if (bytes && bytes.length) {
+              if (!info.initBase64 && bytes.length <= MSE_MAX_INIT_BYTES) {
+                info.initBase64 = bytesToBase64(bytes);
+              } else if (mseRelayActive) {
+                const hasDrm = live().some((el) => Boolean(el && el.mediaKeys));
+                if (!hasDrm) {
+                  for (let offset = 0; offset < bytes.length; offset += MSE_SLICE_BYTES) {
+                    const slice = bytes.subarray(offset, offset + MSE_SLICE_BYTES);
+                    document.dispatchEvent(new CustomEvent(MSE_CHUNK_EVENT, {
+                      detail: JSON.stringify({ kind: info.kind, dataBase64: bytesToBase64(slice) }),
+                    }));
+                  }
+                }
+              }
+            }
+          }
+        } catch { /* never break page playback */ }
+        return nativeAppend.call(this, data);
+      };
+    }
+  }
+
   function normalizeHttpUrl(value) {
     const s = String(value || "").trim();
     return /^https?:\/\//i.test(s) ? s : "";
@@ -425,6 +496,22 @@
     }
     if (req.op === "playerGraphs") {
       respond({ id: req.id, playerGraphs: collectPlayerGraphs(media) });
+      return;
+    }
+    if (req.op === "mseStart") {
+      const hasDrm = media.some((el) => Boolean(el && el.mediaKeys));
+      if (!hasDrm) mseRelayActive = true;
+      respond({
+        id: req.id,
+        ok: !hasDrm && mseTracks.some((t) => Boolean(t.initBase64)),
+        hasDrm,
+        tracks: hasDrm ? [] : mseTracks.filter((t) => Boolean(t.initBase64)),
+      });
+      return;
+    }
+    if (req.op === "mseStop") {
+      mseRelayActive = false;
+      respond({ id: req.id, ok: true });
       return;
     }
     if (req.op === "pause") {

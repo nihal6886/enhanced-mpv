@@ -1144,12 +1144,151 @@ function getPrefetchCacheStats() {
   };
 }
 
+const MSE_MAX_QUEUED_BYTES = 16 * 1024 * 1024;
+const MSE_IDLE_TIMEOUT_MS = 30000;
+
+// Last-resort relay for a DRM-free MediaSource player whose segments never
+// appear as sniffable manifests. The extension pushes coded chunks here and mpv
+// opens the loopback URL as a progressive stream. Nothing is buffered until a
+// player connects, so an unused relay costs one idle-timeout window.
+function startMseStreamRelay(options = {}) {
+  const token = crypto.randomBytes(12).toString("hex");
+  const tracks = Array.isArray(options.tracks) ? options.tracks : [];
+  const videoTrack = tracks.find((t) => t && t.kind === "video") || null;
+  const audioTrack = tracks.find((t) => t && t.kind === "audio") || null;
+  const channels = {
+    video: {
+      mime: (videoTrack && videoTrack.mime) || "video/mp4",
+      queue: [],
+      queuedBytes: 0,
+      res: null,
+      ended: false,
+    },
+    audio: {
+      mime: (audioTrack && audioTrack.mime) || "audio/mp4",
+      queue: [],
+      queuedBytes: 0,
+      res: null,
+      ended: false,
+    },
+  };
+
+  if (videoTrack && typeof videoTrack.initBase64 === "string" && videoTrack.initBase64) {
+    const buf = Buffer.from(videoTrack.initBase64, "base64");
+    if (buf.length) {
+      channels.video.queue.push(buf);
+      channels.video.queuedBytes += buf.length;
+    }
+  }
+  if (audioTrack && typeof audioTrack.initBase64 === "string" && audioTrack.initBase64) {
+    const buf = Buffer.from(audioTrack.initBase64, "base64");
+    if (buf.length) {
+      channels.audio.queue.push(buf);
+      channels.audio.queuedBytes += buf.length;
+    }
+  }
+
+  let closed = false;
+  let lastActivity = Date.now();
+  const server = http.createServer((req, res) => {
+    lastActivity = Date.now();
+    const parts = String(req.url || "").split("?")[0].split("/").filter(Boolean);
+    if (parts[0] !== token || (parts[1] !== "video" && parts[1] !== "audio")) {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+    const ch = channels[parts[1]];
+    if (ch.res && !ch.res.writableEnded) {
+      try { ch.res.end(); } catch { /* ignore */ }
+    }
+    res.writeHead(200, {
+      "Content-Type": ch.mime,
+      "Cache-Control": "no-store",
+    });
+    ch.res = res;
+    while (ch.queue.length) {
+      const chunk = ch.queue.shift();
+      ch.queuedBytes = Math.max(0, ch.queuedBytes - chunk.length);
+      if (!res.writableEnded) res.write(chunk);
+    }
+    if (ch.ended && !res.writableEnded) res.end();
+    req.on("close", () => {
+      if (ch.res === res) ch.res = null;
+    });
+  });
+
+  const idleTimer = setInterval(() => {
+    if (Date.now() - lastActivity > MSE_IDLE_TIMEOUT_MS) close();
+  }, 5000);
+  if (typeof idleTimer.unref === "function") idleTimer.unref();
+
+  function pushChunk(kind, buf) {
+    if (closed || !buf || !buf.length) return false;
+    const ch = kind === "audio" ? channels.audio : channels.video;
+    lastActivity = Date.now();
+    if (ch.res && !ch.res.writableEnded) {
+      ch.res.write(buf);
+      return true;
+    }
+    while (ch.queuedBytes + buf.length > MSE_MAX_QUEUED_BYTES && ch.queue.length > 1) {
+      const dropped = ch.queue.splice(1, 1)[0]; // preserve init segment at index 0
+      ch.queuedBytes = Math.max(0, ch.queuedBytes - dropped.length);
+    }
+    ch.queue.push(buf);
+    ch.queuedBytes += buf.length;
+    return true;
+  }
+
+  function endStream() {
+    for (const ch of [channels.video, channels.audio]) {
+      ch.ended = true;
+      if (ch.res && !ch.res.writableEnded) {
+        try { ch.res.end(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearInterval(idleTimer);
+    endStream();
+    try {
+      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+      server.close();
+    } catch { /* ignore */ }
+  }
+
+  return new Promise((resolve, reject) => {
+    server.once("error", (err) => {
+      clearInterval(idleTimer);
+      reject(err);
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const port = addr && addr.port;
+      const base = `http://127.0.0.1:${port}/${token}`;
+      resolve({
+        token,
+        port,
+        videoRelayUrl: videoTrack ? `${base}/video` : "",
+        audioRelayUrl: audioTrack ? `${base}/audio` : "",
+        pushChunk,
+        endStream,
+        close,
+      });
+    });
+  });
+}
+
 module.exports = {
   startRelay,
   startAudioRelay,
   detectDisguisedMediaOffset,
   needsHeaderRelay,
   startMasterRelay,
+  startMseStreamRelay,
   stopRelay,
   getRelayInfo,
   resolveManifest,

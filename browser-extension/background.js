@@ -185,6 +185,11 @@ async function restoreSiteMemory() {
 }
 void restoreSiteMemory();
 let launchStatus = null;
+
+// Tabs with a live MSE relay: tabId -> { port, token }. The port carries the
+// SourceBuffer chunks to the host and stays open for as long as mpv plays.
+const activeMseTabs = new Map();
+const MSE_START_TIMEOUT_MS = 5000;
 let activeLaunchPort = null;
 const manifestResolution = new Map();
 const preResolveInFlight = new Map();
@@ -2746,6 +2751,22 @@ function applyPlayerGraphs(tabId, graphs, frameId) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === "mseChunk") {
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+    const entry = tabId != null ? activeMseTabs.get(tabId) : null;
+    if (entry && entry.port) {
+      try {
+        entry.port.postMessage({
+          action: "mseChunk",
+          token: entry.token,
+          kind: msg.kind === "audio" ? "audio" : "video",
+          dataBase64: msg.dataBase64,
+        });
+      } catch { /* the relay port closed mid-stream */ }
+    }
+    sendResponse({ ok: Boolean(entry) });
+    return false;
+  }
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   (async () => {
     if (msg.type === "tracks") {
@@ -4254,6 +4275,121 @@ function openLaunchPort(planMessage, retryPayload = null) {
   });
 }
 
+function hasRelayableCandidate(payload) {
+  const list = Array.isArray(payload && payload.candidates) ? payload.candidates : [];
+  return list.some((c) => c && typeof c.url === "string" && /^https?:\/\//i.test(c.url) &&
+    String(c.kind || "").toLowerCase() !== "page");
+}
+
+function stopMseRelay(tabId) {
+  const entry = activeMseTabs.get(tabId);
+  if (entry) {
+    activeMseTabs.delete(tabId);
+    try { entry.port.disconnect(); } catch { /* already closed */ }
+  }
+  try {
+    const pending = chrome.tabs.sendMessage(tabId, { type: "mseStop" });
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch { /* tab gone */ }
+}
+
+// Last-resort click path: a DRM-free MediaSource player that exposes no
+// manifest at all. The hook hands over its init segments, mpv opens the loopback
+// relay as a progressive stream, and the tee stays armed until the port closes.
+// Returns null whenever the normal plan path should be used instead.
+async function tryMseFallbackLaunch(tabId, payload) {
+  if (!Number.isInteger(tabId) || tabId < 0) return null;
+  if (!payload || (payload.action && payload.action !== "play")) return null;
+  if (hasRelayableCandidate(payload)) return null;
+  const state = getState(tabId);
+  if (!state || state.mse !== true) return null;
+  if (typeof chrome.runtime.connectNative !== "function") return null;
+  stopMseRelay(tabId);
+  const hook = await chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null);
+  if (!hook || hook.ok !== true || hook.hasDrm === true) return null;
+  const tracks = Array.isArray(hook.tracks) ? hook.tracks.slice(0, 4) : [];
+  if (!tracks.length) return null;
+  let port = null;
+  try {
+    port = chrome.runtime.connectNative(HOST);
+  } catch {
+    return null;
+  }
+  if (!port || typeof port.postMessage !== "function") return null;
+  const ready = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), MSE_START_TIMEOUT_MS);
+    if (timer.unref) timer.unref();
+    if (port.onMessage && typeof port.onMessage.addListener === "function") {
+      port.onMessage.addListener((message) => {
+        if (!message || typeof message !== "object") return;
+        if (message.ok === true && typeof message.token === "string" && message.token) {
+          finish({
+            token: message.token,
+            videoRelayUrl: String(message.videoRelayUrl || ""),
+            audioRelayUrl: String(message.audioRelayUrl || ""),
+          });
+          return;
+        }
+        if (message.ok === false) finish(null);
+      });
+    }
+    if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+      port.onDisconnect.addListener(() => {
+        const current = activeMseTabs.get(tabId);
+        if (current && current.port === port) activeMseTabs.delete(tabId);
+        finish(null);
+      });
+    }
+    try {
+      port.postMessage({ action: "mseStart", tracks });
+    } catch {
+      finish(null);
+    }
+  });
+  if (!ready || !ready.videoRelayUrl) {
+    try { port.disconnect(); } catch { /* already closed */ }
+    void chrome.tabs.sendMessage(tabId, { type: "mseStop" }).catch(() => {});
+    return null;
+  }
+  activeMseTabs.set(tabId, { port, token: ready.token });
+  const relayPayload = {
+    ...payload,
+    url: ready.videoRelayUrl,
+    audioUrl: ready.audioRelayUrl || "",
+    headers: {},
+    audioHeaders: {},
+    subtitles: [],
+    candidates: [{
+      url: ready.videoRelayUrl,
+      kind: "progressive",
+      type: "mp4",
+      headers: {},
+      verified: true,
+      score: 1,
+      audioFiles: ready.audioRelayUrl ? [{ url: ready.audioRelayUrl, headers: {} }] : [],
+    }],
+  };
+  // The relay lives on loopback, which plans reject unless they opt in.
+  const planMessage = { ...buildLaunchPlanMessage(relayPayload), allowLoopback: true };
+  if (!planMessage.intent || !planMessage.intent.candidates.length) {
+    stopMseRelay(tabId);
+    return null;
+  }
+  const outcome = await openLaunchPort(planMessage, null);
+  if (!outcome || !outcome.result || !outcome.result.ok) {
+    stopMseRelay(tabId);
+    return (outcome && outcome.result) || null;
+  }
+  return outcome.result;
+}
+
 async function launchPlanDispatch(payload) {
   // A YouTube watch/shorts page must go through yt-dlp's page launch: a raw
   // googlevideo.com plan has no captionTracks. Keep this gate before the plan
@@ -4265,6 +4401,8 @@ async function launchPlanDispatch(payload) {
   }
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
+  const mseResult = await tryMseFallbackLaunch(payload && payload.tabId, payload);
+  if (mseResult && mseResult.ok) return mseResult;
   const freshness = await refreshStaleCandidate(payload);
   if (freshness.pageLaunch) {
     const result = await nativeSend(buildThinLaunchMessage({ ...payload, url: payload.pageUrl }));

@@ -236,6 +236,10 @@ function registerId(extensionId) {
   };
 }
 
+// Loopback MSE relays started by an `mseStart` action, keyed by their token so
+// `mseChunk`/`mseStop` can address them on the same native port.
+const activeMseRelays = new Map();
+
 async function handle(msg, deps = {}) {
   if (!msg || typeof msg !== "object") {
     return { ok: false, error: "invalid payload", code: "BAD_URL", command: [] };
@@ -288,6 +292,36 @@ async function handle(msg, deps = {}) {
       });
     case "copyCommand":
       return launchThin({ ...msg, action: "launch", mode: "play" });
+    case "mseStart": {
+      const mseRelay = await relay.startMseStreamRelay({ tracks: msg.tracks || [] });
+      activeMseRelays.set(mseRelay.token, mseRelay);
+      return {
+        ok: true,
+        error: null,
+        code: "OK",
+        token: mseRelay.token,
+        videoRelayUrl: mseRelay.videoRelayUrl,
+        audioRelayUrl: mseRelay.audioRelayUrl,
+        command: [],
+      };
+    }
+    case "mseChunk": {
+      const entry = activeMseRelays.get(String(msg.token || ""));
+      if (!entry || typeof msg.dataBase64 !== "string" || !msg.dataBase64) {
+        return { ok: false, error: "mse relay not found", code: "BAD_STATE", command: [] };
+      }
+      entry.pushChunk(msg.kind === "audio" ? "audio" : "video", Buffer.from(msg.dataBase64, "base64"));
+      return { ok: true, error: null, code: "OK", command: [] };
+    }
+    case "mseStop": {
+      const token = String(msg.token || "");
+      const entry = activeMseRelays.get(token);
+      if (entry) {
+        entry.close();
+        activeMseRelays.delete(token);
+      }
+      return { ok: true, error: null, code: "OK", command: [] };
+    }
     default:
       if (msg.url) {
         const mode = action === "queue" ? "queue" : "play";
