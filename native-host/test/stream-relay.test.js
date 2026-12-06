@@ -8,6 +8,7 @@ const {
   startMasterRelay,
   startRelay,
   startAudioRelay,
+  detectDisguisedMediaOffset,
   needsHeaderRelay,
   stopRelay,
   parseM3U8,
@@ -571,6 +572,74 @@ test("startAudioRelay proxies binary audio with Cookie, Referer, Origin, and Ran
     if (token) stopRelay(token);
     if (typeof upstream.closeAllConnections === "function") upstream.closeAllConnections();
     upstream.close();
+  }
+});
+
+test("detectDisguisedMediaOffset detects PNG+TS and JPEG+fMP4 and ignores plain media or real PNG", () => {
+  const pngTs = Buffer.alloc(16 + 188 + 4, 0x00);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngTs, 0);
+  pngTs[16] = 0x47;
+  pngTs[16 + 188] = 0x47;
+  assert.deepStrictEqual(detectDisguisedMediaOffset(pngTs), { offset: 16, contentType: "video/mp2t" });
+
+  const jpegMp4 = Buffer.alloc(32, 0x00);
+  Buffer.from([0xff, 0xd8, 0xff, 0xe0]).copy(jpegMp4, 0);
+  jpegMp4.writeUInt32BE(20, 12);
+  jpegMp4.write("ftyp", 16, "ascii");
+  assert.deepStrictEqual(detectDisguisedMediaOffset(jpegMp4), { offset: 12, contentType: "video/mp4" });
+
+  const plainTs = Buffer.alloc(189, 0x00);
+  plainTs[0] = 0x47;
+  plainTs[188] = 0x47;
+  assert.strictEqual(detectDisguisedMediaOffset(plainTs), null);
+
+  const realPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  assert.strictEqual(detectDisguisedMediaOffset(realPng), null);
+});
+
+test("startRelay strips a prepended fake PNG header from a .png-served TS segment", async () => {
+  const tsPayload = Buffer.alloc(188 * 2, 0x11);
+  tsPayload[0] = 0x47;
+  tsPayload[188] = 0x47;
+  const fakePngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  const disguisedSeg = Buffer.concat([fakePngHeader, tsPayload]);
+
+  const { server, url: base } = await createTestServer((req, res) => {
+    if (req.url === "/video.m3u8") {
+      res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" });
+      res.end("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg0.png\n#EXT-X-ENDLIST\n");
+      return;
+    }
+    if (req.url === "/seg0.png") {
+      res.writeHead(200, {
+        "Content-Type": "image/png",
+        "Content-Length": String(disguisedSeg.length),
+      });
+      res.end(disguisedSeg);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const relayUrl = await startRelay(base + "/video.m3u8", {});
+  const token = relayUrl.match(/\/([a-f0-9]+)\//)[1];
+  try {
+    const manifestRes = await fetch(relayUrl);
+    const manifestText = await manifestRes.text();
+    const segLine = manifestText.split("\n").find((l) => l.includes("http://"));
+    assert.ok(segLine);
+    const segRes = await fetch(segLine.trim());
+    assert.strictEqual(segRes.status, 200);
+    assert.strictEqual(segRes.headers.get("content-type"), "video/mp2t");
+    assert.strictEqual(segRes.headers.get("content-length"), null);
+    const body = Buffer.from(await segRes.arrayBuffer());
+    assert.strictEqual(body[0], 0x47);
+    assert.strictEqual(body[188], 0x47);
+    assert.strictEqual(body.length, tsPayload.length);
+  } finally {
+    stopRelay(token);
+    server.close();
   }
 });
 

@@ -159,7 +159,12 @@ async function prefetchSingleStreamSegments(masterUrl, headers) {
     await fetchSegmentsConcurrently(urlsToFetch, headers, {
       concurrency: 3,
       onResult: (result, index) => {
-        if (result.ok) addToPrefetchCache(resourceCacheKey(urlsToFetch[index]), result.res.body);
+        if (result.ok) {
+          let segBody = result.res.body;
+          const disguised = detectDisguisedMediaOffset(segBody);
+          if (disguised) segBody = segBody.subarray(disguised.offset);
+          addToPrefetchCache(resourceCacheKey(urlsToFetch[index]), segBody);
+        }
       },
     });
   } catch {
@@ -562,6 +567,67 @@ function looksLikePlaylist(url, contentType) {
   }
 }
 
+function detectDisguisedMediaOffset(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
+  const isPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+    buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a;
+  const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isGif = buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38;
+  const isBmp = buffer[0] === 0x42 && buffer[1] === 0x4d;
+  if (!isPng && !isJpeg && !isGif && !isBmp) return null;
+
+  const limit = Math.min(buffer.length - 1, 2048);
+  for (let i = 4; i <= limit; i += 1) {
+    if (buffer[i] === 0x47 && (i + 188 >= buffer.length || buffer[i + 188] === 0x47)) {
+      return { offset: i, contentType: "video/mp2t" };
+    }
+    if (i + 8 <= buffer.length) {
+      const box = buffer.subarray(i + 4, i + 8).toString("ascii");
+      if ((box === "ftyp" || box === "styp" || box === "moof" || box === "sidx") && buffer.readUInt32BE(i) >= 8) {
+        return { offset: i, contentType: "video/mp4" };
+      }
+    }
+  }
+  return null;
+}
+
+function pipeWithHeaderStrip(upstream, res, statusCode, upstreamHeaders, fallbackContentType) {
+  const headers = upstreamHeaders || {};
+  const writeUnstrippedHeaders = () => {
+    res.setHeader("Content-Type", headers["content-type"] || fallbackContentType);
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    for (const h of ["content-length", "content-range", "accept-ranges"]) {
+      if (headers[h]) res.setHeader(h, headers[h]);
+    }
+  };
+  const onEmptyEnd = () => {
+    upstream.removeListener("data", onFirstChunk);
+    writeUnstrippedHeaders();
+    res.writeHead(statusCode);
+    res.end();
+  };
+  const onFirstChunk = (firstChunk) => {
+    upstream.removeListener("end", onEmptyEnd);
+    const disguised = detectDisguisedMediaOffset(firstChunk);
+    if (disguised) {
+      res.setHeader("Content-Type", disguised.contentType);
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.writeHead(statusCode);
+      const stripped = firstChunk.subarray(disguised.offset);
+      if (stripped.length) res.write(stripped);
+    } else {
+      writeUnstrippedHeaders();
+      res.writeHead(statusCode);
+      res.write(firstChunk);
+    }
+    upstream.pipe(res);
+  };
+  upstream.once("end", onEmptyEnd);
+  upstream.once("data", onFirstChunk);
+  upstream.on("error", () => { if (!res.destroyed) res.destroy(); });
+  res.on("close", () => upstream.destroy());
+}
+
 function sendPlaylist(res, text) {
   res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -618,15 +684,7 @@ async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
     res.end(body);
     return;
   }
-  res.setHeader("Content-Type", contentType || "video/mp2t");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  for (const h of ["content-length", "content-range", "accept-ranges"]) {
-    if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
-  }
-  res.writeHead(upstream.statusCode);
-  upstream.pipe(res);
-  upstream.on("error", () => { if (!res.destroyed) res.destroy(); });
-  res.on("close", () => upstream.destroy());
+  pipeWithHeaderStrip(upstream, res, upstream.statusCode, upstream.headers, "video/mp2t");
 }
 
 // Proxy a direct media resource (split .mp4/.m4a/.webm/.mpd, or an
@@ -660,15 +718,7 @@ async function relayDirect(req, res, url, headers, base) {
     res.end(body);
     return;
   }
-  res.setHeader("Content-Type", contentType || "application/octet-stream");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  for (const h of ["content-length", "content-range", "accept-ranges"]) {
-    if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
-  }
-  res.writeHead(upstream.statusCode);
-  upstream.pipe(res);
-  upstream.on("error", () => { if (!res.destroyed) res.destroy(); });
-  res.on("close", () => upstream.destroy());
+  pipeWithHeaderStrip(upstream, res, upstream.statusCode, upstream.headers, "application/octet-stream");
 }
 
 // True when a per-request header set cannot be reproduced by the global CLI
@@ -977,6 +1027,7 @@ function getPrefetchCacheStats() {
 module.exports = {
   startRelay,
   startAudioRelay,
+  detectDisguisedMediaOffset,
   needsHeaderRelay,
   startMasterRelay,
   stopRelay,

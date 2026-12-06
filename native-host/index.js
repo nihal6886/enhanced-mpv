@@ -1483,6 +1483,21 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
 
+  let primaryRelayToken = null;
+  if (plan.primary.disguisedSegment === true && plan.primary.kind !== "hls-synthesized" &&
+      isSafeUrl(plan.primary.url)) {
+    try {
+      const relayedUrl = await (deps.startRelay || relay.startRelay)(plan.primary.url, plan.primary.headers);
+      if (relayedUrl) {
+        const match = /^https?:\/\/[^/]+\/([a-f0-9]+)\//i.exec(String(relayedUrl));
+        if (match) primaryRelayToken = match[1];
+        plan.primary = { ...plan.primary, url: relayedUrl };
+      }
+    } catch {
+      // Fall back to the direct URL if relay startup fails.
+    }
+  }
+
   // The synthesized master is only needed while mpv opens it. Register every
   // generated file now; a process exit, a retired player or the TTL removes it.
   const synthesizedPaths = synthesizedMasterPathsForPlan(plan);
@@ -1554,6 +1569,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     });
   } catch (error) {
     if (retireTask) void retireTask.catch(() => {});
+    if (primaryRelayToken) {
+      try { (deps.stopAudioRelay || relay.stopRelay)(primaryRelayToken); } catch { /* already closed */ }
+    }
     releaseSynthesized();
     send("failed", { reason: String((error && error.message) || error), code: "LAUNCH_FAILED" });
     return { ok: false, error: String((error && error.message) || error), code: "LAUNCH_FAILED", events, command: publicCommand(mpvBin, args) };
@@ -1562,7 +1580,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // global flags cannot reproduce (Cookie/Authorization, a rung-specific
   // Referer/Origin, or a custom header) is served from one local relay for the
   // lifetime of this player, then closed on exit.
-  const audioRelayTokens = [];
+  const audioRelayTokens = primaryRelayToken ? [primaryRelayToken] : [];
   const relayedAudioByUrl = new Map();
   let childExited = false;
   const stopAudioRelay = deps.stopAudioRelay || relay.stopRelay;

@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const { isSafeUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 const { armForEntry, hostnameForPlan } = require("./origin-strategy");
+const { detectDisguisedMediaOffset } = require("./stream-relay");
 const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const PROBE_TIMEOUT_MS = 1500;
@@ -414,6 +415,8 @@ function classifyBody(body, contentType) {
     if (boxType === "ftyp" || boxType === "styp" || boxType === "moof" || boxType === "sidx") return "mp4";
   }
   if (bytes.length >= 4 && bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return "webm";
+  const disguised = detectDisguisedMediaOffset(bytes);
+  if (disguised) return disguised.contentType === "video/mp2t" ? "mpegts" : "mp4";
   if (looksHtml || type.includes("text/html")) return null;
   if (type.includes("mpegurl")) return "hls";
   if (type.includes("dash+xml")) return "dash";
@@ -486,6 +489,7 @@ async function probeCandidate(candidate, options = {}) {
       const readCap = manifestRequest ? MEDIA_PLAYLIST_CAP : PROBE_READ_CAP;
       const { buffer, truncated } = await readProbeBody(response, readCap);
       const effectiveUrl = response.url || url; // resolve relative URIs against the FINAL URL
+      const disguisedSegment = Boolean(detectDisguisedMediaOffset(buffer));
       const kind = classifyBody(buffer, response.headers && response.headers.get("content-type"));
       const parsed = kind === "hls" ? parseHls(buffer, effectiveUrl, { truncated }) : null;
       const drm = kind === "dash" ? drmInDash(buffer) : Boolean(parsed && parsed.drm);
@@ -502,6 +506,7 @@ async function probeCandidate(candidate, options = {}) {
         manifestText: kind === "hls" || kind === "dash" ? buffer.toString("utf8") : "",
         headers: headersForUrl(baseHeaders, url, effectiveUrl),
         effectiveUrl,
+        ...(disguisedSegment ? { disguisedSegment: true } : {}),
         ttfbMs,
         elapsedMs: Date.now() - startedAt,
         completedAt: Date.now(),
@@ -612,6 +617,7 @@ async function verifySignedCandidate(candidate, options = {}) {
     if (head.startsWith("<!doctype html") || head.startsWith("<html")) {
       return fail("not playable", { status: segment.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
     }
+    const disguisedSegment = Boolean(detectDisguisedMediaOffset(segment.buffer));
     return {
       candidate,
       ok: true,
@@ -627,6 +633,7 @@ async function verifySignedCandidate(candidate, options = {}) {
       effectiveUrl,
       signed: true,
       segmentVerified: true,
+      ...(disguisedSegment ? { disguisedSegment: true } : {}),
       elapsedMs: Date.now() - startedAt,
       completedAt: Date.now(),
     };
@@ -930,6 +937,7 @@ async function planEntry(result, intent, prefs, options) {
         embeddedAudio,
         effectiveUrl: result.effectiveUrl || result.candidate.url,
         hlsBitrate: result.hlsBitrate || 0,
+        ...(result.disguisedSegment === true ? { disguisedSegment: true } : {}),
       };
     }
     return {
@@ -942,6 +950,7 @@ async function planEntry(result, intent, prefs, options) {
       audioFiles: preparedAudio ? [preparedAudio] : [],
       effectiveUrl: result.effectiveUrl || result.candidate.url,
       hlsBitrate: result.hlsBitrate || 0,
+      ...(result.disguisedSegment === true ? { disguisedSegment: true } : {}),
     };
   }
   const parsed = result.parsed;
@@ -992,6 +1001,7 @@ async function planEntry(result, intent, prefs, options) {
     audioFiles,
     subs,
     effectiveUrl: baseUrl,
+    ...(result.disguisedSegment === true ? { disguisedSegment: true } : {}),
   };
 }
 
