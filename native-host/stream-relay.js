@@ -482,43 +482,78 @@ function isRelayedUri(uri) {
 // brackets them with SCTE-35 cue tags or an ad DATERANGE. Handing those to mpv
 // means the ad plays and the live edge drifts by the pod whole duration, so the
 // pod segments are dropped before any URI is rewritten. Content is never
-// touched: only the tags and the segment lines inside a bracketed pod go.
+// touched, and the skip is bounded by an EXTINF-derived budget so a pod with no
+// closing CUE-IN (or no DISCONTINUITY) cannot swallow real content.
 function stripSsaiAdPods(text) {
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let inCueAd = false;
   let inDateRangeAd = false;
+  let adBudgetSec = 0;
+  let dropNextUri = false;
+  const parseBudget = (line, re) => {
+    const m = re.exec(line);
+    const val = m ? Number(m[1]) : 60;
+    return Number.isFinite(val) && val > 0 ? Math.min(val, 120) : 60;
+  };
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const trimmed = line.trim();
     if (/^#EXT-X-CUE-OUT(?::|$)/i.test(trimmed)) {
       inCueAd = true;
+      adBudgetSec = parseBudget(trimmed, /^#EXT-X-CUE-OUT:(\d+(?:\.\d+)?)/i);
+      dropNextUri = false;
       continue;
     }
     if (/^#EXT-X-CUE-IN(?::|$)/i.test(trimmed)) {
       inCueAd = false;
+      adBudgetSec = 0;
+      dropNextUri = false;
       continue;
     }
     if (/^#EXT-X-CUE-OUT-CONT(?::|$)/i.test(trimmed)) {
       inCueAd = true;
+      if (adBudgetSec <= 0) adBudgetSec = 60;
       continue;
     }
     if (/^#EXT-X-DATERANGE:/i.test(trimmed) &&
         /(?:twitch-stitched-ad|SCTE35-OUT=|CLASS="[^"]*ad[^"]*"|ID="[^"]*ad[^"]*")/i.test(trimmed)) {
       inDateRangeAd = true;
+      adBudgetSec = parseBudget(trimmed, /DURATION=(\d+(?:\.\d+)?)/i);
+      dropNextUri = false;
       continue;
     }
     if (inDateRangeAd && /^#EXT-X-DISCONTINUITY$/i.test(trimmed)) {
       inDateRangeAd = false;
+      adBudgetSec = 0;
+      dropNextUri = false;
       continue;
     }
     if (inCueAd || inDateRangeAd) {
-      // A pod that runs to the end of a VOD-style playlist must not swallow
-      // the terminator, or mpv treats the playlist as live forever.
+      // A pod that runs to the end of a VOD-style playlist must not swallow the
+      // terminator, or mpv treats the playlist as live forever.
       if (/^#EXT-X-ENDLIST$/i.test(trimmed)) {
         inCueAd = false;
         inDateRangeAd = false;
+        adBudgetSec = 0;
+        dropNextUri = false;
         out.push(line);
+        continue;
+      }
+      const extinf = /^#EXTINF:(\d+(?:\.\d+)?)/i.exec(trimmed);
+      if (extinf) {
+        adBudgetSec -= Number(extinf[1]) || 0;
+        dropNextUri = true;
+        continue;
+      }
+      if (dropNextUri && trimmed && !trimmed.startsWith("#")) {
+        dropNextUri = false;
+        if (adBudgetSec <= 0) {
+          inCueAd = false;
+          inDateRangeAd = false;
+          adBudgetSec = 0;
+        }
+        continue;
       }
       continue;
     }

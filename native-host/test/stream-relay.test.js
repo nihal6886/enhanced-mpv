@@ -698,3 +698,22 @@ test("stripSsaiAdPods removes CUE-OUT/CUE-IN and stitched-ad segments while pres
   assert.ok(!cleaned.includes("EXT-X-CUE-OUT"));
   assert.ok(cleaned.includes("#EXT-X-ENDLIST"));
 });
+
+test("stripSsaiAdPods stops skipping after adBudgetSec even when CUE-IN is missing", () => {
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-TARGETDURATION:4",
+    "#EXT-X-CUE-OUT:4",
+    "#EXTINF:4.0,",
+    "https://ad.example.test/ad0.ts",
+    "#EXTINF:4.0,",
+    "https://cdn.example.test/seg1.ts",
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+  const cleaned = stripSsaiAdPods(playlist);
+  assert.ok(!cleaned.includes("ad0.ts"));
+  assert.ok(cleaned.includes("https://cdn.example.test/seg1.ts"));
+  assert.ok(cleaned.includes("#EXT-X-ENDLIST"));
+});
