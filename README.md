@@ -9,7 +9,8 @@
 ![Linux and macOS](https://img.shields.io/badge/Linux%20%7C%20macOS-experimental-EFF3F3?style=flat-square&labelColor=141514)
 ![Browsers](https://img.shields.io/badge/Chrome%20%7C%20Brave%20%7C%20Edge%20%7C%20Firefox-EFF3F3?style=flat-square&labelColor=141514)
 
-[**Quick start**](#60-second-quick-start) · [Why](#why-enhanced-mpv) · [Architecture](#architecture) · [Keybinds](#keybind-reference) · [Config](#configuration) · [Troubleshooting](#troubleshooting)
+**Use it:** [**Quick start**](#60-second-quick-start) · [Daily use](#use-it) · [Keybinds](#keybind-reference) · [Config](#configuration) · [Platform support](#platform-support) · [Troubleshooting](#troubleshooting) · [Uninstall](#uninstall)<br>
+**Understand it:** [What this is](#what-this-is) · [Why](#why-enhanced-mpv) · [Architecture](#architecture) · [What's measured](#whats-measured-and-what-isnt) · [Development](#development-and-verification) · [Credits](#credits-and-license)
 
 <br>
 
@@ -37,7 +38,9 @@
   </tr>
 </table>
 
-Watch the demo clip
+<br>
+
+**Demo clip**
 
 https://github.com/user-attachments/assets/cd8248a4-4c51-40d7-ad9a-aa15b2c78177
 
@@ -56,26 +59,37 @@ mpv is never forked or rebuilt. The project is Lua, `mpv.conf`, JavaScript, and 
 | Capability | Stock mpv | Browser `<video>` | Enhanced MPV |
 |---|---|---|---|
 | **Stream capture and auth** | Copy URLs and headers by hand | Locked in the tab | Cross-frame sniffer that keeps per-iframe `Referer`, `Origin`, `Cookie`, `User-Agent` |
-| **Split audio & disguised segments** | Manual `--audio-file` | In-tab only | Video-only HLS, DASH, and progressive streams pair with audio-only or extensionless tracks, attach with `audio-add`, relay locally when protected, and strip fake PNG/JPEG/GIF/BMP headers (`stream-relay.js`) |
+| **Split audio and disguised segments** | Manual `--audio-file` | In-tab only | Pairs video-only and audio-only tracks, relays protected streams locally, strips fake image headers. See [how](#split-audio-and-protected-streams) |
 | **Expiring signed URLs** | 403 once the token dies | Tab-bound | `token-horizon.js` reads the expiry already inside the URL and skips preparing manifests about to die. The page stays as the last failover rung to mint a fresh signature |
 | **Origin routing** | None | Single CDN | `player-taxonomy.js` classifies CDN/player archetypes and feeds a contextual UCB1 bandit (`origin-strategy.js`) that ranks winning origins higher |
 | **Startup and IPC** | Cold process per URL | Instant | Speculative `prewarm` / `prepare`, lazy standby mpv reuse, persistent pipelined IPC (`ipc-batch.js`), icc-cache, and bounded lavf probes |
-| **Subtitles** | Manual load | Site-dependent | Local scan, OpenSubtitles hash lookup, and a scorer (`sub-evaluator.lua`) that weighs coverage, reading speed, character entropy, and language |
+| **Subtitles** | Manual load | Site-dependent | Local scan, OpenSubtitles hash lookup, and a candidate scorer. See [how](#subtitles) |
 | **UI and loading** | Minimal OSC | Site player | ModernZ, thumbfast, and a custom loader that follows your display refresh rate (60 to 144 Hz) |
 
 ## 60-second quick start
 
 ### 1. Install
 
-**Windows (recommended): Smart Web Installer.** Download `EnhancedMPV-Setup.exe` from the [latest release](https://github.com/nihal6886/enhanced-mpv/releases/latest) and run it. It bundles the mpv config, native host, extension, `yt-dlp`, and a portable `node.exe`, and registers Chrome, Chromium, Edge, Brave, and Firefox.
+Pick one.
 
-**Windows: PowerShell one-liner.** Runs in memory, so there is no `.exe` for SmartScreen to block:
+#### Windows: Smart Web Installer (recommended)
+
+Download `EnhancedMPV-Setup.exe` from the [latest release](https://github.com/nihal6886/enhanced-mpv/releases/latest) and run it. It bundles the mpv config, native host, extension, `yt-dlp`, and a portable `node.exe`, and registers Chrome, Chromium, Edge, Brave, and Firefox.
+
+#### Windows: PowerShell one-liner
+
+Runs in memory, so there is no `.exe` for SmartScreen to block:
 
 ```powershell
 irm https://raw.githubusercontent.com/nihal6886/enhanced-mpv/main/scripts/install.ps1 | iex
 ```
 
-To verify first, download `install.ps1` and `SHA256SUMS.txt` from the same release and run:
+<details>
+<summary>Verify the download first</summary>
+
+<br>
+
+Download `install.ps1` and `SHA256SUMS.txt` from the same release and run:
 
 ```powershell
 scripts\verify-sha256.ps1 -Path .\install.ps1 -Sums .\SHA256SUMS.txt
@@ -83,7 +97,9 @@ scripts\verify-sha256.ps1 -Path .\install.ps1 -Sums .\SHA256SUMS.txt
 
 The same verifier works for the setup `.exe`, the extension zip, and the Firefox XPI.
 
-**Linux and macOS (experimental).**
+</details>
+
+#### Linux and macOS (experimental)
 
 ```bash
 chmod +x scripts/install.sh native-host/host.sh
@@ -114,7 +130,15 @@ Then open any page with a video, click the extension icon, and hit **Launch in E
 | Play or queue from the page | Context menu: **Play Now in Enhanced MPV** or **Queue in MPV** |
 | Stream won't play | Popup: **Copy mpv CLI command**, or **Fallback: Open Page URL via yt-dlp** |
 
-`Alt+M` is a normal browser extension shortcut. Remap it on your browser's extension shortcuts page if it conflicts. mpv never starts on its own, and on launch the tab's `<video>` is paused and muted so the browser stops competing for bandwidth.
+Good to know:
+
+- `Alt+M` is a normal browser extension shortcut. Remap it on your browser's extension shortcuts page if it conflicts.
+- mpv never starts on its own.
+- On launch, the tab's `<video>` is paused and muted so the browser stops competing for bandwidth.
+
+## Keybind reference
+
+All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`player-menus.lua`](mpv-config/scripts/player-menus.lua).
 
 ### Ten keys worth learning
 
@@ -126,104 +150,10 @@ Then open any page with a video, click the extension icon, and hit **Launch in E
 | <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Park the player | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | Stream inspector HUD |
 | <kbd>1</kbd> to <kbd>5</kbd> | Speed presets | <kbd>Alt</kbd>+<kbd>1</kbd> to <kbd>6</kbd> | Anime4K presets |
 
-## Architecture
-
-### Four layers
-
-```mermaid
-flowchart LR
-  subgraph L1["1. Extension (browser-extension/)"]
-    CE["content-extractor.js + media-hook.js<br/>(MAIN world)"]
-    CS["content.js<br/>(DOM, iframes, ad filter)"]
-    BG["background.js<br/>(sniffer, scorer, dedupe, pre-warm)"]
-    POP["popup.js / options.js"]
-  end
-
-  subgraph L2["2. Native host (native-host/)"]
-    TH["token-horizon.js<br/>(expiry guard)"]
-    PC["prepare-cache.js + resolve-cache.js"]
-    SP["stream-plan.js + players.js + origin-strategy.js<br/>(ladder, standby reuse, UCB1 router)"]
-    IPC["ipc-batch.js<br/>(pipelined JSON IPC)"]
-    SR["stream-relay.js<br/>(127.0.0.1 auth relay, SSAI + header strip, RAM ring)"]
-  end
-
-  subgraph L3["3. mpv runtime (mpv-config/)"]
-    LD["loading-screen.lua<br/>(refresh-rate loader)"]
-    SC["stream-controller.lua<br/>(AV watch, 1.025x live catchup, failover)"]
-    SUB["smart-sub-manager.lua + sub-evaluator.lua"]
-    UI["modernz.lua + thumbfast.lua + player-menus.lua"]
-  end
-
-  CE -.->|postMessage| CS
-  CS --> BG
-  POP --> BG
-  BG -->|"native messaging (length-prefixed JSON)"| TH
-  TH --> PC --> SP
-  SP -->|"spawn / loadfile"| LD
-  SP --> IPC
-  SR -->|"relayed HLS / DASH / MP4 + stripped segments"| SC
-  IPC <-->|"batched commands + events"| SC
-  IPC -->|"sub-add / audio-add"| SUB
-  SC --> UI
-```
-
-The fourth layer is the shared design token file, `shared/tokens.json`, which is generated into CSS, Lua, the onboarding page, and the installer so every surface matches. CI fails if they drift.
-
-### Click to first frame
-
-```mermaid
-sequenceDiagram
-  autonumber
-  actor User
-  participant Ext as Extension (background.js)
-  participant Host as Native host (index.js)
-  participant Plan as Planner (stream-plan.js)
-  participant MPV as mpv (loading-screen.lua, stream-controller.lua)
-
-  User->>Ext: Hover Launch button or active playback
-  Ext->>Host: "prepare" hint (skipped if token expiry is near; optional standby mpv pre-warm)
-  Host->>Plan: Detached worker probes top candidates, caches plan facts for 60 s
-  User->>Ext: Click Launch (or Alt+M)
-  Ext->>Ext: TAKEOVER_PAUSE (pause and mute the tab video)
-  Ext->>Host: "launchPlan"
-  Host->>Plan: Reuse fresh plan, or probe race (3 video + 2 audio), ranked with origin bandit
-  Plan-->>Host: Ladder + paired audio (HLS/DASH/MP4) + subtitles
-  Host->>MPV: Reuse a live standby mpv over IPC, or cold-spawn with --force-window=immediate and icc-cache/lavf probe bounds
-  MPV->>MPV: Loader appears on the first tick
-  Host-->>Ext: event "started"
-  Host->>MPV: Open one persistent IPC session
-  par Attach in parallel
-    Host->>MPV: Wait for file-loaded, then seek #EXT-X-START for instant HLS resume
-    Host->>MPV: Convert VTT/TTML to SRT, batch sub-add (pool of 4)
-    Host->>MPV: audio-add for split HLS / DASH / MP4 (via 127.0.0.1 relay for header-gated, SSAI, or disguised streams)
-  end
-  MPV-->>Host: first real frame
-  MPV->>MPV: Loader fades out
-  Host-->>Ext: event "first-frame" and origin reward update
-```
-
-### Stream selection
-
-A deterministic scorer ranks every captured stream, with offline weight calibration via `node scripts/train-scorer.js`. Live traffic is the strongest signal: if the browser is downloading segments for a manifest, that manifest beats stubs and dead playlists. Muxed masters beat proxy wrappers, `player-taxonomy.js` identifies CDN/player archetypes for cold-start priors, and pages yt-dlp supports (YouTube, Vimeo, Twitch, Reddit, X, Dailymotion, Bilibili) use the clean page URL instead of raw chunk URLs. Ad/tracker URLs, DOM ad containers, and VAST/SSAI ad pods are filtered out, progressive captures require `Accept-Ranges: bytes` and a 256 KB floor, and the popup dedupes wrapped/same-path playlists.
-
-Limits: 50 tracked streams per tab (LRU), one in-flight manifest probe per URL, 3 video probe slots reserved alongside up to 2 split-audio probes, 2.5 s manifest and 1.5 s liveness timeouts, no polling loops. If a stream dies, mpv moves to the next rung of the ladder.
-
-### Split audio and protected streams
-
-A video-only HLS, DASH, or progressive stream is paired with the best audio-only or extensionless `Content-Type` audio track from the same tab, and the pair survives verification, promotion, demotion, and MSE quality switches (re-binding split audio on quality upgrades). If the audio or video is protected or uses disguised segments (fake `PNG`, `JPEG`, `GIF`, or `BMP` headers prepended to MPEG-TS/fMP4), the host starts an authenticated localhost relay (`stream-relay.js`) that strips fake headers and attaches header-gated audio with `audio-add` after `file-loaded` (and during `AUDIO_REPAIR`). The relay includes an in-memory segment ring (32 MiB, or 8 MiB under 8 GiB RAM) for protected playlists and first segments. SSAI ad pods marked by `#EXT-X-CUE-OUT` or `#EXT-X-DATERANGE` are stripped within an `EXTINF` duration budget and closed at `#EXT-X-DISCONTINUITY`, so an unclosed marker cannot swallow real content. On live streams, `stream-controller.lua` applies `1.025x` hysteresis catchup: speed up above `5.0 s` of demuxer cache and return to `1.0x` at or below `2.5 s`.
-
-### Subtitles
-
-On `file-loaded`, `smart-sub-manager.lua` applies [mpv-sub-select](https://github.com/CogentRedTester/mpv-sub-select) rules, scans locally with fuzzy name matching, then falls back to an OpenSubtitles hash lookup or release-name parsing. Downloads land next to the file (or in temp for streams), encodings are repaired through `iconv`, and the next playlist item's subtitles are prefetched. Nothing blocks playback.
-
-Cloud lookup is optional. Local files and captured web `vtt` and `srt` always work. Add a free [OpenSubtitles API key](https://www.opensubtitles.com/en/consumers) in the extension settings to enable hash search.
-
-## Keybind reference
-
-All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`player-menus.lua`](mpv-config/scripts/player-menus.lua).
+### Full list
 
 <details open>
-<summary><strong>Playback</strong></summary>
+<summary><strong>Playback and window</strong></summary>
 
 | Input | Action |
 |---|---|
@@ -232,6 +162,17 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 | Double-click / middle click / <kbd>f</kbd> / <kbd>Enter</kbd> / <kbd>Alt</kbd>+<kbd>Enter</kbd> | Toggle fullscreen (`Esc` exits) |
 | Wheel / <kbd>9</kbd> / <kbd>0</kbd> | Volume 5 (`Shift+Wheel` for 10) |
 | <kbd>m</kbd> | Mute |
+| <kbd>t</kbd> | Always on top |
+| <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Warm standby quit (saves position, parks the player when `keepWarm` is on) |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd> / <kbd>Alt</kbd>+<kbd>F4</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> | Quit mpv |
+
+</details>
+
+<details>
+<summary><strong>Seeking, speed, playlist, and capture</strong></summary>
+
+| Input | Action |
+|---|---|
 | <kbd>Left</kbd> / <kbd>Right</kbd> | Seek 5 s (horizontal wheel too) |
 | <kbd>Ctrl</kbd>+<kbd>Left</kbd> / <kbd>Ctrl</kbd>+<kbd>Right</kbd> / <kbd>;</kbd> / <kbd>l</kbd> | Seek 10 s |
 | <kbd>Up</kbd> / <kbd>Down</kbd> | Seek 60 s |
@@ -242,17 +183,14 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 | <kbd>L</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> | Set A-B loop / clear it |
 | <kbd>&lt;</kbd> <kbd>&gt;</kbd> / <kbd>PgUp</kbd> <kbd>PgDn</kbd> / <kbd>n</kbd> <kbd>N</kbd> | Previous / next playlist item |
 | <kbd>e</kbd> | Next episode now |
-| <kbd>t</kbd> | Always on top |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> / <kbd>Ctrl</kbd>+<kbd>L</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> | Open file / URL / subtitle |
 | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Save bookmark |
 | <kbd>s</kbd> / <kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>S</kbd> | Screenshot: video / window / with subtitles (saved to `~/Pictures/mpv-shots`) |
-| <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Warm standby quit (saves position, parks the player when `keepWarm` is on) |
-| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd> / <kbd>Alt</kbd>+<kbd>F4</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> | Quit mpv |
 
 </details>
 
 <details>
-<summary><strong>Menus, subtitles, audio</strong></summary>
+<summary><strong>Menus, subtitles, audio, and picture</strong></summary>
 
 | Input | Action |
 |---|---|
@@ -290,6 +228,8 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 <details>
 <summary><strong>All config keys and defaults</strong></summary>
 
+#### Language and quality
+
 | Key | Default | What it does |
 |---|---|---|
 | `preferredSubtitleLanguages` | `["eng","spa"]` | Subtitle language priority |
@@ -298,24 +238,42 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 | `ytdlFormat` | `"bestvideo*+bestaudio/best"` | Override the yt-dlp format. The default maps to a non-AV1 chain capped by `videoQuality` |
 | `ytdlExtractorArgs` | `"youtube:player_client=default,web;skip=hls,dash"` | Extractor arguments passed to `yt-dlp` |
 | `subtitleLangs` | `"en,en-US,en-GB"` | Subtitle language filter for `yt-dlp` launches |
+
+#### Launch behavior
+
+| Key | Default | What it does |
+|---|---|---|
 | `keepWarm` | `true` | `Ctrl+Q` parks mpv for a faster relaunch |
 | `queueMode` / `launchMode` | `"replace"` | Replace or queue on launch |
 | `autoIntercept`, `autoInterceptDomains` | `false`, `[]` | Auto-capture on chosen sites |
 | `clipboardWatch` | `false` | Watch the clipboard for URLs |
+| `pageRung` | `true` | Keep the page as the last failover rung |
+
+#### Stream preparation
+
+| Key | Default | What it does |
+|---|---|---|
 | `prepareStreams`, `pointerPrewarm` | `true` | Probe ahead of the click |
 | `verifiedPrimary`, `verifySegmentFetch` | `true` | Only promote streams whose manifest (and first segment) answered |
 | `synthesizedMasterTtlMs` | `30000` | TTL (ms) before generated local master playlists are removed |
-| `pageRung` | `true` | Keep the page as the last failover rung |
+
+#### Performance
+
+| Key | Default | What it does |
+|---|---|---|
 | `performanceGovernorTier` | `"auto"` | Scales loader and script work to your machine |
 | `readaheadRamp` | `false` | Ramp demuxer readahead from `startReadaheadSecs` to `playReadaheadSecs` |
 | `startReadaheadSecs`, `playReadaheadSecs` | `1.5`, `15` | Initial and steady-state readahead seconds when `readaheadRamp` is on |
+
+#### Paths, profiles, and accounts
+
+| Key | Default | What it does |
+|---|---|---|
 | `ytdlpUnpackedDir` | `""` | Custom unpacked `yt-dlp` directory on Windows (empty uses `%LOCALAPPDATA%\EnhancedMPV\yt-dlp`) |
 | `profiles` | Anime Upscale, Battery Saver, Cinema HDR | Switchable from the player menu |
 | `opensubtitles` | empty | API credentials for hash search |
 
 </details>
-
-Design colors and spacing come from [`shared/tokens.json`](shared/tokens.json). After editing it, run `npm run tokens:build`.
 
 ## Platform support
 
@@ -341,7 +299,231 @@ Details and the manual Firefox test plan are in [`docs/platform-support.md`](doc
 | Auto-sync fails | Install `ffsubsync` (`pip install ffsubsync`) or `alass`. Local files with external subtitles only |
 | Split HLS has no audio | Check `last-launch.log` for `planned split audio attached=` and look at the player's audio track list |
 
-**Diagnostics.** `node native-host/doctor.js` reports the mpv path, ModernZ, yt-dlp, ffmpeg, ffsubsync, curl, iconv, config paths, IPC status, native messaging registration, and platform. `last-launch.log` (in the config dir) records plan source, timing, redacted stream URLs, mpv stderr, and exit code. `mpv-runtime.log` has mpv's own output. `Ctrl+Shift+D` in the player shows live stream, relay, and header state.
+### Diagnostics
+
+| Tool | What it shows |
+|---|---|
+| `node native-host/doctor.js` | mpv path, ModernZ, yt-dlp, ffmpeg, ffsubsync, curl, iconv, config paths, IPC status, native messaging registration, and platform |
+| `last-launch.log` (in the config dir) | Plan source, timing, redacted stream URLs, mpv stderr, and exit code |
+| `mpv-runtime.log` (in the config dir) | mpv's own output |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> in the player | Live stream, relay, and header state |
+
+## Uninstall
+
+Linux and macOS:
+
+```bash
+./scripts/install.sh --uninstall
+```
+
+Windows:
+
+```powershell
+.\scripts\install.ps1 -Uninstall
+```
+
+This restores your most recent `mpv.conf` and `input.conf` backups and removes the native messaging registration.
+
+## Architecture
+
+How the pieces fit together, for contributors and the curious. The sections below go from the big picture (layers, then one click end to end) down to the three subsystems that do the clever work.
+
+### Four layers
+
+| Layer | Folder | Role |
+|---|---|---|
+| 1. Extension | `browser-extension/` | Captures, scores, and dedupes streams in the browser, then hands off over native messaging |
+| 2. Native host | `native-host/` | Guards token expiry, plans and probes streams, relays protected media, and drives mpv over IPC |
+| 3. mpv runtime | `mpv-config/` | Loader, failover and live catch-up, subtitles, and the player UI |
+| 4. Design tokens | `shared/` | `tokens.json` is generated into CSS, Lua, the onboarding page, and the installer so every surface matches. CI fails if they drift |
+
+```mermaid
+flowchart LR
+  WEB(["Web page<br/>video, audio, subs"])
+  CDN(["Origin / CDN"])
+  OUT(["Onboarding page<br/>Installer"])
+
+  subgraph L1["Layer 1 · Extension (browser-extension/)"]
+    CE["content-extractor.js<br/>media-hook.js<br/><i>MAIN world</i>"]
+    CS["content.js<br/><i>DOM, iframes, ad filter</i>"]
+    BG["background.js<br/><i>sniffer, scorer, dedupe, pre-warm</i>"]
+    POP["popup.js<br/>options.js"]
+  end
+
+  subgraph L2["Layer 2 · Native host (native-host/)"]
+    TH["token-horizon.js<br/><i>expiry guard</i>"]
+    PC["prepare-cache.js<br/>resolve-cache.js"]
+    SP["stream-plan.js<br/>players.js<br/>origin-strategy.js<br/><i>ladder, standby reuse, UCB1 router</i>"]
+    IPC["ipc-batch.js<br/><i>pipelined JSON IPC</i>"]
+    SR["stream-relay.js<br/><i>127.0.0.1 auth relay<br/>SSAI + header strip, RAM ring</i>"]
+  end
+
+  subgraph L3["Layer 3 · mpv runtime (mpv-config/)"]
+    LD["loading-screen.lua<br/><i>refresh-rate loader</i>"]
+    SC["stream-controller.lua<br/><i>AV watch, 1.025x live catchup, failover</i>"]
+    SUB["smart-sub-manager.lua<br/>sub-evaluator.lua"]
+    UI["modernz.lua<br/>thumbfast.lua<br/>player-menus.lua"]
+  end
+
+  subgraph L4["Layer 4 · Design tokens (shared/)"]
+    TOK["tokens.json<br/><i>single source of truth<br/>CI fails on drift</i>"]
+  end
+
+  %% Layer 1 internals
+  WEB -.->|"page context"| CE
+  CE -.->|postMessage| CS
+  CS --> BG
+  POP --> BG
+
+  %% Control path
+  BG -->|"native messaging<br/>length-prefixed JSON"| TH
+  TH --> PC --> SP
+  SP -->|"spawn / loadfile"| LD
+  SP --> IPC
+  SP -->|"gated, SSAI,<br/>or disguised streams"| SR
+  IPC <-->|"batched commands<br/>and events"| SC
+  IPC -->|"sub-add / audio-add"| SUB
+  SC --> UI
+
+  %% Media data path
+  CDN ==>|"direct"| SC
+  CDN ==> SR
+  SR ==>|"relayed HLS / DASH / MP4<br/>stripped segments"| SC
+
+  %% Build-time generation
+  TOK -.->|"CSS"| L1
+  TOK -.->|"Lua"| L3
+  TOK -.->|"HTML + installer"| OUT
+
+  classDef ext fill:#dbe8ff,stroke:#3b6fd4,color:#111;
+  classDef host fill:#dcf5e5,stroke:#2f9e5a,color:#111;
+  classDef mpv fill:#ffe9c7,stroke:#d98200,color:#111;
+  classDef tok fill:#eadcff,stroke:#8a4fd1,color:#111;
+  classDef outside fill:#f0f0f0,stroke:#888,color:#111;
+  class CE,CS,BG,POP ext;
+  class TH,PC,SP,IPC,SR host;
+  class LD,SC,SUB,UI mpv;
+  class TOK tok;
+  class WEB,CDN,OUT outside;
+```
+
+Legend: solid arrows are control, thick arrows are media data, dotted arrows are in-page messaging or build-time generation.
+
+### Click to first frame
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor User
+  participant Ext as Extension<br/>background.js
+  participant Host as Native host<br/>index.js
+  participant Plan as Planner<br/>stream-plan.js
+  participant MPV as mpv<br/>loading-screen.lua<br/>stream-controller.lua
+
+  rect rgba(59,111,212,0.10)
+    Note over User,MPV: Phase 1 · Warm-up, before the click
+    User->>Ext: Hover Launch button or active playback
+    Ext->>Host: prepare hint, optional standby mpv pre-warm
+    Note right of Ext: Skipped if token expiry is near
+    Host->>Plan: Detached worker probes top candidates
+    Plan-->>Host: Plan facts cached for 60 s
+  end
+
+  rect rgba(47,158,90,0.10)
+    Note over User,MPV: Phase 2 · Click and plan
+    User->>Ext: Click Launch or Alt+M
+    Ext->>Ext: TAKEOVER_PAUSE, pause and mute tab video
+    Ext->>Host: launchPlan
+    alt Fresh cached plan
+      Host->>Plan: Reuse cached plan
+    else No usable cache
+      Host->>Plan: Probe race, 3 video + 2 audio, ranked by origin bandit
+    end
+    Plan-->>Host: Ladder + paired audio (HLS, DASH, MP4) + subtitles
+  end
+
+  rect rgba(217,130,0,0.10)
+    Note over User,MPV: Phase 3 · Launch
+    alt Live standby mpv available
+      Host->>MPV: Reuse standby over IPC
+    else Cold start
+      Host->>MPV: Spawn with --force-window=immediate, icc-cache and lavf probe bounds
+    end
+    MPV->>MPV: Loader appears on first tick
+    Host-->>Ext: event started
+  end
+
+  rect rgba(138,79,209,0.10)
+    Note over User,MPV: Phase 4 · Attach in parallel
+    Host->>MPV: Open one persistent IPC session
+    par Resume
+      Host->>MPV: Wait for file-loaded, then seek to EXT-X-START for instant HLS resume
+    and Subtitles
+      Host->>MPV: Convert VTT/TTML to SRT, batch sub-add, pool of 4
+    and Audio
+      Host->>MPV: audio-add for split HLS, DASH, MP4 via 127.0.0.1 relay when header-gated, SSAI, or disguised
+    end
+  end
+
+  rect rgba(120,120,120,0.10)
+    Note over User,MPV: Phase 5 · First frame
+    MPV-->>Host: First real frame
+    MPV->>MPV: Loader fades out
+    Host-->>Ext: event first-frame and origin reward update
+  end
+```
+
+### Stream selection
+
+A deterministic scorer ranks every captured stream. Weights can be calibrated offline with `node scripts/train-scorer.js`.
+
+**What ranks higher**
+
+- **Live traffic**, the strongest signal. If the browser is downloading segments for a manifest, that manifest beats stubs and dead playlists.
+- **Muxed masters** over proxy wrappers.
+- **Archetype priors.** `player-taxonomy.js` identifies CDN/player archetypes for cold starts.
+- **Clean page URLs.** For pages yt-dlp supports (YouTube, Vimeo, Twitch, Reddit, X, Dailymotion, Bilibili), the page URL is used instead of raw chunk URLs.
+
+**What is filtered out**
+
+- Ad and tracker URLs, DOM ad containers, and VAST/SSAI ad pods.
+- Progressive captures that lack `Accept-Ranges: bytes` or fall under a 256 KB floor.
+- Wrapped or same-path duplicate playlists (the popup dedupes them).
+
+**Limits**
+
+| Limit | Value |
+|---|---|
+| Tracked streams per tab | 50 (LRU) |
+| In-flight manifest probes per URL | 1 |
+| Probe slots | 3 video, reserved alongside up to 2 split-audio |
+| Timeouts | 2.5 s manifest, 1.5 s liveness |
+| Polling loops | None |
+
+If a stream dies, mpv moves to the next rung of the ladder.
+
+### Split audio and protected streams
+
+A video-only HLS, DASH, or progressive stream is paired with the best audio-only (or extensionless `Content-Type`) audio track from the same tab. The pair survives verification, promotion, demotion, and MSE quality switches, and split audio is re-bound on quality upgrades.
+
+| Situation | What happens |
+|---|---|
+| Protected audio or video, or disguised segments (fake `PNG`, `JPEG`, `GIF`, or `BMP` headers prepended to MPEG-TS/fMP4) | The host starts an authenticated localhost relay (`stream-relay.js`) that strips the fake headers and attaches header-gated audio with `audio-add` after `file-loaded` (and during `AUDIO_REPAIR`) |
+| Protected playlists and first segments | Held in an in-memory segment ring in the relay: 32 MiB, or 8 MiB under 8 GiB RAM |
+| SSAI ad pods marked by `#EXT-X-CUE-OUT` or `#EXT-X-DATERANGE` | Stripped within an `EXTINF` duration budget and closed at `#EXT-X-DISCONTINUITY`, so an unclosed marker cannot swallow real content |
+| Live streams | `stream-controller.lua` applies `1.025x` hysteresis catchup: speed up above `5.0 s` of demuxer cache, return to `1.0x` at or below `2.5 s` |
+
+### Subtitles
+
+On `file-loaded`, `smart-sub-manager.lua` finds subtitles in this order. Nothing blocks playback.
+
+1. Apply [mpv-sub-select](https://github.com/CogentRedTester/mpv-sub-select) rules.
+2. Scan locally with fuzzy name matching.
+3. Fall back to an OpenSubtitles hash lookup or release-name parsing.
+
+`sub-evaluator.lua` scores subtitle candidates on coverage, reading speed, character entropy, and language. Downloads land next to the file (or in temp for streams), encodings are repaired through `iconv`, and the next playlist item's subtitles are prefetched.
+
+Cloud lookup is optional. Local files and captured web `vtt` and `srt` always work. Add a free [OpenSubtitles API key](https://www.opensubtitles.com/en/consumers) in the extension settings to enable hash search.
 
 ## What's measured, and what isn't
 
@@ -370,21 +552,11 @@ npm run package          # build the extension zip and Firefox XPI
 node native-host/doctor.js
 ```
 
-Node 18 or newer. Some tests need a Lua interpreter and skip themselves without one (set `LUA_BIN` to point at one). Lua is held to 0 luacheck warnings and a 120 column limit.
-
-CI runs on Windows, Ubuntu, and macOS: tokens, tests, ESLint, manifest lint, luacheck, installer syntax checks, and packaging. Tagged releases build `EnhancedMPV-Setup.exe`, the extension zip, the Firefox XPI, and `SHA256SUMS.txt`.
-
-## Uninstall
-
-```bash
-./scripts/install.sh --uninstall
-```
-
-```powershell
-.\scripts\install.ps1 -Uninstall
-```
-
-This restores your most recent `mpv.conf` and `input.conf` backups and removes the native messaging registration.
+- **Requirements.** Node 18 or newer. Some tests need a Lua interpreter and skip themselves without one (set `LUA_BIN` to point at one).
+- **Code standards.** Lua is held to 0 luacheck warnings and a 120 column limit.
+- **Design tokens.** Colors and spacing come from [`shared/tokens.json`](shared/tokens.json). After editing it, run `npm run tokens:build`.
+- **CI.** Runs on Windows, Ubuntu, and macOS: tokens, tests, ESLint, manifest lint, luacheck, installer syntax checks, and packaging.
+- **Releases.** Tagged releases build `EnhancedMPV-Setup.exe`, the extension zip, the Firefox XPI, and `SHA256SUMS.txt`.
 
 ## Credits and license
 
