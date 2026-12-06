@@ -1584,7 +1584,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
 
   let primaryRelayToken = null;
-  if (plan.primary.disguisedSegment === true && plan.primary.kind !== "hls-synthesized" &&
+  if ((plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true) &&
+      plan.primary.kind !== "hls-synthesized" &&
       isSafeUrl(plan.primary.url)) {
     try {
       const relayedUrl = await (deps.startRelay || relay.startRelay)(plan.primary.url, plan.primary.headers);

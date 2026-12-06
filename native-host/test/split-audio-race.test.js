@@ -464,3 +464,35 @@ test("buildPlan skips the click-time probe race for a live verified non-HLS cand
     assert.equal(plan.probes[0].probeSkipped, true);
   }
 });
+test("buildPlan flags an SSAI ad-pod playlist so the host routes it through the relay", async () => {
+  // A realistic mid-roll: 6 s of ad inside 60 s of content, so the ad-pod
+  // gate never fires and the plan survives.
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-TARGETDURATION:6",
+    "#EXTINF:6.0,",
+    "seg-0.ts",
+    "#EXT-X-CUE-OUT:15",
+    "#EXTINF:6.0,",
+    "ad-0.ts",
+    "#EXT-X-CUE-IN",
+    ...Array.from({ length: 8 }, (_, index) => "#EXTINF:6.0,\nseg-" + (index + 1) + ".ts"),
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+  const plan = await buildPlan(
+    {
+      pageUrl: "https://page.example.test/watch",
+      candidates: [{ url: "https://cdn.example.test/hls/index.m3u8", kind: "hls-media", staticScore: 3000, headers: { ...HEADERS } }],
+    },
+    {},
+    {
+      scoreGraceMs: 0,
+      synthesizedMasterTtlMs: 0,
+      fetch: async (url) => fakeResponse({ status: 200, body: Buffer.from(playlist), headers: HLS_TYPE, url }),
+    }
+  );
+  assert.ok(plan.primary, "a mid-roll SSAI playlist must still plan a primary");
+  assert.equal(plan.primary.ssaiAds, true, "the SSAI marker must reach the planned entry");
+});

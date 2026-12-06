@@ -717,3 +717,20 @@ test("stripSsaiAdPods stops skipping after adBudgetSec even when CUE-IN is missi
   assert.ok(cleaned.includes("https://cdn.example.test/seg1.ts"));
   assert.ok(cleaned.includes("#EXT-X-ENDLIST"));
 });
+test("stripSsaiAdPods ends an unterminated CUE-OUT pod at EXT-X-DISCONTINUITY after skipping an ad segment", () => {
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-CUE-OUT:30",
+    "#EXTINF:4.0,",
+    "https://ad.example.test/ad0.ts",
+    "#EXT-X-DISCONTINUITY",
+    "#EXTINF:4.0,",
+    "https://cdn.example.test/content0.ts",
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+  const cleaned = stripSsaiAdPods(playlist);
+  assert.ok(!cleaned.includes("ad0.ts"));
+  assert.ok(cleaned.includes("https://cdn.example.test/content0.ts"));
+});

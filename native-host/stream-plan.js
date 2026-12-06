@@ -282,6 +282,14 @@ function headersForUrl(headers, fromUrl, toUrl) {
   return out;
 }
 
+// SSAI playlists carry ad-pod segments inline, so the only place to drop them
+// is the relay's manifest rewrite. Flagging the playlist here is what routes an
+// otherwise direct-to-mpv primary through that rewrite.
+function hasSsaiAdMarkers(text) {
+  return /(?:^|\n)#EXT-X-CUE-OUT(?::|\b)|#EXT-X-DATERANGE:[^\n]*(?:twitch-stitched-ad|SCTE35-OUT=)/i
+    .test(String(text || ""));
+}
+
 const DRM_KEYFORMAT_RE = /streamingkeydelivery|widevine|playready|edef8ba9|9a04f079/i;
 function drmInHls(text) {
   for (const line of String(text || "").split(/\r?\n/)) {
@@ -494,6 +502,7 @@ async function probeCandidate(candidate, options = {}) {
       const disguisedSegment = Boolean(detectDisguisedMediaOffset(buffer));
       const kind = classifyBody(buffer, response.headers && response.headers.get("content-type"));
       const parsed = kind === "hls" ? parseHls(buffer, effectiveUrl, { truncated }) : null;
+      const manifestText = kind === "hls" || kind === "dash" ? buffer.toString("utf8") : "";
       const drm = kind === "dash" ? drmInDash(buffer) : Boolean(parsed && parsed.drm);
       const initOnly = kind === "mp4" && initOnlyBody(buffer, response.headers);
       const fragment = kind === "mp4" && isFragmentBody(buffer);
@@ -505,10 +514,11 @@ async function probeCandidate(candidate, options = {}) {
         status: response.status,
         kind: parsed ? parsed.kind : kind,
         parsed,
-        manifestText: kind === "hls" || kind === "dash" ? buffer.toString("utf8") : "",
+        manifestText,
         headers: headersForUrl(baseHeaders, url, effectiveUrl),
         effectiveUrl,
         ...(disguisedSegment ? { disguisedSegment: true } : {}),
+        ...(hasSsaiAdMarkers(manifestText) ? { ssaiAds: true } : {}),
         ttfbMs,
         elapsedMs: Date.now() - startedAt,
         completedAt: Date.now(),
@@ -636,6 +646,7 @@ async function verifySignedCandidate(candidate, options = {}) {
       signed: true,
       segmentVerified: true,
       ...(disguisedSegment ? { disguisedSegment: true } : {}),
+      ...(hasSsaiAdMarkers(manifestText + "\n" + mediaText) ? { ssaiAds: true } : {}),
       elapsedMs: Date.now() - startedAt,
       completedAt: Date.now(),
     };
@@ -953,6 +964,7 @@ async function planEntry(result, intent, prefs, options) {
         effectiveUrl: result.effectiveUrl || result.candidate.url,
         hlsBitrate: result.hlsBitrate || 0,
         ...(result.disguisedSegment === true ? { disguisedSegment: true } : {}),
+        ...(result.ssaiAds === true ? { ssaiAds: true } : {}),
       };
     }
     return {
@@ -966,6 +978,7 @@ async function planEntry(result, intent, prefs, options) {
       effectiveUrl: result.effectiveUrl || result.candidate.url,
       hlsBitrate: result.hlsBitrate || 0,
       ...(result.disguisedSegment === true ? { disguisedSegment: true } : {}),
+      ...(result.ssaiAds === true ? { ssaiAds: true } : {}),
     };
   }
   const parsed = result.parsed;
@@ -1017,6 +1030,7 @@ async function planEntry(result, intent, prefs, options) {
     subs,
     effectiveUrl: baseUrl,
     ...(result.disguisedSegment === true ? { disguisedSegment: true } : {}),
+    ...(result.ssaiAds === true ? { ssaiAds: true } : {}),
   };
 }
 
@@ -1440,6 +1454,9 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
     // repaired over IPC instead of launching silent.
     embeddedAudioUrls: audio.map((item) => item.url),
     embeddedSubUrls: subtitleRenditions.map((item) => item.url),
+    // The wrapped playlist still carries SSAI ad segments; the relay rewrite is
+    // what strips them once this master is routed through it.
+    ...(hasSsaiAdMarkers(manifestText) ? { ssaiAds: true } : {}),
   };
 }
 

@@ -491,6 +491,10 @@ function stripSsaiAdPods(text) {
   let inDateRangeAd = false;
   let adBudgetSec = 0;
   let dropNextUri = false;
+  // True once this pod has actually lost a segment. Only then may a
+  // discontinuity close it, so a gap before the first ad segment cannot end a
+  // pod that has not started yet.
+  let skippedInAd = false;
   const parseBudget = (line, re) => {
     const m = re.exec(line);
     const val = m ? Number(m[1]) : 60;
@@ -503,12 +507,14 @@ function stripSsaiAdPods(text) {
       inCueAd = true;
       adBudgetSec = parseBudget(trimmed, /^#EXT-X-CUE-OUT:(\d+(?:\.\d+)?)/i);
       dropNextUri = false;
+      skippedInAd = false;
       continue;
     }
     if (/^#EXT-X-CUE-IN(?::|$)/i.test(trimmed)) {
       inCueAd = false;
       adBudgetSec = 0;
       dropNextUri = false;
+      skippedInAd = false;
       continue;
     }
     if (/^#EXT-X-CUE-OUT-CONT(?::|$)/i.test(trimmed)) {
@@ -521,12 +527,17 @@ function stripSsaiAdPods(text) {
       inDateRangeAd = true;
       adBudgetSec = parseBudget(trimmed, /DURATION=(\d+(?:\.\d+)?)/i);
       dropNextUri = false;
+      skippedInAd = false;
       continue;
     }
-    if (inDateRangeAd && /^#EXT-X-DISCONTINUITY$/i.test(trimmed)) {
+    // Most stitchers mark the return to content with a discontinuity, so a pod
+    // that already lost a segment ends there even when CUE-IN never arrives.
+    if ((inDateRangeAd || (inCueAd && skippedInAd)) && /^#EXT-X-DISCONTINUITY$/i.test(trimmed)) {
+      inCueAd = false;
       inDateRangeAd = false;
       adBudgetSec = 0;
       dropNextUri = false;
+      skippedInAd = false;
       continue;
     }
     if (inCueAd || inDateRangeAd) {
@@ -537,6 +548,7 @@ function stripSsaiAdPods(text) {
         inDateRangeAd = false;
         adBudgetSec = 0;
         dropNextUri = false;
+        skippedInAd = false;
         out.push(line);
         continue;
       }
@@ -548,10 +560,12 @@ function stripSsaiAdPods(text) {
       }
       if (dropNextUri && trimmed && !trimmed.startsWith("#")) {
         dropNextUri = false;
+        skippedInAd = true;
         if (adBudgetSec <= 0) {
           inCueAd = false;
           inDateRangeAd = false;
           adBudgetSec = 0;
+          skippedInAd = false;
         }
         continue;
       }
