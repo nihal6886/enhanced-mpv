@@ -2558,9 +2558,14 @@ function guessLang(url, headers) {
   return "und";
 }
 
+const SUB_THUMBNAIL_RE = /(?:^|[/?_.-])(?:thumbs?|thumbnails?|storyboard|sprites?|bif)(?:$|[/?_.-])/i;
+const SUB_IGNORED_KINDS = new Set(["metadata", "chapters", "descriptions", "thumbnails"]);
+
 function addSub(tabId, url, extra) {
   if (!SUB_RE.test(url) && !/ttml|dfxp/i.test(url)) return;
-  if (AD_RE.test(url)) return;
+  if (AD_RE.test(url) || SUB_THUMBNAIL_RE.test(url)) return;
+  const trackKind = extra && typeof extra.kind === "string" ? extra.kind.toLowerCase() : "";
+  if (trackKind && SUB_IGNORED_KINDS.has(trackKind)) return;
   const state = getState(tabId);
   upsert(state.subs, {
     url,
@@ -2681,6 +2686,65 @@ chrome.webRequest.onHeadersReceived.addListener(
   ["responseHeaders"]
 );
 
+function applyPlayerGraphs(tabId, graphs, frameId) {
+  if (!Array.isArray(graphs) || !graphs.length) return;
+  const state = getState(tabId);
+  for (const g of graphs) {
+    if (!g || typeof g !== "object") continue;
+    const levels = Array.isArray(g.levels) ? g.levels : [];
+    const audioTracks = Array.isArray(g.audioTracks) ? g.audioTracks : [];
+    const subtitleTracks = Array.isArray(g.subtitleTracks) ? g.subtitleTracks : [];
+    const activeLevel = levels.find((l) => l && l.active) || levels[0] || null;
+    const activeAudio = audioTracks.find((a) => a && a.active && a.url) || audioTracks.find((a) => a && a.url) || null;
+    const hasEmbeddedAudio = levels.some((l) => l && l.audioCodec) && audioTracks.length === 0;
+    if (g.masterUrl && /^https?:\/\//i.test(g.masterUrl)) {
+      addVideo(tabId, g.masterUrl, {
+        type: "player-graph",
+        frameId,
+        kind: "hls-master",
+        verified: true,
+        isMuxedMaster: hasEmbeddedAudio,
+        score: hasEmbeddedAudio ? SCORE_MUXED_MASTER : SCORE_HLS_MASTER + 500,
+        ...(activeAudio && !hasEmbeddedAudio ? { audioUrl: activeAudio.url } : {}),
+      });
+      const masterIdx = (state.videos || []).findIndex(
+        (v) => v && v.url && v.url.split("?")[0] === g.masterUrl.split("?")[0]
+      );
+      if (masterIdx >= 0) {
+        const master = state.videos[masterIdx];
+        master.kind = "hls-master";
+        master.verified = true;
+        master.isVerifiedMaster = true;
+        if (hasEmbeddedAudio) master.isMuxedMaster = true;
+        master.score = Math.max(
+          Number(master.score) || 0,
+          hasEmbeddedAudio ? SCORE_MUXED_MASTER : SCORE_HLS_MASTER + 500
+        );
+        if (activeAudio && !hasEmbeddedAudio && !master.audioUrl) master.audioUrl = activeAudio.url;
+      }
+    }
+    if (activeAudio && activeAudio.url) {
+      addAudioStream(tabId, activeAudio.url, {
+        frameId,
+        language: activeAudio.lang || "",
+        name: activeAudio.name || "",
+      });
+      if (activeLevel && activeLevel.url) {
+        const lvl = (state.videos || []).find(
+          (v) => v && v.url && v.url.split("?")[0] === activeLevel.url.split("?")[0]
+        );
+        if (lvl && !lvl.audioUrl) lvl.audioUrl = activeAudio.url;
+      }
+    }
+    for (const sub of subtitleTracks) {
+      if (sub && sub.url) {
+        addSub(tabId, sub.url, { language: sub.lang || "", label: sub.name || "", kind: "subtitles" });
+      }
+    }
+  }
+  if (Array.isArray(state.videos)) state.videos.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   (async () => {
@@ -2694,7 +2758,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         };
       }
       for (const t of msg.tracks || []) {
-        addSub(tabId, t.src, { language: t.srclang, label: t.label });
+        addSub(tabId, t.src, { language: t.srclang, label: t.label, kind: t.kind });
       }
       if (Array.isArray(msg.adUrls) && msg.adUrls.length) {
         if (!state.adUrls) state.adUrls = new Set();
@@ -2747,6 +2811,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
       updateFrameGraphFromTracks(state, msg, sender);
+      applyPlayerGraphs(tabId, msg.playerGraphs, sender.frameId);
       persist(tabId);
       sendResponse({ ok: true });
       return;

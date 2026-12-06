@@ -77,8 +77,8 @@ function scrapeFrames() {
             src: el.src,
             srclang: el.srclang || "",
             label: el.label || "",
-            kind: el.kind || "subtitles",
-          })).filter(t => t.src);
+            kind: (el.kind || "subtitles").toLowerCase(),
+          })).filter((t) => t.src && (!t.kind || t.kind === "subtitles" || t.kind === "captions"));
 
           const frameResources = [];
           try {
@@ -301,6 +301,15 @@ async function videoState() {
   return videos;
 }
 
+async function requestPlayerGraphs() {
+  try {
+    const res = await hookRequest("playerGraphs");
+    return res && Array.isArray(res.playerGraphs) ? res.playerGraphs : [];
+  } catch {
+    return [];
+  }
+}
+
 async function pauseAllMedia() {
   await hookRequest("pause");
   for (const v of deepVideos()) {
@@ -422,13 +431,14 @@ async function collect() {
     src: el.src,
     srclang: el.srclang || el.getAttribute("srclang") || "",
     label: el.label || "",
-    kind: el.kind || "subtitles",
-  })).filter((t) => t.src);
+    kind: (el.kind || "subtitles").toLowerCase(),
+  })).filter((t) => t.src && (!t.kind || t.kind === "subtitles" || t.kind === "captions"));
 
   // Page Performance Resource Scraper: scan performance.getEntriesByType('resource')
   // across the page and accessible frames on page load, on video play, and whenever popup opens
   const pageResources = scrapePerformanceResources();
   const frameData = scrapeFrames();
+  const playerGraphs = await requestPlayerGraphs();
 
   const adUrlSet = new Set();
   for (const src of adSources) {
@@ -446,6 +456,7 @@ async function collect() {
     page: { title: document.title, url: location.href, referer: document.referrer, userAgent: navigator.userAgent },
     videos,
     tracks,
+    playerGraphs,
     adUrls,
     nowPlaying,
     pageResources,

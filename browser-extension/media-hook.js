@@ -245,6 +245,110 @@
     } catch { /* URL.createObjectURL may be non-writable */ }
   }
 
+  function normalizeHttpUrl(value) {
+    const s = String(value || "").trim();
+    return /^https?:\/\//i.test(s) ? s : "";
+  }
+
+  function extractHlsGraph(inst) {
+    if (!inst || !Array.isArray(inst.levels) || !inst.levels.length) return null;
+    const masterUrl = normalizeHttpUrl(inst.url) ||
+      normalizeHttpUrl(inst.streamController && inst.streamController.url) || "";
+    const activeIdx = Number.isInteger(inst.currentLevel) && inst.currentLevel >= 0
+      ? inst.currentLevel
+      : (Number.isInteger(inst.loadLevel) ? inst.loadLevel : -1);
+    const levels = inst.levels.slice(0, 12).map((lvl, idx) => {
+      const rawUrl = Array.isArray(lvl && lvl.url) ? lvl.url[0] : (lvl && lvl.url);
+      return {
+        index: idx,
+        url: normalizeHttpUrl(rawUrl),
+        width: Number(lvl && lvl.width) || 0,
+        height: Number(lvl && lvl.height) || 0,
+        bitrate: Number(lvl && lvl.bitrate) || 0,
+        videoCodec: String((lvl && lvl.videoCodec) || ""),
+        audioCodec: String((lvl && lvl.audioCodec) || ""),
+        active: idx === activeIdx,
+      };
+    });
+    const audioIdx = Number.isInteger(inst.audioTrack) ? inst.audioTrack : -1;
+    const audioTracks = Array.isArray(inst.audioTracks)
+      ? inst.audioTracks.slice(0, 12).map((t, idx) => ({
+          url: normalizeHttpUrl(t && t.url),
+          lang: String((t && t.lang) || ""),
+          name: String((t && t.name) || ""),
+          groupId: String((t && t.groupId) || ""),
+          active: idx === audioIdx,
+        })).filter((t) => t.url)
+      : [];
+    const subIdx = Number.isInteger(inst.subtitleTrack) ? inst.subtitleTrack : -1;
+    const subtitleTracks = Array.isArray(inst.subtitleTracks)
+      ? inst.subtitleTracks.slice(0, 12).map((t, idx) => ({
+          url: normalizeHttpUrl(t && t.url),
+          lang: String((t && t.lang) || ""),
+          name: String((t && t.name) || ""),
+          active: idx === subIdx,
+        })).filter((t) => t.url)
+      : [];
+    if (!masterUrl && !levels.some((l) => l.url) && !audioTracks.length) return null;
+    return { engine: "hls.js", masterUrl, levels, audioTracks, subtitleTracks };
+  }
+
+  function extractShakaGraph(inst) {
+    if (!inst || typeof inst.getVariantTracks !== "function") return null;
+    let variants = [];
+    try { variants = inst.getVariantTracks() || []; } catch { return null; }
+    if (!Array.isArray(variants) || !variants.length) return null;
+    const masterUrl = typeof inst.getAssetUri === "function" ? normalizeHttpUrl(inst.getAssetUri()) : "";
+    const levels = variants.slice(0, 12).map((v, idx) => ({
+      index: idx,
+      url: "",
+      width: Number(v && v.width) || 0,
+      height: Number(v && v.height) || 0,
+      bitrate: Number(v && v.bandwidth) || 0,
+      videoCodec: String((v && v.videoCodec) || ""),
+      audioCodec: String((v && v.audioCodec) || ""),
+      active: Boolean(v && v.active),
+    }));
+    let textTracks = [];
+    try {
+      if (typeof inst.getTextTracks === "function") {
+        textTracks = (inst.getTextTracks() || []).slice(0, 12).map((t) => ({
+          url: normalizeHttpUrl(t && t.originalTextUri),
+          lang: String((t && t.language) || ""),
+          name: String((t && t.label) || ""),
+          active: Boolean(t && t.active),
+        })).filter((t) => t.url);
+      }
+    } catch { /* ignore */ }
+    if (!masterUrl) return null;
+    return { engine: "shaka", masterUrl, levels, audioTracks: [], subtitleTracks: textTracks };
+  }
+
+  function collectPlayerGraphs(mediaEls) {
+    const candidates = new Set();
+    for (const el of (mediaEls || [])) {
+      if (!el || typeof el !== "object") continue;
+      for (const prop of ["hls", "_hls", "player", "shaka", "shakaPlayer", "dashPlayer"]) {
+        try { if (el[prop]) candidates.add(el[prop]); } catch { /* ignore */ }
+      }
+    }
+    for (const prop of ["hls", "player", "shakaPlayer", "dashPlayer"]) {
+      try { if (window[prop]) candidates.add(window[prop]); } catch { /* ignore */ }
+    }
+    const graphs = [];
+    const seenKeys = new Set();
+    for (const obj of candidates) {
+      let g = null;
+      try { g = extractHlsGraph(obj) || extractShakaGraph(obj); } catch { g = null; }
+      if (!g) continue;
+      const key = g.engine + "|" + g.masterUrl + "|" + g.levels.length + "|" + g.audioTracks.length;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      graphs.push(g);
+    }
+    return graphs;
+  }
+
   function respond(payload) {
     document.dispatchEvent(new CustomEvent(RES, { detail: JSON.stringify(payload) }));
   }
@@ -254,7 +358,11 @@
     try { req = JSON.parse(String(event.detail || "{}")); } catch { return; }
     const media = live();
     if (req.op === "state") {
-      respond({ id: req.id, media: media.map(describe) });
+      respond({ id: req.id, media: media.map(describe), playerGraphs: collectPlayerGraphs(media) });
+      return;
+    }
+    if (req.op === "playerGraphs") {
+      respond({ id: req.id, playerGraphs: collectPlayerGraphs(media) });
       return;
     }
     if (req.op === "pause") {

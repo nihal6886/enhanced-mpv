@@ -1421,3 +1421,78 @@ describe("Phase 2: browser manifest handoff", () => {
       "a manifest body must never be persisted to storage.session");
   });
 });
+
+describe("Phase 3: live player introspection", () => {
+  it("rejects thumbnail/metadata tracks and /api/thumbs URLs from subtitle capture", async () => {
+    const h = createBackgroundHarness();
+    const tabId = 41;
+    const tab = { id: tabId, url: "https://page.example.test/watch", title: "Test page" };
+    const ack = await messageBackground(
+      h,
+      {
+        type: "tracks",
+        tracks: [
+          { src: "https://bingr.st/api/thumbs?v=1.vtt", kind: "metadata" },
+          { src: "https://cdn.example.test/thumbs/sprite.vtt", kind: "subtitles" },
+          { src: "https://cdn.example.test/subs/en.vtt", srclang: "en", kind: "subtitles" },
+        ],
+      },
+      { tab, frameId: 0 },
+    );
+    assert.equal(ack.ok, true);
+    const urls = h.bg.getState(tabId).subs.map((s) => s.url);
+    assert.equal(urls.join(","), "https://cdn.example.test/subs/en.vtt",
+      "only real subtitle tracks may be captured");
+  });
+
+  it("applyPlayerGraphs promotes hls-master above video-only rungs and pairs active audio", async () => {
+    const h = createBackgroundHarness();
+    const tabId = 42;
+    const tab = { id: tabId, url: "https://page.example.test/watch", title: "Test page" };
+    const state = h.bg.getState(tabId);
+    state.videos = [{
+      url: "https://cdn.example.test/720p/index.m3u8",
+      kind: "hls-video-only",
+      type: "m3u8",
+      score: 4500,
+      headers: {},
+    }];
+
+    await messageBackground(
+      h,
+      {
+        type: "tracks",
+        tracks: [],
+        playerGraphs: [{
+          engine: "hls.js",
+          masterUrl: "https://cdn.example.test/master.m3u8",
+          levels: [{
+            url: "https://cdn.example.test/720p/index.m3u8",
+            height: 720,
+            videoCodec: "avc1",
+            audioCodec: "mp4a",
+            active: true,
+          }],
+          audioTracks: [],
+          subtitleTracks: [{
+            url: "https://cdn.example.test/en.vtt",
+            lang: "en",
+            name: "English",
+            active: true,
+          }],
+        }],
+      },
+      { tab, frameId: 0 },
+    );
+
+    const payload = await h.bg.buildPayload(tab);
+    assert.equal(payload.candidates[0].url, "https://cdn.example.test/master.m3u8",
+      "the introspected master must outrank the video-only rung");
+    assert.equal(payload.candidates[0].kind, "hls-master");
+    assert.equal(
+      payload.subtitles.some((s) => s.url === "https://cdn.example.test/en.vtt"),
+      true,
+      "player-graph subtitle tracks must be captured",
+    );
+  });
+});
