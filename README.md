@@ -134,8 +134,8 @@ Then open any page with a video, click the extension icon, and hit **Launch in E
 flowchart LR
   subgraph L1["1. Extension (browser-extension/)"]
     CE["content-extractor.js + media-hook.js<br/>(MAIN world)"]
-    CS["content.js<br/>(DOM and iframes)"]
-    BG["background.js<br/>(sniffer, scorer, intent pre-warm)"]
+    CS["content.js<br/>(DOM, iframes, ad filter)"]
+    BG["background.js<br/>(sniffer, scorer, dedupe, pre-warm)"]
     POP["popup.js / options.js"]
   end
 
@@ -144,12 +144,12 @@ flowchart LR
     PC["prepare-cache.js + resolve-cache.js"]
     SP["stream-plan.js + origin-strategy.js<br/>(UCB1-style router)"]
     IPC["ipc-batch.js<br/>(pipelined JSON IPC)"]
-    SR["stream-relay.js<br/>(127.0.0.1 header relay + RAM ring)"]
+    SR["stream-relay.js<br/>(127.0.0.1 auth relay, header strip, RAM ring)"]
   end
 
   subgraph L3["3. mpv runtime (mpv-config/)"]
     LD["loading-screen.lua<br/>(refresh-rate loader)"]
-    SC["stream-controller.lua<br/>(AV watch + failover)"]
+    SC["stream-controller.lua<br/>(AV watch + AUDIO_REPAIR + failover)"]
     SUB["smart-sub-manager.lua + sub-evaluator.lua"]
     UI["modernz.lua + thumbfast.lua + player-menus.lua"]
   end
@@ -161,7 +161,7 @@ flowchart LR
   TH --> PC --> SP
   SP -->|"spawn / loadfile"| LD
   SP --> IPC
-  SR -->|"local HLS / segment proxy"| SC
+  SR -->|"relayed HLS / DASH / MP4 + stripped segments"| SC
   IPC <-->|"batched commands + events"| SC
   IPC -->|"sub-add / audio-add"| SUB
   SC --> UI
@@ -186,8 +186,8 @@ sequenceDiagram
   User->>Ext: Click Launch (or Alt+M)
   Ext->>Ext: TAKEOVER_PAUSE (pause and mute the tab video)
   Ext->>Host: "launchPlan"
-  Host->>Plan: Reuse fresh plan, or 400 ms probe race of top 3, ranked with origin bandit
-  Plan-->>Host: Ladder + paired audio + subtitles
+  Host->>Plan: Reuse fresh plan, or probe race (3 video + 2 audio), ranked with origin bandit
+  Plan-->>Host: Ladder + paired audio (HLS/DASH/MP4) + subtitles
   Host->>MPV: Spawn mpv with --force-window=immediate and the failover ladder
   MPV->>MPV: Loader appears on the first tick
   Host-->>Ext: event "started"
@@ -195,7 +195,7 @@ sequenceDiagram
   par Attach in parallel
     Host->>MPV: Wait for file-loaded, then HLS start seek
     Host->>MPV: Convert VTT/TTML to SRT, batch sub-add (pool of 4)
-    Host->>MPV: audio-add for split-audio HLS
+    Host->>MPV: audio-add for split HLS / DASH / MP4 (via 127.0.0.1 relay if header-gated)
   end
   MPV-->>Host: first real frame
   MPV->>MPV: Loader fades out
