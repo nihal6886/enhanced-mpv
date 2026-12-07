@@ -132,7 +132,7 @@ function bindList(el) {
       return;
     }
     const row = e.target.closest(".stream-row");
-    const radio = row && row.querySelector('input[name="stream"]');
+    const radio = row && row.querySelector('input[type="radio"]');
     if (radio) radio.checked = true;
   });
 }

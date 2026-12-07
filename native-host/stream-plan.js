@@ -311,6 +311,7 @@ function drmInDash(text) {
 // meta.truncated marks a probe-capped body: duration is then a lower bound and
 // live/VOD is unknown unless ENDLIST/PLAYLIST-TYPE already settled it.
 function parseHls(text, baseUrl, meta = {}) {
+  const urlPolicy = { allowLoopback: meta.allowLoopback === true };
   const lines = String(text || "").split(/\r?\n/).map((line) => line.trim());
   const variants = [];
   const groups = { audio: [], subtitles: [] };
@@ -338,7 +339,8 @@ function parseHls(text, baseUrl, meta = {}) {
         break;
       }
       const resolution = String(attrs.RESOLUTION || "").match(/^(\d+)x(\d+)$/i);
-      const url = next ? absoluteUrl(next, baseUrl) : null;
+      const resolved = next ? absoluteUrl(next, baseUrl) : null;
+      const url = resolved && isSafePlanUrl(resolved, urlPolicy) ? resolved : null;
       if (url) variants.push({
         url,
         bandwidth: Number(attrs.BANDWIDTH) || 0,
@@ -354,14 +356,17 @@ function parseHls(text, baseUrl, meta = {}) {
     if (/^#EXT-X-MEDIA:/i.test(line)) {
       const attrs = parseAttributeList(line.slice(line.indexOf(":") + 1));
       const type = String(attrs.TYPE || "").toLowerCase();
-      if (type === "audio" || type === "subtitles") groups[type].push({
-        groupId: attrs["GROUP-ID"] || "",
-        language: attrs.LANGUAGE || "",
-        name: attrs.NAME || "",
-        default: String(attrs.DEFAULT || "").toUpperCase() === "YES",
-        channels: attrs.CHANNELS || "",
-        url: attrs.URI ? absoluteUrl(attrs.URI, baseUrl) : null,
-      });
+      if (type === "audio" || type === "subtitles") {
+        const resolved = attrs.URI ? absoluteUrl(attrs.URI, baseUrl) : null;
+        groups[type].push({
+          groupId: attrs["GROUP-ID"] || "",
+          language: attrs.LANGUAGE || "",
+          name: attrs.NAME || "",
+          default: String(attrs.DEFAULT || "").toUpperCase() === "YES",
+          channels: attrs.CHANNELS || "",
+          url: resolved && isSafePlanUrl(resolved, urlPolicy) ? resolved : null,
+        });
+      }
       continue;
     }
     if (/^#EXTINF:/i.test(line)) { duration += Number.parseFloat(line.slice(8)) || 0; segmentCount += 1; }
@@ -397,17 +402,19 @@ function parseHls(text, baseUrl, meta = {}) {
 // The first real media URI in a media playlist: the first non-tag line after
 // #EXTINF. #EXT-X-MAP init segments are deliberately skipped because a ranged
 // init box proves nothing about whether the media segment can be fetched.
-function firstMediaSegmentUrl(text, baseUrl) {
+function firstMediaSegmentUrl(text, baseUrl, options = {}) {
+  const urlPolicy = { allowLoopback: options.allowLoopback === true };
   const lines = String(text || "").split(/\r?\n/).map((line) => line.trim());
   let afterExtinf = false;
   for (const line of lines) {
     if (!line) continue;
     if (/^#EXTINF:/i.test(line)) { afterExtinf = true; continue; }
     if (line.startsWith("#")) continue;
-    if (afterExtinf) return absoluteUrl(line, baseUrl);
+    const resolved = absoluteUrl(line, baseUrl);
+    if (afterExtinf) return resolved && isSafePlanUrl(resolved, urlPolicy) ? resolved : null;
     // A malformed playlist without EXTINF: accept the first plain URI that is
     // not an init segment, so verification never fails only on formatting.
-    if (!isInitSegmentUrl(absoluteUrl(line, baseUrl) || "")) return absoluteUrl(line, baseUrl);
+    if (resolved && !isInitSegmentUrl(resolved) && isSafePlanUrl(resolved, urlPolicy)) return resolved;
   }
   return null;
 }
@@ -505,7 +512,9 @@ async function probeCandidate(candidate, options = {}) {
       const effectiveUrl = response.url || url; // resolve relative URIs against the FINAL URL
       const disguisedSegment = Boolean(detectDisguisedMediaOffset(buffer));
       const kind = classifyBody(buffer, response.headers && response.headers.get("content-type"));
-      const parsed = kind === "hls" ? parseHls(buffer, effectiveUrl, { truncated }) : null;
+      const parsed = kind === "hls"
+        ? parseHls(buffer, effectiveUrl, { truncated, allowLoopback: options.allowLoopback === true })
+        : null;
       const manifestText = kind === "hls" || kind === "dash" ? buffer.toString("utf8") : "";
       const drm = kind === "dash" ? drmInDash(buffer) : Boolean(parsed && parsed.drm);
       const initOnly = kind === "mp4" && initOnlyBody(buffer, response.headers);
@@ -590,7 +599,10 @@ async function verifySignedCandidate(candidate, options = {}) {
     if (!/^#EXTM3U/i.test(manifestText.replace(/^\uFEFF/, "").trimStart())) {
       return fail("not playable", { status: manifest.status });
     }
-    const parsed = parseHls(manifestText, effectiveUrl, { truncated: manifest.truncated });
+    const parsed = parseHls(manifestText, effectiveUrl, {
+      truncated: manifest.truncated,
+      allowLoopback: options.allowLoopback === true,
+    });
     if (parsed.drm) {
       return fail("DRM protected", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
     }
@@ -612,7 +624,10 @@ async function verifySignedCandidate(candidate, options = {}) {
       }
       mediaUrl = variantBody.effectiveUrl;
       mediaText = variantBody.buffer.toString("utf8");
-      mediaParsed = parseHls(mediaText, mediaUrl, { truncated: variantBody.truncated });
+      mediaParsed = parseHls(mediaText, mediaUrl, {
+        truncated: variantBody.truncated,
+        allowLoopback: options.allowLoopback === true,
+      });
       if (mediaParsed.drm) {
         return fail("DRM protected", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
       }
@@ -621,7 +636,7 @@ async function verifySignedCandidate(candidate, options = {}) {
       fetchedVariant = { url: variant.url, parsed: mediaParsed, effectiveUrl: mediaUrl, text: mediaText };
     }
 
-    const segmentUrl = firstMediaSegmentUrl(mediaText, mediaUrl);
+    const segmentUrl = firstMediaSegmentUrl(mediaText, mediaUrl, options);
     if (!segmentUrl) {
       return fail("media segment missing", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
     }
@@ -668,14 +683,15 @@ async function verifySignedCandidate(candidate, options = {}) {
 
 // Phase 2 zero-probe handoff: the page already downloaded the manifest, so the
 // planner parses that text instead of spending a request on the same file.
-function manifestResultFromBody(candidate) {
+function manifestResultFromBody(candidate, options = {}) {
   const body = candidate && typeof candidate.manifestBody === "string" ? candidate.manifestBody : "";
   const url = candidate && candidate.url;
-  if (!body || !isSafeUrl(url)) return null;
+  const allowLoopback = options.allowLoopback === true;
+  if (!body || !isSafePlanUrl(url, { allowLoopback })) return null;
   const trimmed = body.replace(/^\uFEFF/, "").trimStart();
   const startedAt = Date.now();
   if (/^#EXTM3U/i.test(trimmed)) {
-    const parsed = parseHls(body, url);
+    const parsed = parseHls(body, url, { allowLoopback });
     if (parsed.drm) {
       return {
         candidate,
@@ -747,7 +763,7 @@ async function verifyCandidate(candidate, options = {}) {
     const result = await options.probe(candidate);
     return { candidate, ...result, completedAt: (result && result.completedAt) || Date.now() };
   }
-  const fromBody = manifestResultFromBody(candidate);
+  const fromBody = manifestResultFromBody(candidate, options);
   if (fromBody) return fromBody;
   if (isSignedManifestCandidateUrl(candidate)) return verifySignedCandidate(candidate, options);
   return probeCandidate(candidate, {
@@ -947,6 +963,8 @@ function pickVariant(variants, currentHeight, maxHeight) {
 }
 
 async function readHlsMedia(url, headers, options = {}) {
+  const allowLoopback = options.allowLoopback === true;
+  if (!isSafePlanUrl(url, { allowLoopback })) return null;
   const deadline = Date.now() + PROBE_TIMEOUT_MS;
   const fetchImpl = options.fetch || globalThis.fetch;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -958,6 +976,10 @@ async function readHlsMedia(url, headers, options = {}) {
       const requestHeaders = { ...headers };
       if (attempt === 0 && !isManifestUrl(url)) requestHeaders.Range = `bytes=0-${MEDIA_PLAYLIST_CAP - 1}`;
       const response = await fetchImpl(url, { method: "GET", headers: requestHeaders, signal: controller.signal });
+      if (response.url && !isSafePlanUrl(response.url, { allowLoopback })) {
+        try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
+        return null;
+      }
       if (attempt === 0 && RETRY_STATUSES.has(response.status)) {
         try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
         continue;
@@ -965,7 +987,7 @@ async function readHlsMedia(url, headers, options = {}) {
       if (response.status !== 200 && response.status !== 206) return null;
       const { buffer, truncated } = await readProbeBody(response, MEDIA_PLAYLIST_CAP);
       if (classifyBody(buffer, response.headers && response.headers.get("content-type")) !== "hls") return null;
-      const parsedMedia = parseHls(buffer, response.url || url, { truncated });
+      const parsedMedia = parseHls(buffer, response.url || url, { truncated, allowLoopback });
       // A master's ad pod and disguised-segment evidence only exist in the
       // variant playlist, which this fetch just read. Carry both onto the parsed
       // media so planEntry can preserve them for an hls-master launch.
@@ -1705,7 +1727,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   const candidates = Array.isArray(intent.candidates) ? intent.candidates : [];
   const browserManifest = prepared.length === 0 && typeof options.probe !== "function" &&
     candidates[0] && candidates[0].manifestBody
-    ? manifestResultFromBody(candidates[0])
+    ? manifestResultFromBody(candidates[0], options)
     : null;
   const skipSignedProbe = prepared.length === 0 && !browserManifest &&
     (options.verifiedPrimary === false || options.verifySegmentFetch === false) &&

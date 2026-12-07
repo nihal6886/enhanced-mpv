@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const http = require("http");
 
 const { startMseStreamRelay } = require("../stream-relay");
-const { buildPlan } = require("../stream-plan");
+const { buildPlan, parseHls, manifestResultFromBody, readHlsMedia } = require("../stream-plan");
 const { handle } = require("../index");
 
 function readRelay(url, onResponse) {
@@ -171,4 +171,52 @@ test("host mseStart, mseChunk and mseStop form a token-addressed round trip", as
 
   const bogus = await handle({ action: "mseChunk", token, kind: "video", dataBase64: "" });
   assert.equal(bogus.ok, false);
+});
+
+test("parseHls and manifestResultFromBody strip loopback URIs when allowLoopback is false", async () => {
+  const master = [
+    "#EXTM3U",
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Secret",URI="http://127.0.0.1:9999/secret-audio.m3u8"',
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Sub",URI="http://127.0.0.1:9999/secret-sub.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="aud",SUBTITLES="subs"',
+    "http://127.0.0.1:9999/secret.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=800000",
+    "https://cdn.example.test/720p.m3u8",
+    "",
+  ].join("\n");
+
+  const parsed = parseHls(master, "https://cdn.example.test/master.m3u8");
+  assert.deepEqual(parsed.variants.map((v) => v.url), ["https://cdn.example.test/720p.m3u8"]);
+  assert.equal(parsed.groups.audio[0].url, null);
+  assert.equal(parsed.groups.subtitles[0].url, null);
+
+  const fromBody = manifestResultFromBody({
+    url: "https://cdn.example.test/master.m3u8",
+    kind: "hls-master",
+    headers: {},
+    manifestBody: master,
+  });
+  assert.equal(fromBody.ok, true);
+  assert.deepEqual(fromBody.parsed.variants.map((v) => v.url), ["https://cdn.example.test/720p.m3u8"]);
+  assert.equal(fromBody.parsed.groups.audio[0].url, null);
+  assert.equal(fromBody.parsed.groups.subtitles[0].url, null);
+  assert.equal(manifestResultFromBody({
+    url: "http://127.0.0.1:9999/master.m3u8",
+    kind: "hls-master",
+    headers: {},
+    manifestBody: master,
+  }), null);
+
+  let cancelled = false;
+  const media = await readHlsMedia("https://cdn.example.test/variant.m3u8", {}, {
+    fetch: async () => ({
+      status: 200,
+      url: "http://127.0.0.1:9999/secret.m3u8",
+      headers: { get: () => "application/vnd.apple.mpegurl" },
+      body: { cancel: async () => { cancelled = true; } },
+      arrayBuffer: async () => Buffer.from("#EXTM3U\n"),
+    }),
+  });
+  assert.equal(media, null);
+  assert.equal(cancelled, true);
 });

@@ -1652,6 +1652,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, {
       // config.pageRung only turns the last rung off; the planner defaults on.
       pageRung: cfg.pageRung !== false,
+      allowLoopback: validated.allowLoopback,
       // Verified-Primary Contract flags are config-driven, and a test/embedded
       // caller can still override them through deps.planOptions.
       verifiedPrimary: cfg.verifiedPrimary !== false,

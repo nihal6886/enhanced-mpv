@@ -475,6 +475,7 @@ function emptyState() {
     segmentEvidence: new Map(),
     nowPlaying: null,
     mse: false,
+    mseFrameId: null,
     frameResources: new Map(),
     frameGraph: new Map(),
     pageResources: [],
@@ -680,6 +681,7 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   tabState.set(tabId, fresh);
   // The old page's MSE relay and captured manifest bodies cannot describe the
   // page that just replaced it.
+  fresh.mseFrameId = null;
   stopMseRelay(tabId);
   manifestBodyCache.delete(tabId);
   // Shared cleanup parity with tabs.onRemoved (lines 3547-3564):
@@ -2851,7 +2853,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "mediaObserved") {
       const state = getState(tabId);
       if (msg.nowPlaying && typeof msg.nowPlaying === "object") state.nowPlaying = msg.nowPlaying;
-      if (msg.kind === "mse") state.mse = true;
+      if (msg.kind === "mse") {
+        state.mse = true;
+        if (Number.isInteger(sender.frameId)) state.mseFrameId = sender.frameId;
+      }
       const url = String(msg.url || "");
       if (typeof msg.manifestBody === "string" && msg.manifestBody.length > 0) {
         storeManifestBody(tabId, url, msg.manifestBody);
@@ -4321,7 +4326,8 @@ async function tryMseFallbackLaunch(tabId, payload) {
   if (!state || state.mse !== true) return null;
   if (typeof chrome.runtime.connectNative !== "function") return null;
   const activeFrameId = Number.isInteger(payload.frameId) ? payload.frameId
-    : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : 0);
+    : (Number.isInteger(state.mseFrameId) ? state.mseFrameId
+      : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : 0));
   stopMseRelay(tabId);
   let hook = null;
   if (activeFrameId > 0) {
