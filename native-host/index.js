@@ -556,7 +556,18 @@ async function launchThin(msg, deps = {}) {
       }))
       .then((files) => (Array.isArray(files) ? files : []))
       .catch(() => []);
-    const raced = await Promise.race([subtitlePromise, sleepUnref(THIN_SUBTITLE_BUDGET_MS).then(() => null)]);
+    // This timer must stay ref'd: Promise.race against an unref'd timer can
+    // leave the event loop empty mid-await (no other ref'd handle), which ends
+    // the process with "Promise resolution is still pending".
+    let raceTimer = null;
+    const raced = await Promise.race([
+      subtitlePromise,
+      new Promise((resolve) => {
+        raceTimer = setTimeout(() => resolve(null), THIN_SUBTITLE_BUDGET_MS);
+      }),
+    ]).finally(() => {
+      if (raceTimer) clearTimeout(raceTimer);
+    });
     if (raced === null) {
       void (async () => {
         try {
