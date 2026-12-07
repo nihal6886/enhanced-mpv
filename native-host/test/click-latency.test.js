@@ -224,7 +224,7 @@ describe("click-path latency regression locks", () => {
     assert.equal(started, 6, "the remaining two attachments must run after a lane frees");
   });
 
-  it("waits for file-loaded before sub-add when sidecars miss the 350 ms race", async () => {
+  it("waits for file-loaded before sub-add when sidecars miss the 1500 ms budget", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-late-sub-"));
     const sidecar = path.join(dir, "web-late.en.srt");
     fs.writeFileSync(sidecar, "1\n00:00:00,000 --> 00:00:01,000\nhello\n", "utf8");
@@ -232,10 +232,11 @@ describe("click-path latency regression locks", () => {
     let loaded = false;
     let loadedAt = 0;
     const commands = [];
+    let spawnArgs = [];
     const loadTimer = setTimeout(() => {
       loaded = true;
       loadedAt = Date.now();
-    }, 800);
+    }, 2400);
     const deps = {
       registryFile: path.join(dir, "players.json"),
       lockTimeoutMs: 500,
@@ -252,7 +253,7 @@ describe("click-path latency regression locks", () => {
         inFlightWaited: false,
       }),
       findMpv: () => "C:/mpv/mpv.exe",
-      spawn: () => ({ pid: 7002, unref() {} }),
+      spawn: (_bin, args) => { spawnArgs = args; return { pid: 7002, unref() {} }; },
       isProcessAlive: () => false,
       processLooksLikeMpv: () => false,
       sendIpc: async (command) => {
@@ -265,10 +266,10 @@ describe("click-path latency regression locks", () => {
         }
         return { error: "success", data: null };
       },
-      // 400 ms is past the 350 ms race, so the player spawns without --sub-file
-      // and the sidecar has to travel over IPC after the file is open.
+      // 2000 ms is past the 1500 ms budget, so the player spawns without
+      // --sub-file and the sidecar has to travel over IPC after the file is open.
       materializeSubtitles: () => new Promise((resolve) => {
-        setTimeout(() => resolve([sidecar]), 400);
+        setTimeout(() => resolve([sidecar]), 2000);
       }),
     };
 
@@ -279,6 +280,8 @@ describe("click-path latency regression locks", () => {
         subtitles: [{ url: "https://cdn.example.test/en.vtt", language: "en", label: "English" }],
       }, deps);
       assert.equal(res.ok, true);
+      assert.ok(!spawnArgs.some((arg) => arg.startsWith("--sub-file=")),
+        "a sidecar that misses the budget must not reach the command line");
 
       for (let i = 0; i < 150 && !commands.some((entry) => entry.command[0] === "sub-add"); i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 20));
@@ -296,7 +299,7 @@ describe("click-path latency regression locks", () => {
     }
   });
 
-  it("bounds the thin launch's in-flight wait and never blocks the spawn on slow subtitles", async () => {
+  it("bounds the thin launch's subtitle wait and still spawns when a sidecar host is slow", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-click-"));
     let cacheOptions = null;
     let spawns = 0;
@@ -325,7 +328,8 @@ describe("click-path latency regression locks", () => {
       isProcessAlive: () => false,
       processLooksLikeMpv: () => false,
       sendIpc: async () => ({ error: "success", data: null }),
-      // A slow sidecar host: resolving after 600 ms must not delay the spawn.
+      // A slow sidecar host: 600 ms is still inside the budget, but the spawn
+      // must never wait longer than the bounded race for it.
       materializeSubtitles: () => {
         materializeStarted = true;
         return new Promise((resolve) => setTimeout(() => resolve([]), 600));
@@ -338,10 +342,80 @@ describe("click-path latency regression locks", () => {
 
     assert.equal(res.ok, true);
     assert.equal(spawns, 1);
-    assert.equal(materializeStarted, true, "subtitles are still fetched, just not waited on");
+    assert.equal(materializeStarted, true, "subtitles are still fetched before the spawn");
     assert.equal(cacheOptions && cacheOptions.inFlightWaitMs, 1500,
       "a running prewarm worker must not add its full 20 s wait to a click");
-    assert.ok(elapsed < 2000, `the spawn must not wait on slow subtitles (took ${elapsed} ms)`);
+    assert.ok(elapsed < 2000, `the spawn must stay bounded by the subtitle budget (took ${elapsed} ms)`);
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("ranks the preferred language into the 3-track thin slice and passes --sub-file on spawn", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-thin-subs-"));
+    const seen = [];
+    const files = {};
+    let spawns = 0;
+    let spawnArgs = null;
+    const subtitles = [
+      { url: "https://cdn.example.test/subs/fr.vtt", language: "fr", label: "French" },
+      { url: "https://cdn.example.test/subs/es.vtt", language: "es", label: "Spanish" },
+      { url: "https://cdn.example.test/subs/de.vtt", language: "de", label: "German" },
+      { url: "https://cdn.example.test/subs/en.vtt", language: "en", label: "English" },
+    ];
+    const deps = {
+      registryFile: path.join(dir, "players.json"),
+      lockTimeoutMs: 500,
+      retireTimeoutMs: 0,
+      readConfig: () => ({ launchMode: "replace", subtitleLangs: "en,en-US,en-GB" }),
+      resolveLaunchSource: async () => ({
+        playUrl: "https://cdn.example.test/video.mp4",
+        audioUrl: null,
+        headersPayload: {},
+        title: "Thin subtitles",
+        duration: 10,
+        useYtdl: false,
+        cacheHit: true,
+        inFlightWaited: false,
+      }),
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: (_bin, args) => {
+        spawns += 1;
+        spawnArgs = args;
+        return { pid: 7003, unref() {} };
+      },
+      isProcessAlive: () => false,
+      processLooksLikeMpv: () => false,
+      sendIpc: async () => ({ error: "success", data: null }),
+      materializeSubtitles: async ({ subtitles: requested }) => {
+        for (const sub of requested) seen.push(sub.language);
+        // 500 ms is inside the budget: the sidecars must reach the command line,
+        // because a one-shot launch exits the host right after its reply.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        return requested.map((sub) => {
+          const file = path.join(dir, "web-" + sub.language + ".srt");
+          fs.writeFileSync(file, "1\n00:00:00,000 --> 00:00:01,000\nhello\n", "utf8");
+          files[sub.language] = file;
+          return file;
+        });
+      },
+    };
+
+    try {
+      const startedAt = Date.now();
+      const res = await launchThin({ action: "launch", url: "https://example.com/watch", subtitles }, deps);
+      const elapsed = Date.now() - startedAt;
+
+      assert.equal(res.ok, true);
+      assert.equal(spawns, 1);
+      assert.deepEqual(seen, ["en", "fr", "es"],
+        "the preferred language must be first and the slice capped at three");
+      const subFileArgs = spawnArgs.filter((arg) => arg.startsWith("--sub-file="));
+      assert.equal(subFileArgs.length, 3, "every materialized sidecar must ride the command line");
+      assert.ok(subFileArgs.includes("--sub-file=" + files.en),
+        "English must be one of the attached sidecars");
+      assert.ok(elapsed >= 450, `the launch must wait for the sidecars (took ${elapsed} ms)`);
+      assert.ok(elapsed < 2000, `the launch must not sit out the full budget (took ${elapsed} ms)`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

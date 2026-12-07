@@ -467,6 +467,14 @@ async function raisePlayerWindow(pipe, deps = {}) {
   }
 }
 
+// YouTube exposes up to 16 timedtext renditions. A click arrives through a
+// one-shot sendNativeMessage launch, and the host exits as soon as that reply is
+// written, so only sidecars passed on mpv's command line survive. Rank the
+// user's languages first, fetch a small slice before the spawn, and let only a
+// genuinely slow host fall back to the post-load IPC attach.
+const THIN_SUBTITLE_LIMIT = 3;
+const THIN_SUBTITLE_BUDGET_MS = 1500;
+
 async function launchThin(msg, deps = {}) {
   if (!msg || typeof msg !== "object" || !isSafeUrl(msg.url)) {
     return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
@@ -514,15 +522,21 @@ async function launchThin(msg, deps = {}) {
   // A warm YouTube cache hit carries the caption tracks captured with the
   // prewarmed media URL, so the fast direct-URL launch keeps automatic
   // English subtitles without making mpv re-run yt-dlp.
-  const pendingSubtitles = Array.isArray(msg.subtitles) && msg.subtitles.length
+  const candidateSubtitles = Array.isArray(msg.subtitles) && msg.subtitles.length
     ? msg.subtitles
     : (Array.isArray(resolved.subtitles) ? resolved.subtitles : []);
+  const thinPreferred = preferredSubLangSet({ prefs: { subtitleLangs: cfg.subtitleLangs } });
+  const pendingSubtitles = candidateSubtitles
+    .filter((sub) => sub && typeof sub.url === "string" && sub.url)
+    .slice()
+    .sort((a, b) => subtitleRank(a, thinPreferred) - subtitleRank(b, thinPreferred))
+    .slice(0, THIN_SUBTITLE_LIMIT);
   let subtitleFiles = [];
   let subtitlePromise = null;
   if (pendingSubtitles.length) {
-    // Fetching sidecars normally takes a few dozen ms, but a slow host must not
-    // hold the window back: after 350 ms the player spawns without --sub-file
-    // and the files are sub-add'ed over IPC once they exist.
+    // Fetching sidecars normally takes a few dozen ms. The budget is deliberately
+    // larger than a click: a file that misses it can only be sub-add'ed over IPC
+    // later, and on a one-shot launch the host has already exited by then.
     subtitlePromise = Promise.resolve()
       .then(() => (deps.materializeSubtitles || materializeSubtitles)({
         subtitles: pendingSubtitles,
@@ -530,14 +544,14 @@ async function launchThin(msg, deps = {}) {
       }))
       .then((files) => (Array.isArray(files) ? files : []))
       .catch(() => []);
-    const raced = await Promise.race([subtitlePromise, sleepUnref(350).then(() => null)]);
+    const raced = await Promise.race([subtitlePromise, sleepUnref(THIN_SUBTITLE_BUDGET_MS).then(() => null)]);
     if (raced === null) {
       void (async () => {
         try {
           const files = await subtitlePromise;
           if (!files.length) return;
           await waitForPlanIpc(ipcPipe, { ...deps, ipcWaitMs: 2500 });
-          // ytdl_hook init can outlast the 350 ms race: sub-add before
+          // ytdl_hook init can outlast the subtitle budget: sub-add before
           // file-loaded is dropped, so wait for the track list to exist.
           await waitForPlanFileLoaded(ipcPipe, { ...deps, fileLoadedWaitMs: 6000 });
           await attachSubtitleFiles(files, ipcPipe, deps);
@@ -599,15 +613,19 @@ async function launchThin(msg, deps = {}) {
                 await waitForPlanFileLoaded(recorded.pipe, { ...deps, fileLoadedWaitMs: 6000 });
                 await attachSubtitleFiles(subtitleFiles, recorded.pipe, deps);
               } else if (subtitlePromise) {
-                // Same deferral as a fresh spawn, but on the reused player's pipe.
+                // Same wait as a fresh spawn, but on the reused player's pipe.
+                // This is awaited on purpose: a one-shot launch exits the host
+                // right after the reply, so a background attach would die first.
                 const reusePipe = recorded.pipe;
-                void subtitlePromise
-                  .then(async (files) => {
-                    if (!files.length) return null;
+                try {
+                  const files = await subtitlePromise;
+                  if (files.length) {
                     await waitForPlanFileLoaded(reusePipe, { ...deps, fileLoadedWaitMs: 6000 });
-                    return attachSubtitleFiles(files, reusePipe, deps);
-                  })
-                  .catch(() => {});
+                    await attachSubtitleFiles(files, reusePipe, deps);
+                  }
+                } catch {
+                  // Late subtitles are a nicety; playback already started.
+                }
               }
             }
             return {

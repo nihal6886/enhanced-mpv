@@ -99,7 +99,13 @@ function renderList(el, items, empty, radioName = "stream") {
   el.classList.remove("muted");
   el.innerHTML = items.map((it, i) => {
     const tag = it.label || it.language || "";
-    const text = it.primary && it.label ? it.label : shortUrl(it.url);
+    const isSubList = radioName === "sub-stream";
+    const subLabel = it.label
+      ? (it.language && it.language !== "und" && !it.label.toLowerCase().includes(it.language.toLowerCase())
+        ? `${it.label} (${it.language})`
+        : it.label)
+      : (it.language && it.language !== "und" ? it.language : shortUrl(it.url));
+    const text = isSubList ? subLabel : (it.primary && it.label ? it.label : shortUrl(it.url));
     const bitrateInfo = it.bitrate ? ` · ${Math.round(it.bitrate / 1000)}k` : "";
     const codecInfo = it.codecs ? ` · ${it.codecs}` : "";
     const fpsInfo = it.fps ? ` · ${it.fps}fps` : "";
