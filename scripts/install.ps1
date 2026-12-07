@@ -811,7 +811,7 @@ if (Test-Cmd "node") {
 }
 $RepoIco = Join-Path $Root "assets\enhanced-mpv.ico"
 $IconScript = Join-Path $Root "scripts\generate-icons.js"
-$TokensJson = Join-Path $Root "design-tokens.json"
+$TokensJson = Join-Path $Root "shared\tokens.json"
 $IcoStale = (-not (Test-Path $RepoIco -PathType Leaf)) -or
   ((Test-Path $IconScript) -and ((Get-Item $RepoIco).LastWriteTimeUtc -lt (Get-Item $IconScript).LastWriteTimeUtc)) -or
   ((Test-Path $TokensJson) -and ((Get-Item $RepoIco).LastWriteTimeUtc -lt (Get-Item $TokensJson).LastWriteTimeUtc))

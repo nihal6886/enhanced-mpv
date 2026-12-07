@@ -181,6 +181,7 @@
     const now = Date.now();
     const last = observedUrls.get(value) || 0;
     if (now - last < 2000) return;
+    if (observedUrls.size >= 200 && !observedUrls.has(value)) observedUrls.clear();
     observedUrls.set(value, now);
     try { document.dispatchEvent(new CustomEvent(MEDIA, { detail: JSON.stringify({ url: value, kind }) })); } catch { /* ignore */ }
   }
@@ -531,6 +532,7 @@
     mseRelayActive = false;
     mseTracks.length = 0;
     observedBodies.clear();
+    observedUrls.clear();
   }
 
   for (const fn of ["pushState", "replaceState"]) {

@@ -63,7 +63,7 @@ const EXTRACTOR_FAILURE_TTL_MS = 60 * 60 * 1000;
 const EXTRACTOR_FAILURES_FILE = "extractor-failures.json";
 const MAX_ENTRIES = 64;
 const PREWARM_TIMEOUT_MS = 30 * 1000;
-const IN_FLIGHT_WAIT_MS = 20 * 1000;
+const IN_FLIGHT_WAIT_MS = 1500;
 const LOCK_STALE_MS = 35 * 1000;
 const POLL_INTERVAL_MS = 50;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -263,6 +263,10 @@ function buildYtDlpArgs(pageUrl, options = {}) {
     "--simulate",
     "--no-playlist",
     "--no-warnings",
+    // An end user may have no Deno, or a Deno too old for the current yt-dlp
+    // challenge solver. Listing both runtimes lets yt-dlp pick whichever is
+    // usable instead of failing the extraction outright.
+    "--js-runtimes", "deno,node",
   ];
   if (extractorArgs) {
     args.push("--extractor-args", extractorArgs);

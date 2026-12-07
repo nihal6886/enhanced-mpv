@@ -207,7 +207,7 @@ async function materializeSubtitles(payload) {
       return null;
     }
     try {
-      const buf = await downloadBuffer(sub.url, headers, 10000);
+      const buf = await downloadBuffer(sub.url, headers, 3000);
       const text = buf.toString("utf8");
       // Storyboard/sprite VTT would otherwise be written as a subtitle and
       // attached; it is only thumbnails.

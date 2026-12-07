@@ -10,6 +10,7 @@ const {
   DEFAULT_TTL_MS,
   EXTRACTOR_FAILURE_TTL_MS,
   EXTRACTOR_FAILURES_FILE,
+  IN_FLIGHT_WAIT_MS,
   DEFAULT_YTDL_EXTRACTOR_ARGS,
   defaultCacheDir,
   sanitizeVideoId,
@@ -334,6 +335,20 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
       }),
       /timed out/
     );
+  });
+
+  it("passes both deno and node to yt-dlp and caps the in-flight prewarm wait", () => {
+    // An end user without Deno, or with a Deno too old for the challenge
+    // solver, must still extract: yt-dlp falls back to the listed runtime.
+    const args = buildYtDlpArgs("https://www.youtube.com/watch?v=jNQXAC9IVRw", {
+      ytdlExtractorArgs: "",
+    });
+    const idx = args.indexOf("--js-runtimes");
+    assert.ok(idx >= 0, "--js-runtimes must be passed");
+    assert.equal(args[idx + 1], "deno,node");
+    // A click during an active background prewarm may only wait briefly before
+    // falling back to a fresh resolve instead of stalling for many seconds.
+    assert.equal(IN_FLIGHT_WAIT_MS, 1500);
   });
 
   it("builds extractor fallback order, skips failed entries for 1 hour, and retries on failure", async () => {
