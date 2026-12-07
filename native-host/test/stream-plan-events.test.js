@@ -7,7 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
-const { launchPlanned, holdFallbackPlayer, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded } = require("../index");
+const { launchPlanned, holdFallbackPlayer, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded, attachPlannedSubtitles } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan, manifestResultFromBody, probeCandidate } = require("../stream-plan");
 
@@ -1000,6 +1000,76 @@ describe("launchPlanned ladder", () => {
     assert.deepEqual(calls.find((command) => command[0] === "script-message-to"),
       ["script-message-to", "smart_sub_manager", "set-sub-pref", "en"]);
     assert.equal(planLaunchArgs("pipe-1").includes("--sid=auto"), true);
+  });
+
+  it("detects und subtitle languages by content and caps attached tracks at 8", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-lang-"));
+    try {
+      const write = (name, text) => {
+        const file = path.join(dir, name);
+        fs.writeFileSync(file, text, "utf8");
+        return file;
+      };
+      const enFile = write("en.srt",
+        "1\n00:00:01,000 --> 00:00:02,000\nThe quick brown fox and the dog are with this.\n");
+      const esFile = write("es.srt",
+        "1\n00:00:01,000 --> 00:00:02,000\nLos amigos que está con ella para esto.\n");
+      const neutralFile = write("neutral.srt", "1\n00:00:01,000 --> 00:00:02,000\n...\n");
+      const subs = [
+        { url: "https://cdn.example.test/es.vtt", language: "und", label: "", headers: {} },
+        { url: "https://cdn.example.test/en.vtt", language: "und", label: "", headers: {} },
+        ...Array.from({ length: 8 }, (_, i) => ({
+          url: "https://cdn.example.test/neutral-" + i + ".vtt",
+          language: "und",
+          label: "",
+          headers: {},
+        })),
+      ];
+      const materialize = async ({ subtitles }) => {
+        const url = subtitles[0].url;
+        if (url.endsWith("/en.vtt")) return [enFile];
+        if (url.endsWith("/es.vtt")) return [esFile];
+        return [neutralFile];
+      };
+      const calls = [];
+      const ipc = async (command) => {
+        calls.push(command);
+        if (command[0] === "get_property" && command[1] === "sid") {
+          return { error: "success", data: "no" };
+        }
+        if (command[0] === "get_property" && command[1] === "track-list") {
+          const added = calls.filter((call) => call[0] === "sub-add");
+          return {
+            error: "success",
+            data: added.map((call, i) => ({ type: "sub", external: true, id: 100 + i, lang: call[3] })),
+          };
+        }
+        return { error: "success", data: null };
+      };
+
+      const attached = await attachPlannedSubtitles(
+        { headers: {}, prefs: { subtitleLangs: "en,en-US,en-GB" } },
+        subs,
+        "pipe-1",
+        { sendIpc: ipc, materializeSubtitles: materialize },
+      );
+      const adds = calls.filter((call) => call[0] === "sub-add");
+      assert.equal(attached.length, 8, "only 8 tracks may attach");
+      assert.equal(adds.length, 8, "the cap must bound sub-add, not just the return value");
+      assert.equal(adds[0][1], enFile, "English must be attached before Spanish");
+      assert.equal(adds[0][3], "en", "English must be detected from its cues");
+      assert.equal(adds[0][4], "EN (auto)");
+      assert.equal(adds[1][1], esFile, "Spanish is next but still below English");
+      assert.equal(adds[1][3], "es", "Spanish must be detected from its cues");
+      assert.equal(adds[1][4], "ES (auto)");
+      assert.deepEqual(adds.slice(2).map((call) => call[3]), Array(6).fill("und"),
+        "the remaining slots keep unlabeled tracks");
+      const selection = calls.find((call) => call[0] === "set_property" && call[1] === "sid");
+      assert.deepEqual(selection, ["set_property", "sid", 100],
+        "the preferred English track must be selected");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("waits for file-loaded before sub-add so the track can be selected", async () => {

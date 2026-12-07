@@ -9,7 +9,7 @@ const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv, loadFileIpc, loadfilePlan, materializeSubtitles } = require("./mpv-launcher");
 const players = require("./players");
 const relay = require("./stream-relay");
-const { readConfig, writeConfig, configDir, ensureDir } = require("./config");
+const { readConfig, writeConfig, configDir, ensureDir, DEFAULTS } = require("./config");
 const { isSafeUrl, launchHeaders, sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs,
   joinHeaderFields, ytdlSupported, isLoopbackUrl } = require("./sanitizer");
 const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, buildYtdlRawOptions,
@@ -1122,53 +1122,177 @@ async function mapPool(items, limit, fn) {
   return out;
 }
 
+// Planned subtitle materialization is bounded: a page can expose dozens of
+// renditions (and duplicates), but only a handful are ever shown. Prepare at
+// most 16 while mpv starts, attach at most 8, and rank the user's languages
+// first so the cap never drops the track they asked for.
+const MAX_MATERIALIZE_SUBTITLES = 16;
+const MAX_ATTACHED_SUBTITLES = 8;
+
+// Sidecar metadata is often "und" even when the text is not. Read the first
+// cues, strip timestamps/tags/numbers, and classify by script first, then by
+// common words. Only a clear winner is reported so a stray line is not labelled.
+function detectSubtitleLanguage(filePath) {
+  try {
+    const fd = fs.openSync(filePath, "r");
+    let raw = "";
+    try {
+      const buf = Buffer.alloc(2048);
+      const read = fs.readSync(fd, buf, 0, 2048, 0);
+      raw = buf.slice(0, read).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    const text = raw
+      .replace(/\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}/g, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\b\d+\b/g, " ");
+    if (/[\u3040-\u30ff]/.test(text)) return "ja";
+    if (/[\uac00-\ud7af]/.test(text)) return "ko";
+    if (/[\u4e00-\u9fff]/.test(text)) return "zh";
+    if (/[\u0400-\u04ff]/.test(text)) return "ru";
+    if (/[\u0600-\u06ff]/.test(text)) return "ar";
+    const lower = text.toLowerCase();
+    const patterns = {
+      en: /\b(?:the|and|you|that|was|for|are|with|this|have|not|what)\b/g,
+      es: /\b(?:que|los|las|una|por|con|para|como|pero|est[aá]|eso|sobre)\b/g,
+      fr: /\b(?:les|des|une|que|est|pour|dans|pas|vous|nous|avec|sur)\b/g,
+      de: /\b(?:der|die|das|und|ist|nicht|ich|ein|sie|wir|mit|auf)\b/g,
+      pt: /\b(?:que|n[ãa]o|uma|para|com|por|mais|como|mas|isso|voc[êe])\b/g,
+      it: /\b(?:che|non|una|per|con|sono|come|della|questo|anche)\b/g,
+    };
+    let bestLang = "und";
+    let bestCount = 0;
+    let secondCount = 0;
+    for (const [lang, re] of Object.entries(patterns)) {
+      const hits = (lower.match(re) || []).length;
+      if (hits > bestCount) {
+        secondCount = bestCount;
+        bestCount = hits;
+        bestLang = lang;
+      } else if (hits > secondCount) {
+        secondCount = hits;
+      }
+    }
+    return bestCount >= 2 && bestCount > secondCount ? bestLang : "und";
+  } catch {
+    return "und";
+  }
+}
+
+function preferredSubLangSet(msg, deps = {}) {
+  const msgPrefs = msg && msg.prefs && msg.prefs.subtitleLangs;
+  const cfg = deps.config && typeof deps.config === "object" ? deps.config : null;
+  const raw = msgPrefs || deps.subtitleLangs || (cfg && cfg.subtitleLangs) ||
+    DEFAULTS.subtitleLangs || "en,en-US,en-GB";
+  const set = new Set();
+  for (const part of String(raw).split(",")) {
+    const clean = part.trim().toLowerCase();
+    if (!clean) continue;
+    set.add(clean);
+    const base = clean.split(/[-_]/)[0];
+    if (base) set.add(base);
+  }
+  return set;
+}
+
+// 0 = a language the user asked for, 1 = a known language or label,
+// 2 = unlabeled "und". A stable sort keeps the page order inside each rank.
+function subtitleRank(sub, preferred) {
+  const lang = String((sub && sub.language) || "").toLowerCase();
+  const base = lang.split(/[-_]/)[0];
+  if (lang && (preferred.has(lang) || preferred.has(base))) return 0;
+  if ((lang && lang !== "und") || (sub && sub.label)) return 1;
+  return 2;
+}
+
+async function preparePlannedSubtitles(msg, subs, deps = {}) {
+  if (!Array.isArray(subs) || !subs.length) return [];
+  const materialize = deps.materializeSubtitles || materializeSubtitles;
+  const preferred = preferredSubLangSet(msg, deps);
+  const candidates = subs
+    .filter((sub) => sub && sub.url)
+    .slice()
+    .sort((a, b) => subtitleRank(a, preferred) - subtitleRank(b, preferred))
+    .slice(0, MAX_MATERIALIZE_SUBTITLES);
+  const materialized = await mapPool(candidates, 4, async (sub) => {
+    const files = await materialize({
+      subtitles: [sub],
+      headers: { ...((msg && msg.headers) || {}), ...((sub && sub.headers) || {}) },
+    });
+    return (Array.isArray(files) ? files : []).map((file) => {
+      let lang = String(sub.language || "").trim();
+      if (!lang || lang.toLowerCase() === "und") lang = detectSubtitleLanguage(file);
+      return { file, sub: { ...sub, language: lang || "und" } };
+    });
+  });
+  return materialized.flat();
+}
+
 // Planned launches load a ladder over IPC, so --sub-file cannot be used. Fetch
 // each validated subtitle with the page headers, convert it to UTF-8 SRT and
 // attach the local file with sub-add. Header values never enter a log or event.
 async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
   if (!Array.isArray(subs) || !subs.length) return [];
   try {
-    const materialize = deps.materializeSubtitles || materializeSubtitles;
     const ipcSend = deps.sendIpc || sendIpc;
-    const attached = [];
-    const preferred = subs.find((sub) => sub && sub.language) || null;
-    if (preferred) {
+    const preferred = preferredSubLangSet(msg, deps);
+    // The planned path starts this promise before the spawn; reuse it instead
+    // of materializing every sidecar a second time after file-loaded.
+    const prepared = deps.preparedSubsPromise || preparePlannedSubtitles(msg, subs, deps);
+    const pending = (await prepared)
+      .filter((item) => item && item.file && item.sub)
+      .slice()
+      .sort((a, b) => subtitleRank(a.sub, preferred) - subtitleRank(b.sub, preferred))
+      .slice(0, MAX_ATTACHED_SUBTITLES);
+    if (!pending.length) return [];
+    const prefSub = pending.find((item) =>
+      item.sub.language && String(item.sub.language).toLowerCase() !== "und");
+    if (prefSub) {
       await ipcSend(["script-message-to", "smart_sub_manager", "set-sub-pref",
-        String(preferred.language).slice(0, 20)], target, 500).catch(() => {});
+        String(prefSub.sub.language).slice(0, 20)], target, 500).catch(() => {});
     }
-    // Materialize first (one fetch per sub), then attach every file through a
-    // small pool: N subs cost ceil(N/4) round trips, not N serial awaits.
-    const materialized = await mapPool(subs.filter((sub) => sub && sub.url), 4, async (sub) => {
-      // Subtitle fetches use the page headers plus the subtitle's own; one map.
-      const files = await materialize({
-        subtitles: [sub],
-        headers: { ...((msg && msg.headers) || {}), ...((sub && sub.headers) || {}) },
-      });
-      return (Array.isArray(files) ? files : []).map((file) => ({ file, sub }));
-    });
-    const pending = materialized.flat();
-    await mapPool(pending, 4, async (item) => {
+    // Attach every file through a small pool: N subs cost ceil(N/4) round trips.
+    const attached = [];
+    await mapPool(pending, 4, async (item, idx) => {
+      const subLang = String(item.sub.language || "und").trim() || "und";
+      const subTitle = item.sub.label || (subLang.toLowerCase() !== "und"
+        ? subLang.toUpperCase() + " (auto)"
+        : "External #" + (idx + 1));
       try {
-        await ipcSend(["sub-add", item.file, "auto", item.sub.language || "und",
-          item.sub.label || "Web subtitle"], target, 900);
+        await ipcSend(["sub-add", item.file, "auto", subLang, subTitle], target, 900);
         attached.push(item.file);
       } catch { /* a missing sub must not stop playback */ }
     });
     // "auto" only selects a track when nothing else is selected yet, and the
-    // track list can settle after the add; pick the preferred attached track
-    // explicitly when nothing was selected.
+    // track list can settle after the add. Prefer a track in the configured
+    // languages; if the player auto-picked some other external track, move it.
     if (attached.length) {
       try {
         const current = await ipcSend(["get_property", "sid"], target, 500);
         const sid = current && current.data;
-        if (sid === "no" || sid == null) {
-          const listing = await ipcSend(["get_property", "track-list"], target, 700);
-          const tracks = listing && Array.isArray(listing.data) ? listing.data : [];
-          const external = tracks.filter((track) => track && track.type === "sub" && track.external);
-          const wanted = String((preferred && preferred.language) || "").toLowerCase();
-          const best = external.find((track) => wanted && String(track.lang || "").toLowerCase() === wanted) ||
-            external[external.length - 1];
-          if (best && best.id !== undefined) await ipcSend(["set_property", "sid", best.id], target, 500);
+        const listing = await ipcSend(["get_property", "track-list"], target, 700);
+        const tracks = listing && Array.isArray(listing.data) ? listing.data : [];
+        const external = tracks.filter((track) => track && track.type === "sub" && track.external);
+        const attachedFiles = new Set(attached.map((file) =>
+          path.normalize(String(file)).toLowerCase()));
+        const isAttached = (track) => {
+          const filename = track["external-filename"] || track.externalFilename;
+          if (!filename) return true;
+          return attachedFiles.has(path.normalize(String(filename)).toLowerCase());
+        };
+        const wantedTrack = (track) => {
+          const lang = String((track && track.lang) || "").toLowerCase();
+          const base = lang.split(/[-_]/)[0];
+          return Boolean(lang && (preferred.has(lang) || (base && preferred.has(base))));
+        };
+        const currentTrack = external.find((track) => String(track.id) === String(sid));
+        const currentWanted = currentTrack ? wantedTrack(currentTrack) : false;
+        if (sid === "no" || sid == null || !currentWanted) {
+          const best = external.find((track) => isAttached(track) && wantedTrack(track));
+          if (best && best.id !== undefined && String(best.id) !== String(sid)) {
+            await ipcSend(["set_property", "sid", best.id], target, 500);
+          }
         }
       } catch { /* an unselected track must not fail the launch */ }
     }
@@ -1410,7 +1534,7 @@ async function reuseStandbyPlayer(options) {
 // while it is still in "starting". Subtitles, the HLS resume seek and the paired
 // audio are attached here because the standby was spawned without them.
 async function superviseStandbyPlayback(options) {
-  const { session, standby, plan, msg, deps, startedAt, send } = options;
+  const { session, standby, plan, msg, deps, startedAt, send, preparedSubsPromise, subtitleLangs } = options;
   const audioFiles = Array.isArray(options.audioFiles)
     ? options.audioFiles
     : (plan.primary && Array.isArray(plan.primary.audioFiles) ? plan.primary.audioFiles : []);
@@ -1422,6 +1546,8 @@ async function superviseStandbyPlayback(options) {
     }
   };
   const attachDeps = { sendIpc: (command) => ipcSend(command), ipcSession: session };
+  if (preparedSubsPromise) attachDeps.preparedSubsPromise = preparedSubsPromise;
+  if (subtitleLangs !== undefined) attachDeps.subtitleLangs = subtitleLangs;
   if (typeof deps.materializeSubtitles === "function") attachDeps.materializeSubtitles = deps.materializeSubtitles;
   if (Number.isFinite(Number(deps.hlsDurationWaitMs))) attachDeps.hlsDurationWaitMs = Number(deps.hlsDurationWaitMs);
   if (Number.isFinite(Number(deps.hlsDurationPollMs))) attachDeps.hlsDurationPollMs = Number(deps.hlsDurationPollMs);
@@ -1787,6 +1913,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
 
+  // Fetch and classify sidecars while mpv starts instead of after file-loaded:
+  // unlabeled tracks need their text read before the attach order is decided.
+  // The promise is consumed by attachPlannedSubtitles and never blocks spawn.
+  const preparedSubsPromise = Array.isArray(plan.subs) && plan.subs.length
+    ? preparePlannedSubtitles(msg, plan.subs, {
+      materializeSubtitles: deps.materializeSubtitles,
+      subtitleLangs: cfg.subtitleLangs,
+    }).catch(() => [])
+    : null;
+
   let primaryRelayToken = null;
   const primaryNeedsManifestRelay =
     plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true;
@@ -1983,6 +2119,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         supervised = await superviseStandbyPlayback({
           session: reused.session, standby, plan, msg, deps, startedAt, send,
           audioFiles: standbyAudioFiles,
+          preparedSubsPromise,
+          subtitleLangs: cfg.subtitleLangs,
         });
       } finally {
         // The relay lives for the standby playback only, exactly like the
@@ -2302,11 +2440,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
     return plannedSessionPromise;
   };
+  const attachBase = { ...deps, subtitleLangs: cfg.subtitleLangs };
+  if (preparedSubsPromise) attachBase.preparedSubsPromise = preparedSubsPromise;
   const attachDepsForSession = async () => {
     const session = await getPlannedSession();
-    if (!session) return deps;
+    if (!session) return attachBase;
     return {
-      ...deps,
+      ...attachBase,
       ipcSession: session,
       sendIpc: (command, _target, timeoutMs) => session.send(command, timeoutMs),
     };

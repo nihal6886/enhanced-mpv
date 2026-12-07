@@ -2628,10 +2628,24 @@ function addSub(tabId, url, extra) {
   const trackKind = extra && typeof extra.kind === "string" ? extra.kind.toLowerCase() : "";
   if (trackKind && SUB_IGNORED_KINDS.has(trackKind)) return;
   const state = getState(tabId);
+  const key = url.split("?")[0];
+  const prev = (state.subs || []).find((s) => s && s.url.split("?")[0] === key) || null;
+  const rawLang = (extra && extra.language)
+    ? String(extra.language).trim()
+    : guessLang(url, extra && extra.headers);
+  const rawLabel = (extra && extra.label) ? String(extra.label).trim() : "";
+  // A later page scan can report the same sidecar as "und" or with no label.
+  // That is missing metadata, not a correction: keep what the track element
+  // already told us instead of losing the language the planner ranks on.
+  const language = (prev && prev.language && prev.language.toLowerCase() !== "und" &&
+      (!rawLang || rawLang.toLowerCase() === "und"))
+    ? prev.language
+    : (rawLang || "und");
+  const label = (!rawLabel && prev && prev.label) ? prev.label : rawLabel;
   upsert(state.subs, {
     url,
-    language: extra && extra.language ? extra.language : guessLang(url, extra && extra.headers),
-    label: (extra && extra.label) || "",
+    language,
+    label,
     kind: ((url.match(SUB_RE) || [, "vtt"])[1] || "vtt").toLowerCase(),
   }, (s) => s.url.split("?")[0]);
   persist(tabId);
@@ -3586,6 +3600,18 @@ async function buildPayload(tab, url, extra) {
     playCookies,
   );
 
+  // The planner materializes the first tracks it sees, so a labelled/known
+  // sidecar must reach it before any unlabeled "und" duplicate captured from a
+  // later scan.
+  const subtitles = (Array.isArray(state.subs) ? state.subs : [])
+    .slice()
+    .sort((a, b) => {
+      const rank = (sub) => (
+        sub && ((sub.language && sub.language.toLowerCase() !== "und") || sub.label)
+      ) ? 0 : 1;
+      return rank(a) - rank(b);
+    });
+
   return {
     action: extra && extra.action ? extra.action : "play",
     candidateId: candidates[0] && candidates[0].id || selectedVideo?.id || playUrl,
@@ -3594,7 +3620,7 @@ async function buildPayload(tab, url, extra) {
     pageUrl,
     title,
     headers: launchHeaderMap,
-    subtitles: state.subs,
+    subtitles,
     quality: cfg.videoQuality || "best",
     height: Number(selectedVideo && selectedVideo.height) || 0,
     width: Number(selectedVideo && selectedVideo.width) || 0,

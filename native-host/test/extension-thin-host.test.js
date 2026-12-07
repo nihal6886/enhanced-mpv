@@ -1445,6 +1445,42 @@ describe("Phase 3: live player introspection", () => {
       "only real subtitle tracks may be captured");
   });
 
+  it("preserves a known language and label when a later scan reports und and no label", async () => {
+    const h = createBackgroundHarness();
+    const tabId = 43;
+    const tab = { id: tabId, url: "https://page.example.test/watch", title: "Test page" };
+    const unknown = "https://cdn.example.test/subs/unknown.vtt";
+    const english = "https://cdn.example.test/subs/english.vtt";
+
+    // The unlabeled duplicate is stored first, so payload order proves sorting.
+    await messageBackground(
+      h,
+      { type: "tracks", tracks: [{ src: unknown, srclang: "und", label: "", kind: "subtitles" }] },
+      { tab, frameId: 0 },
+    );
+    await messageBackground(
+      h,
+      { type: "tracks", tracks: [{ src: english, srclang: "en", label: "English", kind: "subtitles" }] },
+      { tab, frameId: 0 },
+    );
+    await messageBackground(
+      h,
+      {
+        type: "tracks",
+        tracks: [{ src: english + "?token=2", srclang: "und", label: "", kind: "subtitles" }],
+      },
+      { tab, frameId: 0 },
+    );
+
+    const entry = h.bg.getState(tabId).subs.find((s) => s.url.split("?")[0] === english);
+    assert.equal(entry.language, "en", "a later und scan must not erase the language");
+    assert.equal(entry.label, "English", "a later empty label must not erase the label");
+
+    const payload = await h.bg.buildPayload(tab);
+    assert.equal(payload.subtitles.map((s) => s.url.split("?")[0]).join(","), [english, unknown].join(","),
+      "the labelled track must reach the planner before the unlabeled one");
+  });
+
   it("applyPlayerGraphs promotes hls-master above video-only rungs and pairs active audio", async () => {
     const h = createBackgroundHarness();
     const tabId = 42;
