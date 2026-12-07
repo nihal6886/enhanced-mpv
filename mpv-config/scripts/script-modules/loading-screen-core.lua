@@ -236,6 +236,37 @@ function M.settle(position, velocity, target, pos_band, vel_band)
     return position, velocity, false
 end
 
+-- Smoothstep (3t^2 - 2t^3): zero slope at both ends. Phase changes blend through
+-- it so a spring's target or stiffness never jumps within a single frame.
+function M.smoothstep(t)
+    local x = clamp01(t or 0)
+    return x * x * (3 - 2 * x)
+end
+
+function M.lerp(a, b, t)
+    return a + (b - a) * t
+end
+
+-- Rotates a vector by `radians`. Magnitude is preserved; the sign only has to be
+-- consistent for the caller.
+function M.rotate(vx, vy, radians)
+    local c, s = math.cos(radians), math.sin(radians)
+    return vx * c - vy * s, vx * s + vy * c
+end
+
+-- Idle pointer path: a 1:2 figure-8 that breathes by +-4% and precesses slowly,
+-- so the trail orbits instead of retracing one fixed curve. `span` is the short
+-- side of the window and t is seconds since the loader started.
+function M.idle_path(t, cx, cy, span)
+    local phase = t * 0.58
+    local breathe = 1 + 0.04 * math.sin(phase * 0.5)
+    local px = span * 0.34 * breathe * math.sin(phase)
+    local py = span * 0.21 * breathe * math.sin(phase * 2)
+    local tilt = math.sin(t * 0.13) * 0.23
+    local c, s = math.cos(tilt), math.sin(tilt)
+    return cx + px * c - py * s, cy + px * s + py * c
+end
+
 -- Maps raw loading-screen-status messages and mpv load flags to one of the
 -- three Paper & Ink micro-stage labels: PROBING -> SYNTHESIZING -> BUFFERING.
 function M.stage_label(raw_status, file_loaded, tracks_ready)

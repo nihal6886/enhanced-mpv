@@ -3,7 +3,7 @@
 local mp = require("mp")
 local msg = require("mp.msg")
 local options = require("mp.options")
-local opts = { max_visible = 20, end_file_grace = 1.5, reveal = 0.45, creep = true, max_fps = 144 }
+local opts = { max_visible = 20, end_file_grace = 1.5, reveal = 0.45, creep = true, max_fps = 60 }
 options.read_options(opts, "loading_screen")
 
 local function add_module_path(pattern)
@@ -83,6 +83,9 @@ local mouse_blend = 0
 -- Property observers keep the hot tick free of synchronous get_property calls.
 local cached_demuxer_duration = 0
 local cached_mouse = nil
+-- Playback flags mirrored from observers so the readiness poll reads no get_property.
+local cached_pause, cached_core_idle = false, nil
+local cached_paused_for_cache, cached_seeking = false, false
 local reveal_pinned = false
 local target_changed_at = 0
 local raw_stage_status = ""
@@ -99,15 +102,23 @@ local TRAIL_THRESHOLD = 80
 -- The reference motion is tuned at 60 Hz; per-frame constants are normalised
 -- against REFERENCE_FPS so the result is identical at any refresh rate.
 local REFERENCE_FPS = 60
--- The timer follows the display (display-fps, clamped 60..144 Hz).
+-- The timer follows the display (display-fps) up to opts.max_fps, which defaults to
+-- 60 Hz: each sticker move re-uploads a texture, and the reference choreography is
+-- authored at 60 Hz, so extra ticks cost GPU time without adding motion. Raise
+-- max_fps in script-opts/loading_screen.conf to tick faster.
 local tick_interval = 1 / REFERENCE_FPS
--- Readiness probing reads ~10 properties; 30 Hz is plenty at 144 Hz ticks.
-local READY_POLL = 1 / 30
+-- Readiness probing reads a handful of properties. Observers cover the transitions
+-- (core-idle, paused-for-cache, seeking, demuxer cache), so 12 Hz is enough.
+local READY_POLL = 1 / 12
 local last_ready_poll = 0
 -- Sub-pixel deadband: a settled badge or digit is pinned, and an emitted pixel
 -- only changes once the value is more than SETTLE_PX past the rounding edge.
 local SETTLE_PX = 0.35
 local SETTLE_VEL = SETTLE_PX * REFERENCE_FPS
+-- Before file-loaded the GPU is busy with shader and decoder init, so sticker uploads
+-- are rationed: a wider snap band, and at most MOVE_BUDGET_INIT position-only uploads
+-- per tick (largest displacement first). Both apply only until the first reveal.
+local INIT_SNAP_BAND, MOVE_BUDGET_INIT = 2.0, 8
 -- The 80 px reference spacing is calibrated for a 760 px viewport; scale it
 -- with the window so a small window is not empty and 4K is not overpacked.
 local TRAIL_REF_HEIGHT = 760
@@ -122,14 +133,21 @@ local ENTER_OMEGA, ENTER_ZETA = 9, 0.6
 -- rises with distance: short hops stay bouncy, long throws land cleanly.
 local ENTER_ZETA_SPAN = 1500
 local ENTER_INHERIT, MAX_BIRTH_SPEED = 0.35, 1600
+-- Velocity-coupled arc: the inherited velocity is rotated by up to ARC_MAX_RAD,
+-- reaching the maximum at ARC_REF_SPEED px/s, so fast flicks sweep curved paths.
+local ARC_MAX_RAD, ARC_REF_SPEED = 0.42, 700
 -- Deterministic +-8% stiffness spread so the 12 badges do not settle in lockstep.
 local ENTER_JITTER = { 1.00, 0.94, 1.06, 0.97, 1.04, 0.92, 1.08, 0.96, 1.03, 0.95, 1.07, 0.99 }
 -- Retirement: an expired badge is pulled into the head and vanishes underneath
 -- it (older badges sit lower in the stack) instead of popping out of existence.
 local RETIRE_OMEGA, RETIRE_NEAR, RETIRE_MAX = 13, 10, 0.6
+-- The hand-off from the enter spring to the pull into the head blends over this long.
+local RETIRE_BLEND = 0.14
 -- Reveal: badges are flung outward from the screen centre, newest first.
 -- 14 rad/s clears even a centre-stacked badge well inside REVEAL_TOTAL.
 local EXIT_OMEGA, EXIT_STAGGER = 14, 0.008
+-- The fling starts at EXIT_SOFT of full stiffness and reaches it over EXIT_RAMP seconds.
+local EXIT_SOFT, EXIT_RAMP = 0.35, 0.09
 -- The canvas eases in over INTRO_FADE (no black-to-white flash) and badges
 -- start once it is mostly opaque.
 local INTRO_FADE, INTRO_DELAY = 0.16, 0.10
@@ -222,23 +240,57 @@ local function overlay_hide(id)
     mp.command_native({ name = "overlay-remove", id = id })
     state.visible = false
 end
+-- Position-only changes held back while the demuxer is still starting. These
+-- tables are allocated once because the renderer runs every tick.
+local queued_id, queued_badge, queued_x, queued_y, queued_cost = {}, {}, {}, {}, {}
+-- Sends the MOVE_BUDGET_INIT largest queued moves. The rest keep their last sent
+-- pixel (badge.sx/sy is not advanced), so they compete again on the next tick.
+local function flush_queued(queued)
+    local budget = MOVE_BUDGET_INIT
+    if queued < budget then budget = queued end
+    for _ = 1, budget do
+        local best, best_cost = 0, -1
+        for i = 1, queued do
+            if queued_cost[i] > best_cost then best, best_cost = i, queued_cost[i] end
+        end
+        queued_cost[best] = -1
+        local badge = queued_badge[best]
+        badge.sx, badge.sy = queued_x[best], queued_y[best]
+        overlay_put(queued_id[best], badge.asset, queued_x[best], queued_y[best])
+    end
+end
 -- Update order matters. Adds run bottom id first: when the ring shifts (a
 -- spawn or a retirement) id k takes the content id k+1 held, so the sticker is
 -- briefly drawn twice at the same spot, which is invisible. Top-first would
 -- blank one sticker for a rendered frame. Frees run last for the same reason.
+-- A changed asset, a first show or a ring shift is never rationed, so an id can
+-- never show stale content; only position-only moves wait for the budget.
 local function render_sticker_overlays(badges, count)
+    local init = not file_loaded and not fade_started
+    local band = init and INIT_SNAP_BAND or SETTLE_PX
+    local queued = 0
     for id = 23 - count, 22 do
         local badge = badges[23 - id]
         local asset = badge and STICKER_ASSETS[badge.asset]
         if asset and sticker_paths[badge.asset] then
-            local x = CORE.snap(badge.x - asset.w / 2, badge.sx, SETTLE_PX)
-            local y = CORE.snap(badge.y - asset.h / 2, badge.sy, SETTLE_PX)
-            badge.sx, badge.sy = x, y
-            overlay_put(id, badge.asset, x, y)
+            local x = CORE.snap(badge.x - asset.w / 2, badge.sx, band)
+            local y = CORE.snap(badge.y - asset.h / 2, badge.sy, band)
+            local state = overlay_state[id]
+            if init and state and state.visible and state.asset == badge.asset
+                and (state.x ~= x or state.y ~= y) then
+                queued = queued + 1
+                queued_id[queued], queued_badge[queued] = id, badge
+                queued_x[queued], queued_y[queued] = x, y
+                queued_cost[queued] = (x - state.x) ^ 2 + (y - state.y) ^ 2
+            else
+                badge.sx, badge.sy = x, y
+                overlay_put(id, badge.asset, x, y)
+            end
         else
             overlay_hide(id)
         end
     end
+    flush_queued(queued)
     for id = 11, 22 - count do
         overlay_hide(id)
     end
@@ -260,16 +312,16 @@ local function has_rendered_passes()
     return count ~= nil and count >= 2
 end
 local function is_frame_truly_ready()
-    local paused = mp.get_property_native("pause") == true
+    local paused = cached_pause == true
     local restarted = playback_restarted and playback_restart_at ~= nil
         and (mp.get_time() - playback_restart_at) >= 0.12
-    if mp.get_property_native("core-idle") ~= false then
+    if cached_core_idle ~= false then
         -- --pause, prewarm entries and a user pause can leave core-idle true
         -- with a frame already on screen. Only bypass when playback restarted.
         if not (paused and restarted) then return false end
     end
-    if mp.get_property_native("paused-for-cache") == true and not (paused and restarted) then return false end
-    if mp.get_property_native("seeking") == true then return false end
+    if cached_paused_for_cache == true and not (paused and restarted) then return false end
+    if cached_seeking == true then return false end
     if mp.get_property_native("demuxer-via-network") == true then
         local eof = mp.get_property_native("eof-reached") == true
         local duration = mp.get_property_number("duration", 0) or 0
@@ -434,7 +486,13 @@ local function spawn_sticker(born, from_x, from_y, to_x, to_y, vx, vy)
     local b = stickers[img_position]
     b.x, b.y = from_x, from_y
     b.to_x, b.to_y = to_x, to_y
-    b.vx, b.vy = vx or 0, vy or 0
+    -- Velocity-coupled arc: the faster the head was moving, the more the inherited
+    -- velocity is rotated (sign alternates by asset), so a flick sweeps the trail
+    -- along curved paths instead of one straight line. Magnitude is preserved.
+    local speed = math.sqrt((vx or 0) ^ 2 + (vy or 0) ^ 2)
+    local arc = ARC_MAX_RAD * CORE.smoothstep(speed / ARC_REF_SPEED)
+    if b.asset % 2 == 1 then arc = -arc end
+    b.vx, b.vy = CORE.rotate(vx or 0, vy or 0, arc)
     local travel = math.sqrt((to_x - from_x) ^ 2 + (to_y - from_y) ^ 2)
     b.zeta = math.min(1, ENTER_ZETA + (1 - ENTER_ZETA) * travel / ENTER_ZETA_SPAN)
     b.born, b.active, b.spawn_order = born, true, z_index
@@ -486,7 +544,7 @@ local function canvas_alpha(now)
 end
 local function curtain_lift_offset(now, h)
     if not fade_started then return 0 end
-    local progress = CORE.ease_out_cubic(clamp((now - fade_started) / CURTAIN_LIFT, 0, 1))
+    local progress = CORE.smoothstep((now - fade_started) / CURTAIN_LIFT)
     return CORE.round(h * 0.05 * progress)
 end
 local function digit_event(out, x, y, digit, color, band, fs, alpha_hex)
@@ -568,11 +626,20 @@ local function step_badges(now, dt, w, h, cx, cy, count, idle)
             phase = "retire"
         end
         local gx, gy, omega, zeta
+        local hx, hy
         if phase == "exit" then
-            gx, gy, omega, zeta = b.exit_x, b.exit_y, EXIT_OMEGA, 1
+            -- Soft start: stiffness ramps up so the fling accelerates instead of kicking.
+            local ramp = CORE.smoothstep((now - b.exit_at) / EXIT_RAMP)
+            gx, gy, omega, zeta = b.exit_x, b.exit_y, CORE.lerp(EXIT_OMEGA * EXIT_SOFT, EXIT_OMEGA, ramp), 1
         elseif phase == "retire" then
             gx, gy = head and head.x or cache_x, head and head.y or cache_y
-            omega, zeta = RETIRE_OMEGA, 1
+            hx, hy = gx, gy
+            -- Hand off from the badge's own enter spring to the pull into the head over
+            -- RETIRE_BLEND seconds, so neither the target nor the stiffness jumps.
+            local k = CORE.smoothstep((age - TRAIL_LIFETIME) / RETIRE_BLEND)
+            gx, gy = CORE.lerp(b.to_x, gx, k), CORE.lerp(b.to_y, gy, k)
+            omega = CORE.lerp(ENTER_OMEGA * (ENTER_JITTER[b.asset] or 1), RETIRE_OMEGA, k)
+            zeta = CORE.lerp(b.zeta or ENTER_ZETA, 1, k)
         else
             gx, gy = b.to_x, b.to_y
             omega, zeta = ENTER_OMEGA * (ENTER_JITTER[b.asset] or 1), b.zeta or ENTER_ZETA
@@ -587,7 +654,7 @@ local function step_badges(now, dt, w, h, cx, cy, count, idle)
         end
         local done = false
         if phase == "retire" then
-            local ddx, ddy = b.x - gx, b.y - gy
+            local ddx, ddy = b.x - hx, b.y - hy
             done = ddx * ddx + ddy * ddy < RETIRE_NEAR * RETIRE_NEAR
                 or age > TRAIL_LIFETIME + RETIRE_MAX
         elseif phase == "exit" then
@@ -629,6 +696,36 @@ local function update_counter(now, dt, scale)
     cols[2].pos = CORE.tens_position(cols[1].pos)
 end
 
+-- Pointer target for one frame: the idle figure-8 blended toward the
+-- velocity-predicted cursor. Kept out of tick() to stay under LuaJIT's 60-upvalue limit.
+local function pointer_target(now, dt, inv_dt, w, h, cx, cy)
+    -- The pointer arrives through the mouse-pos observer. mpv reports
+    -- hover=false when the pointer leaves the window; with no movement there is
+    -- no mousePos delta, so drive the same cursor along the idle path.
+    local mouse = cached_mouse
+    local hover = mouse and mouse.hover == true
+    if mouse and mouse.x and mouse.y then
+        mouse_x, mouse_y = mouse.x, mouse.y
+        local dx_m, dy_m = mouse_x - previous_mouse_x, mouse_y - previous_mouse_y
+        if hover and math.abs(dx_m) + math.abs(dy_m) > 0.7 then last_mouse_time = now end
+        mouse_vx, mouse_vy = CORE.smooth_velocity(
+            mouse_vx, mouse_vy, dx_m * inv_dt, dy_m * inv_dt, dt, POINTER_VEL_TAU)
+        previous_mouse_x, previous_mouse_y = mouse_x, mouse_y
+    end
+    local idle = not hover or now - last_mouse_time > 0.8
+    local tx, ty = CORE.idle_path(now - started, cx, cy, math.min(w, h))
+    -- Blend idle path -> velocity-predicted pointer instead of switching: the
+    -- target glides to the cursor (fast) and drifts back to the idle path (slow).
+    local blend_goal = idle and 0 or 1
+    local tau = blend_goal > mouse_blend and BLEND_UP or BLEND_DOWN
+    mouse_blend = mouse_blend + (blend_goal - mouse_blend) * (1 - math.exp(-dt / tau))
+    tx = tx + (mouse_x - tx) * mouse_blend
+    ty = ty + (mouse_y - ty) * mouse_blend
+    tx, ty = CORE.predict_target(
+        tx, ty, mouse_vx * mouse_blend, mouse_vy * mouse_blend, POINTER_LEAD_S, POINTER_LEAD_MAX_PX)
+    return tx, ty, idle
+end
+
 local function tick(now)
     if not visible then return end
     if not started then return end
@@ -657,37 +754,10 @@ local function tick(now)
     local w, h = width, height
     local cx, cy, scale = center_and_scale()
     local count = #stickers
-    -- The pointer arrives through the mouse-pos observer. mpv reports
-    -- hover=false when the pointer leaves the window; with no movement there is
-    -- no mousePos delta, so drive the same cursor along the Lissajous idle path.
-    local mouse = cached_mouse
-    local hover = mouse and mouse.hover == true
+    -- The pointer arrives through the mouse-pos observer; pointer_target blends the
+    -- idle figure-8 toward the velocity-predicted cursor.
     local inv_dt = dt > 0 and 1 / dt or 0
-    if mouse and mouse.x and mouse.y then
-        mouse_x, mouse_y = mouse.x, mouse.y
-        local dx_m, dy_m = mouse_x - previous_mouse_x, mouse_y - previous_mouse_y
-        if hover and math.abs(dx_m) + math.abs(dy_m) > 0.7 then last_mouse_time = now end
-        mouse_vx, mouse_vy = CORE.smooth_velocity(
-            mouse_vx, mouse_vy, dx_m * inv_dt, dy_m * inv_dt, dt, POINTER_VEL_TAU)
-        previous_mouse_x, previous_mouse_y = mouse_x, mouse_y
-    end
-    local idle = not hover or now - last_mouse_time > 0.8
-    local t = now - started
-    local angle = t * 0.58
-    local precession = math.sin(t * 0.13) * 0.23
-    local tx = cx + math.min(w, h) * 0.34 * math.sin(angle)
-    tx = cx + (tx - cx) * math.cos(precession) + math.min(w, h) * 0.042 * math.sin(angle * 0.5)
-    local ty = cy + math.min(w, h) * 0.21 * math.sin(angle * 2) +
-        math.min(w, h) * 0.026 * math.cos(angle * 0.5)
-    -- Blend idle path -> velocity-predicted pointer instead of switching: the
-    -- target glides to the cursor (fast) and drifts back to the idle path (slow).
-    local blend_goal = idle and 0 or 1
-    local tau = blend_goal > mouse_blend and BLEND_UP or BLEND_DOWN
-    mouse_blend = mouse_blend + (blend_goal - mouse_blend) * (1 - math.exp(-dt / tau))
-    tx = tx + (mouse_x - tx) * mouse_blend
-    ty = ty + (mouse_y - ty) * mouse_blend
-    tx, ty = CORE.predict_target(
-        tx, ty, mouse_vx * mouse_blend, mouse_vy * mouse_blend, POINTER_LEAD_S, POINTER_LEAD_MAX_PX)
+    local tx, ty, idle = pointer_target(now, dt, inv_dt, w, h, cx, cy)
 
     -- cacheMousePos: exactly 0.1 of the remaining distance per 60 Hz frame,
     -- normalized by dt so neither a dropped frame nor a 144 Hz tick changes the follow speed.
@@ -864,9 +934,18 @@ mp.observe_property("vo-configured", "bool", function(_, value)
     if value then frame_arrived() end
 end)
 mp.observe_property("paused-for-cache", "bool", function(_, value)
+    cached_paused_for_cache = value
     if value == false then frame_arrived() end
 end)
 mp.observe_property("seeking", "bool", function(_, value)
+    cached_seeking = value
+    if value == false then frame_arrived() end
+end)
+mp.observe_property("pause", "bool", function(_, value)
+    cached_pause = value
+end)
+mp.observe_property("core-idle", "bool", function(_, value)
+    cached_core_idle = value
     if value == false then frame_arrived() end
 end)
 mp.observe_property("demuxer-cache-duration", "number", function(_, value)

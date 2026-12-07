@@ -6,6 +6,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const os = require("node:os");
+const { spawnSync } = require("node:child_process");
 
 const ROOT = path.join(__dirname, "..", "..");
 const source = fs.readFileSync(
@@ -70,8 +72,8 @@ test("loading-screen keeps the reference layout: clean minimal canvas and 2-digi
     "tick reads the cached pointer");
   assert.doesNotMatch(source, /mp\.get_property_native\("mouse-pos"\)/,
     "tick must never synchronously poll mouse-pos");
-  assert.match(source, /tx = cx \+ math\.min\(w, h\) \* 0\.34 \* math\.sin\(angle\)/,
-    "idle/outside cursor falls back to a Lissajous path");
+  assert.match(source, /CORE\.idle_path\(now - started, cx, cy, math\.min\(w, h\)\)/,
+    "idle/outside cursor falls back to the figure-8 path");
   // Exactly two digit columns, ones first, tens second, drawn from clipped glyphs.
   assert.match(source, /for place = 1, 0, -1 do/);
   assert.match(source, /\\clip\(/);
@@ -175,8 +177,8 @@ test("overlay-add is dirty-state cached per id: only integer x/y/asset/visibilit
   assert.match(hide, /name = "overlay-remove"/);
   assert.match(hide, /state\.visible = false/);
   // Hysteresis: the emitted pixel comes from CORE.snap and is remembered on the badge.
-  assert.match(source, /local x = CORE\.snap\(badge\.x - asset\.w \/ 2, badge\.sx, SETTLE_PX\)/);
-  assert.match(source, /local y = CORE\.snap\(badge\.y - asset\.h \/ 2, badge\.sy, SETTLE_PX\)/);
+  assert.match(source, /local x = CORE\.snap\(badge\.x - asset\.w \/ 2, badge\.sx, band\)/);
+  assert.match(source, /local y = CORE\.snap\(badge\.y - asset\.h \/ 2, badge\.sy, band\)/);
   assert.match(source, /badge\.sx, badge\.sy = x, y/);
 });
 
@@ -212,7 +214,7 @@ test("timer is paced to display-fps (60..144 Hz) with measured wall-clock dt", (
   assert.match(source, /local dt = CORE\.frame_dt\(now, last_time, 0\.05\)/, "measured dt, clamped to 50 ms");
   assert.match(source, /CORE\.lerp_factor\(TRAIL_LERP, dt, REFERENCE_FPS\)/, "follower is rate-independent");
   assert.match(source, /spawn_sticker\(now - \(steps - k\) \/ REFERENCE_FPS, /);
-  assert.match(source, /local READY_POLL = 1 \/ 30/, "readiness probing does not run at display rate");
+  assert.match(source, /local READY_POLL = 1 \/ 12/, "readiness probing does not run at display rate");
   assert.match(source, /is_frame_truly_ready\(\)/, "readiness contract is preserved");
   assert.match(source, /local MAX_VISIBLE_SECONDS = clamp\(tonumber\(opts\.max_visible\) or 20, 2, 300\)/);
   assert.match(core, /M\.MIN_FPS, M\.MAX_FPS, M\.FALLBACK_FPS = 60, 144, 60/);
@@ -404,4 +406,97 @@ test("every CORE.* helper the loader calls exists in loading-screen-core.lua", (
   for (const name of ["smooth_velocity", "predict_target", "stage_title"]) {
     assert.ok(used.has(name), `loading-screen.lua must still call CORE.${name}`);
   }
+});
+
+test("tick is capped at 60 Hz and sticker uploads are rationed before file-loaded", () => {
+  assert.match(source, /max_fps = 60 \}/, "tick ceiling defaults to 60 Hz; max_fps in script-opts raises it");
+  assert.match(source, /local INIT_SNAP_BAND, MOVE_BUDGET_INIT = 2\.0, 8/);
+  assert.match(source, /local init = not file_loaded and not fade_started/);
+  assert.match(source, /local band = init and INIT_SNAP_BAND or SETTLE_PX/);
+  assert.match(source, /local function flush_queued\(queued\)/);
+  // Only position-only moves wait for the budget; a changed asset or a first show is sent at once.
+  assert.match(source, /state\.asset == badge\.asset\r?\n\s+and \(state\.x ~= x or state\.y ~= y\) then/);
+  assert.equal((source.match(/name = "overlay-add"/g) || []).length, 1, "still a single overlay-add call site");
+});
+
+test("readiness is polled at 12 Hz and reads playback flags from observers", () => {
+  const ready = source.slice(source.indexOf("local function is_frame_truly_ready()"),
+    source.indexOf("local function frame_arrived()"));
+  assert.ok(ready.length > 0);
+  for (const name of ["pause", "core-idle", "paused-for-cache", "seeking"]) {
+    assert.doesNotMatch(ready, new RegExp(`get_property_native\\("${name}"\\)`),
+      `${name} must come from its observer, not a poll`);
+    assert.match(source, new RegExp(`mp\\.observe_property\\("${name}", "bool"`));
+  }
+  assert.match(ready, /cached_core_idle ~= false/, "an unknown core-idle still reads as not ready");
+  assert.match(source, /cached_core_idle = value\r?\n\s+if value == false then frame_arrived\(\) end/,
+    "core-idle turning false re-checks readiness at once, so the slower poll adds no latency");
+});
+
+test("phase changes blend through smoothstep instead of jumping", () => {
+  assert.match(source, /local RETIRE_BLEND = 0\.14/);
+  assert.match(source, /local EXIT_SOFT, EXIT_RAMP = 0\.35, 0\.09/);
+  assert.match(source, /local ARC_MAX_RAD, ARC_REF_SPEED = 0\.42, 700/);
+  assert.match(source, /local k = CORE\.smoothstep\(\(age - TRAIL_LIFETIME\) \/ RETIRE_BLEND\)/);
+  assert.match(source, /local ddx, ddy = b\.x - hx, b\.y - hy/, "retirement is measured against the head, not the blended goal");
+  assert.match(source, /CORE\.lerp\(EXIT_OMEGA \* EXIT_SOFT, EXIT_OMEGA, ramp\)/);
+  assert.match(source, /b\.vx, b\.vy = CORE\.rotate\(vx or 0, vy or 0, arc\)/);
+  assert.match(source, /local progress = CORE\.smoothstep\(\(now - fade_started\) \/ CURTAIN_LIFT\)/);
+  assert.match(source, /local function pointer_target\(now, dt, inv_dt, w, h, cx, cy\)/,
+    "pointer handling stays out of tick() to keep it under LuaJIT's 60-upvalue limit");
+  assert.ok(source.indexOf("local function pointer_target") < source.indexOf("local function tick(now)"));
+});
+
+function findLua() {
+  for (const candidate of [process.env.LUA_BIN, "luajit", "lua"].filter(Boolean)) {
+    const probe = spawnSync(candidate, ["-v"], { encoding: "utf8" });
+    if (probe.status === 0) return candidate;
+  }
+  return null;
+}
+
+const LUA_HARNESS = `
+local scripts, modules = arg[1], arg[2]
+for _, file in ipairs({ scripts .. "/loading-screen.lua", modules .. "/loading-screen-core.lua" }) do
+  local chunk, err = loadfile(file)
+  if not chunk then io.stderr:write("COMPILE FAIL " .. tostring(err) .. "\\n") os.exit(1) end
+end
+package.path = modules .. "/?.lua;" .. package.path
+local core = require("loading-screen-core")
+local function near(a, b) return math.abs(a - b) < 1e-9 end
+assert(core.smoothstep(0) == 0 and core.smoothstep(1) == 1 and near(core.smoothstep(0.5), 0.5), "smoothstep ends")
+assert(core.smoothstep(-3) == 0 and core.smoothstep(7) == 1, "smoothstep clamps")
+assert(core.smoothstep(0.1) < 0.1 and core.smoothstep(0.9) > 0.9, "smoothstep is S-shaped")
+assert(near(core.lerp(10, 20, 0.25), 12.5), "lerp")
+local rx, ry = core.rotate(3, 4, 0.7)
+assert(near(math.sqrt(rx * rx + ry * ry), 5), "rotate preserves magnitude")
+local qx, qy = core.rotate(1, 0, math.pi / 2)
+assert(near(qx, 0) and near(qy, 1), "rotate by a quarter turn")
+local span, cx, cy = 720, 640, 360
+local px, py = core.idle_path(0, cx, cy, span)
+local worst = 0
+for i = 1, 600 * 60 do
+  local x, y = core.idle_path(i / 60, cx, cy, span)
+  assert(math.abs(x - cx) < span * 0.45 and math.abs(y - cy) < span * 0.45, "idle path stays near the centre")
+  worst = math.max(worst, math.sqrt((x - px) ^ 2 + (y - py) ^ 2))
+  px, py = x, y
+end
+assert(worst < 6, "idle path moves under 6 px per 60 Hz frame, got " .. worst)
+print("LOADER_LUA_OK")
+`;
+
+test("loading-screen.lua compiles under the available Lua and the new core helpers behave", (t) => {
+  const lua = findLua();
+  if (!lua) {
+    t.skip("no Lua interpreter found (set LUA_BIN to run this test)");
+    return;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "loader-lua-"));
+  const file = path.join(dir, "harness.lua");
+  fs.writeFileSync(file, LUA_HARNESS);
+  const scripts = path.join(ROOT, "mpv-config", "scripts");
+  const run = spawnSync(lua, [file, scripts, path.join(scripts, "script-modules")], { encoding: "utf8" });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(run.status, 0, `${run.stderr}${run.stdout}`);
+  assert.match(run.stdout, /LOADER_LUA_OK/);
 });
