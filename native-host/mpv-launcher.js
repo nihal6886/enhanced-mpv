@@ -186,6 +186,9 @@ async function materializeSubtitles(payload) {
       // attached; it is only thumbnails.
       if (isStoryboardVtt(text)) return null;
       const converted = convertSubtitle(text, sub.url);
+      // A throttled timedtext reply can be an empty 200. Writing it as a sidecar
+      // would give sid=auto a blank track to select instead of no track at all.
+      if (!String(converted || "").trim()) return null;
       const lang = langFromSub(sub, i);
       const dest = path.join(dir, "web-" + crypto.randomUUID() + "." + lang + ".srt");
       const resolved = path.resolve(dest);

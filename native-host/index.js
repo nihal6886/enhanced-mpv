@@ -561,6 +561,20 @@ async function launchThin(msg, deps = {}) {
       })();
     } else {
       subtitleFiles = raced;
+      // A warm hit launches the direct media URL with ytdl=no, so captions come
+      // only from these sidecars. If every download failed (for example a
+      // throttled timedtext reply), mpv would play with no subtitles at all;
+      // hand the page URL back to ytdl_hook, which resolves captions itself.
+      if (!raced.length && resolved.cacheHit && resolved.useYtdl === false
+        && pendingSubtitles.length && msg.url) {
+        resolved = {
+          ...resolved,
+          playUrl: msg.url,
+          audioUrl: null,
+          headersPayload: {},
+          useYtdl: true,
+        };
+      }
     }
   }
 

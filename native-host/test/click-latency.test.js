@@ -418,4 +418,47 @@ describe("click-path latency regression locks", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("falls back to ytdl_hook when every warm-cache caption download fails", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-warm-subs-fail-"));
+    let spawnArgs = null;
+    const page = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+    const deps = {
+      registryFile: path.join(dir, "players.json"),
+      lockTimeoutMs: 500,
+      retireTimeoutMs: 0,
+      readConfig: () => ({ launchMode: "replace", subtitleLangs: "en,en-US,en-GB" }),
+      resolveLaunchSource: async () => ({
+        videoId: "jNQXAC9IVRw",
+        playUrl: "https://cdn.example.test/video.mp4",
+        audioUrl: null,
+        headersPayload: {},
+        title: "Warm hit",
+        duration: 19,
+        subtitles: [{ url: "https://cdn.example.test/subs/en.vtt", language: "en", name: "English" }],
+        useYtdl: false,
+        cacheHit: true,
+        inFlightWaited: false,
+      }),
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: (_bin, args) => {
+        spawnArgs = args;
+        return { pid: 7010, unref() {} };
+      },
+      isProcessAlive: () => false,
+      processLooksLikeMpv: () => false,
+      sendIpc: async () => ({ error: "success", data: null }),
+      materializeSubtitles: async () => [],
+    };
+
+    try {
+      const res = await launchThin({ action: "launch", url: page }, deps);
+      assert.equal(res.ok, true);
+      assert.ok(spawnArgs.includes("--ytdl=yes"), "captions must come from ytdl_hook when sidecars failed");
+      assert.equal(spawnArgs[spawnArgs.length - 1], page, "mpv must be handed the page URL, not the direct media URL");
+      assert.ok(!spawnArgs.some((arg) => arg.startsWith("--sub-file=")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
