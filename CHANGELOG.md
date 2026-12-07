@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.1 — 2026-12-07
+
+### Fixed
+
+- MSE fallback relay hardening: enforced a `16 MiB` `writableLength` backpressure cap on active client writes (`startMseStreamRelay`), evicted closed/idle-expired relays from `activeMseRelays` via `onClose` and `pushChunk` checks (`mseChunk` now returns `BAD_STATE`), closed relays on host exit/`stdin` end, replayed per-channel `initBuffer`, skipped probes for live MSE relay candidates with paired audio, and targeted `mseStart`/`mseStop` by `frameId`.
+- SSRF & stream-plan hardening: enforced strict loopback rejection in `protocol.js` (`allowLoopback`) and `stream-plan.js` (`isSafePlanUrl` across `parseHls`, `manifestResultFromBody`, and `readHlsMedia` redirects), mapped Shaka `.mpd` masters to `dash`, and flagged `ssaiAds` on browser-captured manifests.
+- Menus, standby & popup fixes: added nested submenus, `menu-back`, 18-row pagination, and `F1` / `Alt+P` / `Alt+Shift+S` bindings in `player-menus.lua` / `input.conf`, waited up to `1500 ms` for `file-loaded` in `superviseStandbyPlayback`, isolated popup video/subtitle radio groups and row-click selection, and skipped the hidden canvas animation loop when unused.
+- Documentation: updated `README.md` architecture diagrams, menu keybinds, `YTDL_HOSTS`, and noted forward-only (no seeking) streaming on the custom non-DRM MSE relay row.
+
 ## 1.7.0 — 2026-12-07
 
 ### Added

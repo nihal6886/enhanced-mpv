@@ -13,7 +13,7 @@
   #define ExtId "oaholhjabdiapfijakeojjjoideniecl"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "1.7.0"
+  #define MyAppVersion "1.7.1"
 #endif
 
 #define HostName "com.enhanced.mpv.host"
