@@ -390,8 +390,12 @@ async function attachSubtitleFiles(files, pipe, deps = {}) {
   const ipcSend = deps.sendIpc || sendIpc;
   let attached = 0;
   for (const file of files) {
+    // materializeSubtitles names sidecars "web-<uuid>.<lang>.srt"; passing the
+    // language here keeps mpv's track list and the auto-selection ranked.
+    const m = String(file).match(/\.([a-zA-Z0-9-]+)\.srt$/i);
+    const lang = m ? m[1] : "";
     try {
-      await ipcSend(["sub-add", file, "auto", "", ""], pipe, 900);
+      await ipcSend(["sub-add", file, "auto", lang, lang || "YouTube"], pipe, 900);
       attached += 1;
     } catch {
       // A missing sidecar must not stop playback.
@@ -533,6 +537,9 @@ async function launchThin(msg, deps = {}) {
           const files = await subtitlePromise;
           if (!files.length) return;
           await waitForPlanIpc(ipcPipe, { ...deps, ipcWaitMs: 2500 });
+          // ytdl_hook init can outlast the 350 ms race: sub-add before
+          // file-loaded is dropped, so wait for the track list to exist.
+          await waitForPlanFileLoaded(ipcPipe, { ...deps, fileLoadedWaitMs: 6000 });
           await attachSubtitleFiles(files, ipcPipe, deps);
         } catch {
           // Late subtitles are a nicety; playback already started without them.
@@ -589,12 +596,17 @@ async function launchThin(msg, deps = {}) {
               players.updateLaunch(registry, recorded.id, { pageUrl: pageUrlForState(msg.url) });
               players.writeRegistry(registryFile, registry);
               if (subtitleFiles.length) {
+                await waitForPlanFileLoaded(recorded.pipe, { ...deps, fileLoadedWaitMs: 6000 });
                 await attachSubtitleFiles(subtitleFiles, recorded.pipe, deps);
               } else if (subtitlePromise) {
                 // Same deferral as a fresh spawn, but on the reused player's pipe.
                 const reusePipe = recorded.pipe;
                 void subtitlePromise
-                  .then((files) => (files.length ? attachSubtitleFiles(files, reusePipe, deps) : null))
+                  .then(async (files) => {
+                    if (!files.length) return null;
+                    await waitForPlanFileLoaded(reusePipe, { ...deps, fileLoadedWaitMs: 6000 });
+                    return attachSubtitleFiles(files, reusePipe, deps);
+                  })
                   .catch(() => {});
               }
             }

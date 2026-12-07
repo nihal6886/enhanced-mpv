@@ -25,6 +25,9 @@ const HOST = "com.enhanced.mpv.host";
 const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov)(?:$|[?#])/i;
 const AUDIO_RE = /\.(aac|m4a)(?:$|[?#])/i;
 const SUB_RE = /\.(vtt|srt|ass|ssa|dfxp|ttml)(?:$|[?#])/i;
+// YouTube timedtext tracks are extensionless: the format lives in ?fmt=vtt.
+const SUB_FMT_RE = /[?&]fmt=(?:vtt|srt|ttml)\b/i;
+const SUB_FMT_KIND_RE = /[?&]fmt=(vtt|srt|ttml)\b/i;
 const CHUNK_RE = /\.(ts|m4s|cmfv|cmfa)(?:$|[?#])/i;
 // Extensionless HLS proxies (site-specific but already captured here) still pass.
 const CAPTURE_HINT_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov|aac|m4a|vtt|srt|ass|ssa|dfxp|ttml|ts|m4s|cmfv|cmfa)(?:$|[?#.])|m3u8_proxy\/(?:audio|video)\//i;
@@ -2622,14 +2625,32 @@ function guessLang(url, headers) {
 const SUB_THUMBNAIL_RE = /(?:^|[/?_.-])(?:thumbs?|thumbnails?|storyboard|sprites?|bif)(?:$|[/?_.-])/i;
 const SUB_IGNORED_KINDS = new Set(["metadata", "chapters", "descriptions", "thumbnails"]);
 
+// A plain sidecar path identifies one track, but every YouTube timedtext
+// rendition shares /api/timedtext and differs only by query. Key those by
+// language/kind/format so 16 caption tracks do not collapse into one.
+function subtitleStorageKey(url) {
+  if (SUB_RE.test(url)) return url.split("?")[0];
+  try {
+    const parsed = new URL(url);
+    const parts = ["lang", "tlang", "kind", "fmt"]
+      .map((name) => parsed.searchParams.get(name))
+      .filter(Boolean);
+    if (parts.length) return parsed.origin + parsed.pathname + "?" + parts.join("&");
+  } catch {
+    // Fall back to the path-only key for relative or malformed URLs.
+  }
+  return url.split("?")[0];
+}
+
 function addSub(tabId, url, extra) {
-  if (!SUB_RE.test(url) && !/ttml|dfxp/i.test(url)) return;
+  const fmtMatch = SUB_FMT_KIND_RE.exec(url);
+  if (!SUB_RE.test(url) && !SUB_FMT_RE.test(url) && !/ttml|dfxp/i.test(url)) return;
   if (AD_RE.test(url) || SUB_THUMBNAIL_RE.test(url)) return;
   const trackKind = extra && typeof extra.kind === "string" ? extra.kind.toLowerCase() : "";
   if (trackKind && SUB_IGNORED_KINDS.has(trackKind)) return;
   const state = getState(tabId);
-  const key = url.split("?")[0];
-  const prev = (state.subs || []).find((s) => s && s.url.split("?")[0] === key) || null;
+  const key = subtitleStorageKey(url);
+  const prev = (state.subs || []).find((s) => s && subtitleStorageKey(s.url) === key) || null;
   const rawLang = (extra && extra.language)
     ? String(extra.language).trim()
     : guessLang(url, extra && extra.headers);
@@ -2646,8 +2667,8 @@ function addSub(tabId, url, extra) {
     url,
     language,
     label,
-    kind: ((url.match(SUB_RE) || [, "vtt"])[1] || "vtt").toLowerCase(),
-  }, (s) => s.url.split("?")[0]);
+    kind: ((url.match(SUB_RE) || [, (fmtMatch && fmtMatch[1]) || "vtt"])[1] || "vtt").toLowerCase(),
+  }, (s) => subtitleStorageKey(s.url));
   persist(tabId);
 }
 
@@ -3158,6 +3179,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               audioTrack: audio.audioTrack,
               audioIsDefault: audio.audioIsDefault,
               languagePreference: audio.languagePreference,
+            });
+          }
+        }
+        // YouTube's playerResponse carries live, authorized captionTracks that
+        // webRequest never sees (timedtext URLs have no .vtt extension).
+        if (Array.isArray(data.captions) && data.captions.length) {
+          for (const cap of data.captions) {
+            if (!cap || typeof cap.url !== "string" || !cap.url) continue;
+            addSub(tabId, cap.url, {
+              language: cap.language || "und",
+              label: cap.label || "",
+              kind: cap.kind || "subtitles",
+              headers: pageCaptureHeaders(state),
             });
           }
         }

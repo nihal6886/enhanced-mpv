@@ -224,6 +224,78 @@ describe("click-path latency regression locks", () => {
     assert.equal(started, 6, "the remaining two attachments must run after a lane frees");
   });
 
+  it("waits for file-loaded before sub-add when sidecars miss the 350 ms race", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-late-sub-"));
+    const sidecar = path.join(dir, "web-late.en.srt");
+    fs.writeFileSync(sidecar, "1\n00:00:00,000 --> 00:00:01,000\nhello\n", "utf8");
+    const startedAt = Date.now();
+    let loaded = false;
+    let loadedAt = 0;
+    const commands = [];
+    const loadTimer = setTimeout(() => {
+      loaded = true;
+      loadedAt = Date.now();
+    }, 800);
+    const deps = {
+      registryFile: path.join(dir, "players.json"),
+      lockTimeoutMs: 500,
+      retireTimeoutMs: 0,
+      readConfig: () => ({ launchMode: "replace" }),
+      resolveLaunchSource: async () => ({
+        playUrl: "https://cdn.example.test/video.mp4",
+        audioUrl: null,
+        headersPayload: {},
+        title: "Late subtitles",
+        duration: 10,
+        useYtdl: false,
+        cacheHit: true,
+        inFlightWaited: false,
+      }),
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => ({ pid: 7002, unref() {} }),
+      isProcessAlive: () => false,
+      processLooksLikeMpv: () => false,
+      sendIpc: async (command) => {
+        commands.push({ command, at: Date.now() });
+        if (command[0] === "get_property" && command[1] === "idle-active") {
+          return { error: "success", data: !loaded };
+        }
+        if (command[0] === "get_property" && command[1] === "filename") {
+          return { error: "success", data: loaded ? "https://cdn.example.test/video.mp4" : "" };
+        }
+        return { error: "success", data: null };
+      },
+      // 400 ms is past the 350 ms race, so the player spawns without --sub-file
+      // and the sidecar has to travel over IPC after the file is open.
+      materializeSubtitles: () => new Promise((resolve) => {
+        setTimeout(() => resolve([sidecar]), 400);
+      }),
+    };
+
+    try {
+      const res = await launchThin({
+        action: "launch",
+        url: "https://example.com/watch",
+        subtitles: [{ url: "https://cdn.example.test/en.vtt", language: "en", label: "English" }],
+      }, deps);
+      assert.equal(res.ok, true);
+
+      for (let i = 0; i < 150 && !commands.some((entry) => entry.command[0] === "sub-add"); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const subAdd = commands.find((entry) => entry.command[0] === "sub-add");
+      assert.ok(subAdd, "the late sidecar must still attach");
+      assert.equal(subAdd.command[3], "en", "the .en.srt filename must supply the language");
+      assert.equal(subAdd.command[4], "en", "the filename language must also become the track title");
+      assert.ok(loadedAt > startedAt, "the fake player must report file-loaded after launch");
+      assert.ok(subAdd.at >= loadedAt,
+        `sub-add fired at ${subAdd.at - startedAt} ms, before file-loaded at ${loadedAt - startedAt} ms`);
+    } finally {
+      clearTimeout(loadTimer);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("bounds the thin launch's in-flight wait and never blocks the spawn on slow subtitles", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-click-"));
     let cacheOptions = null;

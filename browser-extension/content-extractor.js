@@ -51,6 +51,35 @@ function selectedAudioTrack() {
   return null;
 }
 
+function extractCaptionTracks(playerResponse) {
+  const raw = playerResponse &&
+    playerResponse.captions &&
+    playerResponse.captions.playerCaptionsTracklistRenderer &&
+    playerResponse.captions.playerCaptionsTracklistRenderer.captionTracks;
+  if (!Array.isArray(raw) || !raw.length) return [];
+  const out = [];
+  const seen = new Set();
+  for (const track of raw) {
+    if (!track || typeof track.baseUrl !== "string" || !/^https?:\/\//i.test(track.baseUrl)) continue;
+    let url = track.baseUrl;
+    if (!/[?&]fmt=/i.test(url)) {
+      url += (url.includes("?") ? "&" : "?") + "fmt=vtt";
+    }
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const label = (track.name && (track.name.simpleText ||
+      (Array.isArray(track.name.runs) ? track.name.runs.map((r) => r.text || "").join("") : ""))) || "";
+    out.push({
+      url,
+      language: String(track.languageCode || "und"),
+      label: String(label || track.languageCode || "").slice(0, 80),
+      kind: "subtitles",
+    });
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
 function extractStreamingData(playerResponse) {
   if (!playerResponse || !playerResponse.streamingData) return null;
   const formats = [
@@ -128,6 +157,7 @@ function extractStreamingData(playerResponse) {
     videoId: playerResponse.videoDetails?.videoId || "",
     videoStreams,
     audioStreams,
+    captions: extractCaptionTracks(playerResponse),
     selectedAudioTrack: selectedAudioTrack(),
     extractedAt: Date.now(),
   };

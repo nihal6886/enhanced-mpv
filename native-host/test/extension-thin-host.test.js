@@ -1025,6 +1025,48 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     }
   });
 
+  it("ingests captionTracks timedtext URLs into state.subs and the launch payload", async () => {
+    const h = createBackgroundHarness();
+    const tabId = 74;
+    const pageUrl = "https://www.youtube.com/watch?v=abc";
+    h.bg.getState(tabId).page.url = pageUrl;
+    const videoUrl = "https://media.example.test/youtube.mp4";
+    const english = "https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=vtt";
+    const spanish = "https://www.youtube.com/api/timedtext?v=abc&lang=es&fmt=vtt";
+    const tab = { id: tabId, url: pageUrl, title: "Captain video" };
+
+    const response = await new Promise((resolve) => {
+      h.onMessageListeners[0]({
+        type: "extractedStreams",
+        data: {
+          videoStreams: [{
+            url: videoUrl,
+            approxDuration: 60000,
+            height: 720,
+            width: 1280,
+            bitrate: 1000000,
+          }],
+          captions: [
+            { url: english, language: "en", label: "English", kind: "subtitles" },
+            { url: spanish, language: "es", label: "Español", kind: "subtitles" },
+          ],
+        },
+      }, { tab: { id: tabId } }, resolve);
+    });
+
+    assert.equal(response.ok, true);
+    const state = h.bg.getState(tabId);
+    assert.equal(state.subs.length, 2, "every caption track must survive the same timedtext path");
+    assert.deepEqual([...state.subs.map((sub) => sub.url)], [english, spanish]);
+    assert.deepEqual([...state.subs.map((sub) => sub.language)], ["en", "es"]);
+    assert.deepEqual([...state.subs.map((sub) => sub.kind)], ["vtt", "vtt"]);
+
+    const payload = await h.bg.buildPayload(tab, videoUrl, { action: "play" });
+    assert.equal(payload.subtitles.length, 2);
+    assert.deepEqual([...payload.subtitles.map((sub) => sub.url)], [english, spanish]);
+    assert.deepEqual([...payload.subtitles.map((sub) => sub.language)], ["en", "es"]);
+  });
+
   it("launches via sendNativeMessage without HTTP calls", { timeout: 60000 }, async () => {
     const h = createBackgroundHarness();
     const tab = { id: 12, url: "https://www.youtube.com/watch?v=O8yWDJDyu70", title: "Dubbed Video" };
