@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.2 — 2026-12-07
+
+### Fixed
+
+- Deferred `seekPlannedHlsStart` until `file-loaded` in `launchPlanned` (and raised `PLAN_HLS_DURATION_TIMEOUT_MS` to `2500 ms`), fixing skipped HLS resume seeks on cold/slow loads.
+- Prioritized confirmed muxed `AUDIO+VIDEO` masters over un-paired `video-only` rungs and decayed stale captures when fresh `liveTraffic` arrives on the same tab.
+- Kept paused non-DRM MSE relays alive under backpressure (dropping excess chunks past `16 MiB` without evicting open relays) and expanded `isLoopbackUrl` in `sanitizer.js` to cover all `127.0.0.0/8`, `0.0.0.0`, `[::]`, and IPv4-mapped IPv6 addresses while keeping RFC1918 LAN servers allowed.
+
 ## 1.7.1 — 2026-12-07
 
 ### Fixed

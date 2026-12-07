@@ -22,7 +22,7 @@ local opts = {
 }
 options.read_options(opts, "smart_sub_manager")
 
-local USER_AGENT = "EnhancedMPV v1.7.1"
+local USER_AGENT = "EnhancedMPV v1.7.2"
 local OS_API = "https://api.opensubtitles.com/api/v1"
 local last_candidates = {}
 local os_token = nil
