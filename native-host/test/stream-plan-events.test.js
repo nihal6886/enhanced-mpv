@@ -715,6 +715,64 @@ describe("launchPlanned ladder", () => {
     assert.equal(session.closed, true, "the session is closed with the player");
   });
 
+  it("waits for file-loaded before starting seekPlannedHlsStart when load exceeds 1200 ms", async () => {
+    const child = new FakeChild(7732);
+    const durationPollTimes = [];
+    const seekCalls = [];
+    let fileLoadedAt = null;
+    const session = {
+      closed: false,
+      send(command) {
+        if (command[0] === "get_property" && command[1] === "duration") {
+          durationPollTimes.push(Date.now());
+          return Promise.resolve({ error: "success", data: fileLoadedAt !== null ? 3600 : 0 });
+        }
+        if (command[0] === "seek") {
+          seekCalls.push(command);
+          return Promise.resolve({ error: "success", data: null });
+        }
+        return Promise.resolve({ error: "success", data: command[0] === "get_property" ? false : null });
+      },
+      waitForFileLoadedEvent() {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            fileLoadedAt = Date.now();
+            resolve(true);
+          }, 1300);
+        });
+      },
+      close() { this.closed = true; },
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/slow.m3u8", kind: "hls-media" }] },
+    }, () => {}, {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      ipcSession: session,
+      allowLoopback: true,
+      ipcWaitMs: 50,
+      pollMs: 150,
+      noFrameTimeoutMs: 5000,
+      retireTimeoutMs: 10,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/slow.m3u8", { kind: "hls-media", start: 1733 }),
+        fallbacks: [],
+        reasons: [],
+      }),
+    });
+
+    await until(() => seekCalls.length > 0, 4000);
+    child.emit("exit", 0);
+    await pending;
+    assert.ok(fileLoadedAt !== null, "file-loaded must have resolved");
+    assert.ok(durationPollTimes.length >= 1, "duration must be polled after file-loaded");
+    assert.ok(durationPollTimes[0] >= fileLoadedAt,
+      "seekPlannedHlsStart must wait for file-loaded before starting duration polls");
+    assert.deepEqual(seekCalls, [["seek", 1733, "absolute+exact"]]);
+  });
+
   it("emits started before any blocking HLS seek or IPC wait", async () => {    const child = new FakeChild(9182);
     const emitted = [];
     const ipcCalls = [];
@@ -1192,6 +1250,12 @@ describe("launchPlanned ladder", () => {
     const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
     const ipc = async (command) => {
       calls.push(command);
+      if (command[0] === "get_property" && command[1] === "idle-active") {
+        return { error: "success", data: false };
+      }
+      if (command[0] === "get_property" && command[1] === "filename") {
+        return { error: "success", data: "video.m3u8" };
+      }
       if (command[0] === "get_property" && command[1] === "duration") {
         return { error: "success", data: 3600 };
       }

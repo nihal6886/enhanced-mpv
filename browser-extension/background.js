@@ -894,6 +894,48 @@ function isYoutubeMediaUrl(value) {
   } catch { return false; }
 }
 
+const STALE_CANDIDATE_AGE_MS = 15000;
+const MUXED_PRIORITY_BONUS = 1500;
+const STALE_CANDIDATE_PENALTY = 1000;
+
+function videoCapturedAt(v) {
+  return Number(v && (v.capturedAt || v.time)) || 0;
+}
+
+function isMuxedCandidate(v) {
+  return Boolean(v && (
+    v.isMuxedMaster === true ||
+    v.manifestInfo?.isMuxed === true ||
+    v.manifestInfo?.hasAudio === true
+  ));
+}
+
+function isUnpairedHlsVideoOnly(v) {
+  return Boolean(v && v.kind === "hls-video-only" && !v.audioUrl);
+}
+
+function hasFreshOrLiveVideo(videos, now = Date.now()) {
+  const cutoff = now - STALE_CANDIDATE_AGE_MS;
+  return (videos || []).some((v) =>
+    Boolean(v && (v.liveBoosted === true || videoCapturedAt(v) >= cutoff))
+  );
+}
+
+function effectiveVideoScore(v, context = {}) {
+  if (!v) return 0;
+  let score = Number(v.score) || 0;
+  if (context.hasUnpairedVideoOnly && isMuxedCandidate(v)) {
+    score += MUXED_PRIORITY_BONUS;
+  }
+  if (context.hasFreshOrLive) {
+    const capturedAt = videoCapturedAt(v);
+    if (!v.liveBoosted && capturedAt > 0 && context.now - capturedAt > STALE_CANDIDATE_AGE_MS) {
+      score -= STALE_CANDIDATE_PENALTY;
+    }
+  }
+  return score;
+}
+
 function viewState(tabId, pageUrl) {
   const state = getState(tabId);
   const item = pageStreamItem(pageUrl || state.page.url);
@@ -921,15 +963,23 @@ function viewState(tabId, pageUrl) {
       return !masters.some((master) => masterWrapsCandidate(master, v));
     })
     : display;
+  const now = Date.now();
+  const rankContext = {
+    now,
+    hasUnpairedVideoOnly: collapsed.some(isUnpairedHlsVideoOnly),
+    hasFreshOrLive: hasFreshOrLiveVideo(state.videos, now),
+  };
   const byPath = new Map();
   for (const v of collapsed) {
     const key = canonicalPathKey(v.url);
     const existing = byPath.get(key);
-    if (!existing || Number(v.score) > Number(existing.score)) {
+    if (!existing || effectiveVideoScore(v, rankContext) > effectiveVideoScore(existing, rankContext)) {
       byPath.set(key, v);
     }
   }
-  const videos = [...byPath.values()];
+  const videos = [...byPath.values()].sort(
+    (a, b) => effectiveVideoScore(b, rankContext) - effectiveVideoScore(a, rankContext)
+  );
   return {
     videos: item ? [item, ...videos] : videos,
     subs: state.subs,
@@ -3280,47 +3330,89 @@ function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
     bandwidth,
     audioBandwidth: Number((bestAudio && (bestAudio.bandwidth || bestAudio.bitrate)) || (audioInfo && (audioInfo.bandwidth || audioInfo.bitrate))) || 0,
     startTime: Number(video.currentTime) || 0,
-    capturedAt: Number(video.time) || 0,
+    capturedAt: videoCapturedAt(video),
     codecs: (info && info.bestVariantCodecs) || "",
     score: video.score || 0,
+    liveBoosted: video.liveBoosted === true,
     verified: video.verified || false,
     qualities: buildQualityTiers(video, info),
   };
+}
+
+function videoNeedsSeparateAudio(state, video, videos) {
+  if (!video || isMuxedCandidate(video)) return false;
+  const info = video.manifestInfo || null;
+  const masterNeedsAudio = video.kind === "hls-master" && info &&
+    info.isMuxed !== true && info.hasAudio !== true;
+  return masterNeedsAudio ||
+    (video.type !== "youtube-extracted" &&
+      (video.isVideoOnly === true ||
+        isSplitAudioEligibleVideo(video, state.audioStreams, videos)));
 }
 
 function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrack) {
   if (!selectedVideo) return [];
   const selectedKey = selectedVideo.url.split("?")[0];
   const videos = state.videos || [];
-  // FebBox-style sites capture video and audio as two playlists. The audio
-  // sibling is not a display video, so filtering it out here left the host
-  // planner with no audio candidate to pair and the planned launch played
-  // silently. Keep it right behind the video, where the probe race and
-  // splitAudioFor can see it.
-  const selectedInfo = selectedVideo.manifestInfo || null;
-  const selectedMasterNeedsAudio = selectedVideo.kind === "hls-master" && selectedInfo &&
-    selectedInfo.isMuxed !== true && selectedInfo.hasAudio !== true;
-  const selectedNeedsAudio = selectedMasterNeedsAudio ||
-    (selectedVideo.type !== "youtube-extracted" &&
-      (selectedVideo.isVideoOnly === true ||
-        isSplitAudioEligibleVideo(selectedVideo, state.audioStreams, videos)));
-  const audioPool = selectedNeedsAudio
+  const now = Date.now();
+  const displaySources = [];
+  const seenUrls = new Set();
+  for (const video of [
+    selectedVideo,
+    ...videos.filter((v) => isDisplayVideo(v) && v.url.split("?")[0] !== selectedKey),
+  ]) {
+    if (!video || typeof video.url !== "string" || !video.url) continue;
+    if (seenUrls.has(video.url)) continue;
+    seenUrls.add(video.url);
+    const candidate = candidateFromVideo(state, video, titleFallback, selectedAudioTrack);
+    if (!candidate) continue;
+    displaySources.push({ source: video, candidate });
+  }
+  if (!displaySources.length) return [];
+
+  const hasUnpairedVideoOnly = displaySources.some(({ candidate }) => isUnpairedHlsVideoOnly(candidate));
+  const hasFreshOrLive = hasFreshOrLiveVideo([...videos, selectedVideo], now);
+  const rankContext = { now, hasUnpairedVideoOnly, hasFreshOrLive };
+
+  const rankedDisplay = displaySources.map((entry) => {
+    const effective = effectiveVideoScore({
+      ...entry.source,
+      ...entry.candidate,
+      isMuxedMaster: entry.source.isMuxedMaster === true || entry.candidate.isMuxedMaster === true,
+      manifestInfo: entry.source.manifestInfo || entry.candidate.manifestInfo || null,
+      liveBoosted: entry.source.liveBoosted === true || entry.candidate.liveBoosted === true,
+      capturedAt: videoCapturedAt(entry.source) || videoCapturedAt(entry.candidate),
+      score: entry.candidate.score,
+    }, rankContext);
+    return {
+      source: entry.source,
+      candidate: { ...entry.candidate, score: effective },
+      effective,
+    };
+  }).sort((a, b) => b.effective - a.effective);
+
+  // FebBox-style sites capture video and audio as two playlists. Keep the
+  // audio sibling directly behind a split-audio top candidate (or behind the
+  // ranked display videos when a muxed master leads) so the host probe race
+  // and splitAudioFor still see it within the top 8.
+  const top = rankedDisplay[0];
+  const topNeedsAudio = videoNeedsSeparateAudio(state, top.source, videos);
+  const anyNeedsAudio = rankedDisplay.some((entry) => videoNeedsSeparateAudio(state, entry.source, videos));
+  const rawAudioPool = anyNeedsAudio
     ? [...(state.audioStreams || []), ...videos.filter(isAudioCandidateItem)]
     : [];
-  const ordered = [
-    selectedVideo,
-    ...audioPool,
-    ...videos.filter((v) => isDisplayVideo(v) && v.url.split("?")[0] !== selectedKey),
-  ];
-  const seen = new Set();
-  const unique = [];
-  for (const video of ordered) {
-    if (!video || typeof video.url !== "string" || !video.url) continue;
-    if (seen.has(video.url)) continue;
-    seen.add(video.url);
-    unique.push(video);
+  const audioCandidates = [];
+  for (const audio of rawAudioPool) {
+    if (!audio || typeof audio.url !== "string" || !audio.url || seenUrls.has(audio.url)) continue;
+    seenUrls.add(audio.url);
+    const mapped = candidateFromVideo(state, audio, titleFallback, selectedAudioTrack);
+    if (mapped) audioCandidates.push(mapped);
   }
-  return unique.slice(0, 8).map((v) => candidateFromVideo(state, v, titleFallback, selectedAudioTrack)).filter(Boolean);
+
+  const ordered = topNeedsAudio
+    ? [top.candidate, ...audioCandidates, ...rankedDisplay.slice(1).map((entry) => entry.candidate)]
+    : [top.candidate, ...rankedDisplay.slice(1).map((entry) => entry.candidate), ...audioCandidates];
+  return ordered.slice(0, 8);
 }
 
 async function buildPayload(tab, url, extra) {
@@ -3333,9 +3425,20 @@ async function buildPayload(tab, url, extra) {
   // ytdl page URL at launch time, where captionTracks exist.
   const suppliedCandidate = extra?.forcePageUrl !== true && extra?.candidate &&
     typeof extra.candidate.url === "string" && extra.candidate.url ? extra.candidate : null;
+  const now = Date.now();
+  const displayVideos = (state.videos || []).filter(isDisplayVideo);
+  const pickContext = {
+    now,
+    hasUnpairedVideoOnly: displayVideos.some(isUnpairedHlsVideoOnly),
+    hasFreshOrLive: hasFreshOrLiveVideo(state.videos, now),
+  };
+  const bestStateVideo = displayVideos
+    .slice()
+    .sort((a, b) => effectiveVideoScore(b, pickContext) - effectiveVideoScore(a, pickContext))[0] ||
+    state.videos[0] || null;
   const selected = extra?.forcePageUrl === true
     ? pageUrl
-    : (url || (state.videos[0] && state.videos[0].url) || pageUrl);
+    : (url || (bestStateVideo && bestStateVideo.url) || pageUrl);
   const cfg = (await chrome.storage.sync.get("extension")).extension || {};
   const storedVideo = state.videos.find(v => v.url.split("?")[0] === selected.split("?")[0]);
   let selectedVideo = suppliedCandidate

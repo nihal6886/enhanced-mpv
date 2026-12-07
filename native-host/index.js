@@ -888,9 +888,9 @@ function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null
 }
 
 // The HLS start seek is best effort and now runs behind "started": a manifest
-// that never reports a duration must cost 1.2 s at most, not the 4 s it used
-// to add to every dead rung before the launch was even reported.
-const PLAN_HLS_DURATION_TIMEOUT_MS = 1200;
+// that never reports a duration must cost 2.5 s at most after file-loaded, not
+// the 4 s it used to add to every dead rung before the launch was even reported.
+const PLAN_HLS_DURATION_TIMEOUT_MS = 2500;
 const PLAN_HLS_DURATION_POLL_MS = 100;
 
 // Apply an HLS start timestamp only after the manifest duration is known:
@@ -1070,7 +1070,9 @@ async function waitForPlanIpc(target, deps = {}) {
 // sub-add must land after file-loaded: the primary's track list (and sid=auto)
 // only exists once the file is open, and an add issued during the load can be
 // ignored, which reads as "no subtitles". Bounded, best effort, never fatal.
-const PLAN_FILE_LOADED_TIMEOUT_MS = 2000;
+// Cold HLS opens can take ~6 s (Lua's pre-load stall ceiling is 8.5 s), so
+// wait up to 9 s for file-loaded before letting seek/sub-add time out early.
+const PLAN_FILE_LOADED_TIMEOUT_MS = 9000;
 const PLAN_FILE_LOADED_POLL_MS = 50;
 
 async function waitForPlanFileLoaded(target, deps = {}) {
@@ -2410,12 +2412,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       // Raw .vtt/.srt/.ass sidecars are never embedded in a synthesized master,
       // so they attach whenever plan.subs is non-empty, even when the master
       // already carries its audio.
-      const subsPromise = Array.isArray(plan.subs) && plan.subs.length
-        ? getFileLoadedPromise().then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, attachDeps))
-        : Promise.resolve([]);
+      const needsHlsSeek = startSeconds > 0 && isHlsEntry(plan.primary);
+      const needsSubs = Array.isArray(plan.subs) && plan.subs.length > 0;
+      const loaded = (needsHlsSeek || needsSubs) ? getFileLoadedPromise() : Promise.resolve();
       const [hlsSeek, attached] = await Promise.all([
-        seekPlannedHlsStart(plan.primary, ipcPipe, attachDeps),
-        subsPromise,
+        needsHlsSeek
+          ? loaded.then(() => seekPlannedHlsStart(plan.primary, ipcPipe, attachDeps))
+          : seekPlannedHlsStart(plan.primary, ipcPipe, attachDeps),
+        needsSubs
+          ? loaded.then(() => attachPlannedSubtitles(msg, plan.subs, ipcPipe, attachDeps))
+          : Promise.resolve([]),
       ]);
       if (hlsSeek.sought) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=" + String(startSeconds));

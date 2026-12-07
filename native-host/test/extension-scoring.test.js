@@ -489,3 +489,97 @@ describe("extension stream scoring: fMP4 initialization segments", () => {
       `scaled policy weights must differentiate candidates (${playingDash.score} vs ${staleDash.score})`);
   });
 });
+
+describe("extension stream scoring: muxed master priority and stale candidate decay", () => {
+  it("prioritizes muxed or audio-carrying masters (+1500) above unpaired hls-video-only rungs", async () => {
+    const now = Date.now();
+    const cases = [
+      { label: "isMuxedMaster", flags: { isMuxedMaster: true } },
+      { label: "manifestInfo.isMuxed", flags: { manifestInfo: { isMuxed: true } } },
+      { label: "manifestInfo.hasAudio", flags: { manifestInfo: { hasAudio: true } } },
+    ];
+    for (const [idx, item] of cases.entries()) {
+      const tabId = 9600 + idx;
+      const state = bg.getState(tabId);
+      state.page.url = "https://gzip.rousav.tech/watch";
+      const videoOnlyUrl = "https://cdn.example.test/720p/index.m3u8";
+      const muxedUrl = "https://cdn.example.test/master.m3u8";
+      state.videos = [
+        { url: videoOnlyUrl, kind: "hls-video-only", score: 1150, audioUrl: null, time: now },
+        { url: muxedUrl, kind: "hls-master", score: 950, time: now, ...item.flags },
+      ];
+      state.audioStreams = [];
+
+      const ranked = bg.rankedCandidates(state, state.videos[0], "Movie", null);
+      assert.equal(ranked[0].url, muxedUrl, `${item.label}: muxed master must rank first in rankedCandidates`);
+      assert.equal(ranked[0].score, 2450, `${item.label}: muxed master must gain +1500 effective priority`);
+      assert.equal(ranked[1].url, videoOnlyUrl);
+
+      const viewed = bg.viewState(tabId, state.page.url).videos;
+      assert.equal(viewed[0].url, muxedUrl, `${item.label}: viewState must list muxed master first`);
+
+      const payload = await bg.buildPayload({ id: tabId, url: state.page.url, title: "Movie" });
+      assert.equal(payload.url, muxedUrl, `${item.label}: buildPayload must pick muxed master`);
+      assert.equal(payload.candidates[0].url, muxedUrl);
+      assert.equal(state.videos[1].score, 950, "stored score in state.videos must not be mutated");
+    }
+  });
+
+  it("demotes stale non-live candidates (-1000) when a fresh or live-boosted stream exists", async () => {
+    const now = Date.now();
+    const tabId = 9610;
+    const state = bg.getState(tabId);
+    state.page.url = "https://gzip.rousav.tech/watch";
+    const oldServerUrl = "https://direct-server.example.test/stream.m3u8";
+    const newServerUrl = "https://embed-server.example.test/stream.m3u8";
+    state.videos = [
+      { url: oldServerUrl, kind: "hls-media", score: 1150, liveBoosted: false, capturedAt: now - 30000 },
+      { url: newServerUrl, kind: "hls-media", score: 950, liveBoosted: true, capturedAt: now - 1000 },
+    ];
+
+    const ranked = bg.rankedCandidates(state, state.videos[0], "Episode", null);
+    assert.equal(ranked[0].url, newServerUrl, "fresh/live active server stream must move to top");
+    assert.equal(ranked[0].score, 950);
+    assert.equal(ranked[1].url, oldServerUrl);
+    assert.equal(ranked[1].score, 150, "stale trace must decay by -1000");
+
+    const viewed = bg.viewState(tabId, state.page.url).videos;
+    assert.equal(viewed[0].url, newServerUrl, "viewState must surface active server first");
+
+    const payload = await bg.buildPayload({ id: tabId, url: state.page.url, title: "Episode" });
+    assert.equal(payload.url, newServerUrl);
+  });
+
+  it("does not demote stale entries when no fresh or live-boosted candidate exists", () => {
+    const now = Date.now();
+    const tabId = 9611;
+    const state = bg.getState(tabId);
+    state.page.url = "https://gzip.rousav.tech/watch";
+    state.videos = [
+      { url: "https://a.example.test/720p.m3u8", kind: "hls-media", score: 1150, liveBoosted: false, capturedAt: now - 30000 },
+      { url: "https://b.example.test/480p.m3u8", kind: "hls-media", score: 950, liveBoosted: false, capturedAt: now - 25000 },
+    ];
+
+    const ranked = bg.rankedCandidates(state, state.videos[0], "Paused", null);
+    assert.equal(ranked[0].score, 1150);
+    assert.equal(ranked[1].score, 950);
+  });
+
+  it("does not boost a lower-scored muxed master when hls-video-only already has paired audio", () => {
+    const now = Date.now();
+    const tabId = 9612;
+    const state = bg.getState(tabId);
+    state.page.url = "https://gzip.rousav.tech/watch";
+    const pairedUrl = "https://cdn.example.test/1080p/video.m3u8";
+    const muxedUrl = "https://cdn.example.test/480p/master.m3u8";
+    state.videos = [
+      { url: pairedUrl, kind: "hls-video-only", score: 1400, audioUrl: "https://cdn.example.test/audio.m3u8", time: now },
+      { url: muxedUrl, kind: "hls-master", score: 950, isMuxedMaster: true, time: now },
+    ];
+
+    const ranked = bg.rankedCandidates(state, state.videos[0], "Paired", null);
+    assert.equal(ranked[0].url, pairedUrl);
+    assert.equal(ranked[0].score, 1400);
+    assert.equal(ranked[1].score, 950);
+  });
+});
