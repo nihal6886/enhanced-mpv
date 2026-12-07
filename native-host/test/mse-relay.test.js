@@ -8,7 +8,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("http");
 
-const { startMseStreamRelay } = require("../stream-relay");
+const streamRelay = require("../stream-relay");
+const { startMseStreamRelay } = streamRelay;
 const { buildPlan, parseHls, manifestResultFromBody, readHlsMedia } = require("../stream-plan");
 const { handle } = require("../index");
 
@@ -219,4 +220,118 @@ test("parseHls and manifestResultFromBody strip loopback URIs when allowLoopback
   });
   assert.equal(media, null);
   assert.equal(cancelled, true);
+});
+
+test("mse relay invokes onClose once and rejects chunks when active socket hits backpressure", async () => {
+  const closedTokens = [];
+  const relay = await startMseStreamRelay({
+    tracks: [{ kind: "video", mime: "video/mp4", initBase64: Buffer.from("INIT").toString("base64") }],
+    onClose: (t) => closedTokens.push(t),
+  });
+  let req = null;
+  try {
+    let clientRes = null;
+    await new Promise((resolve, reject) => {
+      req = http.get(relay.videoRelayUrl, (res) => {
+        res.pause();
+        clientRes = res;
+        resolve();
+      });
+      req.on("error", (err) => {
+        if (err && err.code !== "ECONNRESET") reject(err);
+      });
+    });
+    assert.ok(clientRes);
+
+    const megabyte = Buffer.alloc(1024 * 1024, 0x61);
+    const results = [];
+    for (let i = 0; i < 24; i += 1) {
+      results.push(relay.pushChunk("video", megabyte));
+    }
+    assert.equal(results[0], true, "initial writes under the cap succeed");
+    assert.equal(results.includes(false), true, "writes stop once writableLength hits 16 MiB");
+  } finally {
+    if (req) req.destroy();
+    relay.close();
+    relay.close();
+  }
+  assert.deepEqual(closedTokens, [relay.token]);
+  assert.equal(relay.pushChunk("video", Buffer.from("AFTER")), false);
+});
+
+test("host mseChunk evicts closed relays and returns BAD_STATE without mseStop", async () => {
+  const origStart = streamRelay.startMseStreamRelay;
+  let capturedRelay = null;
+  streamRelay.startMseStreamRelay = async (opts) => {
+    capturedRelay = await origStart(opts);
+    return capturedRelay;
+  };
+  try {
+    const started = await handle({
+      action: "mseStart",
+      tracks: [{ kind: "video", mime: "video/mp4", initBase64: Buffer.from("INIT").toString("base64") }],
+    });
+    assert.equal(started.ok, true);
+
+    const okChunk = await handle({
+      action: "mseChunk",
+      token: started.token,
+      kind: "video",
+      dataBase64: Buffer.from("CHUNK1").toString("base64"),
+    });
+    assert.equal(okChunk.ok, true);
+
+    // Simulate the 30 s idle timer closing the relay without an mseStop message.
+    capturedRelay.close();
+
+    const rejected = await handle({
+      action: "mseChunk",
+      token: started.token,
+      kind: "video",
+      dataBase64: Buffer.from("CHUNK2").toString("base64"),
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, "BAD_STATE");
+  } finally {
+    streamRelay.startMseStreamRelay = origStart;
+    if (capturedRelay) capturedRelay.close();
+  }
+
+  // Also verify pushChunk() === false evicts a still-registered entry and returns BAD_STATE.
+  let pushCalls = 0;
+  streamRelay.startMseStreamRelay = async () => ({
+    token: "fakeclosed00000000000001",
+    port: 0,
+    videoRelayUrl: "http://127.0.0.1:1/fakeclosed00000000000001/video",
+    audioRelayUrl: "",
+    pushChunk: () => {
+      pushCalls += 1;
+      return false;
+    },
+    endStream: () => {},
+    close: () => {},
+  });
+  try {
+    const started = await handle({ action: "mseStart", tracks: [] });
+    assert.equal(started.ok, true);
+
+    const first = await handle({
+      action: "mseChunk",
+      token: started.token,
+      kind: "video",
+      dataBase64: Buffer.from("CHUNK").toString("base64"),
+    });
+    assert.deepEqual(first, { ok: false, error: "mse relay closed", code: "BAD_STATE", command: [] });
+
+    const second = await handle({
+      action: "mseChunk",
+      token: started.token,
+      kind: "video",
+      dataBase64: Buffer.from("CHUNK").toString("base64"),
+    });
+    assert.deepEqual(second, { ok: false, error: "mse relay not found", code: "BAD_STATE", command: [] });
+    assert.equal(pushCalls, 1, "the evicted token must not call pushChunk again");
+  } finally {
+    streamRelay.startMseStreamRelay = origStart;
+  }
 });

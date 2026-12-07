@@ -517,7 +517,7 @@ A video-only HLS, DASH, or progressive stream is paired with the best audio-only
 | Protected playlists and first segments | Held in an in-memory segment ring in the relay: 32 MiB, or 8 MiB under 8 GiB RAM |
 | SSAI ad pods marked by `#EXT-X-CUE-OUT` or `#EXT-X-DATERANGE` | Stripped within an `EXTINF` duration budget and closed at `#EXT-X-DISCONTINUITY`, so an unclosed marker cannot swallow real content |
 | Live streams | `stream-controller.lua` applies `1.025x` hysteresis catchup: speed up above `5.0 s` of demuxer cache, return to `1.0x` at or below `2.5 s` |
-| Custom non-DRM MSE (`SourceBuffer.appendBuffer` with zero HTTP URLs and no `mediaKeys`) | `media-hook.js` tees init + chunks on demand through a chunked `127.0.0.1` progressive relay (`startMseStreamRelay`) |
+| Custom non-DRM MSE (`SourceBuffer.appendBuffer` with zero HTTP URLs and no `mediaKeys`) | `media-hook.js` tees init + chunks on demand through a forward-only (no seeking) chunked `127.0.0.1` progressive relay (`startMseStreamRelay`) |
 
 ### Subtitles
 

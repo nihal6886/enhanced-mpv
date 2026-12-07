@@ -303,7 +303,10 @@ async function handle(msg, deps = {}) {
     case "copyCommand":
       return launchThin({ ...msg, action: "launch", mode: "play" });
     case "mseStart": {
-      const mseRelay = await relay.startMseStreamRelay({ tracks: msg.tracks || [] });
+      const mseRelay = await relay.startMseStreamRelay({
+        tracks: msg.tracks || [],
+        onClose: (t) => activeMseRelays.delete(t),
+      });
       activeMseRelays.set(mseRelay.token, mseRelay);
       return {
         ok: true,
@@ -316,11 +319,16 @@ async function handle(msg, deps = {}) {
       };
     }
     case "mseChunk": {
-      const entry = activeMseRelays.get(String(msg.token || ""));
+      const token = String(msg.token || "");
+      const entry = activeMseRelays.get(token);
       if (!entry || typeof msg.dataBase64 !== "string" || !msg.dataBase64) {
         return { ok: false, error: "mse relay not found", code: "BAD_STATE", command: [] };
       }
-      entry.pushChunk(msg.kind === "audio" ? "audio" : "video", Buffer.from(msg.dataBase64, "base64"));
+      const pushed = entry.pushChunk(msg.kind === "audio" ? "audio" : "video", Buffer.from(msg.dataBase64, "base64"));
+      if (!pushed) {
+        activeMseRelays.delete(token);
+        return { ok: false, error: "mse relay closed", code: "BAD_STATE", command: [] };
+      }
       return { ok: true, error: null, code: "OK", command: [] };
     }
     case "mseStop": {

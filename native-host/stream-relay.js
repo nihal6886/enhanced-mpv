@@ -1227,6 +1227,9 @@ function startMseStreamRelay(options = {}) {
     const ch = kind === "audio" ? channels.audio : channels.video;
     lastActivity = Date.now();
     if (ch.res && !ch.res.writableEnded) {
+      if ((Number(ch.res.writableLength) || 0) >= MSE_MAX_QUEUED_BYTES) {
+        return false;
+      }
       ch.res.write(buf);
       return true;
     }
@@ -1252,6 +1255,9 @@ function startMseStreamRelay(options = {}) {
     if (closed) return;
     closed = true;
     clearInterval(idleTimer);
+    if (typeof options.onClose === "function") {
+      try { options.onClose(token); } catch { /* ignore */ }
+    }
     endStream();
     try {
       if (typeof server.closeAllConnections === "function") server.closeAllConnections();
