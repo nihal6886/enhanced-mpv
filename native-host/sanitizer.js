@@ -35,8 +35,15 @@ function isSafeUrl(raw) {
 // explicitly opts in.
 function isLoopbackUrl(raw) {
   try {
-    const host = new URL(stripNul(raw).trim()).hostname.toLowerCase();
-    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]" || host.endsWith(".localhost");
+    const host = new URL(stripNul(raw).trim()).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "localhost" ||
+      host.endsWith(".localhost") ||
+      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+      host === "0.0.0.0" ||
+      host === "::" ||
+      host === "::1" ||
+      host === "0:0:0:0:0:0:0:1" ||
+      /^::ffff:(?:127\.|0\.0\.0\.0|7f[0-9a-f]{2}:)/i.test(host);
   } catch {
     return false;
   }

@@ -324,6 +324,10 @@ async function handle(msg, deps = {}) {
       if (!entry || typeof msg.dataBase64 !== "string" || !msg.dataBase64) {
         return { ok: false, error: "mse relay not found", code: "BAD_STATE", command: [] };
       }
+      if (typeof entry.isClosed === "function" && entry.isClosed()) {
+        activeMseRelays.delete(token);
+        return { ok: false, error: "mse relay closed", code: "BAD_STATE", command: [] };
+      }
       const pushed = entry.pushChunk(msg.kind === "audio" ? "audio" : "video", Buffer.from(msg.dataBase64, "base64"));
       if (!pushed) {
         activeMseRelays.delete(token);

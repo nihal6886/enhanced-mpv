@@ -1228,7 +1228,10 @@ function startMseStreamRelay(options = {}) {
     lastActivity = Date.now();
     if (ch.res && !ch.res.writableEnded) {
       if ((Number(ch.res.writableLength) || 0) >= MSE_MAX_QUEUED_BYTES) {
-        return false;
+        // Backpressure is not a closed relay: drop this excess chunk so a
+        // paused player cannot grow memory without bound, and keep the socket
+        // open for the chunks that arrive after playback resumes.
+        return true;
       }
       ch.res.write(buf);
       return true;
@@ -1282,6 +1285,7 @@ function startMseStreamRelay(options = {}) {
         pushChunk,
         endStream,
         close,
+        isClosed: () => closed,
       });
     });
   });

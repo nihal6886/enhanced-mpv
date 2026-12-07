@@ -222,7 +222,7 @@ test("parseHls and manifestResultFromBody strip loopback URIs when allowLoopback
   assert.equal(cancelled, true);
 });
 
-test("mse relay invokes onClose once and rejects chunks when active socket hits backpressure", async () => {
+test("mse relay invokes onClose once and keeps an open socket alive under backpressure", async () => {
   const closedTokens = [];
   const relay = await startMseStreamRelay({
     tracks: [{ kind: "video", mime: "video/mp4", initBase64: Buffer.from("INIT").toString("base64") }],
@@ -249,14 +249,95 @@ test("mse relay invokes onClose once and rejects chunks when active socket hits 
       results.push(relay.pushChunk("video", megabyte));
     }
     assert.equal(results[0], true, "initial writes under the cap succeed");
-    assert.equal(results.includes(false), true, "writes stop once writableLength hits 16 MiB");
+    assert.equal(results.includes(false), false, "backpressure drops chunks without closing the relay");
+    assert.equal(relay.isClosed(), false, "a slow client must not close the relay");
+    assert.equal(relay.pushChunk("video", Buffer.from("AFTER")), true);
   } finally {
     if (req) req.destroy();
     relay.close();
     relay.close();
   }
   assert.deepEqual(closedTokens, [relay.token]);
+  assert.equal(relay.isClosed(), true);
   assert.equal(relay.pushChunk("video", Buffer.from("AFTER")), false);
+});
+
+test("host mseChunk does not evict an open relay under backpressure", async () => {
+  const origStart = streamRelay.startMseStreamRelay;
+  let capturedRelay = null;
+  streamRelay.startMseStreamRelay = async (opts) => {
+    capturedRelay = await origStart(opts);
+    return capturedRelay;
+  };
+  let req = null;
+  try {
+    const started = await handle({
+      action: "mseStart",
+      tracks: [{ kind: "video", mime: "video/mp4", initBase64: Buffer.from("INIT").toString("base64") }],
+    });
+    assert.equal(started.ok, true);
+
+    let clientRes = null;
+    await new Promise((resolve, reject) => {
+      req = http.get(capturedRelay.videoRelayUrl, (res) => {
+        res.pause();
+        clientRes = res;
+        resolve();
+      });
+      req.on("error", (err) => {
+        if (err && err.code !== "ECONNRESET") reject(err);
+      });
+    });
+    assert.ok(clientRes);
+
+    const megabyte = Buffer.alloc(1024 * 1024, 0x61);
+    const dataBase64 = megabyte.toString("base64");
+    const results = [];
+    for (let i = 0; i < 24; i += 1) {
+      results.push(await handle({
+        action: "mseChunk",
+        token: started.token,
+        kind: "video",
+        dataBase64,
+      }));
+    }
+    assert.equal(results.every((r) => r.ok === true), true,
+      "excess chunks are acknowledged while the relay stays registered");
+    assert.equal(capturedRelay.isClosed(), false);
+
+    const stopped = await handle({ action: "mseStop", token: started.token });
+    assert.equal(stopped.ok, true);
+  } finally {
+    streamRelay.startMseStreamRelay = origStart;
+    if (req) req.destroy();
+    if (capturedRelay) capturedRelay.close();
+  }
+});
+
+test("isLoopbackUrl rejects all literal loopback forms but keeps RFC1918 hosts", () => {
+  const { isLoopbackUrl } = require("../sanitizer");
+  for (const url of [
+    "http://127.0.0.2/",
+    "http://127.255.0.1/",
+    "http://0.0.0.0/",
+    "http://[::]/",
+    "http://[::ffff:7f00:1]/",
+  ]) {
+    assert.equal(isLoopbackUrl(url), true, url + " is loopback");
+  }
+  for (const url of [
+    "http://localhost/",
+    "http://[::1]/",
+  ]) {
+    assert.equal(isLoopbackUrl(url), true, url + " is loopback");
+  }
+  for (const url of [
+    "http://192.168.1.10/",
+    "http://10.0.0.5/",
+    "http://172.16.0.9/",
+  ]) {
+    assert.equal(isLoopbackUrl(url), false, url + " stays allowed for LAN media servers");
+  }
 });
 
 test("host mseChunk evicts closed relays and returns BAD_STATE without mseStop", async () => {
