@@ -533,7 +533,18 @@ async function launchThin(msg, deps = {}) {
     .slice(0, THIN_SUBTITLE_LIMIT);
   let subtitleFiles = [];
   let subtitlePromise = null;
+  const subtitleSkips = [];
   if (pendingSubtitles.length) {
+    // The launch log is the only evidence a maintainer has when captions go
+    // missing, so every skipped sidecar reports a fixed reason token.
+    const logThin = deps.appendLaunchLog || appendLaunchLog;
+    const logLine = (text) => {
+      try {
+        logThin(text);
+      } catch {
+        // never block playback on logging
+      }
+    };
     // Fetching sidecars normally takes a few dozen ms. The budget is deliberately
     // larger than a click: a file that misses it can only be sub-add'ed over IPC
     // later, and on a one-shot launch the host has already exited by then.
@@ -541,6 +552,7 @@ async function launchThin(msg, deps = {}) {
       .then(() => (deps.materializeSubtitles || materializeSubtitles)({
         subtitles: pendingSubtitles,
         headers: msg.headers,
+        onSkip: (reason) => subtitleSkips.push(String(reason)),
       }))
       .then((files) => (Array.isArray(files) ? files : []))
       .catch(() => []);
@@ -549,6 +561,7 @@ async function launchThin(msg, deps = {}) {
       void (async () => {
         try {
           const files = await subtitlePromise;
+          logLine("subtitle-sidecar late: " + files.length + " of " + pendingSubtitles.length);
           if (!files.length) return;
           await waitForPlanIpc(ipcPipe, { ...deps, ipcWaitMs: 2500 });
           // ytdl_hook init can outlast the subtitle budget: sub-add before
@@ -561,6 +574,11 @@ async function launchThin(msg, deps = {}) {
       })();
     } else {
       subtitleFiles = raced;
+      const skipCounts = new Map();
+      for (const reason of subtitleSkips) skipCounts.set(reason, (skipCounts.get(reason) || 0) + 1);
+      for (const [reason, count] of skipCounts) {
+        logLine("subtitle-sidecar skipped: " + reason + " x" + count);
+      }
       // A warm hit launches the direct media URL with ytdl=no, so captions come
       // only from these sidecars. If every download failed (for example a
       // throttled timedtext reply), mpv would play with no subtitles at all;
@@ -574,6 +592,7 @@ async function launchThin(msg, deps = {}) {
           headersPayload: {},
           useYtdl: true,
         };
+        logLine("subtitle-fallback: ytdl_hook (0 of " + pendingSubtitles.length + " sidecars)");
       }
     }
   }

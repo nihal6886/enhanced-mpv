@@ -160,6 +160,19 @@ function downloadBuffer(url, headers, timeoutMs) {
   });
 }
 
+// One fixed token per skip so a launch log can say why a caption never became
+// a sidecar without echoing a URL, a query string, a header or a body.
+function subtitleSkipReason(error) {
+  const message = String((error && error.message) || "");
+  const status = /^download failed: (\d{3})$/.exec(message);
+  if (status) return "http-status " + status[1];
+  if (message === "timeout") return "timeout";
+  if (message.startsWith("unsafe")) return "unsafe-url";
+  const code = error && typeof error.code === "string" ? error.code : "";
+  if (/^[A-Z0-9_]{2,32}$/.test(code)) return "network " + code;
+  return "network unknown";
+}
+
 function langFromSub(sub, index) {
   const lang = String(sub.language || sub.lang || "und")
     .replace(/[^a-zA-Z0-9-]/g, "")
@@ -177,26 +190,47 @@ async function materializeSubtitles(payload) {
     const idx = f.indexOf(":");
     if (idx > 0) headers[f.slice(0, idx).trim()] = f.slice(idx + 1).trim();
   }
+  // Optional and diagnostic only: a throwing callback must never change what
+  // reaches the player, and an absent one keeps the old behavior exactly.
+  const notifySkip = typeof payload.onSkip === "function" ? payload.onSkip : null;
+  const report = (reason) => {
+    if (!notifySkip) return;
+    try {
+      notifySkip(reason);
+    } catch {
+      // diagnostics never break playback
+    }
+  };
   const downloaded = await Promise.all(subs.map(async (sub, i) => {
-    if (!sub || !sub.url || !isSafeUrl(sub.url)) return null;
+    if (!sub || !sub.url || !isSafeUrl(sub.url)) {
+      report("unsafe-url");
+      return null;
+    }
     try {
       const buf = await downloadBuffer(sub.url, headers, 10000);
       const text = buf.toString("utf8");
       // Storyboard/sprite VTT would otherwise be written as a subtitle and
       // attached; it is only thumbnails.
-      if (isStoryboardVtt(text)) return null;
+      if (isStoryboardVtt(text)) {
+        report("storyboard");
+        return null;
+      }
       const converted = convertSubtitle(text, sub.url);
       // A throttled timedtext reply can be an empty 200. Writing it as a sidecar
       // would give sid=auto a blank track to select instead of no track at all.
-      if (!String(converted || "").trim()) return null;
+      if (!String(converted || "").trim()) {
+        report("empty");
+        return null;
+      }
       const lang = langFromSub(sub, i);
       const dest = path.join(dir, "web-" + crypto.randomUUID() + "." + lang + ".srt");
       const resolved = path.resolve(dest);
       if (!resolved.startsWith(path.resolve(dir) + path.sep)) return null;
       fs.writeFileSync(resolved, converted, "utf8");
       return resolved;
-    } catch {
+    } catch (error) {
       // skip failed subtitle
+      report(subtitleSkipReason(error));
     }
     return null;
   }));
@@ -476,6 +510,7 @@ module.exports = {
   resumeStart,
   resolveYtdlFormat,
   materializeSubtitles,
+  subtitleSkipReason,
   cleanStaleTempSubs,
   launchLogPath,
   appendLaunchLog,

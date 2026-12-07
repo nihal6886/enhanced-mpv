@@ -71,6 +71,21 @@ function cleanup(dir) {
   } catch { /* Windows may still hold the registry file */ }
 }
 
+// Every fake launch log in this file also feeds this list so one test can
+// assert that no line ever carries a URL, a query, or a header.
+const allLogLines = [];
+
+function makeLogCapture() {
+  const lines = [];
+  return {
+    lines,
+    append(text) {
+      lines.push(text);
+      allLogLines.push(text);
+    },
+  };
+}
+
 function writeSidecar(dir, name = "web-fixed.en.srt") {
   const file = path.join(dir, name);
   fs.writeFileSync(file, "1\n00:00:00,000 --> 00:00:01,000\nhello\n", "utf8");
@@ -424,5 +439,111 @@ describe("launchThin warm-click caption fallback", () => {
       cleanup(dir);
       cleanup(cacheDir);
     }
+  });
+
+  it("logs one line per distinct skip reason and the fallback line", async () => {
+    const log = makeLogCapture();
+    const { dir, deps } = makeDeps({
+      appendLaunchLog: (text) => log.append(text),
+      materializeSubtitles: async (payload) => {
+        payload.onSkip("http-status 429");
+        payload.onSkip("http-status 429");
+        payload.onSkip("http-status 429");
+        payload.onSkip("empty");
+        return [];
+      },
+    });
+    try {
+      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      assert.equal(res.ok, true);
+      assert.deepEqual(log.lines, [
+        "subtitle-sidecar skipped: http-status 429 x3",
+        "subtitle-sidecar skipped: empty x1",
+        "subtitle-fallback: ytdl_hook (0 of 1 sidecars)",
+      ]);
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("no fallback line when at least one sidecar survived", async () => {
+    const log = makeLogCapture();
+    const { dir, deps } = makeDeps({
+      appendLaunchLog: (text) => log.append(text),
+      materializeSubtitles: async (payload) => {
+        payload.onSkip("empty");
+        return [writeSidecar(dir)];
+      },
+    });
+    try {
+      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      assert.equal(res.ok, true);
+      assert.deepEqual(log.lines, ["subtitle-sidecar skipped: empty x1"]);
+      assert.ok(!log.lines.some((line) => line.startsWith("subtitle-fallback")));
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("late path logs the outcome and adds no IPC", async () => {
+    const log = makeLogCapture();
+    const commands = [];
+    let loaded = false;
+    let loadedAt = 0;
+    const loadTimer = setTimeout(() => {
+      loaded = true;
+      loadedAt = Date.now();
+    }, 2400);
+    let materializeTimer = null;
+    let sidecar = null;
+    const { dir, deps } = makeDeps({
+      appendLaunchLog: (text) => log.append(text),
+      sendIpc: async (command) => {
+        commands.push({ command, at: Date.now() });
+        if (command[0] === "get_property" && command[1] === "idle-active") {
+          return { error: "success", data: !loaded };
+        }
+        if (command[0] === "get_property" && command[1] === "filename") {
+          return { error: "success", data: loaded ? "late" : "" };
+        }
+        return { error: "success", data: null };
+      },
+      // Past the 1500 ms budget, so the spawn cannot carry --sub-file.
+      materializeSubtitles: () => new Promise((resolve) => {
+        materializeTimer = setTimeout(() => resolve([sidecar]), 2500);
+      }),
+    });
+    sidecar = writeSidecar(dir, "web-late.en.srt");
+    let spawnArgs = [];
+    deps.spawn = (_bin, args) => { spawnArgs = args; return { pid: 7400, unref() {} }; };
+    try {
+      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      assert.equal(res.ok, true);
+      assert.ok(!spawnArgs.some((arg) => arg.startsWith("--sub-file=")));
+
+      for (let i = 0; i < 250; i += 1) {
+        if (log.lines.includes("subtitle-sidecar late: 1 of 1")
+          && commands.some((entry) => entry.command[0] === "sub-add")) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(log.lines.includes("subtitle-sidecar late: 1 of 1"));
+      const subAdd = commands.find((entry) => entry.command[0] === "sub-add");
+      assert.ok(subAdd, "the late sidecar must still attach");
+      assert.ok(loadedAt > 0, "the fake player must report file-loaded");
+      assert.ok(subAdd.at >= loadedAt, "sub-add must wait for file-loaded");
+      assert.ok(commands.every((entry) => entry.at >= loadedAt),
+        "the late path must send no IPC before file-loaded");
+    } finally {
+      clearTimeout(loadTimer);
+      if (materializeTimer) clearTimeout(materializeTimer);
+      cleanup(dir);
+    }
+  });
+
+  it("log lines never contain a URL", async () => {
+    for (const line of allLogLines) {
+      assert.ok(!/https?:|\?|=|127\.0\.0\.1/.test(line), "a launch log line leaked: " + line);
+    }
+    assert.ok(allLogLines.length > 0, "the capture must actually see log lines");
   });
 });
