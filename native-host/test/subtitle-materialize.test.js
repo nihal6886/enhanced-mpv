@@ -131,6 +131,48 @@ describe("materializeSubtitles", () => {
     }
   });
 
+  it("never writes a cue-less caption as a sidecar", async () => {
+    // Measured: "WEBVTT\nKind: captions\nLanguage: en\n\n" and a NOTE-only
+    // body both convert to "" (length 0), so the existing blank guard already
+    // drops them. This pins that behavior for every cue-less shape.
+    const server = await serve((req, res) => {
+      res.statusCode = 200;
+      if (req.url.startsWith("/headers-only")) {
+        res.end("WEBVTT\nKind: captions\nLanguage: en\n\n");
+        return;
+      }
+      if (req.url.startsWith("/note-only")) {
+        res.end("WEBVTT\n\nNOTE just a comment\n");
+        return;
+      }
+      if (req.url.startsWith("/cue.srt")) {
+        res.end("1\n00:00:01,000 --> 00:00:02,000\nhello srt\n");
+        return;
+      }
+      res.end("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhello vtt\n");
+    });
+    const base = "http://127.0.0.1:" + server.address().port;
+    let files = [];
+    try {
+      files = await materializeSubtitles({
+        subtitles: [
+          { url: base + "/headers-only.vtt", language: "en" },
+          { url: base + "/note-only.vtt", language: "en-gb" },
+          { url: base + "/cue.vtt", language: "en-au" },
+          { url: base + "/cue.srt", language: "en-ca" },
+        ],
+      });
+      assert.equal(files.length, 2, "only the two real cues become sidecars");
+      for (const file of files) assert.ok(fs.statSync(file).size > 0);
+      const texts = files.map((file) => fs.readFileSync(file, "utf8"));
+      assert.ok(texts.some((text) => text.includes("hello vtt")));
+      assert.ok(texts.some((text) => text.includes("hello srt")));
+    } finally {
+      for (const file of files) fs.rmSync(file, { force: true });
+      server.close();
+    }
+  });
+
   it("maps every download error to one fixed reason token", () => {
     const status = (code) => Object.assign(new Error("download failed: " + code), {});
     const networked = (code) => Object.assign(new Error("read ECONNRESET"), { code });
