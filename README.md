@@ -184,7 +184,7 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 | <kbd>&lt;</kbd> <kbd>&gt;</kbd> / <kbd>PgUp</kbd> <kbd>PgDn</kbd> / <kbd>n</kbd> <kbd>N</kbd> | Previous / next playlist item |
 | <kbd>e</kbd> | Next episode now |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> / <kbd>Ctrl</kbd>+<kbd>L</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> | Open file / URL / subtitle |
-| <kbd>Ctrl</kbd>+<kbd>B</kbd> | Save bookmark |
+| <kbd>Ctrl</kbd>+<kbd>B</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> | Save bookmark / show bookmarks |
 | <kbd>s</kbd> / <kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>S</kbd> | Screenshot: video / window / with subtitles (saved to `~/Pictures/mpv-shots`) |
 
 </details>
@@ -196,6 +196,7 @@ All bindings live in [`mpv-config/input.conf`](mpv-config/input.conf) and [`play
 |---|---|
 | <kbd>q</kbd> / <kbd>Shift</kbd>+<kbd>Q</kbd> | Quality tiers menu / sources and mirrors menu (note: `q` does not quit) |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>A</kbd> / <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Audio menu / subtitle menu |
+| <kbd>F1</kbd> / <kbd>Alt</kbd>+<kbd>P</kbd> / <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | Main menu / profiles menu / subtitle menu |
 | Arrows or <kbd>j</kbd> <kbd>k</kbd>, <kbd>Enter</kbd>, <kbd>Esc</kbd> | Navigate, select, close an open menu |
 | <kbd>A</kbd> / <kbd>c</kbd> / <kbd>C</kbd> / <kbd>v</kbd> | Cycle audio / subtitle forward / subtitle back / toggle subtitles |
 | <kbd>z</kbd> / <kbd>x</kbd> / <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Subtitle delay -0.1 s / +0.1 s / reset |
@@ -485,7 +486,7 @@ A deterministic scorer ranks every captured stream. Weights can be calibrated of
 - **Live traffic**, the strongest signal. If the browser is downloading segments for a manifest, that manifest beats stubs and dead playlists.
 - **Muxed masters** over proxy wrappers.
 - **Archetype priors.** `player-taxonomy.js` identifies CDN/player archetypes for cold starts.
-- **Clean page URLs.** For pages yt-dlp supports (YouTube, Vimeo, Twitch, Reddit, X, Dailymotion, Bilibili), the page URL is used instead of raw chunk URLs.
+- **Clean page URLs.** For pages yt-dlp supports (YouTube, Instagram, TikTok, Vimeo, Twitch, Reddit, X, Dailymotion, Bilibili, SoundCloud, Niconico), the page URL is used instead of raw chunk URLs.
 
 **What is filtered out**
 
