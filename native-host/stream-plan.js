@@ -614,7 +614,11 @@ async function verifySignedCandidate(candidate, options = {}) {
     let mediaParsed = parsed;
     let fetchedVariant = null;
     if (parsed.kind === "hls-master") {
-      const variant = parsed.variants[0];
+      // Verify the variant planEntry will launch (same pickVariant inputs), so the
+      // segment check proves the stream that plays and planEntry can reuse the
+      // fetched body. Without a hint (or a pick) the first variant is checked.
+      const hint = options.variantHint || {};
+      const variant = pickVariant(parsed.variants, hint.currentHeight, hint.maxHeight) || parsed.variants[0];
       if (!variant || !variant.url) {
         return fail("media segment missing", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
       }
@@ -946,6 +950,13 @@ async function probeRace(candidates, options = {}) {
 // Dolby Vision profile 5 renders wrong without libplacebo; prefer a compatible
 // rung, but fail forward to it when it is the only variant.
 const UNSUPPORTED_CODECS_RE = /(?:^|[,\s])(?:dvhe|dvh1)\.0?5(?:[.,\s]|$)/i;
+// Page height the player is showing now: the one input pickVariant needs that
+// both the verifier and planEntry must read identically.
+function intentCurrentHeight(intent) {
+  return intent.currentHeight ||
+    (intent.nowPlaying && (intent.nowPlaying.height || intent.nowPlaying.videoHeight));
+}
+
 function pickVariant(variants, currentHeight, maxHeight) {
   const list = Array.isArray(variants) ? variants.filter((variant) => variant && variant.url) : [];
   const supported = list.filter((variant) => !UNSUPPORTED_CODECS_RE.test(String(variant.codecs || "")));
@@ -1099,8 +1110,7 @@ async function planEntry(result, intent, prefs, options) {
   }
   const parsed = result.parsed;
   const baseUrl = result.effectiveUrl || result.candidate.url;
-  const currentHeight = intent.currentHeight ||
-    (intent.nowPlaying && (intent.nowPlaying.height || intent.nowPlaying.videoHeight));
+  const currentHeight = intentCurrentHeight(intent);
   const variant = parsed && parsed.kind === "hls-master" ? pickVariant(parsed.variants, currentHeight, prefs.maxHeight) : null;
   const url = variant ? variant.url : result.candidate.url;
   // A signed master's variant was already fetched (and its first segment
@@ -1749,7 +1759,10 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
         ? { results: [liveDirectResult(candidates[0])], winner: null, elapsedMs: 0 }
         : skipSignedProbe
           ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
-          : await verifyCandidates(candidates, options);
+          : await verifyCandidates(candidates, {
+            ...options,
+            variantHint: { currentHeight: intentCurrentHeight(intent), maxHeight: prefs.maxHeight },
+          });
   const playable = race.results.filter((result) => result.ok && !isAudioOnlyResult(result) && !previewGate(result, intent));
   let winner = race.winner && !isAudioOnlyResult(race.winner) && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {

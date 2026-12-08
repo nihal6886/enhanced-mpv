@@ -477,3 +477,37 @@ test("a warm prepared plan synthesizes a master for audio that arrived after the
     try { fs.unlinkSync(localPath); } catch { /* already gone */ }
   }
 });
+
+// The segment check must prove the variant that will actually play. The old
+// verifier always fetched variants[0] (here the 360p rung) and planEntry then
+// fetched the picked 1080p playlist as a fourth, unverified request.
+test("signed master: verifies the picked variant and plans it from the same fetch", async () => {
+  const master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8?sign=a\n" +
+    "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nhigh.m3u8?sign=a\n";
+  const mediaFor = (tag) => "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-" + tag + ".ts?sign=a\n#EXT-X-ENDLIST\n";
+  const run = async (intentExtra) => {
+    const calls = [];
+    const fetchMock = async (url, init) => {
+      calls.push(url.replace("https://cdn.test/", "") + (init.headers && init.headers.Range ? " [Range]" : ""));
+      if (url.includes("master.m3u8")) return fakeResponse({ body: master, headers: HLS_TYPE, url });
+      if (url.includes("low.m3u8")) return fakeResponse({ body: mediaFor("L"), headers: HLS_TYPE, url });
+      if (url.includes("high.m3u8")) return fakeResponse({ body: mediaFor("H"), headers: HLS_TYPE, url });
+      return fakeResponse({ status: 206, body: Buffer.alloc(64, 1), url });
+    };
+    const plan = await buildPlan({
+      candidates: [signedVideo({ url: "https://cdn.test/master.m3u8?sign=a", kind: "hls-master" })],
+      ...intentExtra,
+    }, {}, { fetch: fetchMock, verifiedPrimary: true, verifySegmentFetch: true, pageRung: false });
+    return { plan, calls };
+  };
+  const picked = await run({ currentHeight: 1080 });
+  assert.equal(picked.plan.primary.url, "https://cdn.test/high.m3u8?sign=a");
+  assert.deepEqual(picked.calls, ["master.m3u8?sign=a", "high.m3u8?sign=a", "seg-H.ts?sign=a [Range]"]);
+  const viaNowPlaying = await run({ nowPlaying: { height: 1080 } });
+  assert.deepEqual(viaNowPlaying.calls, picked.calls);
+  // No page height: nothing is picked, the master launches as-is and the
+  // verifier keeps checking the first variant exactly as before.
+  const unknown = await run({});
+  assert.equal(unknown.plan.primary.kind, "hls-master");
+  assert.deepEqual(unknown.calls, ["master.m3u8?sign=a", "low.m3u8?sign=a", "seg-L.ts?sign=a [Range]"]);
+});
