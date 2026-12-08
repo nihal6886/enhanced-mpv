@@ -2956,6 +2956,24 @@ function startClipboardWatch() {
   if (typeof timer.unref === "function") timer.unref();
 }
 
+// The sweep is a synchronous readdir of os.tmpdir(), which can hold thousands of
+// entries on Windows. A host is spawned per click, so run it from an unref'd
+// timer after the first message has had the event loop instead of before stdin
+// is attached.
+const STARTUP_SWEEP_DELAY_MS = 2000;
+function scheduleStartupSweep(deps = {}) {
+  const sweep = deps.sweep || sweepSynthesizedMasters;
+  const config = deps.readConfig || readConfig;
+  const setTimer = deps.setTimer || setTimeout;
+  const timer = setTimer(() => {
+    try {
+      sweep({ synthesizedMasterTtlMs: config().synthesizedMasterTtlMs });
+    } catch { /* best effort */ }
+  }, STARTUP_SWEEP_DELAY_MS);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return timer;
+}
+
 function main() {
   if (process.argv.includes("--prepare-worker")) {
     prepareCache.runPrepareWorkerFromArgv(process.argv)
@@ -2974,9 +2992,7 @@ function main() {
   ensureDir(configDir());
   // Remove masters a previous hover prepared but the click never used; the
   // prepare worker's own TTL timer cannot outlive the worker process.
-  try {
-    sweepSynthesizedMasters({ synthesizedMasterTtlMs: readConfig().synthesizedMasterTtlMs });
-  } catch { /* best effort */ }
+  scheduleStartupSweep();
   if (process.argv.includes("--clipboard-watch")) {
     startClipboardWatch();
   }
@@ -3049,4 +3065,6 @@ module.exports = {
   pageUrlForState,
   playerWindowVisible,
   players,
+  scheduleStartupSweep,
+  STARTUP_SWEEP_DELAY_MS,
 };
