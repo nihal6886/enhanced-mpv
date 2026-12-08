@@ -1111,6 +1111,12 @@ async function planEntry(result, intent, prefs, options) {
     ? fetchedVariant.parsed
     : variant ? await readHlsMedia(url, result.headers, options) : parsed;
   if (media && media.drm) return null; // master was clean but the variant is encrypted
+  // Warm parity: a master launched as-is (no picked variant) must still honor
+  // the user's height cap, or mpv's default hls-bitrate=max plays the top rung.
+  // Lazy require: prepare-cache requires this module, so a top-level require
+  // would be a cycle.
+  const capBitrate = !variant && parsed && parsed.kind === "hls-master" && Number(prefs.maxHeight) > 0
+    ? require("./prepare-cache").hlsBitrateCap(parsed.variants, currentHeight, prefs.maxHeight) : 0;
   const live = media ? media.live : null;
   const pageLive = intent.live === true ||
     (intent.nowPlaying && (intent.nowPlaying.isLive === true || intent.nowPlaying.live === true));
@@ -1142,6 +1148,7 @@ async function planEntry(result, intent, prefs, options) {
     headers: result.headers,
     start,
     parsed: media,
+    ...(capBitrate > 0 ? { hlsBitrate: capBitrate } : {}),
     audioFiles,
     subs,
     effectiveUrl: baseUrl,
