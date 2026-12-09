@@ -20,7 +20,7 @@ const V2_PENALTY_DECAY = 0.25;
 const MAX_HOSTS = 256;
 const MAX_ARCHETYPES = 64;
 const GAMMA = 0.9;
-const EXPLORATION = 0.65;
+const PRIOR_SIGMA = 0.35;
 const ARCHETYPE_PRIOR_STRENGTH = 2.0;
 const COLD_START_PULLS = 3;
 const SITE_MEMORY_MIN = -10;
@@ -241,11 +241,14 @@ function totalPulls(node) {
   return total;
 }
 
-function ucbScore(stats, total) {
-  const pulls = Math.max(0, Number(stats && stats.pulls) || 0);
-  const reward = Number(stats && stats.reward) || 0;
-  return reward / (pulls + 1) +
-    EXPLORATION * Math.sqrt(Math.log(total + 2) / (pulls + 1));
+// Box-Muller with 1 - U keeps the logarithm finite even when random() is zero.
+function sampleArm(hostStats, archetypeStats, random) {
+  const priorPulls = archetypeStats?.pulls > 0 ? ARCHETYPE_PRIOR_STRENGTH : 1;
+  const priorMean = archetypeStats?.pulls > 0 ? archetypeStats.reward / archetypeStats.pulls : 0;
+  const precision = priorPulls + (hostStats?.pulls || 0);
+  const mean = (priorPulls * priorMean + (hostStats?.reward || 0)) / precision;
+  const normal = Math.sqrt(-2 * Math.log(1 - random())) * Math.cos(2 * Math.PI * random());
+  return mean + PRIOR_SIGMA * normal / Math.sqrt(precision);
 }
 
 // Multi-objective reward: a frame, fast, with sound, on the first rung, at the
@@ -271,25 +274,11 @@ function rewardFor(outcome = {}) {
   return round(Math.max(-0.65, Math.min(1.15, reward)));
 }
 
-// Rank only the arms that can actually be used for this origin. With no
-// history every arm has the same UCB value, so the caller's order is kept.
-// Cold-start blend: tau archetype observations weigh as much as the host's own
-// pulls, so a brand-new hostname inherits what its CDN/player shape taught.
-function blendedUcbScore(hostStats, archetypeStats, totalHostPulls) {
-  const pulls = Math.max(0, Number(hostStats && hostStats.pulls) || 0);
-  const reward = Number(hostStats && hostStats.reward) || 0;
-  const archetypePulls = Math.max(0, Number(archetypeStats && archetypeStats.pulls) || 0);
-  const archetypeMean = archetypePulls > 0
-    ? (Number(archetypeStats && archetypeStats.reward) || 0) / archetypePulls
-    : 0;
-  const mean = (ARCHETYPE_PRIOR_STRENGTH * archetypeMean + reward) /
-    (ARCHETYPE_PRIOR_STRENGTH + pulls);
-  return mean + EXPLORATION * Math.sqrt(Math.log(totalHostPulls + 2) / (pulls + 1));
+function synthesizedUnderperforms(stats) {
+  const mean = stats.reward / stats.pulls;
+  return mean < 0 || (stats.pulls >= 2 && mean < 0.55);
 }
 
-// Returns true when synthesized-master has net-negative reward on this host
-// (or across its archetype during host cold-start), so stream-plan can stop
-// pinning hls-synthesized to rung 0 and let rankArms() promote ipc-audio-add.
 function hasSynthesizedFailureHistory(hostname, context) {
   const hostnameKey = normalizeHostname(hostname);
   if (!hostnameKey) return false;
@@ -298,19 +287,19 @@ function hasSynthesizedFailureHistory(hostname, context) {
   const hostArm = node && node.arms && node.arms["synthesized-master"];
   const hostPulls = Number(hostArm && hostArm.pulls) || 0;
   if (hostPulls > 0) {
-    return (Number(hostArm.reward) || 0) / hostPulls < 0;
+    return synthesizedUnderperforms(hostArm);
   }
   const archetypeKey = archetypeKeyFor(context);
   const archetypeNode = archetypeKey ? store.archetypes[archetypeKey] : null;
   const archArm = archetypeNode && archetypeNode.arms && archetypeNode.arms["synthesized-master"];
   const archPulls = Number(archArm && archArm.pulls) || 0;
   if (archPulls >= 1.5) {
-    return (Number(archArm.reward) || 0) / archPulls < 0;
+    return synthesizedUnderperforms(archArm);
   }
   return false;
 }
 
-function rankArms(hostname, availableArms, context) {
+function rankArms(hostname, availableArms, context, options = {}) {
   const hostnameKey = normalizeHostname(hostname);
   const available = (Array.isArray(availableArms) ? availableArms : ARMS)
     .map((arm) => String(arm || ""))
@@ -318,18 +307,16 @@ function rankArms(hostname, availableArms, context) {
   if (!hostnameKey || available.length === 0) return available;
   const store = loadStore();
   const node = store.hosts[hostnameKey];
-  const total = totalPulls(node);
   const archetypeKey = archetypeKeyFor(context);
   const archetypeNode = archetypeKey ? store.archetypes[archetypeKey] : null;
   const coldStart = (Number(node && node.observations) || 0) < COLD_START_PULLS;
+  if (totalPulls(node) === 0 && totalPulls(archetypeNode) === 0) return available;
+  const random = options.random || Math.random;
   return available
     .map((arm, index) => ({
       arm,
       index,
-      score: coldStart && archetypeNode
-        ? blendedUcbScore(node && node.arms && node.arms[arm],
-          archetypeNode.arms && archetypeNode.arms[arm], total)
-        : ucbScore(node && node.arms && node.arms[arm], total),
+      score: sampleArm(node?.arms[arm], coldStart ? archetypeNode?.arms[arm] : null, random),
     }))
     .sort((a, b) => (b.score - a.score) || (a.index - b.index))
     .map((item) => item.arm);
@@ -392,7 +379,6 @@ function recordOutcome(hostname, arm, outcome = {}) {
     reward,
     pulls: stats.pulls,
     rewardSum: stats.reward,
-    ucb: round(ucbScore(stats, totalPulls(node))),
     saved,
   };
 }
@@ -435,7 +421,7 @@ function hostnameForPlan(plan) {
 module.exports = {
   ARMS,
   GAMMA,
-  EXPLORATION,
+  PRIOR_SIGMA,
   MAX_HOSTS,
   MAX_ARCHETYPES,
   STORE_VERSION,

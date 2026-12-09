@@ -1973,9 +1973,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       targetHeight: Math.max(0, Math.round(Number(validated.prefs && validated.prefs.maxHeight) || 0)),
     };
   };
-  // One outcome per launch: the bandit learns from it and the bounded telemetry
-  // log keeps the anonymized feature vector for offline weight calibration.
-  const recordStrategyOutcome = (firstFrame, firstFrameMs, audioOk) => {
+  // Keep one telemetry row per launch, but teach each arm its own outcome.
+  const recordStrategyOutcome = (firstFrame, firstFrameMs, audioOk, winningFallback) => {
     const features = telemetryFeatures();
     const failoverCount = failoverTargets.size;
     const actualHeight = Number(observed.height) || 0;
@@ -1984,7 +1983,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       at: Date.now(),
       firstFrame: firstFrame === true,
       firstFrameMs: Number.isFinite(Number(firstFrameMs)) ? Math.max(0, Math.min(60000, Math.round(Number(firstFrameMs)))) : 0,
-      audioOk: audioOk !== false,
+      audioOk: !firstFrame || audioOk !== false,
       failoverCount,
       actualHeight,
       targetHeight: features.targetHeight,
@@ -1998,16 +1997,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     };
     if (strategyOutcome && strategy.recordOutcome && typeof strategy.recordOutcome === "function") {
       try {
+        const outcome = { ...features, actualHeight, firstFrameMs };
         strategy.recordOutcome(strategyOutcome.hostname, strategyOutcome.arm, {
-          firstFrame,
-          firstFrameMs,
-          audioOk,
-          failoverCount,
-          actualHeight,
-          targetHeight: features.targetHeight,
-          cdnArchetype: features.cdnArchetype,
-          playerArchetype: features.playerArchetype,
+          ...outcome, firstFrame, audioOk: record.audioOk, failoverCount,
         });
+        if (winningFallback) {
+          strategy.recordOutcome(strategyOutcome.hostname, strategyRouter.armForEntry(winningFallback), {
+            ...outcome, firstFrame: true, audioOk, failoverCount: 0,
+          });
+        }
       } catch {
         // Memory is an optimization; never let it change a launch result.
       }
@@ -2877,15 +2875,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Ground truth beats the plan: stream-controller.lua reports the selected
   // track (aid/samplerate) and the rendered height. Without a telemetry marker
   // fall back to the split-audio attach result.
-  const audioExpected = Boolean(plan.primary.audioFiles && plan.primary.audioFiles.length);
+  const winningIndex = rungs.findIndex((rung) => rung.played);
+  const winningFallback = !primaryFirstFrame && winningIndex > 0 ? ladderEntries[winningIndex] : null;
+  const audioExpected = Boolean((winningFallback || plan.primary).audioFiles?.length);
   const audioOk = observed.samplerate != null
     ? ((observed.aid !== "no" && Number(observed.samplerate) > 0) || !audioExpected)
     : !audioAttachFailed;
-  recordStrategyOutcome(
-    primaryFirstFrame,
-    firstFrameMs,
-    primaryFirstFrame ? audioOk : true,
-  );
+  recordStrategyOutcome(primaryFirstFrame, firstFrameMs, audioOk, winningFallback);
   return {
     ok: true,
     error: null,

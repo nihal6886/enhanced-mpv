@@ -1,6 +1,6 @@
 "use strict";
 
-// Two-tier discounted contextual UCB1: a hostname with no history inherits the
+// Two-tier discounted Gaussian Thompson sampling: a hostname with no history inherits the
 // (cdn|player) archetype prior, the host's own pulls take over after three
 // launches, and the scorer's site-memory projection stays inside [-10, +20].
 
@@ -41,7 +41,7 @@ describe("archetype store migration", () => {
         },
       }), "utf8");
 
-      const ranked = strategy.rankArms("cdn.example.test", ["synthesized-master", "direct-primary"]);
+      const ranked = strategy.rankArms("cdn.example.test", ["synthesized-master", "direct-primary"], {}, { random: () => 0 });
       assert.equal(ranked[0], "direct-primary");
       const store = strategy.loadStore();
       assert.equal(store.version, strategy.STORE_VERSION);
@@ -100,6 +100,20 @@ describe("archetype store migration", () => {
 });
 
 describe("cold-start archetype prior", () => {
+  it("unpins from chronic archetype failovers until the new host has its own evidence", () => {
+    withTempProfile(() => {
+      const host = "new.example.test";
+      for (const expected of [false, false, true]) {
+        strategy.recordOutcome("old.example.test", "synthesized-master", {
+          ...CONTEXT, firstFrame: true, firstFrameMs: 2400, failoverCount: 1,
+        });
+        assert.equal(strategy.hasSynthesizedFailureHistory(host, CONTEXT), expected);
+      }
+      strategy.recordOutcome(host, "synthesized-master", { ...CONTEXT, firstFrame: true });
+      assert.equal(strategy.hasSynthesizedFailureHistory(host, CONTEXT), false);
+    });
+  });
+
   it("inherits the cdn/player prior and converges within three host pulls", () => {
     withTempProfile(() => {
       const good = { firstFrame: true, firstFrameMs: 500, audioOk: true, ...CONTEXT };
@@ -112,7 +126,7 @@ describe("cold-start archetype prior", () => {
       assert.ok(store.archetypes["mux|hls-js"], "the archetype bucket is learned");
 
       const arms = ["direct-primary", "ipc-audio-add"];
-      const cold = strategy.rankArms("brand-new.example.test", arms, CONTEXT);
+      const cold = strategy.rankArms("brand-new.example.test", arms, CONTEXT, { random: () => 0 });
       assert.equal(cold[0], "ipc-audio-add", "a new hostname starts from the archetype prior");
       assert.deepEqual(strategy.rankArms("brand-new.example.test", arms), arms,
         "without context the caller order is kept");
@@ -120,7 +134,7 @@ describe("cold-start archetype prior", () => {
       for (let round = 0; round < 3; round += 1) {
         strategy.recordOutcome("brand-new.example.test", "direct-primary", good);
       }
-      const warm = strategy.rankArms("brand-new.example.test", arms, CONTEXT);
+      const warm = strategy.rankArms("brand-new.example.test", arms, CONTEXT, { random: () => 0 });
       assert.equal(warm[0], "direct-primary", "the host's own evidence takes over");
     });
   });

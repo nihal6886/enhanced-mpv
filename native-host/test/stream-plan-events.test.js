@@ -1884,11 +1884,13 @@ describe("launchPlanned ladder", () => {
     await pending;
   });
 
-  it("records the leading arm and first-frame outcome once per launch", async () => {
+  async function runStrategyLaunch(markers) {
     const child = new FakeChild();
     const recorded = [];
     let spawned = false;
     const deps = {
+      isProcessAlive: () => false,
+      retireTimeoutMs: 10,
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => { spawned = true; return child; },
       sendIpc: async (command) => ({
@@ -1900,7 +1902,11 @@ describe("launchPlanned ladder", () => {
       launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
       buildPlan: async () => ({
         primary: { ...entry("http://127.0.0.1:9000/video.mp4"), kind: "hls-master" },
-        fallbacks: [],
+        fallbacks: [
+          { ...entry("http://127.0.0.1:9000/split.m3u8"), kind: "hls-media",
+            audioFiles: [entry("http://127.0.0.1:9000/audio.m3u8")] },
+          { ...entry("http://127.0.0.1:9000/page"), kind: "page" },
+        ],
         reasons: [],
       }),
       originStrategy: { recordOutcome: (...args) => recorded.push(args) },
@@ -1910,11 +1916,15 @@ describe("launchPlanned ladder", () => {
       intent: { candidates: [{ url: "http://127.0.0.1:9000/video.mp4", kind: "hls-master" }] },
     }, () => {}, deps);
     await until(() => spawned);
-    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":450}\n'));
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    for (const marker of markers) {
+      child.stdout.emit("data", Buffer.from("ENHANCED_EVENT " + JSON.stringify(marker) + "\n"));
+    }
     child.emit("exit", 0);
-    const result = await pending;
+    return { result: await pending, recorded };
+  }
 
+  it("records the leading arm and first-frame outcome once per launch", async () => {
+    const { result, recorded } = await runStrategyLaunch([{ event: "first-frame", ms: 450 }]);
     assert.equal(result.ok, true);
     assert.equal(recorded.length, 1);
     assert.equal(recorded[0][0], "127.0.0.1");
@@ -1922,6 +1932,28 @@ describe("launchPlanned ladder", () => {
     assert.equal(recorded[0][2].firstFrame, true);
     assert.equal(recorded[0][2].firstFrameMs, 450);
     assert.equal(recorded[0][2].audioOk, true);
+  });
+
+  it("credits the fallback that rendered the first frame even after a later switch", async () => {
+    const { result, recorded } = await runStrategyLaunch([
+      { event: "failover", from: 0, to: 1 },
+      { event: "first-frame", ms: 750 },
+      { event: "telemetry", aid: "no", samplerate: 0, height: 720 },
+      { event: "failover", from: 1, to: 2 },
+    ]);
+    assert.equal(result.ok, true);
+    assert.deepEqual(recorded.map(([host, arm, outcome]) =>
+      [host, arm, outcome.firstFrame, outcome.firstFrameMs, outcome.audioOk, outcome.failoverCount]), [
+      ["127.0.0.1", "direct-primary", false, 750, true, 2],
+      ["127.0.0.1", "ipc-audio-add", true, 750, false, 0],
+    ]);
+  });
+
+  it("gives no fallback credit when every rung misses", async () => {
+    const { result, recorded } = await runStrategyLaunch([{ event: "failover", from: 0, to: 1 }]);
+    assert.equal(result.ok, false);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0][2].firstFrame, false);
   });
 
   it("attaches split audio at file-loaded without waiting for the first frame", async () => {

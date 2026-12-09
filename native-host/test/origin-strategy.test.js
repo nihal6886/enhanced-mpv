@@ -76,7 +76,7 @@ describe("origin strategy store", () => {
           audioOk: true,
         });
       }
-      const ranked = strategy.rankArms("cdn.example.test", strategy.ARMS);
+      const ranked = strategy.rankArms("cdn.example.test", strategy.ARMS, {}, { random: () => 0 });
       assert.equal(ranked[0], "direct-primary");
       assert.ok(ranked.indexOf("synthesized-master") > 0);
       const store = readStore();
@@ -91,8 +91,34 @@ describe("origin strategy store", () => {
   it("keeps the caller's order for a cold origin", () => {
     withTempProfile(() => {
       const arms = ["ipc-audio-add", "synthesized-master", "direct-primary"];
-      assert.deepEqual(strategy.rankArms("cold.example.test", arms), arms);
+      assert.deepEqual(strategy.rankArms("cold.example.test", arms, {}, { random: () => assert.fail("cold draw") }), arms);
       assert.equal(fs.existsSync(strategy.storePath()), false, "ranking must not write");
+    });
+  });
+
+  it("samples both rankings when warm arms have equal discounted means", () => {
+    withTempProfile(() => {
+      const host = "warm.example.test";
+      const arms = ["ipc-audio-add", "direct-primary"];
+      for (const arm of arms) strategy.recordOutcome(host, arm, { firstFrame: false });
+      for (const [angles, expected] of [[[0, 0.5], arms], [[0.5, 0], [...arms].reverse()]]) {
+        const draws = [0.5, angles[0], 0.5, angles[1]];
+        const ranked = strategy.rankArms(host, arms, {}, { random: () => draws.shift() });
+        assert.deepEqual(ranked, expected);
+        assert.equal(draws.length, 0);
+      }
+    });
+  });
+
+  it("unpins a chronically failing synthesized master with a positive mean below 0.55", () => {
+    withTempProfile(() => {
+      const host = "split.example.test";
+      const outcome = { firstFrame: true, firstFrameMs: 2400, failoverCount: 1 };
+      assert.equal(strategy.rewardFor(outcome), 0.5);
+      for (const expected of [false, false, true]) {
+        strategy.recordOutcome(host, "synthesized-master", outcome);
+        assert.equal(strategy.hasSynthesizedFailureHistory(host), expected);
+      }
     });
   });
 
@@ -244,7 +270,10 @@ describe("buildPlan origin routing", () => {
       });
       assert.equal(strategy.hasSynthesizedFailureHistory("split-cdn.example.test", { playerArchetype: "hls-js" }), true);
 
-      const secondPlan = await buildPlan(intent, {}, { originStrategy: strategy, probe: makeProbe(), raceBudgetMs: 100 });
+      const secondPlan = await buildPlan(intent, {}, {
+        originStrategy: { ...strategy, rankArms: (...args) => strategy.rankArms(...args, { random: () => 0 }) },
+        probe: makeProbe(), raceBudgetMs: 100,
+      });
       try {
         assert.equal(secondPlan.primary.kind, "hls-media");
         assert.equal(secondPlan.primary.url, videoUrl);
