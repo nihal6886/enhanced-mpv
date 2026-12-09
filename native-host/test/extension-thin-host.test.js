@@ -2052,7 +2052,7 @@ it("a browser-local caption reaches the planner as timed text without probing it
   h.bg.chrome.scripting.executeScript = async ({ func, args, target }) => {
     assert.deepEqual([...target.frameIds], [7]);
     const document = { querySelectorAll: () => [{ src: url, kind: "captions",
-      track: { cues: [{ startTime: 445, endTime: 447, text: "You scum." }] } }] };
+      track: { cues: { 0: { startTime: 445, endTime: 447, text: "You scum." }, length: 1 } } }] };
     return [{ result: await vm.runInNewContext("(" + func + ")", { document })(...args) }];
   };
   const payload = await h.bg.buildPayload(tab, video.url, { action: "play" });
@@ -2111,4 +2111,106 @@ it("an MSE player that ends before first frame reports a launch failure", async 
   const outcome = await h.bg.openLaunchPort(message, null, {});
   assert.equal(outcome.result.ok, false);
   assert.equal(outcome.result.code, "PLAN_NO_FRAME");
+});
+
+it("hands the popup's checked English blob to launchPlanned when the player exposes no native cues", async (t) => {
+  const tab = { id: 72, url: "https://miruro.cx/watch/episode" };
+  const cdn = "https://lane.cedarcloudmarsh.top";
+  const track = "blob:" + cdn + "/english";
+  const caption = "WEBVTT\r\n\r\n00:07:25.000 --> 00:07:27.000\r\nYou scum.\r\n";
+  const videos = ["main", "mirror", "backup"].map((name, i) => ({
+    id: name, url: cdn + "/" + name + ".m3u8", kind: "hls-media", score: 1200 - i, time: Date.now(),
+  }));
+  const h = createBackgroundHarness();
+  h.bg.getState(tab.id).videos = videos;
+  h.bg.addSub(tab.id, track, { kind: "captions", language: "en", label: "English", frameId: 7 });
+  h.bg.chrome.scripting.executeScript = async ({ func, args, target }) => {
+    if (!args?.includes(track)) return [];
+    assert.deepEqual([...target.frameIds], [7]);
+    const document = { querySelectorAll: () => [{ src: track, kind: "captions", track: { cues: null } }] };
+    const fetch = async (src) => {
+      assert.equal(src, track);
+      return new Response(caption, { headers: { "Content-Length": String(Buffer.byteLength(caption)) } });
+    };
+    const frame = { document, fetch, URL, location: new URL(cdn), TextDecoder, AbortSignal };
+    return [{ result: await vm.runInNewContext("(" + func + ")", frame)(...args) }];
+  };
+  h.bg.chrome.tabs.query = async () => [tab];
+  const p = createPopupHarness({
+    getStateResponse: h.bg.viewState(tab.id, tab.url),
+    launchResponse: (msg) => new Promise((resolve) => h.onMessageListeners[0](msg, {}, resolve)),
+  });
+  p.popup.chrome.tabs.query = async () => [tab];
+  await p.popup.load();
+  const list = p.elements.get("subs");
+  const checked = list.querySelector('input[type="radio"]:checked');
+  assert.ok(checked.ariaLabel.startsWith("English"));
+  await p.popup.go("play");
+
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-selected-caption-"));
+  const previous = process.env.ENHANCED_MPV_CONFIG_DIR;
+  process.env.ENHANCED_MPV_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ENHANCED_MPV_CONFIG_DIR;
+    else process.env.ENHANCED_MPV_CONFIG_DIR = previous;
+    fs.rmSync(configDir, { recursive: true, force: true });
+  });
+  const wire = JSON.parse(JSON.stringify(h.ports[0].posted[0]));
+  const { launchPlanned } = require("../index");
+  await launchPlanned(wire, () => {}, {
+    config: {}, findMpv: () => null, materializeSubtitles: async () => [],
+    planOptions: { probe: async (candidate) => ({ ok: true, candidate, kind: "hls-media" }) },
+  });
+  const log = fs.readFileSync(path.join(configDir, "last-launch.log"), "utf8");
+  assert.match(log, /source=probe decision_ms=\d+ candidates=3 primary=yes fallbacks=2 subtitles=1 planned_subtitles=1/);
+  const [sub] = validateLaunchPlan(wire).intent.subs;
+  assert.match(sub.inlineVtt, /00:07:25\.000 --> 00:07:27\.000\nYou scum\./);
+  assert.deepEqual([sub.url, sub.label, sub.language, sub.selected], [track, "English", "en", true]);
+});
+
+it("recovers the checked blob from its owner when the captured frame has gone away", async () => {
+  const h = createBackgroundHarness();
+  const origin = "https://player.test";
+  const url = "blob:" + origin + "/english";
+  const source = "WEBVTT - English\r\n\r\n00:00.000 --> 00:02.000\r\nHello.\r\n";
+  const targets = [];
+  const reads = [];
+  h.bg.chrome.scripting.executeScript = async ({ func, target, args }) => {
+    targets.push(target);
+    if (target.frameIds) throw new Error("No such frame");
+    return Promise.all(["https://page.test", origin].map(async (frameOrigin) => {
+      const context = {
+        document: { querySelectorAll: () => [] }, URL, location: new URL(frameOrigin), TextDecoder,
+        fetch: async (src) => { reads.push([frameOrigin, src]); return new Response(source); },
+      };
+      return { result: await vm.runInNewContext("(" + func + ")", context)(...args) };
+    }));
+  };
+  const sub = { url, frameId: 7, selected: true };
+  assert.match(await h.bg.browserSubtitleCues(42, sub), /^WEBVTT\n\n00:00.000 --> 00:02.000\nHello\./);
+  assert.deepEqual(reads, [[origin, url]]);
+  assert.equal(targets.length, 2);
+});
+
+it("keeps oversized, cue-less and revoked caption blobs out of the native message", async () => {
+  const h = createBackgroundHarness();
+  const origin = "https://player.test";
+  const url = "blob:" + origin + "/english";
+  const candidate = { url: origin + "/video.mp4" };
+  const body = "WEBVTT\n\n00:00.000 --> 00:01.000\n";
+  for (const content of [body + "x".repeat(262144), "WEBVTT\n\nNOTE no dialogue", null]) {
+    h.bg.chrome.scripting.executeScript = async ({ func, args }) => {
+      const frame = {
+        document: { querySelectorAll: () => [] }, location: new URL(origin), URL, TextDecoder,
+        fetch: async () => {
+          if (content === null) throw new TypeError("Revoked blob");
+          return new Response(content);
+        },
+      };
+      return [{ result: await vm.runInNewContext("(" + func + ")", frame)(...args) }];
+    };
+    const inlineVtt = await h.bg.browserSubtitleCues(42, { url, selected: true });
+    const wire = h.bg.buildLaunchPlanMessage({ candidates: [candidate], subtitles: [{ url, inlineVtt }] });
+    assert.equal(wire.intent.tracks.length, 0);
+  }
 });
