@@ -475,6 +475,15 @@ async function raisePlayerWindow(pipe, deps = {}) {
 const THIN_SUBTITLE_LIMIT = 3;
 const THIN_SUBTITLE_BUDGET_MS = 1500;
 
+// One greppable line per thin (page-URL) launch: did the click find a warm
+// entry, did it wait on an in-flight prewarm, and how long the resolve took.
+function formatThinResolveLog(resolved, resolveMs) {
+  const ms = Number.isFinite(Number(resolveMs)) && Number(resolveMs) > 0 ? Math.round(Number(resolveMs)) : 0;
+  const source = resolved || {};
+  return "thin resolve cacheHit=" + Boolean(source.cacheHit) + " ytdl=" + Boolean(source.useYtdl) +
+    " inFlightWaited=" + Boolean(source.inFlightWaited) + " resolve_ms=" + ms;
+}
+
 async function launchThin(msg, deps = {}) {
   if (!msg || typeof msg !== "object" || !isSafeUrl(msg.url)) {
     return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
@@ -495,6 +504,7 @@ async function launchThin(msg, deps = {}) {
   const launchId = "thin-" + process.pid + "-" + launchNumber;
 
   let resolved;
+  let resolveStartedAt = 0;
   try {
     const cacheOptions = { ...(deps.cacheOptions || {}) };
     if (cacheOptions.ytdlpUnpackedDir === undefined) cacheOptions.ytdlpUnpackedDir = cfg.ytdlpUnpackedDir;
@@ -502,6 +512,7 @@ async function launchThin(msg, deps = {}) {
     // inherit the worker's full 20 s in-flight wait: 1.5 s is enough for a
     // resolve that is already nearly done, and a cold click spawns immediately.
     if (cacheOptions.inFlightWaitMs === undefined) cacheOptions.inFlightWaitMs = 1500;
+    resolveStartedAt = Date.now();
     resolved = await cacheResolver(msg, cacheOptions);
   } catch {
     resolved = {
@@ -515,6 +526,11 @@ async function launchThin(msg, deps = {}) {
       cacheHit: false,
       inFlightWaited: false,
     };
+  }
+
+  if (resolved.videoId) {
+    appendLaunchLog("[" + new Date().toISOString() + "] " +
+      formatThinResolveLog(resolved, resolveStartedAt ? Date.now() - resolveStartedAt : 0));
   }
 
   // Sidecar subtitles are materialized before the launch so a fresh player can
@@ -3062,6 +3078,7 @@ module.exports = {
   registerSynthesizedMasterCleanup,
   releaseSynthesizedMasters,
   cleanupSynthesizedMasters,
+  formatThinResolveLog,
   pageUrlForState,
   playerWindowVisible,
   players,
