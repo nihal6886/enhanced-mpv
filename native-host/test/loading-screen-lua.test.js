@@ -177,8 +177,8 @@ test("overlay-add is dirty-state cached per id: only integer x/y/asset/visibilit
   assert.match(hide, /name = "overlay-remove"/);
   assert.match(hide, /state\.visible = false/);
   // Hysteresis: the emitted pixel comes from CORE.snap and is remembered on the badge.
-  assert.match(source, /local x = CORE\.snap\(badge\.x - asset\.w \/ 2, badge\.sx, band\)/);
-  assert.match(source, /local y = CORE\.snap\(badge\.y - asset\.h \/ 2, badge\.sy, band\)/);
+  assert.match(source, /local x = CORE\.snap\(badge\.x - asset\.w \/ 2, badge\.sx, SETTLE_PX\)/);
+  assert.match(source, /local y = CORE\.snap\(badge\.y - asset\.h \/ 2, badge\.sy, SETTLE_PX\)/);
   assert.match(source, /badge\.sx, badge\.sy = x, y/);
 });
 
@@ -408,14 +408,10 @@ test("every CORE.* helper the loader calls exists in loading-screen-core.lua", (
   }
 });
 
-test("tick is capped at 60 Hz and sticker uploads are rationed before file-loaded", () => {
-  assert.match(source, /max_fps = 60 \}/, "tick ceiling defaults to 60 Hz; max_fps in script-opts raises it");
-  assert.match(source, /local INIT_SNAP_BAND, MOVE_BUDGET_INIT = 2\.0, 8/);
-  assert.match(source, /local init = not file_loaded and not fade_started/);
-  assert.match(source, /local band = init and INIT_SNAP_BAND or SETTLE_PX/);
-  assert.match(source, /local function flush_queued\(queued\)/);
-  // Only position-only moves wait for the budget; a changed asset or a first show is sent at once.
-  assert.match(source, /state\.asset == badge\.asset\r?\n\s+and \(state\.x ~= x or state\.y ~= y\) then/);
+test("tick defaults to 144 Hz without pre-load upload rationing", () => {
+  assert.match(source, /max_fps = 144 \}/, "tick ceiling defaults to 144 Hz");
+  assert.doesNotMatch(source, /INIT_SNAP_BAND|MOVE_BUDGET_INIT|flush_queued/,
+    "pre-load upload rationing and 2 px snap band are removed");
   assert.equal((source.match(/name = "overlay-add"/g) || []).length, 1, "still a single overlay-add call site");
 });
 
@@ -433,15 +429,9 @@ test("readiness is polled at 12 Hz and reads playback flags from observers", () 
     "core-idle turning false re-checks readiness at once, so the slower poll adds no latency");
 });
 
-test("phase changes blend through smoothstep instead of jumping", () => {
-  assert.match(source, /local RETIRE_BLEND = 0\.14/);
-  assert.match(source, /local EXIT_SOFT, EXIT_RAMP = 0\.35, 0\.09/);
-  assert.match(source, /local ARC_MAX_RAD, ARC_REF_SPEED = 0\.42, 700/);
-  assert.match(source, /local k = CORE\.smoothstep\(\(age - TRAIL_LIFETIME\) \/ RETIRE_BLEND\)/);
-  assert.match(source, /local ddx, ddy = b\.x - hx, b\.y - hy/, "retirement is measured against the head, not the blended goal");
-  assert.match(source, /CORE\.lerp\(EXIT_OMEGA \* EXIT_SOFT, EXIT_OMEGA, ramp\)/);
-  assert.match(source, /b\.vx, b\.vy = CORE\.rotate\(vx or 0, vy or 0, arc\)/);
-  assert.match(source, /local progress = CORE\.smoothstep\(\(now - fade_started\) \/ CURTAIN_LIFT\)/);
+test("snappy spring phases and pointer_target upvalue split stay intact", () => {
+  assert.doesNotMatch(source, /RETIRE_BLEND|EXIT_SOFT|EXIT_RAMP|ARC_MAX_RAD/);
+  assert.match(source, /local progress = CORE\.ease_out_cubic\(clamp\(\(now - fade_started\) \/ CURTAIN_LIFT, 0, 1\)\)/);
   assert.match(source, /local function pointer_target\(now, dt, inv_dt, w, h, cx, cy\)/,
     "pointer handling stays out of tick() to keep it under LuaJIT's 60-upvalue limit");
   assert.ok(source.indexOf("local function pointer_target") < source.indexOf("local function tick(now)"));
@@ -463,15 +453,6 @@ for _, file in ipairs({ scripts .. "/loading-screen.lua", modules .. "/loading-s
 end
 package.path = modules .. "/?.lua;" .. package.path
 local core = require("loading-screen-core")
-local function near(a, b) return math.abs(a - b) < 1e-9 end
-assert(core.smoothstep(0) == 0 and core.smoothstep(1) == 1 and near(core.smoothstep(0.5), 0.5), "smoothstep ends")
-assert(core.smoothstep(-3) == 0 and core.smoothstep(7) == 1, "smoothstep clamps")
-assert(core.smoothstep(0.1) < 0.1 and core.smoothstep(0.9) > 0.9, "smoothstep is S-shaped")
-assert(near(core.lerp(10, 20, 0.25), 12.5), "lerp")
-local rx, ry = core.rotate(3, 4, 0.7)
-assert(near(math.sqrt(rx * rx + ry * ry), 5), "rotate preserves magnitude")
-local qx, qy = core.rotate(1, 0, math.pi / 2)
-assert(near(qx, 0) and near(qy, 1), "rotate by a quarter turn")
 local span, cx, cy = 720, 640, 360
 local px, py = core.idle_path(0, cx, cy, span)
 local worst = 0

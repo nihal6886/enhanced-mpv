@@ -3,7 +3,7 @@
 local mp = require("mp")
 local msg = require("mp.msg")
 local options = require("mp.options")
-local opts = { max_visible = 20, end_file_grace = 1.5, reveal = 0.45, creep = true, max_fps = 60 }
+local opts = { max_visible = 20, end_file_grace = 1.5, reveal = 0.45, creep = true, max_fps = 144 }
 options.read_options(opts, "loading_screen")
 
 local function add_module_path(pattern)
@@ -102,10 +102,7 @@ local TRAIL_THRESHOLD = 80
 -- The reference motion is tuned at 60 Hz; per-frame constants are normalised
 -- against REFERENCE_FPS so the result is identical at any refresh rate.
 local REFERENCE_FPS = 60
--- The timer follows the display (display-fps) up to opts.max_fps, which defaults to
--- 60 Hz: each sticker move re-uploads a texture, and the reference choreography is
--- authored at 60 Hz, so extra ticks cost GPU time without adding motion. Raise
--- max_fps in script-opts/loading_screen.conf to tick faster.
+-- The timer follows the display (display-fps, clamped 60..144 Hz).
 local tick_interval = 1 / REFERENCE_FPS
 -- Readiness probing reads a handful of properties. Observers cover the transitions
 -- (core-idle, paused-for-cache, seeking, demuxer cache), so 12 Hz is enough.
@@ -115,10 +112,6 @@ local last_ready_poll = 0
 -- only changes once the value is more than SETTLE_PX past the rounding edge.
 local SETTLE_PX = 0.35
 local SETTLE_VEL = SETTLE_PX * REFERENCE_FPS
--- Before file-loaded the GPU is busy with shader and decoder init, so sticker uploads
--- are rationed: a wider snap band, and at most MOVE_BUDGET_INIT position-only uploads
--- per tick (largest displacement first). Both apply only until the first reveal.
-local INIT_SNAP_BAND, MOVE_BUDGET_INIT = 2.0, 8
 -- The 80 px reference spacing is calibrated for a 760 px viewport; scale it
 -- with the window so a small window is not empty and 4K is not overpacked.
 local TRAIL_REF_HEIGHT = 760
@@ -133,21 +126,14 @@ local ENTER_OMEGA, ENTER_ZETA = 9, 0.6
 -- rises with distance: short hops stay bouncy, long throws land cleanly.
 local ENTER_ZETA_SPAN = 1500
 local ENTER_INHERIT, MAX_BIRTH_SPEED = 0.35, 1600
--- Velocity-coupled arc: the inherited velocity is rotated by up to ARC_MAX_RAD,
--- reaching the maximum at ARC_REF_SPEED px/s, so fast flicks sweep curved paths.
-local ARC_MAX_RAD, ARC_REF_SPEED = 0.42, 700
 -- Deterministic +-8% stiffness spread so the 12 badges do not settle in lockstep.
 local ENTER_JITTER = { 1.00, 0.94, 1.06, 0.97, 1.04, 0.92, 1.08, 0.96, 1.03, 0.95, 1.07, 0.99 }
 -- Retirement: an expired badge is pulled into the head and vanishes underneath
 -- it (older badges sit lower in the stack) instead of popping out of existence.
 local RETIRE_OMEGA, RETIRE_NEAR, RETIRE_MAX = 13, 10, 0.6
--- The hand-off from the enter spring to the pull into the head blends over this long.
-local RETIRE_BLEND = 0.14
 -- Reveal: badges are flung outward from the screen centre, newest first.
 -- 14 rad/s clears even a centre-stacked badge well inside REVEAL_TOTAL.
 local EXIT_OMEGA, EXIT_STAGGER = 14, 0.008
--- The fling starts at EXIT_SOFT of full stiffness and reaches it over EXIT_RAMP seconds.
-local EXIT_SOFT, EXIT_RAMP = 0.35, 0.09
 -- The canvas eases in over INTRO_FADE (no black-to-white flash) and badges
 -- start once it is mostly opaque.
 local INTRO_FADE, INTRO_DELAY = 0.16, 0.10
@@ -240,57 +226,23 @@ local function overlay_hide(id)
     mp.command_native({ name = "overlay-remove", id = id })
     state.visible = false
 end
--- Position-only changes held back while the demuxer is still starting. These
--- tables are allocated once because the renderer runs every tick.
-local queued_id, queued_badge, queued_x, queued_y, queued_cost = {}, {}, {}, {}, {}
--- Sends the MOVE_BUDGET_INIT largest queued moves. The rest keep their last sent
--- pixel (badge.sx/sy is not advanced), so they compete again on the next tick.
-local function flush_queued(queued)
-    local budget = MOVE_BUDGET_INIT
-    if queued < budget then budget = queued end
-    for _ = 1, budget do
-        local best, best_cost = 0, -1
-        for i = 1, queued do
-            if queued_cost[i] > best_cost then best, best_cost = i, queued_cost[i] end
-        end
-        queued_cost[best] = -1
-        local badge = queued_badge[best]
-        badge.sx, badge.sy = queued_x[best], queued_y[best]
-        overlay_put(queued_id[best], badge.asset, queued_x[best], queued_y[best])
-    end
-end
 -- Update order matters. Adds run bottom id first: when the ring shifts (a
 -- spawn or a retirement) id k takes the content id k+1 held, so the sticker is
 -- briefly drawn twice at the same spot, which is invisible. Top-first would
 -- blank one sticker for a rendered frame. Frees run last for the same reason.
--- A changed asset, a first show or a ring shift is never rationed, so an id can
--- never show stale content; only position-only moves wait for the budget.
 local function render_sticker_overlays(badges, count)
-    local init = not file_loaded and not fade_started
-    local band = init and INIT_SNAP_BAND or SETTLE_PX
-    local queued = 0
     for id = 23 - count, 22 do
         local badge = badges[23 - id]
         local asset = badge and STICKER_ASSETS[badge.asset]
         if asset and sticker_paths[badge.asset] then
-            local x = CORE.snap(badge.x - asset.w / 2, badge.sx, band)
-            local y = CORE.snap(badge.y - asset.h / 2, badge.sy, band)
-            local state = overlay_state[id]
-            if init and state and state.visible and state.asset == badge.asset
-                and (state.x ~= x or state.y ~= y) then
-                queued = queued + 1
-                queued_id[queued], queued_badge[queued] = id, badge
-                queued_x[queued], queued_y[queued] = x, y
-                queued_cost[queued] = (x - state.x) ^ 2 + (y - state.y) ^ 2
-            else
-                badge.sx, badge.sy = x, y
-                overlay_put(id, badge.asset, x, y)
-            end
+            local x = CORE.snap(badge.x - asset.w / 2, badge.sx, SETTLE_PX)
+            local y = CORE.snap(badge.y - asset.h / 2, badge.sy, SETTLE_PX)
+            badge.sx, badge.sy = x, y
+            overlay_put(id, badge.asset, x, y)
         else
             overlay_hide(id)
         end
     end
-    flush_queued(queued)
     for id = 11, 22 - count do
         overlay_hide(id)
     end
@@ -486,13 +438,7 @@ local function spawn_sticker(born, from_x, from_y, to_x, to_y, vx, vy)
     local b = stickers[img_position]
     b.x, b.y = from_x, from_y
     b.to_x, b.to_y = to_x, to_y
-    -- Velocity-coupled arc: the faster the head was moving, the more the inherited
-    -- velocity is rotated (sign alternates by asset), so a flick sweeps the trail
-    -- along curved paths instead of one straight line. Magnitude is preserved.
-    local speed = math.sqrt((vx or 0) ^ 2 + (vy or 0) ^ 2)
-    local arc = ARC_MAX_RAD * CORE.smoothstep(speed / ARC_REF_SPEED)
-    if b.asset % 2 == 1 then arc = -arc end
-    b.vx, b.vy = CORE.rotate(vx or 0, vy or 0, arc)
+    b.vx, b.vy = vx or 0, vy or 0
     local travel = math.sqrt((to_x - from_x) ^ 2 + (to_y - from_y) ^ 2)
     b.zeta = math.min(1, ENTER_ZETA + (1 - ENTER_ZETA) * travel / ENTER_ZETA_SPAN)
     b.born, b.active, b.spawn_order = born, true, z_index
@@ -544,7 +490,7 @@ local function canvas_alpha(now)
 end
 local function curtain_lift_offset(now, h)
     if not fade_started then return 0 end
-    local progress = CORE.smoothstep((now - fade_started) / CURTAIN_LIFT)
+    local progress = CORE.ease_out_cubic(clamp((now - fade_started) / CURTAIN_LIFT, 0, 1))
     return CORE.round(h * 0.05 * progress)
 end
 local function digit_event(out, x, y, digit, color, band, fs, alpha_hex)
@@ -626,20 +572,11 @@ local function step_badges(now, dt, w, h, cx, cy, count, idle)
             phase = "retire"
         end
         local gx, gy, omega, zeta
-        local hx, hy
         if phase == "exit" then
-            -- Soft start: stiffness ramps up so the fling accelerates instead of kicking.
-            local ramp = CORE.smoothstep((now - b.exit_at) / EXIT_RAMP)
-            gx, gy, omega, zeta = b.exit_x, b.exit_y, CORE.lerp(EXIT_OMEGA * EXIT_SOFT, EXIT_OMEGA, ramp), 1
+            gx, gy, omega, zeta = b.exit_x, b.exit_y, EXIT_OMEGA, 1
         elseif phase == "retire" then
             gx, gy = head and head.x or cache_x, head and head.y or cache_y
-            hx, hy = gx, gy
-            -- Hand off from the badge's own enter spring to the pull into the head over
-            -- RETIRE_BLEND seconds, so neither the target nor the stiffness jumps.
-            local k = CORE.smoothstep((age - TRAIL_LIFETIME) / RETIRE_BLEND)
-            gx, gy = CORE.lerp(b.to_x, gx, k), CORE.lerp(b.to_y, gy, k)
-            omega = CORE.lerp(ENTER_OMEGA * (ENTER_JITTER[b.asset] or 1), RETIRE_OMEGA, k)
-            zeta = CORE.lerp(b.zeta or ENTER_ZETA, 1, k)
+            omega, zeta = RETIRE_OMEGA, 1
         else
             gx, gy = b.to_x, b.to_y
             omega, zeta = ENTER_OMEGA * (ENTER_JITTER[b.asset] or 1), b.zeta or ENTER_ZETA
@@ -654,7 +591,7 @@ local function step_badges(now, dt, w, h, cx, cy, count, idle)
         end
         local done = false
         if phase == "retire" then
-            local ddx, ddy = b.x - hx, b.y - hy
+            local ddx, ddy = b.x - gx, b.y - gy
             done = ddx * ddx + ddy * ddy < RETIRE_NEAR * RETIRE_NEAR
                 or age > TRAIL_LIFETIME + RETIRE_MAX
         elseif phase == "exit" then
