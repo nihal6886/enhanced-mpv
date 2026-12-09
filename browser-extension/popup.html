@@ -750,6 +750,15 @@
       display: none;
     }
 
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
     .launch-status.failed {
       background: var(--empv-danger);
       border-color: var(--empv-ink-primary);
@@ -1085,15 +1094,16 @@
       </header>
 
       <div class="card">
-        <strong>Video streams</strong>
-        <div id="videos" class="list muted">None yet - play the page video once.</div>
+        <strong id="videoStreamsLabel">Video streams</strong>
+        <div id="videos" class="list muted" role="group" aria-labelledby="videoStreamsLabel">None yet - play the page video once.</div>
       </div>
 
       <div class="card">
-        <strong>Subtitle tracks</strong>
-        <div id="subs" class="list muted">None captured.</div>
+        <strong id="subtitleTracksLabel">Subtitle tracks</strong>
+        <div id="subs" class="list muted" role="group" aria-labelledby="subtitleTracksLabel">None captured.</div>
       </div>
 
+      <div id="launchAnnouncement" class="visually-hidden" role="status" aria-atomic="true"></div>
       <div id="errorBox" class="error" hidden>
         <div id="errorText"></div>
         <div class="row" style="margin-top:8px">
@@ -1105,7 +1115,7 @@
       <div id="launchProgress" class="launch-progress" hidden>
         <div class="progress-step" data-step="1">
           <span class="step-icon">1</span>
-          <span class="step-label">Pausing browser player</span>
+          <span id="firstLaunchStep" class="step-label">Pausing browser player</span>
         </div>
         <div class="progress-step" data-step="2">
           <span class="step-icon">2</span>

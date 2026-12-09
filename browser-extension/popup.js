@@ -4,10 +4,10 @@ function $(id) { return document.getElementById(id); }
 
 function escapeHtml(s) {
   return String(s == null ? "" : s)
-    .replace(/&/g, "\u0026")
-    .replace(/</g, "\u003C")
-    .replace(/>/g, "\u003E")
-    .replace(/"/g, "\u0022");
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function shortUrl(u) {
@@ -88,14 +88,32 @@ function hydrateLazySticker(el) {
   el.classList.add(spec.cls);
 }
 
-function renderList(el, items, empty, radioName = "stream") {
+const renderedItems = new WeakMap();
+
+function findStreamIndex(items, previous) {
+  if (!previous) return -1;
+  const idMatch = previous.id ? items.findIndex((item) => item.id === previous.id) : -1;
+  return idMatch >= 0 ? idMatch : items.findIndex((item) => item.url === previous.url);
+}
+
+function renderList(el, items, empty, radioName) {
   if (!el) return;
-  if (!items || items.length === 0) {
+  const previous = renderedItems.get(el) || [];
+  renderedItems.set(el, items);
+  if (items.length === 0) {
     el.textContent = empty;
     el.classList.add("muted");
     hydrateLazySticker(el);
     return;
   }
+  const checked = el.querySelector('input[type="radio"]:checked');
+  const selectedIndex = Math.max(0, findStreamIndex(items, checked && previous[checked.value]));
+  const focused = document.activeElement;
+  const controls = ['input[type="radio"]', ".copy-url"];
+  const focusSelector = controls.find((selector) => Array.from(el.querySelectorAll(selector)).includes(focused));
+  const focusIndex = focusSelector
+    ? findStreamIndex(items, previous[Array.from(el.querySelectorAll(focusSelector)).indexOf(focused)])
+    : -1;
   el.classList.remove("muted");
   el.innerHTML = items.map((it, i) => {
     const tag = it.label || it.language || "";
@@ -111,7 +129,8 @@ function renderList(el, items, empty, radioName = "stream") {
     const fpsInfo = it.fps ? ` · ${it.fps}fps` : "";
     const extraInfo = bitrateInfo + codecInfo + fpsInfo;
     return '<div class="stream-row' + (it.primary ? " primary" : "") + '">'
-      + '<input type="radio" name="' + radioName + '" value="' + i + '"' + (i === 0 ? " checked" : "") + " />"
+      + '<input type="radio" name="' + radioName + '" value="' + i + '" aria-label="' + escapeHtml(text) + '"'
+      + (i === selectedIndex ? " checked" : "") + " />"
       + '<span class="stream-text" title="' + escapeHtml(it.url) + '">' + escapeHtml(text) + "</span>"
       + (it.primary && tag ? '<span class="muted small">' + escapeHtml(tag) + "</span>" : "")
       + (extraInfo ? '<span class="muted small" style="margin-left:8px;">' + escapeHtml(extraInfo) + "</span>" : "")
@@ -120,6 +139,11 @@ function renderList(el, items, empty, radioName = "stream") {
       + ' title="Copy stream URL" aria-label="Copy stream URL">' + COPY_ICON + "</button>"
       + "</div>";
   }).join("");
+  if (focusSelector) {
+    const target = focusIndex >= 0 ? el.querySelectorAll(focusSelector)[focusIndex]
+      : el.querySelectorAll('input[type="radio"]')[selectedIndex];
+    target.focus();
+  }
 }
 
 function bindList(el) {
@@ -143,20 +167,26 @@ function bindList(el) {
   });
 }
 
+function announceLaunch(text) {
+  const announcement = $("launchAnnouncement");
+  if (announcement.textContent !== text) announcement.textContent = text;
+}
+
 function showError(result) {
   if (!result || result.ok) {
     $("errorBox").hidden = true;
     return;
   }
-  $("errorBox").hidden = false;
   const why = result.code === "DRM"
     ? "This stream looks DRM-protected or the token was rejected. Enhanced MPV cannot decrypt Widevine/PlayReady."
     : result.code === "EXPIRED"
       ? "The media URL or cookie expired. Refresh the page and launch again."
       : result.code === "MPV_NOT_FOUND"
         ? "mpv is not installed or not on PATH. Run the installer script."
-        : (result.error || "mpv failed to open the stream.");
+        : String(result.error || "mpv failed to open the stream.");
   $("errorText").textContent = why;
+  $("errorBox").hidden = false;
+  announceLaunch(why);
 }
 
 // Card S4b: live launch status from native-host events.
@@ -166,7 +196,7 @@ function launchStatusLabel(status) {
     case "planned":
     case "starting": return "Starting player…";
     case "playing": return "Playing";
-    case "failover": return "Switched to backup source";
+    case "failover": return "Trying backup source…";
     case "ended": return "Player closed";
     case "failed": return "Player failed";
     default: return "";
@@ -181,14 +211,18 @@ function telemetryValue(value) {
 // extension. A launch owned by another tab must not be painted (or shown as an
 // error) here.
 let popupTabId = null;
+let liveLaunchStatus = null;
+let launchFeedbackAt = 0;
+let launchRequestedAt = 0;
+
 function launchStatusBelongsToTab(status) {
-  return !(status && status.tabId != null && popupTabId != null && status.tabId !== popupTabId);
+  return Number.isInteger(popupTabId) && status?.tabId === popupTabId;
 }
 
 function renderLaunchStatus(status) {
   const box = $("launchStatus");
   if (!box) return;
-  if (!status || !status.state || !launchStatusBelongsToTab(status)) {
+  if (!status || !status.state) {
     box.hidden = true;
     return;
   }
@@ -225,20 +259,40 @@ function renderLaunchStatus(status) {
   }
 }
 
-async function refreshLaunchStatus() {
-  try {
-    if (!chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== "function") return;
-    const stored = await chrome.storage.session.get("launchStatus");
-    const status = stored && stored.launchStatus;
-    if (popupTabId == null) {
-      const tab = await activeTab().catch(() => null);
-      popupTabId = tab && tab.id != null ? tab.id : null;
+function applyLaunchStatus(status) {
+  if (!status?.state || !launchStatusBelongsToTab(status) || (status.updatedAt || 0) < launchFeedbackAt) return;
+  launchFeedbackAt = status.updatedAt || launchFeedbackAt;
+  const previous = liveLaunchStatus;
+  liveLaunchStatus = status;
+  renderLaunchStatus(status);
+  if (status.state === "failed") {
+    showError({ ok: false, error: status.error, code: status.code });
+  } else if (status.state !== previous?.state || status.startedAt !== previous?.startedAt) {
+    showError(null);
+    announceLaunch(launchStatusLabel(status));
+  }
+}
+
+async function restoreLaunchFeedback() {
+  const [local, session] = await Promise.all([
+    chrome.storage?.local?.get("lastLaunch").catch(() => null),
+    chrome.storage?.session?.get("launchStatus").catch(() => null),
+  ]);
+  if (launchRequestedAt || liveLaunchStatus || !Number.isInteger(popupTabId)) return;
+
+  const last = local?.lastLaunch;
+  const status = launchStatusBelongsToTab(session?.launchStatus) ? session.launchStatus : null;
+  if (last?.payload?.tabId === popupTabId && last.result && (!status || last.at >= status.updatedAt)) {
+    launchFeedbackAt = last.at || 0;
+    if (status && status.state !== "failed") {
+      liveLaunchStatus = status;
+      renderLaunchStatus(status);
     }
-    renderLaunchStatus(status);
-    if (status && status.state === "failed" && launchStatusBelongsToTab(status)) {
-      showError({ ok: false, error: status.error, code: status.code });
-    }
-  } catch { /* no stored status yet */ }
+    if (last.result.ok && liveLaunchStatus) announceLaunch(launchStatusLabel(liveLaunchStatus));
+    showError(last.result);
+  } else if (status) {
+    applyLaunchStatus(status);
+  }
 }
 
 async function activeTab() {
@@ -314,12 +368,7 @@ async function load() {
     if ($("autoPlay")) $("autoPlay").checked = !(sync && sync.autoPlay === false);
   }
   await refreshLinkStatus();
-  if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
-    const stored = await chrome.storage.local.get("lastLaunch");
-    const last = stored && stored.lastLaunch;
-    if (last && last.result) showError(last.result);
-  }
-  await refreshLaunchStatus();
+  await restoreLaunchFeedback();
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -642,11 +691,19 @@ async function prewarmOnPointer() {
 async function go(action, explicitUrl, forcePageUrl = false) {
   if (launchPending) return;
   launchPending = true;
+  launchRequestedAt = Date.now();
+  launchFeedbackAt = launchRequestedAt;
+  const pauseForPlay = action === "play";
   const progressEl = $("launchProgress");
   const primaryActions = document.querySelector(".primary-actions");
 
   // Show progress indicator immediately (< 16ms)
-  if ($("errorBox")) $("errorBox").hidden = true;
+  showError(null);
+  if (liveLaunchStatus?.state === "failed") renderLaunchStatus(null);
+  liveLaunchStatus = null;
+  const firstStep = pauseForPlay ? "Pausing browser player" : "Reading playback position";
+  $("firstLaunchStep").textContent = firstStep;
+  announceLaunch(firstStep);
   if ($("play")) $("play").disabled = true;
   if ($("queue")) $("queue").disabled = true;
   if ($("fallback")) $("fallback").disabled = true;
@@ -661,12 +718,13 @@ async function go(action, explicitUrl, forcePageUrl = false) {
 
   let out;
   try {
-    // Step 1: Pausing browser player
+    // Step 1: Collect the resume position and pause the browser for Play.
     setStep(progressEl, 1, "active");
     const tab = await activeTab();
+    popupTabId = tab?.id ?? null;
     // Start takeover, stream selection, YouTube audio-track probe, and playback
     // collection/pause in parallel once the active tab is known.
-    const takeover = tab && tab.id != null
+    const takeover = pauseForPlay && tab && tab.id != null
       ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
       : Promise.resolve(null);
     const selectedStreamTask = explicitUrl
@@ -696,13 +754,15 @@ async function go(action, explicitUrl, forcePageUrl = false) {
           duration = best.duration;
           startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
         }
-        const toPause = best || pickBestPlayback(results, false);
-        if (toPause && (toPause.src || toPause.hookId != null)) {
-          await pausePlaybackInFrame(tab.id, toPause);
-        } else if (toPause) {
-          try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
-        } else if (autoPlayChecked) {
-          await pauseBrowserVideos(tab.id);
+        if (pauseForPlay) {
+          const toPause = best || pickBestPlayback(results, false);
+          if (toPause && (toPause.src || toPause.hookId != null)) {
+            await pausePlaybackInFrame(tab.id, toPause);
+          } else if (toPause) {
+            try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
+          } else if (autoPlayChecked) {
+            await pauseBrowserVideos(tab.id);
+          }
         }
       }
       return { startTime, duration, startTimeSource };
@@ -745,7 +805,10 @@ async function go(action, explicitUrl, forcePageUrl = false) {
     resetLaunchProgress(progressEl, primaryActions);
   }
 
-  showError((out && out.result) || { ok: false, error: "Launch failed." });
+  const result = out?.result || { ok: false, error: "Launch failed." };
+  if (liveLaunchStatus?.state !== "failed") showError(result);
+  if (result.ok && action === "queue") announceLaunch("Queued in MPV");
+  if (result.ok && pauseForPlay && !liveLaunchStatus) announceLaunch("Opening Enhanced MPV…");
 }
 
 function setStep(container, stepNum, state) {
@@ -813,10 +876,7 @@ $("linkExtension").addEventListener("click", async () => {
 if (chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === "function") {
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.type !== "launchStatus") return;
-    renderLaunchStatus(msg.status);
-    if (msg.status && msg.status.state === "failed" && launchStatusBelongsToTab(msg.status)) {
-      showError({ ok: false, error: msg.status.error || "Launch failed", code: msg.status.code });
-    }
+    applyLaunchStatus(msg.status);
   });
 }
 
