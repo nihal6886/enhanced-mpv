@@ -245,7 +245,8 @@ function validateLaunchPlan(msg, options = {}) {
     if (!raw || typeof raw !== "object") return null;
     const rawUrl = raw.url || raw.src;
     if (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, strictUrlPolicy)) return null;
-    const kind = /^(subtitles|captions|vtt|srt|ass)$/i.test(String(raw.kind || "")) ? String(raw.kind) : "subtitles";
+    const kind = String(raw.kind || "subtitles").toLowerCase();
+    if (!/^(subtitles|captions|vtt|srt|ass|ssa|dfxp|ttml)$/.test(kind)) return null;
     return {
       url: String(rawUrl),
       kind,

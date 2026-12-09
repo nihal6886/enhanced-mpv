@@ -19,7 +19,7 @@
   --empv-surface-hover: #E3E7E6;
   --empv-text: #141514;
   --empv-text-secondary: #555956;
-  --empv-muted: #8E928F;
+  --empv-muted: #676D69;
   --empv-dim: #AFB2AF;
   --empv-accent: #141514;
   --empv-accent-bright: #2E302E;
@@ -518,6 +518,7 @@
     color: var(--empv-ink-primary);
   }
 
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--empv-outline); outline-offset: 3px; }
   .task input[type="checkbox"]:focus-visible + .check-glyph {
     outline: 1px dashed var(--green);
     outline-offset: 2px;
@@ -736,20 +737,20 @@
           </span>
         </label>
 
-        <label class="task" data-step="3">
+        <div class="task" data-step="3">
           <span class="check-box">
-            <input type="checkbox" />
+            <input id="step-folder" type="checkbox" />
             <span class="check-glyph" aria-hidden="true"></span>
           </span>
           <span>
-            <span class="task-title"><span class="step-num">3.</span>Paste the folder path</span>
+            <label for="step-folder" class="task-title"><span class="step-num">3.</span>Paste the folder path</label>
             <span class="task-desc">In the folder window, press <kbd id="mod-key">Ctrl</kbd> + <kbd>V</kbd> and press <kbd id="enter-key">Enter</kbd>.</span>
             <span class="task-desc" style="margin-top:8px;">Extension folder:
-              <code id="ext-path" style="display:inline-block;margin-top:4px;padding:4px 8px;border:1.5px solid var(--empv-ink-primary);border-radius:4px;box-shadow:2px 2px 0 var(--empv-accent-vivid);background:var(--empv-sticker-cream);color:var(--empv-ink-primary);font-weight:700;cursor:pointer;user-select:all;">%LOCALAPPDATA%\Programs\Enhanced MPV\browser-extension</code>
-              <span id="copy-status" style="margin-left:8px;color:var(--empv-ink-primary);font-size:11px;">click to copy</span>
+              <button type="button" aria-label="Copy extension folder path" id="ext-path" style="display:inline-block;margin-top:4px;padding:4px 8px;border:1.5px solid var(--empv-ink-primary);border-radius:4px;box-shadow:2px 2px 0 var(--empv-accent-vivid);background:var(--empv-sticker-cream);color:var(--empv-ink-primary);font-weight:700;cursor:pointer;user-select:all;">%LOCALAPPDATA%\Programs\Enhanced MPV\browser-extension</button>
+              <span id="copy-status" role="status" style="margin-left:8px;color:var(--empv-ink-primary);font-size:11px;">click to copy</span>
             </span>
           </span>
-        </label>
+        </div>
       </div>
 
       <footer>

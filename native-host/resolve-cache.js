@@ -5,7 +5,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
-const { readConfig } = require("./config");
+const { readConfig, configDir } = require("./config");
 const {
   DEFAULT_YTDL_EXTRACTOR_ARGS,
   DEFAULT_YTDL_SLANGS,
@@ -581,6 +581,48 @@ function unlinkQuiet(filePath) {
   }
 }
 
+// The disposable cache can be copied independently of the user's profile.
+// Publish a fully written per-user key atomically, including on simultaneous
+// first runs of the detached resolver and the native messaging host.
+function resolverKey() {
+  const dir = configDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const keyFile = path.join(dir, "resolver.key");
+  try { return fs.readFileSync(keyFile); } catch (error) { if (error.code !== "ENOENT") throw error; }
+  const tmp = keyFile + "." + crypto.randomUUID();
+  try {
+    fs.writeFileSync(tmp, crypto.randomBytes(32), { flag: "wx", mode: 0o600 });
+    try { fs.linkSync(tmp, keyFile); } catch (error) { if (error.code !== "EEXIST") throw error; }
+    return fs.readFileSync(keyFile);
+  } finally { unlinkQuiet(tmp); }
+}
+
+function storeResolved(file, entry) {
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", resolverKey(), nonce);
+  cipher.setAAD(Buffer.from(path.basename(file)));
+  const data = Buffer.concat([cipher.update(JSON.stringify(entry), "utf8"), cipher.final()]);
+  atomicWriteJson(file, { version: 1, sealed: Buffer.concat([nonce, cipher.getAuthTag(), data]).toString("base64") });
+}
+
+function readResolved(file) {
+  const raw = readJsonSafe(file);
+  if (!raw) return null;
+  try {
+    if (raw.version === 1 && typeof raw.sealed === "string") {
+      const data = Buffer.from(raw.sealed, "base64");
+      const cipher = crypto.createDecipheriv("aes-256-gcm", resolverKey(), data.subarray(0, 12));
+      cipher.setAAD(Buffer.from(path.basename(file)));
+      cipher.setAuthTag(data.subarray(12, 28));
+      return JSON.parse(Buffer.concat([cipher.update(data.subarray(28)), cipher.final()]).toString("utf8"));
+    }
+    // Migrate previously resolved URLs without forcing a new extraction.
+    if (!raw.videoUrl) return null;
+    storeResolved(file, raw);
+    return raw;
+  } catch { return null; }
+}
+
 function pruneCache(cacheDir, options = {}) {
   const maxEntries = Number.isFinite(options.maxEntries) && options.maxEntries > 0
     ? options.maxEntries
@@ -605,7 +647,7 @@ function pruneCache(cacheDir, options = {}) {
   for (const name of files) {
     if (!name.endsWith(".json") || name.includes(".tmp.") || name === EXTRACTOR_FAILURES_FILE) continue;
     const full = path.join(cacheDir, name);
-    const entry = readJsonSafe(full);
+    const entry = readResolved(full);
     if (!isEntryValid(entry, now, ttlMs)) {
       unlinkQuiet(full);
       removed += 1;
@@ -636,7 +678,7 @@ function readEntry(videoId, options = {}) {
   const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : DEFAULT_TTL_MS;
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   const file = entryPath(cacheDir, safeId);
-  const entry = readJsonSafe(file);
+  const entry = readResolved(file);
   if (!entry) return null;
   if (!isEntryValid(entry, now, ttlMs)) {
     unlinkQuiet(file);
@@ -679,7 +721,7 @@ function writeEntry(videoId, data, options = {}) {
     expiresAt,
   };
 
-  atomicWriteJson(entryPath(cacheDir, safeId), record);
+  storeResolved(entryPath(cacheDir, safeId), record);
   pruneCache(cacheDir, {
     maxEntries: options.maxEntries,
     ttlMs,
@@ -747,7 +789,6 @@ function acquireLock(videoId, meta = {}, options = {}) {
           startedAt: now,
           state: meta.state || "starting",
           pid: meta.pid || null,
-          pageUrl: meta.pageUrl || "",
         };
         fs.writeFileSync(fd, JSON.stringify(payload), "utf8");
       } finally {
@@ -772,7 +813,7 @@ function updateLock(videoId, meta = {}, options = {}) {
   const cacheDir = options.cacheDir || defaultCacheDir();
   const file = lockPath(cacheDir, safeId);
   try {
-    atomicWriteJson(file, meta);
+    atomicWriteJson(file, { videoId: safeId, startedAt: meta.startedAt, state: meta.state, pid: meta.pid, ytdlpPid: meta.ytdlpPid });
   } catch {
     // best effort
   }

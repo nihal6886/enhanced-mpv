@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.3 — 2026-12-09
+
+- Discounted Thompson sampling credits each attempted playback strategy, including the fallback that renders the first frame.
+- Universal Title carries frame-owned episode metadata into mpv. Queue keeps browser playback running, and rescans preserve selection and keyboard focus.
+- Split-HLS planning shares verified variant reads and overlaps audio relay preparation with player startup. Planned subtitle tracks retain their request context.
+- Scoped IPC gates, safer redirects and spawn handling protect player handoffs. Warm YouTube playback survives caption download failures.
+- Improved muted text contrast, keyboard access to onboarding controls, and long-label rendering in player menus.
+
 ## 1.7.2 — 2026-12-07
 
 ### Fixed

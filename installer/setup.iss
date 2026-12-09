@@ -13,7 +13,7 @@
   #define ExtId "oaholhjabdiapfijakeojjjoideniecl"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "1.7.2"
+  #define MyAppVersion "1.7.3"
 #endif
 
 #define HostName "com.enhanced.mpv.host"
@@ -31,7 +31,7 @@
 #define EmpvSurfaceHover "$E3E7E6"
 #define EmpvText "$141514"
 #define EmpvTextSecondary "$555956"
-#define EmpvMuted "$8E928F"
+#define EmpvMuted "$676D69"
 #define EmpvDim "$AFB2AF"
 #define EmpvAccent "$141514"
 #define EmpvAccentBright "$2E302E"

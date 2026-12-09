@@ -1936,9 +1936,12 @@ it("resolves player metadata before relevant structured and document titles", ()
   };
   const navigator = { mediaSession: { metadata: { title: "Session Episode" } } };
   const ctx = vm.createContext({ document, URL, location: { href: url }, navigator,
-    lastRouteTitles: new Set(), previousRouteTitles: new Set() });
+    lastRouteTitles: new Set(), previousRouteTitles: new Set(), previousMediaSrc: "", lastMediaSrc: "" });
   const resolve = vm.runInContext(source.slice(start, end) + "\ntitleForMedia", ctx);
+  ctx.previousRouteTitles.add(active.title);
   assert.equal(resolve(active, url), "Episode 2 - First Flight");
+  ctx.previousRouteTitles.add("Document Episode");
+  ctx.previousMediaSrc = "https://media.example.test/previous.mp4";
   assert.equal(resolve({ ...active, title: "" }, url), "Session Episode");
   assert.equal(resolve({ ...active, title: "", paused: true }, url), "OG Episode");
   meta.set("og:url", "https://page.example.test/previous");
@@ -1982,4 +1985,28 @@ it("extracts the YouTube player title and keeps it with its matching route and s
   await messageBackground(h, { type: "extractedStreams", capture: { ...capture, sequence: 2 },
     data: { ...data, videoId: "anotherItem", title: "Late previous item" } }, { tab, frameId: 0 });
   assert.equal((await h.bg.buildPayload(tab, media)).title, data.title);
+});
+
+it("associates split proxy manifests with the sole blob player and its DOM engine", async () => {
+  const h = createBackgroundHarness();
+  const tab = { id: 77, url: "https://page.example.test/watch" };
+  const src = "blob:https://player.example.test/video";
+  const resources = ["video", "audio"].map((name) => ({ type: "manifest", url: "https://media.example.test/" + name + ".m3u8" }));
+  await messageBackground(h, { type: "tracks", videos: [{ src }], tracks: [], pageResources: resources,
+    mediaTitle: { src, title: "The Detective Is Already Dead", solePlayer: true, engine: "artplayer" } }, { tab, frameId: 3 });
+  const payload = await h.bg.buildPayload(tab, resources[0].url);
+  assert.equal(payload.title, "The Detective Is Already Dead");
+  assert.equal(payload.playerArchetype, "artplayer");
+  const captured = h.bg.getState(tab.id).videos.find((v) => v.url === resources[0].url);
+  const opaque = { ...captured, url: "https://media.example.test/proxy/AWabcdefgh0123456789", liveBoosted: true,
+    segmentEvidence: { playing: true, lastSeen: Date.now() } };
+  const state = h.bg.getState(tab.id);
+  assert.equal(h.bg.titleForCapturedVideo(state, opaque), "The Detective Is Already Dead");
+  await messageBackground(h, { type: "tracks", page: { url: tab.url, title: "Watch The Detective Is Already Dead" },
+    capture: { url: tab.url, documentStartedAt: 10, route: 0, sequence: 1 },
+    tracks: [] }, { tab, frameId: 0 });
+  await messageBackground(h, { type: "tracks", videos: [{ src }], tracks: [], pageResources: resources,
+    mediaTitle: { src, title: "", solePlayer: true, engine: "artplayer" } }, { tab, frameId: 3 });
+  assert.equal(h.bg.titleForCapturedVideo(state, opaque), "Watch The Detective Is Already Dead");
+  assert.equal(h.bg.capturedPlayerArchetype(state, opaque), "artplayer");
 });

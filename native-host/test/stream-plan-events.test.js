@@ -707,7 +707,7 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
     assert.deepEqual(writes.filter(([cmd]) => cmd === "sub-add" || cmd === "audio-add"),
-      [["sub-add", "second.en.srt", "auto", "en", "EN (auto)"]]);
+      [["sub-add", "second.en.srt", "auto", "EN (auto)", "en"]]);
   });
 
   for (const failure of ["missing binary", "spawn error", "early exit", "retire rejection", "register rejection"]) {
@@ -1160,7 +1160,7 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
     assert.deepEqual(calls.find((command) => command[0] === "sub-add"),
-      ["sub-add", "C:/tmp/web-en.srt", "auto", "en", "English"]);
+      ["sub-add", "C:/tmp/web-en.srt", "auto", "English", "en"]);
     assert.deepEqual(calls.find((command) => command[0] === "script-message-to"),
       ["script-message-to", "smart_sub_manager", "set-sub-pref", "en"]);
     assert.equal(planLaunchArgs("pipe-1").includes("--sid=auto"), true);
@@ -1205,7 +1205,7 @@ describe("launchPlanned ladder", () => {
           const added = calls.filter((call) => call[0] === "sub-add");
           return {
             error: "success",
-            data: added.map((call, i) => ({ type: "sub", external: true, id: 100 + i, lang: call[3] })),
+            data: added.map((call, i) => ({ type: "sub", external: true, id: 100 + i, lang: call[4] })),
           };
         }
         return { error: "success", data: null };
@@ -1221,12 +1221,12 @@ describe("launchPlanned ladder", () => {
       assert.equal(attached.length, 8, "only 8 tracks may attach");
       assert.equal(adds.length, 8, "the cap must bound sub-add, not just the return value");
       assert.equal(adds[0][1], enFile, "English must be attached before Spanish");
-      assert.equal(adds[0][3], "en", "English must be detected from its cues");
-      assert.equal(adds[0][4], "EN (auto)");
+      assert.equal(adds[0][4], "en", "English must be detected from its cues");
+      assert.equal(adds[0][3], "EN (auto)");
       assert.equal(adds[1][1], esFile, "Spanish is next but still below English");
-      assert.equal(adds[1][3], "es", "Spanish must be detected from its cues");
-      assert.equal(adds[1][4], "ES (auto)");
-      assert.deepEqual(adds.slice(2).map((call) => call[3]), Array(6).fill("und"),
+      assert.equal(adds[1][4], "es", "Spanish must be detected from its cues");
+      assert.equal(adds[1][3], "ES (auto)");
+      assert.deepEqual(adds.slice(2).map((call) => call[4]), Array(6).fill("und"),
         "the remaining slots keep unlabeled tracks");
       const selection = calls.find((call) => call[0] === "set_property" && call[1] === "sid");
       assert.deepEqual(selection, ["set_property", "sid", 100],
@@ -2351,6 +2351,7 @@ describe("launchPlanned ladder", () => {
     const batches = [];
     const relayCalls = [];
     const stoppedTokens = [];
+    let relayReadyAtLoad = false;
     const session = {
       closed: false,
       send() { return Promise.resolve({ error: "success", data: null }); },
@@ -2358,7 +2359,7 @@ describe("launchPlanned ladder", () => {
         batches.push(commands);
         return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
       },
-      async waitForFileLoadedEvent() { return true; },
+      async waitForFileLoadedEvent() { relayReadyAtLoad = relayCalls.length > 0; return true; },
       close() { this.closed = true; },
     };
     const audioUrl = "https://cdn.example.test/split/audio.m4a";
@@ -2409,6 +2410,7 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
     assert.deepEqual(stoppedTokens, ["tok1"]);
+    assert.ok(relayReadyAtLoad, "start relay preparation before the file-loaded gate");
   });
 
   it("skips the audio relay when audioFiles headers match promoted global flags", async () => {

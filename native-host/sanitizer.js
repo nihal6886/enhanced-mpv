@@ -54,6 +54,19 @@ function isSafePlanUrl(raw, options = {}) {
   return options.allowLoopback === true || !isLoopbackUrl(raw);
 }
 
+function redirectTarget(current, location, redirects, options = {}) {
+  if (!location || redirects >= 5) throw new Error("unsafe redirect");
+  const next = new URL(location, current).href;
+  if (!isSafePlanUrl(next, options)) throw new Error("unsafe redirect");
+  return next;
+}
+
+function redirectHeaders(headers, from, to) {
+  if (new URL(from).origin === new URL(to).origin) return headers;
+  return Object.fromEntries(Object.entries(headers || {}).filter(([name]) =>
+    /^(accept|accept-language|user-agent|range|origin|referer)$/i.test(name)));
+}
+
 function isSafeLocalPath(raw) {
   const value = stripNul(raw).trim();
   if (!value || /[\r\n\0]/.test(value)) return false;
@@ -277,6 +290,8 @@ function mpvArgv(mpvBin, args) {
 }
 
 module.exports = {
+  redirectTarget,
+  redirectHeaders,
   isSafeUrl,
   isLoopbackUrl,
   isSafePlanUrl,

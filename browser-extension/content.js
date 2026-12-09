@@ -14,6 +14,9 @@ let titleRoute = 0;
 let titleSequence = 0;
 let lastRouteTitles = new Set();
 let previousRouteTitles = new Set();
+let lastMediaSrc = "";
+let previousMediaSrc = "";
+let routeStartTime = 0;
 
 function mediaCapture() {
   return {
@@ -57,7 +60,7 @@ function scrapePerformanceResources() {
   try {
     const entries = performance.getEntriesByType("resource");
     for (const entry of entries) {
-      if (entry.name && RESOURCE_RE.test(entry.name)) {
+      if (entry.startTime >= routeStartTime && entry.name && RESOURCE_RE.test(entry.name)) {
         resources.push({
           url: entry.name,
           type: isManifestUrl(entry.name) ? "manifest" : "subtitle",
@@ -284,6 +287,9 @@ async function videoState() {
       index,
       src,
       title: el.getAttribute?.("title") || "",
+      engine: globalThis.EnhancedMpvTaxonomy?.detectPlayerArchetype({
+        domClass: el.closest?.(".artplayer-app,.plyr,.video-js,.jwplayer,.shaka-video-container")?.className,
+      }),
       currentTime: finiteOrZero(el.currentTime),
       duration: Number.isNaN(duration) ? 0 : duration,
       paused: Boolean(el.paused),
@@ -538,13 +544,17 @@ function titleForMedia(active, pageUrl, onlyPlayer = false) {
   const videoPage = /^video(?:\.|$)/i.test(meta("og:type"));
   const relevantOg = (videoPage || (active && (ogUrl || sameTitleUrl(meta("og:video"), active.src)))) &&
     (!ogUrl || sameTitleUrl(ogUrl, pageUrl));
+  if (active?.src) lastMediaSrc = active.src;
+  const freshMedia = previousMediaSrc && active?.src && active.src !== previousMediaSrc;
   const sources = [
     active?.title, session, relevantOg ? meta("og:title") : "",
     structuredVideoTitle(active?.src, pageUrl), document.title,
   ].map((value) => displayMediaTitle(value, site)).filter(Boolean);
   for (const title of sources) lastRouteTitles.add(title);
   while (lastRouteTitles.size > 20) lastRouteTitles.delete(lastRouteTitles.values().next().value);
-  return sources.find((title) => !previousRouteTitles.has(title)) || "";
+  const ownedTitle = displayMediaTitle(active?.title, site) ||
+    (relevantOg && sameTitleUrl(ogUrl, pageUrl) ? displayMediaTitle(meta("og:title"), site) : "");
+  return sources.find((title) => freshMedia || title === ownedTitle || !previousRouteTitles.has(title)) || "";
 }
 
 async function collect() {
@@ -609,7 +619,7 @@ async function collect() {
     type: "tracks",
     capture,
     page: { title: normalizeMediaTitle(document.title), url: capture.url, referer: document.referrer, userAgent: navigator.userAgent },
-    mediaTitle: { title, src: titlePlayer?.src || "" },
+    mediaTitle: { title, src: titlePlayer?.src || "", solePlayer: titlePlayers.length === 1, engine: titlePlayer?.engine },
     videos,
     tracks,
     adUrls,
@@ -660,6 +670,9 @@ function refreshMediaRoute() {
   if (!url || url === titleRouteUrl) return;
   titleRouteUrl = url;
   titleRoute += 1;
+  previousMediaSrc = lastMediaSrc;
+  lastMediaSrc = "";
+  routeStartTime = performance.now();
   previousRouteTitles = lastRouteTitles;
   lastRouteTitles = new Set();
   takeoverRestore = [];

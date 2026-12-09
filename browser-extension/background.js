@@ -654,10 +654,6 @@ function acceptMediaCapture(state, msg, sender, kind) {
 
 function setFrameMediaTitle(frame, evidence, msg) {
   const title = meaningfulMediaTitle(evidence?.title);
-  if (!title) {
-    frame.mediaTitle = null;
-    return;
-  }
   const graphs = (Array.isArray(msg.playerGraphs) ? msg.playerGraphs : []).slice(0, 16).filter(Boolean);
   const src = typeof evidence.src === "string" ? evidence.src : "";
   const matching = graphs.filter((graph) => graph.masterUrl === src ||
@@ -668,9 +664,19 @@ function setFrameMediaTitle(frame, evidence, msg) {
   const singleManifest = src.startsWith("blob:") && !graphs.length && new Set(manifestUrls).size === 1
     ? manifestUrls[0] : "";
   const levels = Array.isArray(graph?.levels) ? graph.levels.slice(0, 16) : [];
-  const urls = [src, singleManifest, graph?.masterUrl, ...levels.map((level) => level?.url)]
+  const splitManifests = evidence.solePlayer === true && src.startsWith("blob:") && !graphs.length
+    ? manifestUrls.filter((url) => !msg.adUrls?.includes(url)).slice(-16) : [];
+  const urls = [src, singleManifest, ...splitManifests, graph?.masterUrl, ...levels.map((level) => level?.url)]
     .filter((url) => typeof url === "string" && url.length <= 4096 && /^https?:\/\//i.test(url));
-  frame.mediaTitle = { title, urls: [...new Set(urls)] };
+  frame.mediaTitle = { title, engine: knownPlayerArchetype(evidence.engine), urls: [...new Set(urls)],
+    soleBlob: evidence.solePlayer === true && src.startsWith("blob:") };
+}
+
+function ownsCapturedMedia(frame, video) {
+  if (frame?.mediaTitle?.urls.includes(video.url)) return true;
+  const seen = video.segmentEvidence?.lastSeen;
+  return frame?.mediaTitle?.soleBlob && video.liveBoosted && video.segmentEvidence?.playing &&
+    seen >= (frame.titleNavigationAt || 0) && Date.now() - seen < FRAME_GRAPH_TTL_MS;
 }
 
 function titleForCapturedVideo(state, video) {
@@ -679,8 +685,14 @@ function titleForCapturedVideo(state, video) {
   if (!frame) return "";
   const youtube = frame.youtubeTitle;
   if (youtube?.urls.includes(video.url)) return youtube.title;
-  if (frame.mediaTitle?.urls.includes(video.url)) return frame.mediaTitle.title;
-  return "";
+  if (!ownsCapturedMedia(frame, video)) return "";
+  const title = frame.mediaTitle.title;
+  // A proxy's basename can also be the embed document's only title. Once
+  // media ownership is established, prefer the current watch page in that case.
+  const filename = parseHttpUrl(video.url)?.pathname.split("/").pop();
+  if (title && title !== filename) return title;
+  const top = frameGraphFor(state, 0);
+  return top?.titleCapture?.url === state.page.url ? meaningfulMediaTitle(state.page.title) : "";
 }
 
 function titleForPage(state, url) {
@@ -2726,7 +2738,8 @@ function subtitleStorageKey(url) {
 
 function addSub(tabId, url, extra) {
   const fmtMatch = SUB_FMT_KIND_RE.exec(url);
-  if (!SUB_RE.test(url) && !SUB_FMT_RE.test(url) && !/ttml|dfxp/i.test(url)) return;
+  if (!SUB_RE.test(url) && !SUB_FMT_RE.test(url) && !/ttml|dfxp/i.test(url) &&
+      !/^(subtitles|captions)$/i.test(extra?.kind || "")) return;
   if (AD_RE.test(url) || SUB_THUMBNAIL_RE.test(url)) return;
   const trackKind = extra && typeof extra.kind === "string" ? extra.kind.toLowerCase() : "";
   if (trackKind && SUB_IGNORED_KINDS.has(trackKind)) return;
@@ -2882,7 +2895,8 @@ function capturedPlayerArchetype(state, video) {
   if (!video?.url) return "unknown";
   const node = frameGraphFor(state, video.frameId ?? 0);
   const evidence = node?.engines?.get(video.url.split("?")[0]);
-  return evidence && Date.now() - evidence.at <= FRAME_GRAPH_TTL_MS ? evidence.engine : "unknown";
+  if (evidence && Date.now() - evidence.at <= FRAME_GRAPH_TTL_MS) return evidence.engine;
+  return ownsCapturedMedia(node, video) ? knownPlayerArchetype(node.mediaTitle.engine) : "unknown";
 }
 
 function applyPlayerGraphs(tabId, graphs, frameId) {
@@ -3102,6 +3116,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, ignored: true }); return;
       }
       if (frameId !== 0) {
+        frameGraphNode(state, frameId).titleNavigationAt = msg.capture.startedAt || Date.now();
         const bodies = manifestBodyCache.get(tabId);
         for (const mediaUrl of priorUrls) bodies?.delete(mediaUrl);
         void persist(tabId);
@@ -3801,7 +3816,8 @@ async function buildPayload(tab, url, extra) {
         sub && ((sub.language && sub.language.toLowerCase() !== "und") || sub.label)
       ) ? 0 : 1;
       return rank(a) - rank(b);
-    });
+    }).map((sub) => ({ ...sub, headers: backfillStreamHeaders(
+      state.requestHeaders.get(sub.url) || sub.headers || {}, sub.url, "", pageUrl) }));
 
   return {
     action: extra && extra.action ? extra.action : "play",
@@ -4927,11 +4943,7 @@ async function registerId() {
 }
 
 function redactPayload(payload) {
-  const rest = { ...payload };
-  const headerNames = Object.keys(payload.headers || {});
-  delete rest.cookies;
-  delete rest.headers;
-  return { ...rest, cookies: "", headers: {}, headerNames };
+  return { action: payload.action, tabId: payload.tabId, headerNames: Object.keys(payload.headers || {}) };
 }
 
 async function launch(tab, url, action, extra) {

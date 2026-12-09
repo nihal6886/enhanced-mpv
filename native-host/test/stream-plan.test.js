@@ -751,3 +751,42 @@ test("media titles follow their own cold candidate and the winning page fallback
   assert.equal(plan.primary.title, "Episode 2: A-B");
   assert.deepEqual(plan.fallbacks.map((rung) => rung.title), ["Mirror episode", "Episode 2: A-B"]);
 });
+
+test("the planner manually follows safe redirects only", async () => {
+  const visited = [];
+  const url = "https://media.example.test/start";
+  await probeCandidate({ url }, { fetch: async (target, init) => {
+    visited.push([target, init.redirect]);
+    return fakeResponse({ url: target, status: 302, headers: { location: "http://localhost/media" } });
+  } });
+  assert.ok(visited.length);
+  assert.ok(visited.every(([target, mode]) => target === url && mode === "manual"));
+});
+
+test("a proxy sidecar keeps its validated track kind, label and own request headers", async () => {
+  const url = "https://video.example.test/playlist.m3u8";
+  const sub = { url: "https://captions.example.test/proxy/opaque", kind: "ass", label: "English", language: "en",
+    headers: { Referer: "https://player.example.test/" } };
+  const plan = await buildPlan({ candidates: [{ url, kind: "hls-media" }], subs: [sub] }, {}, {
+    probe: async (candidate) => ({ ok: true, candidate, effectiveUrl: url, kind: "hls-media" }),
+  });
+  assert.equal(plan.subs[0]?.url, sub.url);
+  assert.equal(plan.subs[0].label, sub.label);
+  assert.equal(plan.subs[0].headers.Referer, sub.headers.Referer);
+});
+
+test("relative and cross-origin redirects retain only the destination's safe headers", async () => {
+  const calls = [];
+  const result = await probeCandidate({ url: "https://origin.example.test/start.m3u8",
+    headers: { Authorization: require("node:crypto").randomUUID() } }, { fetch: async (url, init) => {
+    calls.push({ url, names: Object.keys(init.headers).map((name) => name.toLowerCase()) });
+    if (calls.length === 1) return fakeResponse({ status: 307, headers: { location: "/next" } });
+    if (calls.length === 2) return fakeResponse({ status: 302, headers: { location: "https://cdn.example.test/media" } });
+    return fakeResponse({ body: MEDIA_VOD, headers: HLS_TYPE, url });
+  } });
+  assert.ok(result.ok);
+  assert.equal(calls[1].url, "https://origin.example.test/next");
+  assert.ok(calls[1].names.includes("authorization"));
+  assert.ok(!calls[2].names.includes("authorization"));
+  assert.ok(!Object.keys(result.headers).some((name) => name.toLowerCase() === "authorization"));
+});

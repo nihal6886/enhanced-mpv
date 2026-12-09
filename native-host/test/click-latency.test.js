@@ -198,7 +198,7 @@ describe("click-path latency regression locks", () => {
       if (inFlight > peak) peak = inFlight;
       await gate;
       inFlight -= 1;
-      return { data: "success" };
+      return { error: "success", data: null };
     };
     const subs = Array.from({ length: 6 }, (_, i) => ({
       url: `https://cdn.example.test/subs/${i}.vtt`,

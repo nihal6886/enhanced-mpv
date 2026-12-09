@@ -12,6 +12,8 @@ const { convertSubtitle, isStoryboardVtt } = require("./vtt-converter");
 const { tempSubDir, ensureDir, configDir } = require("./config");
 const {
   isSafeUrl,
+  redirectTarget,
+  redirectHeaders,
   sanitizeTitle,
   headerFields,
 } = require("./sanitizer");
@@ -120,7 +122,7 @@ function resolveMpvBin() {
   return null;
 }
 
-function downloadBuffer(url, headers, timeoutMs) {
+function downloadBuffer(url, headers, timeoutMs, redirects = 0) {
   return new Promise((resolve, reject) => {
     if (!isSafeUrl(url)) {
       reject(new Error("unsafe subtitle url"));
@@ -132,16 +134,12 @@ function downloadBuffer(url, headers, timeoutMs) {
         res.resume();
         let next;
         try {
-          next = new URL(res.headers.location, url).toString();
+          next = redirectTarget(url, res.headers.location, redirects);
         } catch {
           reject(new Error("unsafe redirect target"));
           return;
         }
-        if (!isSafeUrl(next)) {
-          reject(new Error("unsafe redirect target"));
-          return;
-        }
-        downloadBuffer(next, headers, timeoutMs).then(resolve, reject);
+        downloadBuffer(next, redirectHeaders(headers, url, next), timeoutMs, redirects + 1).then(resolve, reject);
         return;
       }
       if (res.statusCode !== 200) {

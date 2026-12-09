@@ -98,6 +98,20 @@ describe("launchThin player registry", () => {
     }
   });
 
+  for (const mode of ["thin", "standby"]) {
+    it(mode + " handles async spawn failure before reporting a player", async () => {
+      const deps = baseDeps(registryFile, { config: {}, spawn: () => {
+        const child = new EventEmitter();
+        queueMicrotask(() => { if (child.listenerCount("error")) child.emit("error", new Error("spawn failed")); });
+        return child;
+      } });
+      const result = mode === "thin" ? await launchThin({ url: "https://example.test/video.mp4" }, deps)
+        : await require("../index").prewarmStandbyPlayer({ prewarmPlayer: true }, deps);
+      assert.equal(result.ok, false);
+      assert.equal(players.readRegistry(registryFile).launches.length, 0);
+    });
+  }
+
   function writeLivePlayer(overrides = {}) {
     players.writeRegistry(registryFile, {
       launches: [{
@@ -382,6 +396,9 @@ describe("standby player reuse", () => {
   it("launchPlanned supervises a reused standby, attaching subs and audio before ended", async () => {
     const pipe = writeStandby();
     const sent = [];
+    const telemetryPath = path.join(dir, "outcomes.jsonl");
+    const outcomes = [];
+    let reserved = false;
     let loaded = false;
     const session = {
       send(command) {
@@ -395,6 +412,7 @@ describe("standby player reuse", () => {
         return Promise.resolve({ error: "success", data: null });
       },
       batchSend(commands) {
+        reserved = !players.findStandby(players.readRegistry(registryFile), { isProcessAlive: () => true });
         sent.push(...commands);
         if (commands.some(([operation]) => operation === "loadfile")) loaded = true;
         return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
@@ -418,6 +436,8 @@ describe("standby player reuse", () => {
       noFrameTimeoutMs: 2000,
       // Hermetic: never read the maintainer's real ~/.enhanced-mpv profile.
       config: { keepWarm: true, synthesizedMasterTtlMs: 0 },
+      telemetryPath,
+      originStrategy: { recordLaunchOutcomes: (_host, attempts) => outcomes.push(attempts) },
       standbyPipe: pipe,
       openIpcSession: () => session,
       findMpv: () => "C:/mpv/mpv.exe",
@@ -439,6 +459,10 @@ describe("standby player reuse", () => {
       }),
     });
 
+    assert.equal(JSON.parse(fs.readFileSync(telemetryPath, "utf8")).firstFrame, true);
+    assert.ok(reserved, "standby must be claimed before IPC handoff");
+    assert.equal(outcomes.length, 1);
+    assert.deepEqual(outcomes[0].map((a) => [a.firstFrame, a.failoverCount]), [[true, 0]]);
     assert.equal(res.ok, true);
     assert.equal(res.standbyReused, true);
     assert.equal(spawns, 0, "the standby must be reused, not replaced");
