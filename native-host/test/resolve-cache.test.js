@@ -619,3 +619,24 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
     assert.ok(calls[2].args.some((a) => a.startsWith("--http-header-fields=") && a.includes("Referer: https://player.example/")));
   });
 });
+
+it("prefers matching resolved metadata for generic titles and current media evidence for authoritative titles", async (t) => {
+  const cacheDir = makeTempDir();
+  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
+  const url = "https://www.youtube.com/embed/dQw4w9WgXcQ";
+  const generic = { url, title: "Channel headline" };
+  const current = {
+    ...generic,
+    candidates: [{ url: "https://media.example.test/episode.mp4", title: "Current episode" }],
+    candidateId: "current",
+  };
+  current.candidates[0].id = current.candidateId;
+  assert.equal((await resolveLaunchSource(current, { cacheDir })).title, "Current episode");
+  writeEntry("dQw4w9WgXcQ", {
+    videoUrl: "https://media.example.test/cached.mp4", title: "Cached episode",
+  }, { cacheDir });
+  assert.equal((await resolveLaunchSource(generic, { cacheDir })).title, "Cached episode");
+  assert.equal((await resolveLaunchSource(current, { cacheDir })).title, "Current episode");
+  const direct = await resolveLaunchSource({ url: "https://media.example.test/episode.mp4" }, { cacheDir });
+  assert.equal(direct.title, "");
+});

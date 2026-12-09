@@ -149,8 +149,10 @@ function extractStreamingData(playerResponse) {
   videoStreams.sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
   audioStreams.sort((a, b) => b.bitrate - a.bitrate);
 
-  // The visible page title is stable and safe to present; never use a CDN URL as a title.
-  const title = String(document.title || "").trim();
+  // A player response can outlive its SPA route. The receiver checks videoId
+  // against the current URL before using its title.
+  const title = typeof playerResponse.videoDetails?.title === "string"
+    ? playerResponse.videoDetails.title.replace(/\s+/gu, " ").trim().slice(0, 300) : "";
 
   return {
     title,
@@ -273,6 +275,17 @@ function parseDASHManifest(text, baseUrl) {
   return representations;
 }
 
+function youtubeTitleOnly() {
+  let details = window[YT_INITIAL_PLAYER_RESPONSE]?.videoDetails;
+  try {
+    const player = window.movie_player || document.getElementById("movie_player");
+    const playing = player?.getVideoData?.();
+    if (playing?.video_id && playing.title) details = { videoId: playing.video_id, title: playing.title };
+  } catch { /* the player may still be opening */ }
+  if (typeof details?.title !== "string" || !details.videoId) return null;
+  return { videoId: details.videoId, title: details.title.replace(/\s+/gu, " ").trim().slice(0, 300), videoStreams: [] };
+}
+
 function extractAndForward() {
   const now = Date.now();
   if (now - lastExtractionTime < EXTRACTION_DEBOUNCE_MS) return;
@@ -280,7 +293,7 @@ function extractAndForward() {
   extractionInFlight = true;
   lastExtractionTime = now;
 
-  const extracted = tryExtractFromYtInitialData() || tryExtractFromPlayer() || tryExtractFromYtcfg();
+  const extracted = tryExtractFromPlayer() || tryExtractFromYtInitialData() || tryExtractFromYtcfg() || youtubeTitleOnly();
 
   if (extracted) {
     const json = JSON.stringify(extracted);

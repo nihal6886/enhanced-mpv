@@ -405,7 +405,10 @@ describe("standby player reuse", () => {
     const events = [];
     const res = await launchPlanned({
       action: "launchPlan",
-      intent: { candidates: [{ url: "https://cdn.example.test/video.m3u8", kind: "hls-video-only" }] },
+      intent: {
+        title: "Episode title from intent",
+        candidates: [{ url: "https://cdn.example.test/video.m3u8", kind: "hls-video-only" }],
+      },
     }, (event) => events.push(event), {
       registryFile,
       lockTimeoutMs: 500,
@@ -443,6 +446,8 @@ describe("standby player reuse", () => {
       "the reused window must be shown");
     const loads = sent.filter((command) => command[0] === "loadfile");
     assert.deepEqual(loads.map((command) => command[2]), ["replace", "append"]);
+    assert.deepEqual(loads.map((command) => command[4]["force-media-title"]), ["Test Video", "Episode title from intent"]);
+    assert.equal(sent.some(([operation, property]) => operation === "set_property" && property === "title"), false);
     assert.deepEqual(loads.map((command) => command[1]), [
       "https://cdn.example.test/video.m3u8",
       "https://cdn.example.test/fallback.m3u8",
@@ -607,4 +612,27 @@ describe("standby player reuse", () => {
     "the standby session must inherit the launch Referer");
     assert.deepEqual(stopped, ["audio-token"], "the relay must close when playback ends");
   });
+});
+
+it("binds the loading title to the accepted replace and leaves append on its own playlist entry", async (t) => {
+  const commands = [];
+  t.mock.method(net, "connect", () => {
+    const socket = new EventEmitter();
+    socket.end = socket.destroy = () => {};
+    socket.write = (body) => {
+      const { command, request_id } = JSON.parse(body);
+      commands.push(command);
+      const data = command[1] === "playlist/0/id" ? 19 : null;
+      socket.emit("data", JSON.stringify({ request_id, error: "success", data }) + "\n");
+    };
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  });
+  const url = "https://media.example.test/episode.mp4";
+  await loadFileIpc(url, "replace", 0, "fake", { title: "Playing episode" });
+  await loadFileIpc(url, "append", 0, "fake", { title: "Queued episode" });
+  assert.deepEqual(commands.filter((c) => c[0] === "loadfile").map((c) => c.at(-1)["force-media-title"]),
+    ["Playing episode", "Queued episode"]);
+  assert.deepEqual(commands.filter((c) => c[1] === "enhanced-mpv-loading"),
+    [["script-message", "enhanced-mpv-loading", "Playing episode", "19"]]);
 });

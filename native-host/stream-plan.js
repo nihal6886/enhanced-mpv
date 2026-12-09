@@ -7,6 +7,7 @@ const { isSafeUrl, isSafePlanUrl, launchHeaders, ytdlSupported } = require("./sa
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 const { armForEntry, hostnameForPlan } = require("./origin-strategy");
 const { detectDisguisedMediaOffset } = require("./stream-relay");
+const { mediaDisplayTitle } = require("./mpv-launcher");
 const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const PROBE_TIMEOUT_MS = 1500;
@@ -1067,6 +1068,7 @@ async function planEntry(result, intent, prefs, options) {
       };
     }
     const preparedSubs = intentSubs(intent, result.candidate.url, preparedHeaders);
+    const title = mediaDisplayTitle(result.candidate.title) || mediaDisplayTitle(intent.title);
     // The prepare worker may have already written the synthesized master into
     // os.tmpdir(). Use that file instead of re-fetching or re-writing it; the
     // verified raw playlist is added as the first fallback by buildPlan.
@@ -1081,6 +1083,7 @@ async function planEntry(result, intent, prefs, options) {
         url: preparedSynthesized,
         localPath: preparedSynthesized,
         sourceUrl: result.candidate.url,
+        ...(title ? { title } : {}),
         kind: "hls-synthesized",
         headers: preparedHeaders,
         start: result.live || !(preparedTime > 0) ? null : preparedTime,
@@ -1097,6 +1100,7 @@ async function planEntry(result, intent, prefs, options) {
     return {
       url: result.candidate.url,
       sourceUrl: result.candidate.url,
+      ...(title ? { title } : {}),
       kind: result.kind || "stream",
       headers: preparedHeaders,
       start: result.live || !(preparedTime > 0) ? null : preparedTime,
@@ -1150,8 +1154,10 @@ async function planEntry(result, intent, prefs, options) {
     subs.push({ url: sub.url, language: sub.language || "", name: sub.name || "", headers: headersForUrl(result.headers, baseUrl, sub.url) });
   }
   subs.push(...intentSubs(intent, baseUrl, result.headers));
+  const title = mediaDisplayTitle(result.candidate.title) || mediaDisplayTitle(intent.title);
 
   return {
+    ...(title ? { title } : {}),
     url,
     sourceUrl: result.candidate.url,
     kind: variant ? "hls-media" : result.kind,
@@ -1558,7 +1564,9 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   // the entry that reached synthesis carried none, so index.js can promote
   // Referer/Origin/User-Agent for the master's video, audio and segments.
   const fallbackHeaders = options.headers || headerFallbackForEntry(entry, intent);
+  const title = mediaDisplayTitle(entry.title) || mediaDisplayTitle(intent.title);
   return {
+    ...(title ? { title } : {}),
     url: localPath,
     localPath,
     kind: "hls-synthesized",
@@ -1622,7 +1630,10 @@ function pushPageRung(entries, intent, primary) {
   if (!pageUrl || !ytdlSupported(pageUrl) || !isSafeUrl(pageUrl)) return;
   if (entries.length >= MAX_LADDER_RUNGS) return;
   if (entries.some((entry) => entry.url === pageUrl)) return;
+  const title = mediaDisplayTitle(intent.candidates?.find((candidate) => candidate?.url === pageUrl)?.title) ||
+    mediaDisplayTitle(primary.title) || mediaDisplayTitle(intent.title);
   entries.push({
+    ...(title ? { title } : {}),
     url: pageUrl,
     sourceUrl: pageUrl,
     kind: "page",
@@ -1857,6 +1868,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     entries.splice(1, 0, {
       url: primary.sourceUrl,
       sourceUrl: primary.sourceUrl,
+      ...(primary.title ? { title: primary.title } : {}),
       kind: "hls-media",
       headers: primary.headers,
       start: primary.start,
@@ -1873,6 +1885,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     entries.splice(1, 0, {
       url: primary.sourceUrl,
       sourceUrl: primary.sourceUrl,
+      ...(primary.title ? { title: primary.title } : {}),
       kind: "hls-master",
       headers: primary.headers,
       start: primary.start,
@@ -1897,6 +1910,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       entries.push({
         url: rawUrl,
         sourceUrl: rawUrl,
+        ...(primary.title ? { title: primary.title } : {}),
         kind: primary.kind,
         headers: primary.headers,
         start: primary.start,

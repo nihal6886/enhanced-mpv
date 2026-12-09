@@ -481,3 +481,68 @@ test("loading-screen.lua compiles under the available Lua and the new core helpe
   assert.equal(run.status, 0, `${run.stderr}${run.stdout}`);
   assert.match(run.stdout, /LOADER_LUA_OK/);
 });
+
+const LUA_TITLE_HARNESS = `
+local scripts, modules = arg[1], arg[2]
+package.path = modules .. "/?.lua;" .. package.path
+local values = { title = "Literal window title", filename = "episode.m3u8" }
+local events, messages = {}, {}
+local function noop() end
+local timer = { kill = noop }
+package.loaded["mp"] = {
+    get_property = function(name, default) return values[name] or default end,
+    get_property_number = function(_, default) return default end,
+    set_property = function(name, value) values[name] = value end,
+    command_native = noop,
+    create_osd_overlay = function() return { remove = noop } end,
+    find_config_file = function() return "fake-asset" end,
+    get_time = function() return 1 end,
+    get_osd_size = function() return 640, 360 end,
+    add_timeout = function() return timer end,
+    observe_property = noop,
+    register_event = function(name, fn) events[name] = fn end,
+    register_script_message = function(name, fn) messages[name] = fn end,
+}
+package.loaded["mp.options"] = { read_options = noop }
+package.loaded["mp.msg"] = { warn = noop, error = error, verbose = noop, info = noop }
+assert(loadfile(scripts .. "/loading-screen.lua"))()
+local start = events["start-file"]
+local loaded = events["file-loaded"]
+local hint = messages["enhanced-mpv-loading"]
+local status = messages["loading-screen-status"]
+local function has_prefix(prefix)
+    assert(values.title:sub(1, #prefix) == prefix, values.title)
+end
+start({ playlist_entry_id = 1 })
+hint("Episode One", "1")
+values["media-title"] = "episode.m3u8"
+loaded()
+status("buffering")
+has_prefix("Episode One \\194\\183 ")
+assert(values.title:lower():find("buffer", 1, true), values.title)
+status("")
+assert(values.title:find("Episode One", 1, true))
+events["shutdown"]()
+assert(values.title == "Literal window title", values.title)
+values.title = "\${media-title}"
+hint("Queued $ episode", "3")
+start({ playlist_entry_id = 2 })
+hint("Stale episode", "1")
+has_prefix("Enhanced MPV \\194\\183 ")
+start({ playlist_entry_id = 3 })
+has_prefix("Queued $$ episode \\194\\183 ")
+events["shutdown"]()
+assert(values.title == "\${media-title}", values.title)
+`;
+
+test("loader binds a title hint to its playlist entry and restores the exact window title", (t) => {
+  const lua = findLua();
+  if (!lua) return t.skip("no Lua interpreter found (set LUA_BIN to run this test)");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "loader-title-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "harness.lua");
+  fs.writeFileSync(file, LUA_TITLE_HARNESS);
+  const scripts = path.join(ROOT, "mpv-config", "scripts");
+  const run = spawnSync(lua, [file, scripts, path.join(scripts, "script-modules")], { encoding: "utf8", timeout: 5000 });
+  assert.equal(run.status, 0, `${run.stderr}${run.stdout}`);
+});

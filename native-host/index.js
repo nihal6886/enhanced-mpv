@@ -7,7 +7,7 @@ const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan,
   synthesizedMasterPath } = require("./protocol");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
-  loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs } = require("./mpv-launcher");
+  loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
 const players = require("./players");
 const relay = require("./stream-relay");
 const { readConfig, writeConfig, configDir, ensureDir, DEFAULTS } = require("./config");
@@ -530,7 +530,7 @@ async function launchThin(msg, deps = {}) {
       playUrl: msg.url,
       audioUrl: null,
       headersPayload: {},
-      title: msg.title || "",
+      title: mediaDisplayTitle(msg.title),
       duration: Number(msg.duration) || 0,
       useYtdl: true,
       cacheHit: false,
@@ -939,18 +939,6 @@ function perFileHeaderFields(headers) {
   return joinHeaderFields([origin.name + ": " + origin.value, ...headers.lines]);
 }
 
-// mpv shows this string in its title bar and OSC instead of the temp
-// enhanced-mpv-<hex>.m3u8 name. Clamp it: a page title must never carry
-// newlines, control characters or a path-looking string into the command line.
-function sanitizeTitle(value) {
-  const clean = String(value == null ? "" : value)
-    // eslint-disable-next-line no-control-regex -- control characters are exactly what must be stripped
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return clean.slice(0, 200);
-}
-
 function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null) {
   // One header truth: the same builder the probe and the thin launcher use.
   // Promoted names are installed once as global flags and left out here, unless
@@ -978,7 +966,7 @@ function planEntryOptions(entry, cfg = null, promote = [], promotedValues = null
   if (fields) options["http-header-fields"] = fields;
   // A planned launch opens a signed manifest or an os.tmpdir() master, so mpv
   // would caption the window with that URL/file name. Carry the page title.
-  const title = sanitizeTitle(entry && entry.title);
+  const title = mediaDisplayTitle(entry?.title).slice(0, 200);
   if (title) options["force-media-title"] = title;
   // Split audio is attached with audio-add after file-loaded. Passing
   // audio-files here as well makes mpv open the external HLS audio playlist a
@@ -1632,7 +1620,7 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
 // closed here when the batch is rejected, and null tells the caller to fall
 // through to a normal spawn.
 async function reuseStandbyPlayer(options) {
-  const { standby, ladderEntries, plan, cfg, deps, promoteValues = {} } = options;
+  const { standby, ladderEntries, cfg, deps, promoteValues = {} } = options;
   const openSession = deps.openIpcSession || openIpcSession;
   let session = null;
   try {
@@ -1655,7 +1643,6 @@ async function reuseStandbyPlayer(options) {
     const commands = [
       ["set_property", "force-window", "yes"],
       ...promotedCommands,
-      ["set_property", "title", sanitizeTitle(plan.primary.title) || "Enhanced MPV"],
       ...ladderEntries.map((rung, index) => [
         "loadfile",
         rung.url,
@@ -1814,15 +1801,13 @@ function prepareStreams(msg, deps = {}) {
 // The plan message may carry no top-level url (an intent-only build), so the
 // click's page URL from the intent is what the thin fallback launches.
 function thinFallbackMessage(msg, validated, plan) {
-  if (msg && isSafeUrl(msg.url)) return msg;
-  const pageUrl = validated && validated.intent && validated.intent.pageUrl;
-  // A fallback launch must keep the launch's identity. The plan keeps the page
-  // title on the intent, so without this copy the retry showed the raw .m3u8 in
-  // the titlebar; the paired split-audio playlist travels too, or the retry
-  // plays a silent rung.
-  const fallbackTitle = sanitizeTitle((msg && msg.title) ||
-    (validated && validated.intent && validated.intent.title) ||
-    (plan && plan.primary && plan.primary.title) || "");
+  const intent = validated?.intent;
+  const pageUrl = intent?.pageUrl;
+  const matched = intent?.candidates?.find((candidate) => candidate.url === msg?.url);
+  const fallbackTitle = mediaDisplayTitle(matched?.title) ||
+    (plan?.primary?.url ? mediaDisplayTitle(plan.primary.title) : "") ||
+    mediaDisplayTitle(intent?.title) || mediaDisplayTitle(msg?.title);
+  if (msg && isSafeUrl(msg.url)) return { ...msg, title: fallbackTitle };
   const primaryAudio = plan && plan.primary && Array.isArray(plan.primary.audioFiles)
     ? plan.primary.audioFiles[0] : null;
   const fallbackAudio = (msg && isSafeUrl(msg.audioUrl))
@@ -1954,10 +1939,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     " primary=" + (plan && plan.primary ? "yes" : "no") +
     " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0));
 
-  // The page title travels inside the plan (protocol keeps it on the intent),
-  // so a rung the planner built itself still gets a readable window title.
-  const intentTitle = sanitizeTitle(validated.intent.title);
-  if (intentTitle && plan && plan.primary && !plan.primary.title) plan.primary.title = intentTitle;
+  const intentTitle = mediaDisplayTitle(validated.intent.title) || mediaDisplayTitle(msg.title);
+  for (const rung of [plan?.primary, ...(plan?.fallbacks || [])]) {
+    if (!rung) continue;
+    const matched = validated.intent.candidates.find((candidate) =>
+      candidate.url === rung.url || candidate.url === rung.sourceUrl);
+    const title = mediaDisplayTitle(matched?.title) || mediaDisplayTitle(rung.title) || intentTitle;
+    if (title) rung.title = title;
+  }
 
   // Never spawn mpv with an empty playlist. A null/URL-less primary exits
   // ~10 ms later with code 0, which the extension reports as a crash. The
@@ -2250,7 +2239,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       deps,
     ).catch(() => null);
     const reused = standby
-      ? await reuseStandbyPlayer({ standby, ladderEntries, plan, cfg, deps, promoteValues })
+      ? await reuseStandbyPlayer({ standby, ladderEntries, cfg, deps, promoteValues })
       : null;
     if (reused) {
       await players.withLock(registryFile, async () => {

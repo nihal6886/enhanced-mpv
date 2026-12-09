@@ -361,7 +361,14 @@
     }
 
     #pageTitle {
+      display: block;
+      max-width: 100%;
       margin: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
       font-size: 11px;
       font-weight: 600;
       line-height: 1.25;
@@ -369,6 +376,15 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    #pageTitle[hidden] {
+      display: none;
+    }
+
+    #pageTitle[aria-expanded="true"] {
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     #pageTitle.muted {
@@ -1090,7 +1106,7 @@
             <i></i><i></i><i></i><i></i>
           </div>
         </div>
-        <p class="muted" id="pageTitle">Detecting media…</p>
+        <button type="button" class="muted" id="pageTitle" aria-expanded="false" hidden></button>
       </header>
 
       <div class="card">

@@ -212,6 +212,7 @@ function createPopupHarness({
 
   function makeElement(id) {
     const listeners = new Map();
+    const attributes = new Map();
     return {
       id,
       hidden: false,
@@ -219,6 +220,8 @@ function createPopupHarness({
       checked: true,
       textContent: "",
       innerHTML: "",
+      setAttribute: (name, value) => attributes.set(name, value),
+      getAttribute: (name) => attributes.get(name) ?? null,
       style: {},
       classList: makeClassList(),
       addEventListener: (event, listener) => listeners.set(event, listener),
@@ -1361,7 +1364,8 @@ describe("Card 6d: popup stream list rendering", () => {
     const rows = videosEl.innerHTML.match(/class="stream-row/g) || [];
     assert.equal(rows.length, 2);
     assert.equal(p.elements.get("count").textContent, "2");
-    assert.equal(p.elements.get("pageTitle").textContent, "Test");
+    assert.equal(p.elements.get("pageTitle").textContent, "");
+    assert.equal(p.elements.get("pageTitle").hidden, true);
   });
 
   it("renders empty state when background returns no streams", { timeout: 60000 }, async () => {
@@ -1891,4 +1895,91 @@ describe("Phase 4: inline config streams", () => {
       "an inline config manifest must be a pre-play candidate",
     );
   });
+});
+
+it("shows the full selected media title as text and expands it without announcing it twice", () => {
+  const p = createPopupHarness();
+  const title = "<Finale> — " + "The Long Road Home ".repeat(10).trim();
+  p.popup.applyPopupState({ videos: [{ url: "https://media.example.test/episode.mp4", title }], subs: [] });
+  const element = p.elements.get("pageTitle");
+  assert.equal(element.textContent, title);
+  assert.equal(element.innerHTML, "");
+  assert.equal(element.getAttribute("aria-expanded"), "false");
+  element.dispatch("click");
+  assert.equal(element.getAttribute("aria-expanded"), "true");
+  assert.equal(element.textContent, title);
+  assert.equal(p.elements.get("launchAnnouncement").textContent, "");
+});
+
+it("resolves player metadata before relevant structured and document titles", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../../browser-extension/content.js"), "utf8");
+  const start = source.indexOf("function normalizeMediaTitle(");
+  const end = source.indexOf("async function collect()", start);
+  const url = "https://page.example.test/watch";
+  const active = { src: "https://media.example.test/episode.mp4", paused: false, title: "Episode 2 - First Flight" };
+  const meta = new Map([
+    ["og:site_name", "Example Video"],
+    ["og:title", "OG Episode - Example Video"],
+    ["og:url", url],
+  ]);
+  const scripts = [
+    { textContent: "truncated {" },
+    { textContent: JSON.stringify({ "@type": "VideoObject", name: "Unrelated trailer", url: "/trailer" }) },
+    { textContent: JSON.stringify([{ "@graph": [
+      { "@type": ["Thing", "VideoObject"], name: "Structured Episode - Pilot", contentUrl: active.src },
+    ] }]) },
+  ];
+  const document = {
+    title: "Document Episode | Example Video",
+    querySelector: (selector) => ({ content: meta.get(selector.split('"')[1]) }),
+    querySelectorAll: () => scripts,
+  };
+  const navigator = { mediaSession: { metadata: { title: "Session Episode" } } };
+  const ctx = vm.createContext({ document, URL, location: { href: url }, navigator,
+    lastRouteTitles: new Set(), previousRouteTitles: new Set() });
+  const resolve = vm.runInContext(source.slice(start, end) + "\ntitleForMedia", ctx);
+  assert.equal(resolve(active, url), "Episode 2 - First Flight");
+  assert.equal(resolve({ ...active, title: "" }, url), "Session Episode");
+  assert.equal(resolve({ ...active, title: "", paused: true }, url), "OG Episode");
+  meta.set("og:url", "https://page.example.test/previous");
+  assert.equal(resolve({ ...active, title: "", paused: true }, url), "Structured Episode - Pilot");
+  scripts.pop();
+  assert.equal(resolve({ ...active, title: "", paused: true }, url), "Document Episode");
+  document.title = "C:\\temp\\enhanced-mpv-master.m3u8";
+  assert.equal(resolve({ ...active, title: "", paused: true }, url), "");
+});
+
+it("extracts the YouTube player title and keeps it with its matching route and streams", async () => {
+  const file = path.join(__dirname, "../../browser-extension/content-extractor.js");
+  const source = fs.readFileSync(file, "utf8");
+  const videoId = "dQw4w9WgXcQ";
+  const url = "https://www.youtube.com/embed/" + videoId;
+  const media = "https://video.googlevideo.com/videoplayback";
+  const playerResponse = {
+    videoDetails: { videoId, title: "The actual title — Episode 2" },
+    streamingData: { formats: [{ url: media, mimeType: "video/mp4", audioQuality: true }] },
+  };
+  const window = {
+    ytInitialPlayerResponse: playerResponse,
+    addEventListener() {},
+    postMessage(message) { window.last = message; },
+  };
+  const document = {
+    title: "Generic headline", readyState: "complete", visibilityState: "visible",
+    querySelector: () => null, getElementById: () => null, addEventListener() {},
+  };
+  vm.runInNewContext(source, { window, document, URL, location: { href: url }, console,
+    XMLHttpRequest: class {}, HTMLMediaElement: class {}, setInterval: () => 0, setTimeout: () => 0 });
+  const data = window.last.data;
+  assert.equal(data.title, playerResponse.videoDetails.title);
+
+  const h = createBackgroundHarness();
+  const tab = { id: 83, url, title: document.title };
+  const capture = { url, documentStartedAt: 1, route: 0, sequence: 1 };
+  await messageBackground(h, { type: "extractedStreams", capture, data }, { tab, frameId: 0 });
+  const payload = await h.bg.buildPayload(tab, media);
+  assert.equal(payload.title, data.title);
+  await messageBackground(h, { type: "extractedStreams", capture: { ...capture, sequence: 2 },
+    data: { ...data, videoId: "anotherItem", title: "Late previous item" } }, { tab, frameId: 0 });
+  assert.equal((await h.bg.buildPayload(tab, media)).title, data.title);
 });

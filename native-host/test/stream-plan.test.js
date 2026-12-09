@@ -736,3 +736,18 @@ test("cold master with an unknown page height still applies prefs.maxHeight as h
   assert.equal(picked.primary.kind, "hls-media");
   assert.equal(picked.mpvOptions.hlsBitrate, 0);
 });
+
+test("media titles follow their own cold candidate and the winning page fallback", async () => {
+  const url = "https://media.example.test/episode.m3u8";
+  const mirror = "https://media.example.test/mirror.m3u8";
+  const plan = await buildPlan({
+    pageUrl: "https://www.youtube.com/embed/dQw4w9WgXcQ",
+    title: "Series page",
+    candidates: [
+      { url, staticScore: 1100, title: "Episode 2: A-B" },
+      { url: mirror, staticScore: 500, title: "Mirror episode" },
+    ],
+  }, {}, { probe: okProbe("hls-media"), raceBudgetMs: 100 });
+  assert.equal(plan.primary.title, "Episode 2: A-B");
+  assert.deepEqual(plan.fallbacks.map((rung) => rung.title), ["Mirror episode", "Episode 2: A-B"]);
+});
