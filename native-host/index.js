@@ -796,6 +796,15 @@ const PLAN_AUDIO_WAIT_MS = 5000;
 // A plan player that is alive but never renders a frame must not hold the
 // launch port open; after this deadline the host retries via launchThin.
 const PLAN_NO_FRAME_TIMEOUT_MS = 12000;
+
+// Telemetry labels are a fixed shape (a short lowercase word, optionally one
+// short token such as "exit 1" or "no frame"). Anything else, such as a stderr
+// fragment that could carry a URL, becomes "other".
+function sanitizeTelemetryLabel(value) {
+  if (typeof value !== "string" || !value) return "";
+  const label = value.toLowerCase().trim();
+  return /^[a-z][a-z0-9-]{0,23}(?: [a-z0-9-]{1,12})?$/.test(label) ? label : "other";
+}
 // Before the thin fallback spawns, the planned player is killed and given this
 // long to actually exit, so its force-window=immediate window cannot linger
 // beside the new player (FebBox left pid 13384 dark on screen).
@@ -1969,6 +1978,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const features = telemetryFeatures();
     const failoverCount = failoverTargets.size;
     const actualHeight = Number(observed.height) || 0;
+    const failedRung = Array.isArray(rungs) ? rungs.find((rung) => rung && rung.failed) : null;
     const record = {
       at: Date.now(),
       firstFrame: firstFrame === true,
@@ -1981,6 +1991,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       cdnArchetype: features.cdnArchetype,
       playerArchetype: features.playerArchetype,
       arm: strategyOutcome ? strategyOutcome.arm : "",
+      primaryKind: sanitizeTelemetryLabel(plan && plan.primary && plan.primary.kind),
+      firstFailReason: sanitizeTelemetryLabel(failedRung && failedRung.reason),
+      firstFailStatus: failedRung ? Math.max(0, Math.round(Number(failedRung.httpStatus) || 0)) : 0,
     };
     if (strategyOutcome && strategy.recordOutcome && typeof strategy.recordOutcome === "function") {
       try {
@@ -3075,6 +3088,7 @@ module.exports = {
   attachAudioToPlayer,
   appendLaunchTelemetry,
   launchTelemetryPath,
+  sanitizeTelemetryLabel,
   registerSynthesizedMasterCleanup,
   releaseSynthesizedMasters,
   cleanupSynthesizedMasters,
