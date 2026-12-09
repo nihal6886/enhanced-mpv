@@ -14,6 +14,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { STATUS_CODES } = require("http");
 
 function percentile(sorted, p) {
   if (!sorted.length) return null;
@@ -78,6 +79,26 @@ function countBy(records, keyOf) {
   return counts;
 }
 
+const FAILURE_REASONS = new Set([
+  "timeout", "exit-before-frame", "http-error", "load-error", "pre-load-stall", "health", "no-audio",
+]);
+
+function noFrameReason(record) {
+  const reason = record.firstFailReason;
+  if (typeof reason !== "string" || !reason) return "unknown";
+  if (FAILURE_REASONS.has(reason)) return reason;
+  if (reason === "no frame") return "timeout";
+  if (/^exit (?:-?\d+|null)$/.test(reason)) return "exit-before-frame";
+  if (reason === "error" || reason === "loading failed" || reason === "unrecognized file format") return "load-error";
+  return "other";
+}
+
+function noFrameStatus(record) {
+  const status = Number(record.firstFailStatus);
+  if (!Number.isInteger(status) || status < 100 || status > 599) return "unknown";
+  return Object.hasOwn(STATUS_CODES, status) ? String(status) : "other";
+}
+
 function summarizeTelemetry(lines) {
   const records = [];
   for (const line of lines) {
@@ -90,6 +111,11 @@ function summarizeTelemetry(lines) {
   }
   const failedOver = (r) => Number(r.failoverCount) > 0;
   const rendered = records.filter((r) => Number(r.firstFrameMs) > 0);
+  const nothingRendered = records.filter((r) => !(Number(r.firstFrameMs) > 0));
+  const synthesizedNoFailover = rendered.filter((r) => r.failoverCount === 0 &&
+    (r.primaryKind === "hls-synthesized" || (!r.primaryKind && r.arm === "synthesized-master")));
+  const noFrameReasons = countBy(nothingRendered, noFrameReason);
+  const noFrameStatuses = countBy(nothingRendered, noFrameStatus);
   const byCdn = {};
   for (const record of records) {
     const key = String(record.cdnArchetype || "unknown");
@@ -100,11 +126,18 @@ function summarizeTelemetry(lines) {
     launches: records.length,
     primaryMiss: records.filter((r) => r.firstFrame !== true).length,
     withFailover: records.filter(failedOver).length,
-    nothingRendered: records.filter((r) => !(Number(r.firstFrameMs) > 0)).length,
+    nothingRendered: nothingRendered.length,
     timeToFrameMs: {
       all: stats(rendered.map((r) => Number(r.firstFrameMs))),
       noFailover: stats(rendered.filter((r) => !failedOver(r)).map((r) => Number(r.firstFrameMs))),
       withFailover: stats(rendered.filter(failedOver).map((r) => Number(r.firstFrameMs))),
+    },
+    renderedSynthesizedNoFailover: stats(synthesizedNoFailover.map((r) => Number(r.firstFrameMs))),
+    nothingRenderedAttribution: {
+      reasonKnown: nothingRendered.length - (noFrameReasons.unknown || 0) - (noFrameReasons.other || 0),
+      statusObserved: nothingRendered.length - (noFrameStatuses.unknown || 0),
+      byReason: noFrameReasons,
+      byStatus: noFrameStatuses,
     },
     byCdn: Object.fromEntries(Object.entries(byCdn).map(([key, list]) => [key, {
       n: list.length,
