@@ -2782,6 +2782,17 @@ chrome.webRequest.onHeadersReceived.addListener(
   ["responseHeaders"]
 );
 
+function knownPlayerArchetype(value) {
+  return globalThis.EnhancedMpvTaxonomy?.PLAYER_ARCHETYPES.includes(value) ? value : "unknown";
+}
+
+function capturedPlayerArchetype(state, video) {
+  if (!video?.url) return "unknown";
+  const node = frameGraphFor(state, video.frameId ?? 0);
+  const evidence = node?.engines?.get(video.url.split("?")[0]);
+  return evidence && Date.now() - evidence.at <= FRAME_GRAPH_TTL_MS ? evidence.engine : "unknown";
+}
+
 function applyPlayerGraphs(tabId, graphs, frameId) {
   if (!Array.isArray(graphs) || !graphs.length) return;
   const state = getState(tabId);
@@ -2793,6 +2804,21 @@ function applyPlayerGraphs(tabId, graphs, frameId) {
     const activeLevel = levels.find((l) => l && l.active) || levels[0] || null;
     const activeAudio = audioTracks.find((a) => a && a.active && a.url) || audioTracks.find((a) => a && a.url) || null;
     const hasEmbeddedAudio = levels.some((l) => l && l.audioCodec) && audioTracks.length === 0;
+    const reportedEngine = g.engine === "hls.js" ? "hls-js" : g.engine === "dash.js" ? "dash-js" : g.engine;
+    const engine = knownPlayerArchetype(reportedEngine);
+    if (engine !== "unknown") {
+      const node = touchFrameGraph(state, { frameId: frameId ?? 0 });
+      if (node) {
+        const engines = node.engines ||= new Map();
+        for (const url of [g.masterUrl, activeLevel?.url, ...levels.slice(0, 16).map((level) => level?.url)]) {
+          if (typeof url !== "string" || url.length > 4096 || !/^https?:\/\//i.test(url)) continue;
+          const key = url.split("?")[0];
+          engines.delete(key);
+          engines.set(key, { engine, at: Date.now() });
+          if (engines.size > 24) engines.delete(engines.keys().next().value);
+        }
+      }
+    }
     if (g.masterUrl && /^https?:\/\//i.test(g.masterUrl)) {
       const masterKind = g.engine === "shaka" && /\.mpd(?:$|[?#])/i.test(g.masterUrl) ? "dash" : "hls-master";
       addVideo(tabId, g.masterUrl, {
@@ -2847,7 +2873,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "mseChunk") {
     const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
     const entry = tabId != null ? activeMseTabs.get(tabId) : null;
-    if (entry && entry.port) {
+    const active = entry?.port && entry.token && (!entry.frameId || sender.frameId === entry.frameId);
+    if (active) {
       try {
         entry.port.postMessage({
           action: "mseChunk",
@@ -2857,7 +2884,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       } catch { /* the relay port closed mid-stream */ }
     }
-    sendResponse({ ok: Boolean(entry) });
+    sendResponse({ ok: Boolean(active) });
     return false;
   }
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
@@ -3649,6 +3676,8 @@ async function buildPayload(tab, url, extra) {
   return {
     action: extra && extra.action ? extra.action : "play",
     candidateId: candidates[0] && candidates[0].id || selectedVideo?.id || playUrl,
+    playerArchetype: capturedPlayerArchetype(state,
+      state.videos.find((video) => video.id && video.id === candidates[0]?.id) || selectedVideo),
     tabId: tab && Number.isInteger(tab.id) ? tab.id : 0,
     url: playUrl,
     pageUrl,
@@ -4131,6 +4160,7 @@ function buildLaunchPlanMessage(payload) {
     intent: {
       pageUrl: typeof source.pageUrl === "string" ? source.pageUrl : "",
       tabId: Number.isInteger(source.tabId) ? source.tabId : null,
+      playerArchetype: knownPlayerArchetype(source.playerArchetype),
       title: typeof source.title === "string" ? source.title.slice(0, 300) : "",
       candidates,
       tracks: subtitles,
@@ -4348,7 +4378,7 @@ function markThinLaunchFallback(result) {
 // Opens the connectNative launch port and resolves as soon as playback has
 // started (or failed). The port stays open across playback so host events keep
 // updating the stored status, and is closed on ended/failed.
-function openLaunchPort(planMessage, retryPayload = null) {
+function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
   const plannedTabId = planMessage && planMessage.intent && Number.isInteger(planMessage.intent.tabId)
     ? planMessage.intent.tabId
     : null;
@@ -4378,10 +4408,15 @@ function openLaunchPort(planMessage, retryPayload = null) {
       return;
     }
     activeLaunchPort = port;
+    const stopOwnedLaunch = () => {
+      settle({ result: { ok: false, error: "MSE relay closed", code: "MSE_RELAY_CLOSED", command: [] } });
+      closePort();
+    };
+    if (mseAttempt) mseAttempt.stopLaunch = stopOwnedLaunch;
     emitLaunchStatus(launchStatusBase(planMessage));
     if (port.onMessage && typeof port.onMessage.addListener === "function") {
       port.onMessage.addListener((message) => {
-        if (!message || typeof message !== "object") return;
+        if (mseAttempt?.cancelled || !message || typeof message !== "object") return;
         if (typeof message.event === "string") {
           sawEvent = true;
           const status = recordLaunchEvent(message);
@@ -4392,7 +4427,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
           } else if (message.event === "failed") {
             const wasSettled = settled;
             closePort();
-            if (Number.isInteger(plannedTabId) && activeMseTabs.has(plannedTabId)) stopMseRelay(plannedTabId);
+            if (mseAttempt) stopMseRelay(plannedTabId, mseAttempt);
             pruneTabAfterLaunch(plannedTabId, "failed");
             const failure = { ok: false, error: message.reason || "launch failed", code: message.code || "LAUNCH_FAILED", command: [] };
             settle({ result: failure });
@@ -4406,7 +4441,7 @@ function openLaunchPort(planMessage, retryPayload = null) {
             }
           } else if (message.event === "ended") {
             closePort();
-            if (Number.isInteger(plannedTabId) && activeMseTabs.has(plannedTabId)) stopMseRelay(plannedTabId);
+            if (mseAttempt) stopMseRelay(plannedTabId, mseAttempt);
             pruneTabAfterLaunch(plannedTabId, "ended",
               Number.isFinite(Number(message.code)) ? Number(message.code) : null);
             settle({ result: { ok: status.state !== "failed", error: null, code: "OK", planned: true, command: [] } });
@@ -4422,9 +4457,11 @@ function openLaunchPort(planMessage, retryPayload = null) {
     }
     if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
       port.onDisconnect.addListener(() => {
+        if (mseAttempt?.stopLaunch === stopOwnedLaunch) mseAttempt.stopLaunch = null;
         const lastError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
         if (activeLaunchPort === port) activeLaunchPort = null;
-        if (Number.isInteger(plannedTabId) && activeMseTabs.has(plannedTabId)) stopMseRelay(plannedTabId);
+        if (mseAttempt) stopMseRelay(plannedTabId, mseAttempt);
+        if (mseAttempt?.cancelled) return;
         const pending = launchStatus && (launchStatus.state === "planning" || launchStatus.state === "planned" || launchStatus.state === "starting");
         if (!settled) {
           if (!sawEvent) settle({ portFailed: true, error: lastError || "native host disconnected" });
@@ -4468,13 +4505,18 @@ function sendMseStop(tabId, frameId) {
   } catch { /* tab gone */ }
 }
 
-function stopMseRelay(tabId) {
+const MSE_LAUNCH_CANCELLED = Symbol("MSE launch cancelled");
+
+function stopMseRelay(tabId, expected = null) {
   const entry = activeMseTabs.get(tabId);
-  if (entry) {
-    activeMseTabs.delete(tabId);
-    try { entry.port.disconnect(); } catch { /* already closed */ }
-  }
-  sendMseStop(tabId, entry && Number.isInteger(entry.frameId) ? entry.frameId : 0);
+  if (expected && entry !== expected) return;
+  if (!entry) return;
+  activeMseTabs.delete(tabId);
+  entry.cancelled = !expected;
+  entry.abort();
+  sendMseStop(tabId, entry.frameId);
+  try { entry.port?.disconnect(); } catch { /* already closed */ }
+  if (entry.cancelled) entry.stopLaunch?.();
 }
 
 // Last-resort click path: a DRM-free MediaSource player that exposes no
@@ -4484,6 +4526,7 @@ function stopMseRelay(tabId) {
 async function tryMseFallbackLaunch(tabId, payload) {
   if (!Number.isInteger(tabId) || tabId < 0) return null;
   if (!payload || (payload.action && payload.action !== "play")) return null;
+  stopMseRelay(tabId);
   if (hasRelayableCandidate(payload)) return null;
   const state = getState(tabId);
   if (!state || state.mse !== true) return null;
@@ -4491,25 +4534,42 @@ async function tryMseFallbackLaunch(tabId, payload) {
   const activeFrameId = Number.isInteger(payload.frameId) ? payload.frameId
     : (Number.isInteger(state.mseFrameId) ? state.mseFrameId
       : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : 0));
-  stopMseRelay(tabId);
+  let abort;
+  const aborted = new Promise((resolve) => { abort = () => resolve(null); });
+  const attempt = { frameId: activeFrameId, port: null, token: null, cancelled: false, abort };
+  activeMseTabs.set(tabId, attempt);
+  const ownsRelay = () => activeMseTabs.get(tabId) === attempt;
+  const cleanup = () => stopMseRelay(tabId, attempt);
   let hook = null;
   if (activeFrameId > 0) {
-    hook = await chrome.tabs.sendMessage(tabId, { type: "mseStart" }, { frameId: activeFrameId }).catch(() => null);
+    hook = await Promise.race([
+      aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart" }, { frameId: activeFrameId }).catch(() => null),
+    ]);
   }
   // A page may have armed its hook before the frame id was known; broadcast is
   // the old behaviour and stays the fallback.
-  if (!hook) hook = await chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null);
-  if (!hook || hook.ok !== true || hook.hasDrm === true) return null;
-  const tracks = Array.isArray(hook.tracks) ? hook.tracks.slice(0, 4) : [];
-  if (!tracks.length) return null;
-  let port = null;
-  try {
-    port = chrome.runtime.connectNative(HOST);
-  } catch {
+  if (!hook && ownsRelay()) {
+    attempt.frameId = 0;
+    hook = await Promise.race([aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null)]);
+  }
+  if (!ownsRelay()) return MSE_LAUNCH_CANCELLED;
+  const tracks = hook?.ok === true && hook.hasDrm !== true && Array.isArray(hook.tracks) ? hook.tracks.slice(0, 4) : [];
+  if (!tracks.length) {
+    cleanup();
     return null;
   }
-  if (!port || typeof port.postMessage !== "function") return null;
-  const ready = await new Promise((resolve) => {
+  try {
+    attempt.port = chrome.runtime.connectNative(HOST);
+  } catch {
+    cleanup();
+    return null;
+  }
+  const port = attempt.port;
+  if (!port || typeof port.postMessage !== "function") {
+    cleanup();
+    return null;
+  }
+  const handshake = new Promise((resolve) => {
     let settled = false;
     const finish = (value) => {
       if (settled) return;
@@ -4519,9 +4579,10 @@ async function tryMseFallbackLaunch(tabId, payload) {
     };
     const timer = setTimeout(() => finish(null), MSE_START_TIMEOUT_MS);
     if (timer.unref) timer.unref();
+    void aborted.then(() => finish(null));
     if (port.onMessage && typeof port.onMessage.addListener === "function") {
       port.onMessage.addListener((message) => {
-        if (!message || typeof message !== "object") return;
+        if (!ownsRelay() || !message || typeof message !== "object") return;
         if (message.ok === true && typeof message.token === "string" && message.token) {
           finish({
             token: message.token,
@@ -4535,12 +4596,8 @@ async function tryMseFallbackLaunch(tabId, payload) {
     }
     if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
       port.onDisconnect.addListener(() => {
-        const current = activeMseTabs.get(tabId);
-        if (current && current.port === port) activeMseTabs.delete(tabId);
-        // The tee must never stay armed after the host that owned the relay is
-        // gone, even when the start handshake never completed.
-        sendMseStop(tabId, activeFrameId);
-        finish(null);
+        attempt.port = null;
+        cleanup();
       });
     }
     try {
@@ -4549,12 +4606,13 @@ async function tryMseFallbackLaunch(tabId, payload) {
       finish(null);
     }
   });
-  if (!ready || !ready.videoRelayUrl) {
-    try { port.disconnect(); } catch { /* already closed */ }
-    sendMseStop(tabId, activeFrameId);
+  const ready = await handshake;
+  if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
+  if (!ownsRelay() || !ready?.videoRelayUrl) {
+    cleanup();
     return null;
   }
-  activeMseTabs.set(tabId, { port, token: ready.token, frameId: activeFrameId });
+  attempt.token = ready.token;
   const relayPayload = {
     ...payload,
     url: ready.videoRelayUrl,
@@ -4579,12 +4637,13 @@ async function tryMseFallbackLaunch(tabId, payload) {
   // The relay lives on loopback, which plans reject unless they opt in.
   const planMessage = { ...buildLaunchPlanMessage(relayPayload), allowLoopback: true };
   if (!planMessage.intent || !planMessage.intent.candidates.length) {
-    stopMseRelay(tabId);
+    cleanup();
     return null;
   }
-  const outcome = await openLaunchPort(planMessage, null);
+  const outcome = await openLaunchPort(planMessage, null, attempt);
+  if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
   if (!outcome || !outcome.result || !outcome.result.ok) {
-    stopMseRelay(tabId);
+    cleanup();
     return (outcome && outcome.result) || null;
   }
   return outcome.result;
@@ -4595,6 +4654,7 @@ async function launchPlanDispatch(payload) {
   // googlevideo.com plan has no captionTracks. Keep this gate before the plan
   // message so a selected candidate cannot bypass it.
   if (payload && isYoutubeVideoPage(payload.pageUrl)) {
+    stopMseRelay(payload.tabId);
     const result = await nativeSend(buildThinLaunchMessage({ ...payload, url: payload.pageUrl }));
     markThinLaunchFallback(result);
     return result;
@@ -4602,6 +4662,9 @@ async function launchPlanDispatch(payload) {
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
   const mseResult = await tryMseFallbackLaunch(payload && payload.tabId, payload);
+  if (mseResult === MSE_LAUNCH_CANCELLED) {
+    return { ok: false, error: "Launch superseded", code: "LAUNCH_SUPERSEDED", command: [] };
+  }
   if (mseResult && mseResult.ok) return mseResult;
   const freshness = await refreshStaleCandidate(payload);
   if (freshness.pageLaunch) {
@@ -4796,6 +4859,7 @@ async function launch(tab, url, action, extra) {
   bgLog("launch dispatch result ok=" + Boolean(result && result.ok) + " code=" +
     String(result && result.code || "unknown") + " elapsed=" + (Date.now() - dispatchStartedAt) + "ms");
   await takeover;
+  if (result?.code === "LAUNCH_SUPERSEDED") return { payload, result };
   if (!result || !result.ok) {
     if (tab && Number.isInteger(tab.id)) {
       void chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_RESUME" }).catch(() => {});

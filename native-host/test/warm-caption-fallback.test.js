@@ -15,6 +15,7 @@ const path = require("node:path");
 const { launchThin } = require("../index");
 
 const PAGE = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+const NON_YOUTUBE_PAGE = "https://player.example.test/watch";
 const DIRECT = "https://cdn.example.test/video.mp4";
 const CAPTION = "https://cdn.example.test/subs/en.vtt";
 
@@ -93,23 +94,50 @@ function writeSidecar(dir, name = "web-fixed.en.srt") {
 }
 
 describe("launchThin warm-click caption fallback", () => {
-  it("all sidecars fail: fallback to page URL with ytdl=yes", async () => {
+  it("all sidecars fail outside YouTube: fallback to page URL with ytdl=yes", async () => {
+    const page = "https://player.example.test/watch";
     let args = null;
     const { dir, deps } = makeDeps({
       spawn: (_bin, spawnArgs) => { args = spawnArgs; return { pid: 7101, unref() {} }; },
       materializeSubtitles: async () => [],
     });
     try {
-      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      const res = await launchThin({ action: "launch", url: page }, deps);
       assert.equal(res.ok, true);
       assert.ok(args.includes("--ytdl=yes"));
-      assert.equal(args[args.length - 1], PAGE);
+      assert.equal(args.at(-1), page);
       assert.ok(!args.some((arg) => arg.startsWith("--sub-file=")));
       assert.ok(!args.includes(DIRECT), "the direct media URL must be replaced");
     } finally {
       cleanup(dir);
     }
   });
+
+  for (const [page, direct] of [
+    [PAGE, DIRECT],
+    ["https://youtu.be/jNQXAC9IVRw", DIRECT],
+    ["https://player.example.test/watch", "https://video.googlevideo.com/videoplayback"],
+  ]) {
+    it("keeps the cached direct video and split audio when YouTube sidecars fail: " + new URL(page).hostname, async () => {
+      const audioUrl = "https://media.example.test/audio.m4a";
+      const referer = "https://player.example.test/";
+      let args;
+      const { dir, deps } = makeDeps({
+        resolveLaunchSource: async () => warmHit({ playUrl: direct, audioUrl, headersPayload: { headers: { Referer: referer } } }),
+        spawn: (_bin, spawnArgs) => { args = spawnArgs; return { pid: 7101, unref() {} }; },
+      });
+      try {
+        const result = await launchThin({ action: "launch", url: page }, deps);
+        assert.equal(result.ok, true);
+        assert.equal(args.at(-1) === direct, true);
+        assert.ok(args.includes("--ytdl=no"));
+        assert.ok(args.includes("--audio-file=" + audioUrl));
+        assert.equal(args.some((arg) => arg.startsWith("--http-header-fields=") && arg.includes(referer)), true);
+      } finally {
+        cleanup(dir);
+      }
+    });
+  }
 
   it("partial success keeps the direct URL and the surviving sidecar", async () => {
     let args = null;
@@ -140,10 +168,10 @@ describe("launchThin warm-click caption fallback", () => {
       materializeSubtitles: async () => { throw new Error("boom"); },
     });
     try {
-      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      const res = await launchThin({ action: "launch", url: NON_YOUTUBE_PAGE }, deps);
       assert.equal(res.ok, true);
       assert.ok(args.includes("--ytdl=yes"));
-      assert.equal(args[args.length - 1], PAGE);
+      assert.equal(args[args.length - 1], NON_YOUTUBE_PAGE);
       assert.ok(!args.some((arg) => arg.startsWith("--sub-file=")));
       assert.ok(!args.includes(DIRECT));
     } finally {
@@ -158,10 +186,10 @@ describe("launchThin warm-click caption fallback", () => {
       materializeSubtitles: async () => null,
     });
     try {
-      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      const res = await launchThin({ action: "launch", url: NON_YOUTUBE_PAGE }, deps);
       assert.equal(res.ok, true);
       assert.ok(args.includes("--ytdl=yes"));
-      assert.equal(args[args.length - 1], PAGE);
+      assert.equal(args[args.length - 1], NON_YOUTUBE_PAGE);
       assert.ok(!args.some((arg) => arg.startsWith("--sub-file=")));
       assert.ok(!args.includes(DIRECT));
     } finally {
@@ -322,7 +350,7 @@ describe("launchThin warm-click caption fallback", () => {
       materializeSubtitles: async () => [],
     });
     try {
-      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      const res = await launchThin({ action: "launch", url: NON_YOUTUBE_PAGE }, deps);
       assert.equal(res.ok, true);
       assert.ok(args.includes("--ytdl=yes"));
       assert.ok(!args.some((arg) => arg.includes("audio.m4a")), "split audio must be dropped");
@@ -367,12 +395,12 @@ describe("launchThin warm-click caption fallback", () => {
       }],
     }));
     try {
-      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      const res = await launchThin({ action: "launch", url: NON_YOUTUBE_PAGE }, deps);
       assert.equal(res.ok, true);
       assert.equal(res.reused, true);
       assert.equal(spawns, 0, "a live player must be reused, not replaced");
       assert.ok(loaded, "the reused player must receive a loadfile");
-      assert.equal(loaded.url, PAGE);
+      assert.equal(loaded.url, NON_YOUTUBE_PAGE);
       assert.equal(loaded.target, pipe);
       assert.equal(loaded.options.options.ytdl, "yes");
       assert.ok(!commands.some((command) => command[0] === "sub-add"),
@@ -408,11 +436,11 @@ describe("launchThin warm-click caption fallback", () => {
       }],
     }));
     try {
-      const res = await launchThin({ action: "launch", url: PAGE, mode: "queue" }, deps);
+      const res = await launchThin({ action: "launch", url: NON_YOUTUBE_PAGE, mode: "queue" }, deps);
       assert.equal(res.ok, true);
       assert.equal(res.queued, true);
       assert.ok(loaded, "a queued warm click must still load");
-      assert.equal(loaded.url, PAGE);
+      assert.equal(loaded.url, NON_YOUTUBE_PAGE);
       assert.equal(loaded.mode, "append");
       assert.equal(loaded.options.options.ytdl, "yes");
     } finally {
@@ -454,7 +482,7 @@ describe("launchThin warm-click caption fallback", () => {
       },
     });
     try {
-      const res = await launchThin({ action: "launch", url: PAGE }, deps);
+      const res = await launchThin({ action: "launch", url: "https://player.example.test/watch" }, deps);
       assert.equal(res.ok, true);
       assert.deepEqual(log.lines, [
         "subtitle-sidecar skipped: http-status 429 x3",
@@ -485,7 +513,7 @@ describe("launchThin warm-click caption fallback", () => {
     }
   });
 
-  it("late path logs the outcome and adds no IPC", async () => {
+  it("late path logs the outcome and attaches only after showing its loaded entry", async () => {
     const log = makeLogCapture();
     const commands = [];
     let loaded = false;
@@ -503,8 +531,11 @@ describe("launchThin warm-click caption fallback", () => {
         if (command[0] === "get_property" && command[1] === "idle-active") {
           return { error: "success", data: !loaded };
         }
-        if (command[0] === "get_property" && command[1] === "filename") {
-          return { error: "success", data: loaded ? "late" : "" };
+        if (command[0] === "get_property" && command[1] === "playlist") {
+          return { error: "success", data: [{ id: 1, filename: DIRECT, playing: loaded }] };
+        }
+        if (command[0] === "get_property" && command[1] === "time-pos") {
+          return { error: "success", data: loaded ? 0 : null };
         }
         return { error: "success", data: null };
       },

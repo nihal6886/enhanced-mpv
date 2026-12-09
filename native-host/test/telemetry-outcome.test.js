@@ -132,7 +132,7 @@ describe("ground-truth telemetry", () => {
     }
   });
 
-  it("treats rendered audio as ok even when the plan expected none", async () => {
+  it("credits a selected audio track without a planned external audio file", async () => {
     const dir = tempDir();
     const recorded = [];
     const emitted = [];
@@ -153,12 +153,12 @@ describe("ground-truth telemetry", () => {
 
       child.stdout.emit("data", marker({ event: "first-frame", ms: 300 }));
       child.stdout.emit("data", marker({
-        event: "telemetry", aid: "no", samplerate: 0, width: 1280, height: 720, firstFrameMs: 300,
+        event: "telemetry", aid: "1", samplerate: 48000, width: 1280, height: 720, firstFrameMs: 300,
       }));
       child.emit("exit", 0);
       await pending;
 
-      assert.equal(recorded[0].outcome.audioOk, true, "a muxed rung cannot miss separate audio");
+      assert.equal(recorded[0].outcome.audioOk, true, "the selected track and sample rate establish audio playback");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -10,11 +10,20 @@ const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
 const { launchPlanned, holdFallbackPlayer, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded, attachPlannedSubtitles } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan, manifestResultFromBody, probeCandidate } = require("../stream-plan");
+const players = require("../players");
 
 const LOOPBACK = { allowLoopback: true };
 
 function entry(url, overrides = {}) {
   return { url, kind: "mp4", headers: { Referer: "http://127.0.0.1:9000/" }, start: 0, ...overrides };
+}
+
+function playlistReply(urls, playing) {
+  return { error: "success", data: urls.map((filename, index) => ({
+    id: index + 1,
+    filename,
+    playing: index === playing,
+  })) };
 }
 
 class FakeChild extends EventEmitter {
@@ -602,6 +611,162 @@ describe("launch port validation", () => {
 });
 
 describe("launchPlanned ladder", () => {
+  it("never seeks or adds tracks when the file-loaded wait is false, even after first frame or exit", async () => {
+    const child = new FakeChild();
+    const writes = [];
+    const emitted = [];
+    const video = "https://media.example.test/video.m3u8";
+    const reply = (cmd) => {
+      writes.push(cmd);
+      return { error: "success", data: cmd[1] === "duration" ? 120 : null };
+    };
+    const ipcSession = {
+      send: async (cmd) => reply(cmd),
+      batchSend: async (commands) => commands.map(reply),
+      waitForFileLoadedEvent: async () => false,
+      close() {},
+    };
+    const pending = launchPlanned({ intent: { candidates: [entry(video)] } }, (event) => emitted.push(event), {
+      findMpv: () => "mpv",
+      spawn: () => child,
+      ipcSession,
+      config: { keepWarm: false },
+      buildPlan: async () => ({
+        primary: entry(video, { kind: "hls-media", start: 30, audioFiles: [entry("https://media.example.test/audio.m3u8")] }),
+        fallbacks: [],
+        subs: [{ url: "https://media.example.test/en.vtt", language: "en" }],
+        reasons: [],
+      }),
+      materializeSubtitles: async () => ["fake.en.srt"],
+      isProcessAlive: () => false,
+      noFrameTimeoutMs: 300,
+    });
+    await until(() => emitted.some((event) => event.event === "started"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":50}\n'));
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit("exit", 0);
+    await pending;
+    assert.deepEqual(writes.filter(([operation, property]) =>
+      ["seek", "sub-add", "audio-add"].includes(operation) || property === "duration"), []);
+  });
+
+  it("discards audio and subtitles prepared for a superseded failover rung", async () => {
+    const child = new FakeChild();
+    const writes = [];
+    const events = [];
+    const urls = ["primary", "first-backup", "second-backup"].map((rung) =>
+      "https://media.example.test/" + rung + "/video.m3u8");
+    const sidecars = ["first-backup", "second-backup"].map((rung) =>
+      ({ url: "https://media.example.test/" + rung + "/en.vtt", language: "en" }));
+    const audio = "https://media.example.test/first-backup/audio.m3u8";
+    let releaseSubtitle;
+    let releaseAudio;
+    let preparingSubtitle = false;
+    let preparingAudio = false;
+    const subtitle = new Promise((resolve) => { releaseSubtitle = resolve; });
+    const relay = new Promise((resolve) => { releaseAudio = resolve; });
+    const ipcSession = {
+      send: async (cmd) => { writes.push(cmd); return { error: "success", data: null }; },
+      waitForFileLoadedEvent: async () => true,
+      close() {},
+    };
+    const pending = launchPlanned({ intent: { candidates: [entry(urls[0])] } }, (event) => events.push(event), {
+      findMpv: () => "mpv",
+      spawn: () => child,
+      ipcSession,
+      config: { keepWarm: false },
+      buildPlan: async () => ({
+        primary: entry(urls[0]),
+        fallbacks: [
+          entry(urls[1], { audioFiles: [entry(audio, { headers: { Referer: "https://player.example.test/" } })], subs: [sidecars[0]] }),
+          entry(urls[2], { subs: [sidecars[1]] }),
+        ],
+        reasons: [],
+      }),
+      materializeSubtitles: async (payload) => {
+        if (payload.subtitles[0].url === sidecars[0].url) {
+          preparingSubtitle = true;
+          return subtitle;
+        }
+        return ["second.en.srt"];
+      },
+      startAudioRelay: async () => { preparingAudio = true; return relay; },
+      isProcessAlive: () => false,
+      noFrameTimeoutMs: 600,
+    });
+    const failover = (from, to) => child.stdout.emit("data", Buffer.from(
+      "ENHANCED_EVENT " + JSON.stringify({ event: "failover", from, to }) + "\n"));
+    await until(() => events.some((event) => event.event === "started"));
+    failover(0, 1);
+    await until(() => preparingAudio && preparingSubtitle);
+    failover(1, 2);
+    releaseSubtitle(["first.en.srt"]);
+    releaseAudio({ relayUrl: "http://127.0.0.1:11000/abcd/audio.m3u8" });
+    await until(() => writes.some((cmd) => cmd[0] === "sub-add" && cmd[1] === "second.en.srt"));
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit("exit", 0);
+    await pending;
+    assert.deepEqual(writes.filter(([cmd]) => cmd === "sub-add" || cmd === "audio-add"),
+      [["sub-add", "second.en.srt", "auto", "en", "EN (auto)"]]);
+  });
+
+  for (const failure of ["missing binary", "spawn error", "early exit", "retire rejection", "register rejection"]) {
+    it("cleans the owned launch once on " + failure, async (t) => {
+      const child = new FakeChild();
+      const withLock = players.withLock;
+      let locks = 0;
+      const stopped = [];
+      const pid = child.pid;
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-lifecycle-test-"));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const registryFile = path.join(dir, "players.json");
+      const video = "https://media.example.test/video.m3u8";
+      const emitted = [];
+      if (failure !== "missing binary") {
+        t.mock.method(players, "withLock", async (...args) => {
+          locks += 1;
+          if (failure === "retire rejection" && locks === 1) throw new Error("retire lock failed");
+          if (locks === 2) {
+            await new Promise((resolve) => setImmediate(resolve));
+            if (failure === "register rejection") throw new Error("registry lock failed");
+          }
+          return withLock(...args);
+        });
+      }
+      const result = await launchPlanned({ intent: { candidates: [entry(video)] } }, (event) => emitted.push(event), {
+        registryFile,
+        config: { keepWarm: false },
+        noFrameTimeoutMs: 50,
+        retireTimeoutMs: 0,
+        isProcessAlive: () => false,
+        findMpv: () => failure === "missing binary" ? null : "mpv",
+        buildPlan: async () => ({
+          primary: entry(video, { kind: "hls-media", ssaiAds: true }),
+          fallbacks: [],
+          reasons: [],
+        }),
+        startRelay: async () => "http://127.0.0.1:11000/abcd/playlist",
+        stopRelay: (token) => stopped.push(token),
+        stopAudioRelay: (token) => stopped.push(token),
+        spawn: () => {
+          if (failure === "spawn error") {
+            child.pid = undefined;
+            queueMicrotask(() => child.emit("error", new Error("could not spawn")));
+          }
+          if (failure === "early exit") queueMicrotask(() => child.emit("exit", 1));
+          return child;
+        },
+        sendIpc: async () => ({ error: "success", data: null }),
+      });
+      assert.equal(result.ok, false);
+      assert.equal(emitted.filter(({ event }) => event === "failed" || event === "ended").length, 1);
+      assert.equal(emitted.some(({ event }) => event === "started"), false);
+      if (failure === "early exit") assert.equal(child.killed, false);
+      assert.deepEqual(stopped, ["abcd"]);
+      assert.equal(players.readRegistry(registryFile).launches.some((launch) => launch.pid === pid), false);
+    });
+  }
+
   it("opens the ladder, forwards markers and ends with the player", async () => {
     const child = new FakeChild();
     const calls = [];
@@ -958,8 +1123,7 @@ describe("launchPlanned ladder", () => {
     const ipc = async (command) => {
       calls.push(command);
       if (command[0] === "get_property") {
-        // mpv has no readable "file-loaded" property; the wait polls
-        // idle-active=false plus a non-empty filename instead.
+        if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/first.mp4"], 0);
         if (command[1] === "idle-active") return { error: "success", data: false };
         if (command[1] === "filename") return { error: "success", data: "first.mp4" };
         return { error: "success", data: 0 };
@@ -1080,7 +1244,7 @@ describe("launchPlanned ladder", () => {
       calls.push(command);
       if (command[0] === "get_property") {
         if (command[1] === "idle-active") return { error: "success", data: !loaded };
-        if (command[1] === "filename") return { error: "success", data: loaded ? "first.mp4" : "" };
+        if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/first.mp4"], loaded ? 0 : -1);
         return { error: "success", data: 0 };
       }
       return { error: "success", data: null };
@@ -1129,6 +1293,7 @@ describe("launchPlanned ladder", () => {
     const calls = [];
     const ipc = async (command) => {
       calls.push(command);
+      if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8"], 0);
       return { error: "success", data: command[0] === "get_property" ? 0 : null };
     };
     const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
@@ -1174,7 +1339,8 @@ describe("launchPlanned ladder", () => {
   it("re-attaches split audio over IPC when a synthesized master did not embed it", async () => {
     const child = new FakeChild();
     const calls = [];
-    const ipc = async (command) => { calls.push(command); return { error: "success", data: command[0] === "get_property" ? 0 : null }; };
+    const ipc = async (command) => { calls.push(command);
+      if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8"], 0); return { error: "success", data: command[0] === "get_property" ? 0 : null }; };
     const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
     const deps = {
       findMpv: () => "C:/mpv/mpv.exe",
@@ -1257,6 +1423,7 @@ describe("launchPlanned ladder", () => {
     const audioAdds = [];
     const ipc = async (command, _target, _timeoutMs) => {
       calls.push(command);
+      if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8"], 0);
       if (command[0] === "audio-add") {
         // Each audio-add costs a full IPC round trip; the old double race gave
         // up after the first-frame wait, discarding later attachments.
@@ -1320,6 +1487,7 @@ describe("launchPlanned ladder", () => {
     const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
     const ipc = async (command) => {
       calls.push(command);
+      if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8"], 0);
       if (command[0] === "get_property" && command[1] === "idle-active") {
         return { error: "success", data: false };
       }
@@ -1419,6 +1587,7 @@ describe("launchPlanned ladder", () => {
     const audioUrl = "https://hls.shegu.net/m3u8_proxy/8700/audio_128.m3u8";
     const ipc = async (command) => {
       calls.push(command);
+      if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8"], 0);
       if (command[0] === "audio-add") return new Promise(() => {}); // never answers
       return { error: "success", data: command[0] === "get_property" ? 0 : null };
     };
@@ -1615,11 +1784,12 @@ describe("launchPlanned ladder", () => {
   it("binds the new rung's split audio after a failover", async () => {
     const child = new FakeChild();
     const calls = [];
+    const playing = 1;
     const ipc = async (command) => {
       calls.push(command);
       if (command[0] !== "get_property") return { error: "success", data: null };
       if (command[1] === "idle-active") return { error: "success", data: false };
-      if (command[1] === "filename") return { error: "success", data: "raw.m3u8" };
+      if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8", "http://127.0.0.1:9000/raw.m3u8"], playing);
       return { error: "success", data: 0 };
     };
     const firstAudio = "https://hls.shegu.net/m3u8_proxy/8700/audio_a.m3u8";
@@ -1667,11 +1837,12 @@ describe("launchPlanned ladder", () => {
   it("re-attaches plan.subs to the rung mpv fails over to", async () => {
     const child = new FakeChild();
     const calls = [];
+    let playing = 0;
     const ipc = async (command) => {
       calls.push(command);
       if (command[0] !== "get_property") return { error: "success", data: null };
       if (command[1] === "idle-active") return { error: "success", data: false };
-      if (command[1] === "filename") return { error: "success", data: "raw.m3u8" };
+      if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8", "http://127.0.0.1:9000/raw.m3u8"], playing);
       return { error: "success", data: 0 };
     };
     const deps = {
@@ -1701,6 +1872,7 @@ describe("launchPlanned ladder", () => {
     }, () => {}, deps);
     await until(() => calls.some((command) => command[0] === "sub-add"));
     const before = calls.filter((command) => command[0] === "sub-add").length;
+    playing = 1;
     child.stdout.emit("data", Buffer.from(
       'ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403"}\n'));
     await until(() => calls.filter((command) => command[0] === "sub-add").length > before);
@@ -1822,6 +1994,7 @@ describe("launchPlanned ladder", () => {
       hlsDurationWaitMs: 50,
       pollMs: 150,
       retireTimeoutMs: 20,
+      noFrameTimeoutMs: 80,
       isProcessAlive: (pid) => pid === child.pid,
       killPid: (pid) => killed.push(pid),
       launchThin: async () => { thinCalls += 1; return { ok: true, pid: 606 }; },
@@ -1835,7 +2008,6 @@ describe("launchPlanned ladder", () => {
     await until(() => emitted.some((event) => event.event === "started"));
     child.stderr.emit("data", Buffer.from("[curl] HTTP error 403\n"));
     child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403"}\n'));
-    child.emit("exit", 0);
     const result = await pending;
 
     assert.equal(result.ok, false);
@@ -1884,44 +2056,112 @@ describe("launchPlanned ladder", () => {
     await pending;
   });
 
-  it("records the leading arm and first-frame outcome once per launch", async () => {
+  async function runStrategyLaunch(markers, { attachReply = "error", waitForAudio = false } = {}) {
     const child = new FakeChild();
     const recorded = [];
+    const writes = [];
+    const started = [];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-rung-outcome-"));
+    const telemetryPath = path.join(dir, "telemetry.jsonl");
     let spawned = false;
     const deps = {
+      telemetryPath,
+      registryFile: path.join(dir, "players.json"),
+      isProcessAlive: () => false,
+      retireTimeoutMs: 10,
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => { spawned = true; return child; },
-      sendIpc: async (command) => ({
-        error: "success",
-        data: command[0] === "get_property" ? 0 : null,
-      }),
+      ipcSession: {
+        waitForFileLoadedEvent: async () => true,
+        send: async (command) => {
+          writes.push(command);
+          return { error: command[0] === "audio-add" ? attachReply : "success", data: null };
+        },
+        close() {},
+      },
       allowLoopback: true,
       pollMs: 50,
       launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
       buildPlan: async () => ({
         primary: { ...entry("http://127.0.0.1:9000/video.mp4"), kind: "hls-master" },
-        fallbacks: [],
+        fallbacks: [
+          { ...entry("http://127.0.0.1:9000/split.m3u8"), kind: "hls-media",
+            audioFiles: [entry("http://127.0.0.1:9000/audio.m3u8")] },
+          { ...entry("http://127.0.0.1:9000/page"), kind: "page" },
+        ],
         reasons: [],
       }),
-      originStrategy: { recordOutcome: (...args) => recorded.push(args) },
+      originStrategy: { recordLaunchOutcomes: (...args) => recorded.push(args) },
     };
-    const pending = launchPlanned({
-      allowLoopback: true,
-      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.mp4", kind: "hls-master" }] },
-    }, () => {}, deps);
-    await until(() => spawned);
-    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":450}\n'));
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    child.emit("exit", 0);
-    const result = await pending;
+    try {
+      const pending = launchPlanned({
+        allowLoopback: true,
+        intent: { candidates: [{ url: "http://127.0.0.1:9000/video.mp4", kind: "hls-master" }] },
+      }, (event) => started.push(event), deps);
+      await until(() => spawned && started.some((event) => event.event === "started"));
+      for (const marker of markers) {
+        child.stdout.emit("data", Buffer.from("ENHANCED_EVENT " + JSON.stringify(marker) + "\n"));
+      }
+      if (waitForAudio) await until(() => writes.some(([command]) => command === "audio-add"));
+      child.emit("exit", 0);
+      const result = await pending;
+      const telemetry = fs.readFileSync(telemetryPath, "utf8").trim().split("\n").map(JSON.parse);
+      assert.equal(telemetry.length, 1);
+      const [[host, attempts]] = recorded;
+      assert.equal(recorded.length, 1);
+      assert.equal(host, "127.0.0.1");
+      return { result, attempts, row: telemetry[0] };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 
+  it("records the leading arm and first-frame outcome once per launch", async () => {
+    const { result, attempts } = await runStrategyLaunch([{ event: "first-frame", ms: 450 }]);
     assert.equal(result.ok, true);
-    assert.equal(recorded.length, 1);
-    assert.equal(recorded[0][0], "127.0.0.1");
-    assert.equal(recorded[0][1], "direct-primary");
-    assert.equal(recorded[0][2].firstFrame, true);
-    assert.equal(recorded[0][2].firstFrameMs, 450);
-    assert.equal(recorded[0][2].audioOk, true);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].arm, "direct-primary");
+    assert.equal(attempts[0].firstFrame, true);
+    assert.equal(attempts[0].firstFrameMs, 450);
+    assert.equal(attempts[0].audioOk, false, "absence of external audio proves nothing about playback audio");
+  });
+
+  it("credits the fallback that rendered the first frame even after a later switch", async () => {
+    const { result, attempts, row } = await runStrategyLaunch([
+      { event: "failover", from: 0, to: 1 },
+      { event: "first-frame", ms: 750 },
+      { event: "telemetry", aid: "no", samplerate: 0, height: 720 },
+      { event: "failover", from: 1, to: 2 },
+      { event: "first-frame", ms: 850 },
+      { event: "telemetry", aid: "1", samplerate: 48000, height: 1080 },
+    ]);
+    assert.equal(result.ok, true);
+    assert.deepEqual(attempts.map((outcome) =>
+      [outcome.arm, outcome.firstFrame, outcome.firstFrameMs, outcome.audioOk, outcome.actualHeight, outcome.failoverCount]), [
+      ["direct-primary", false, 0, true, 0, 1],
+      ["ipc-audio-add", true, 750, false, 720, 0],
+      ["ytdl-page-rung", true, 850, true, 1080, 0],
+    ]);
+    assert.equal(row.actualHeight, 720);
+    assert.equal(row.audioOk, false);
+  });
+
+  for (const attachReply of ["error", "success"]) {
+    it("uses the fallback's own audio attach result without telemetry: " + attachReply, async () => {
+      const { attempts, row } = await runStrategyLaunch([
+        { event: "failover", from: 0, to: 1 },
+        { event: "first-frame", ms: 750 },
+      ], { attachReply, waitForAudio: true });
+      assert.equal(attempts[1].audioOk, attachReply === "success");
+      assert.equal(row.audioOk, attachReply === "success");
+    });
+  }
+
+  it("records the actual misses for each attempted rung when none renders", async () => {
+    const { result, attempts } = await runStrategyLaunch([{ event: "failover", from: 0, to: 1 }]);
+    assert.equal(result.ok, false);
+    assert.deepEqual(attempts.map((attempt) => [attempt.arm, attempt.firstFrame]),
+      [["direct-primary", false], ["ipc-audio-add", false]]);
   });
 
   it("attaches split audio at file-loaded without waiting for the first frame", async () => {
@@ -1932,7 +2172,7 @@ describe("launchPlanned ladder", () => {
       calls.push(command);
       if (command[0] === "get_property") {
         if (command[1] === "idle-active") return { error: "success", data: !loaded };
-        if (command[1] === "filename") return { error: "success", data: loaded ? "video.m3u8" : "" };
+        if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8"], loaded ? 0 : -1);
         // time-pos (and duration) stay 0 forever: no frame is ever presented.
         return { error: "success", data: 0 };
       }
@@ -1994,7 +2234,7 @@ describe("launchPlanned ladder", () => {
       if (!ipcReady) throw new Error("ENOENT: no such pipe");
       if (command[0] === "get_property") {
         if (command[1] === "idle-active") return { error: "success", data: !loaded };
-        if (command[1] === "filename") return { error: "success", data: loaded ? "video.m3u8" : "" };
+        if (command[1] === "playlist") return playlistReply(["http://127.0.0.1:9000/video.m3u8"], loaded ? 0 : -1);
         return { error: "success", data: 0 };
       }
       return { error: "success", data: null };

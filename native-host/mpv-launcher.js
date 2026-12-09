@@ -20,6 +20,7 @@ const { isWindows, isLinux } = require("./platform");
 
 
 const TEMP_SUB_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const OWNED_SUBTITLE_RE = /^web-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.[a-zA-Z0-9-]{1,8}\.(?:srt|ass|ssa)$/;
 
 // Cached mpv binary path - resolved once at startup, never re-probed on hot path
 let cachedMpvBin = null;
@@ -32,15 +33,15 @@ function which(cmd) {
   return line || null;
 }
 
-function cleanStaleTempSubs() {
-  const dir = tempSubDir();
+function cleanStaleTempSubs(dir = tempSubDir()) {
   try {
     if (!fs.existsSync(dir)) return;
     const now = Date.now();
     for (const name of fs.readdirSync(dir)) {
+      if (!OWNED_SUBTITLE_RE.test(name)) continue;
       const full = path.join(dir, name);
       try {
-        const st = fs.statSync(full);
+        const st = fs.lstatSync(full);
         if (st.isFile() && now - st.mtimeMs > TEMP_SUB_MAX_AGE_MS) fs.unlinkSync(full);
       } catch {
         // skip unreadable entry
@@ -484,25 +485,30 @@ async function loadFileIpc(url, mode, startTime, target, extra) {
     //    is accepted so replacing a prewarmed file cannot clean it up first.
     await sendScriptMessage("enhanced-mpv-focus", target, 300);
 
-    // 3. Load the file with per-file options. Log exact IPC command and response.
-    const loadfileCmd = ["loadfile", url, mode, -1, options];
-    appendLaunchLog("[" + new Date().toISOString() + "] loadFileIpc loadfile cmd: " + JSON.stringify(loadfileCmd));
-    let r = await sendIpc(loadfileCmd, target, 3000);
-    appendLaunchLog("[" + new Date().toISOString() + "] loadFileIpc loadfile resp: " + JSON.stringify(r));
+    // Playlists may carry signed URLs and per-entry headers. Log only the
+    // form sent and the outcome, even when mpv echoes an argument in an error.
+    const logMode = ["replace", "append", "append-play"].includes(mode) ? mode : "other";
+    const sendLoad = async (form, command) => {
+      let reply;
+      let outcome = "transport-error";
+      try {
+        reply = await sendIpc(command, target, 3000);
+        outcome = reply?.error === "success" ? "accepted" : "rejected";
+      } finally {
+        appendLaunchLog("[" + new Date().toISOString() + "] loadfile mode=" + logMode +
+          " form=" + form + " outcome=" + outcome);
+      }
+      return reply;
+    };
+    let r = await sendLoad("indexed", ["loadfile", url, mode, -1, options]).catch(() => null);
     if (!r || r.error !== "success") {
-      const errMsg = String(r && r.error);
-      appendLaunchLog("[" + new Date().toISOString() + "] loadfile with index failed: " + errMsg);
-      if (errMsg.includes("invalid parameter")) {
-        appendLaunchLog("[" + new Date().toISOString() + "] retrying loadfile without index (older mpv)");
-        const loadfileCmdNoIdx = ["loadfile", url, mode, options];
-        appendLaunchLog("[" + new Date().toISOString() + "] loadfile cmd (no idx): " + JSON.stringify(loadfileCmdNoIdx));
-        r = await sendIpc(loadfileCmdNoIdx, target, 3000);
-        appendLaunchLog("[" + new Date().toISOString() + "] loadfile resp (no idx): " + JSON.stringify(r));
+      if (String(r?.error).includes("invalid parameter")) {
+        r = await sendLoad("legacy", ["loadfile", url, mode, options]).catch(() => null);
         if (!r || r.error !== "success") {
-          throw new Error("ipc loadfile rejected (no index): " + String(r && r.error));
+          throw new Error("ipc loadfile rejected (no index)");
         }
       } else {
-        throw new Error("ipc loadfile rejected: " + errMsg);
+        throw new Error("ipc loadfile rejected");
       }
     }
     await sendScriptMessage("enhanced-mpv-loading", target, 1000, sanitizeTitle(opts.title || ""));

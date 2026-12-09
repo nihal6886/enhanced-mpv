@@ -112,3 +112,31 @@ test("file-loaded times out cleanly when nothing loads", async () => {
   session.close();
   assert.equal(session.pendingCount, 0);
 });
+
+test("a scoped file-loaded wait rejects the previous entry and remembers a matching early event", async () => {
+  const { socket, session } = makeSession();
+  const expected = { index: 0, url: "https://media.example.test/new/video.m3u8", previousIds: new Set([9]) };
+  let playlist = [{ id: 9, filename: "https://media.example.test/old/video.m3u8", playing: true }];
+  const write = socket.write.bind(socket);
+  socket.write = (chunk) => {
+    write(chunk);
+    for (const line of chunk.trim().split("\n")) {
+      const { command, request_id } = JSON.parse(line);
+      const data = command[1] === "playlist" ? playlist : null;
+      queueMicrotask(() => socket.feed({ request_id, error: "success", data }));
+    }
+  };
+  socket.feed({ event: "start-file", playlist_entry_id: 9 });
+  const stale = session.waitForFileLoadedEvent(30, expected);
+  socket.feed({ event: "file-loaded" });
+  assert.equal(await stale, false);
+  playlist = [{ id: 10, filename: expected.url, playing: true }];
+  socket.feed({ event: "start-file", playlist_entry_id: 10 });
+  socket.feed({ event: "file-loaded" });
+  assert.equal(await session.waitForFileLoadedEvent(100, expected), true);
+  assert.equal(expected.entryId, 10);
+  socket.feed({ event: "start-file", playlist_entry_id: 11 });
+  playlist = [{ id: 11, filename: expected.url, playing: true }];
+  assert.equal(await session.ownsFileLoad(expected), false);
+  session.close();
+});

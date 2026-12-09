@@ -155,6 +155,50 @@ function seedTelemetry(bg, tabId, pageUrl) {
 }
 
 describe("stale tab state lifecycle", () => {
+  for (const invalidate of ["removed", "reset", "superseded", "disconnected"]) {
+    it("cancels a pending MSE startup when " + invalidate, async () => {
+      const h = createBackgroundHarness();
+      const tabId = 41;
+      const message = { action: "play", tabId, pageUrl: "https://player.example.test/watch" };
+      const calls = [];
+      const plans = [];
+      h.bg.chrome.tabs.sendMessage = async (_tab, msg) => {
+        calls.push(msg.type);
+        return msg.type === "mseStart" ? { ok: true, tracks: [{ mime: "video/mp4" }] } : null;
+      };
+      h.bg.openLaunchPort = async (plan) => { plans.push(plan); return { result: { ok: true } }; };
+      h.bg.getState(tabId).mse = true;
+      const launch = h.bg.tryMseFallbackLaunch(tabId, message);
+      await flush();
+      const old = h.ports[0];
+      assert.equal(typeof old.receive, "function");
+      const sendReady = (port) => port.receive({
+        ok: true, token: "relay", videoRelayUrl: "http://127.0.0.1:11000/video",
+      });
+      let replacement;
+      if (invalidate === "removed") h.onRemovedListeners[0](tabId);
+      if (invalidate === "reset") h.bg.resetTabState(tabId);
+      if (invalidate === "disconnected") {
+        sendReady(old);
+        old.lost();
+      } else {
+        if (invalidate === "superseded") {
+          replacement = h.bg.tryMseFallbackLaunch(tabId, message);
+          await flush();
+          sendReady(h.ports[1]);
+          assert.equal((await replacement).ok, true);
+        }
+        sendReady(old);
+      }
+      const stopCalls = calls.filter((type) => type === "mseStop").length;
+      if (invalidate === "superseded") old.lost();
+      const result = await launch;
+      assert.equal(result, invalidate === "disconnected" ? null : h.lexical("MSE_LAUNCH_CANCELLED"));
+      assert.equal(plans.length, replacement ? 1 : 0);
+      assert.equal(h.lexical("activeMseTabs.has(41)"), Boolean(replacement));
+      assert.equal(calls.filter((type) => type === "mseStop").length, stopCalls);
+    });
+  }
   it("a hard reload wipes nowPlaying and lastLaunch", () => {
     const h = createBackgroundHarness();
     seedTelemetry(h.bg, 7, "https://www.example.com/show/episode-1");
