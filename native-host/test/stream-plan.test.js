@@ -790,3 +790,47 @@ test("relative and cross-origin redirects retain only the destination's safe hea
   assert.ok(!calls[2].names.includes("authorization"));
   assert.ok(!Object.keys(result.headers).some((name) => name.toLowerCase() === "authorization"));
 });
+
+test("browser-cached HLS mirrors survive the zero-probe fast path", async () => {
+  const candidates = ["first", "mirror"].map((name) => ({
+    url: "https://media.test/" + name + ".m3u8", kind: "hls-video-only", manifestBody: MEDIA_VOD,
+  }));
+  const plan = await buildPlan({ candidates }, {}, { fetch: () => assert.fail("unexpected network read") });
+  assert.equal(plan.primary.url, candidates[0].url);
+  assert.deepEqual(plan.fallbacks.map((entry) => entry.url), [candidates[1].url]);
+});
+
+test("a fast HLS winner allows a pending split-video mirror to verify before cancellation", async () => {
+  const candidates = ["first", "backup"].map((name) => ({
+    url: "https://cdn.test/" + name + ".m3u8", kind: "hls-video-only", staticScore: 1100,
+  }));
+  const plan = await buildPlan({ candidates }, {}, { fetch: async (url, init) => {
+    if (url.includes("backup")) await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 5);
+      init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); });
+    });
+    return fakeResponse({ url, body: MEDIA_VOD, headers: HLS_TYPE });
+  } });
+  assert.equal(plan.primary.url, candidates[0].url);
+  assert.equal(plan.fallbacks[0]?.url, candidates[1].url);
+});
+
+test("a cached split playlist verifies its uncached mirror without probing paired audio", async () => {
+  const video = { url: "https://media.test/video.m3u8", kind: "hls-video-only", manifestBody: MEDIA_VOD };
+  const mirror = { url: "https://media.test/backup.m3u8", kind: "hls-video-only" };
+  const audio = { url: "https://media.test/audio.m3u8", kind: "hls-audio-only" };
+  const requests = [];
+  const plan = await buildPlan({ candidates: [video, audio, mirror] }, {}, { verifiedPrimary: false, fetch: async (url) => {
+    requests.push(url);
+    return fakeResponse({ url, body: MEDIA_VOD, headers: HLS_TYPE });
+  } });
+  assert.deepEqual(requests, [mirror.url]);
+  assert.equal(plan.fallbacks[0]?.url, mirror.url);
+});
+
+test("a split-video winner respects the page rung opt-out", async () => {
+  const plan = await buildPlan({ pageUrl: "https://youtu.be/example", candidates: [
+    { url: "https://media.test/video.m3u8", kind: "hls-video-only" },
+  ] }, {}, { pageRung: false, probe: okProbe("hls-media") });
+  assert.deepEqual(plan.fallbacks, []);
+});

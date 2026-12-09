@@ -8,14 +8,14 @@ const https = require("https");
 const http = require("http");
 const { spawnSync } = require("child_process");
 
-const { convertSubtitle, isStoryboardVtt } = require("./vtt-converter");
+const { convertSubtitle, isStoryboardVtt, hasBrowserCues, vttToSrt } = require("./vtt-converter");
 const { tempSubDir, ensureDir, configDir } = require("./config");
 const {
   isSafeUrl,
   redirectTarget,
   redirectHeaders,
   sanitizeTitle,
-  headerFields,
+  normalizeHeaderMap,
 } = require("./sanitizer");
 const { FAST_START_OPTIONS } = require("./mpv-options");
 const { isWindows, isLinux } = require("./platform");
@@ -185,22 +185,16 @@ function subtitleExtension(text, url) {
   const lower = String(url || "").toLowerCase();
   const body = String(text || "");
   if (/\.ssa(?:$|[?#])/i.test(lower)) return ".ssa";
-  if (/\.ass(?:$|[?#])/i.test(lower) || /^[Script Info]/im.test(body) || /^[Events]/im.test(body)) {
+  if (/\.ass(?:$|[?#])/i.test(lower) || /^\[(?:Script Info|Events)\]/im.test(body)) {
     return ".ass";
   }
   return ".srt";
 }
 
-async function materializeSubtitles(payload) {
+async function materializeSubtitles(payload, { download = downloadBuffer } = {}) {
   const subs = Array.isArray(payload.subtitles) ? payload.subtitles : [];
   const dir = tempSubDir();
   ensureDir(dir);
-  const headers = {};
-  const fields = headerFields(payload);
-  for (const f of fields) {
-    const idx = f.indexOf(":");
-    if (idx > 0) headers[f.slice(0, idx).trim()] = f.slice(idx + 1).trim();
-  }
   // Optional and diagnostic only: a throwing callback must never change what
   // reaches the player, and an absent one keeps the old behavior exactly.
   const notifySkip = typeof payload.onSkip === "function" ? payload.onSkip : null;
@@ -213,28 +207,37 @@ async function materializeSubtitles(payload) {
     }
   };
   const downloaded = await Promise.all(subs.map(async (sub, i) => {
-    if (!sub || !sub.url || !isSafeUrl(sub.url)) {
+    const inline = hasBrowserCues(sub);
+    if (!inline && (!sub || !sub.url || !isSafeUrl(sub.url))) {
       report("unsafe-url");
       return null;
     }
     try {
-      const buf = await downloadBuffer(sub.url, headers, 3000);
-      const text = buf.toString("utf8");
+      let text = sub.inlineVtt;
+      if (!inline) {
+        const inherited = isSafeUrl(payload.url) ? redirectHeaders(payload.headers || {}, payload.url, sub.url) : payload.headers;
+        const headers = {};
+        for (const { name, value } of normalizeHeaderMap({ ...inherited, ...sub.headers }).values()) {
+          headers[name] = value;
+        }
+        text = (await download(sub.url, headers, 3000)).toString("utf8");
+      }
       // Storyboard/sprite VTT would otherwise be written as a subtitle and
       // attached; it is only thumbnails.
       if (isStoryboardVtt(text)) {
         report("storyboard");
         return null;
       }
-      const converted = convertSubtitle(text, sub.url);
+      const converted = inline ? vttToSrt(text) : convertSubtitle(text, sub.url);
       // A throttled timedtext reply can be an empty 200. Writing it as a sidecar
       // would give sid=auto a blank track to select instead of no track at all.
-      if (!String(converted || "").trim()) {
+      if (!/^(?:\s*\d+:)?\s*\d{1,2}:\d{2}[.,]\d+\s+-->[^\n]+\n\s*\S/m.test(converted) &&
+          !/^Dialogue\s*:.+,\s*\S.*$/im.test(converted)) {
         report("empty");
         return null;
       }
       const lang = langFromSub(sub, i);
-      const ext = subtitleExtension(converted, sub.url);
+      const ext = inline ? ".srt" : subtitleExtension(converted, sub.url);
       const dest = path.join(dir, "web-" + crypto.randomUUID() + "." + lang + ext);
       const resolved = path.resolve(dest);
       if (!resolved.startsWith(path.resolve(dir) + path.sep)) return null;

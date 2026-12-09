@@ -921,7 +921,7 @@ async function sendPrepareHint(tabId) {
     if (!tab || !tab.url || !/^https?:/i.test(tab.url)) return;
     const tabState = getState(tabId);
     if (!tabState.videos.length) return;
-    const payload = await buildPayload(tab, tab.url, { action: "play" });
+    const payload = await buildPayload(tab, tab.url, { action: "play", preparing: true });
     const planMessage = buildLaunchPlanMessage(payload);
     if (!planMessage.intent.candidates.length) return;
     // The host prepare worker probes the top candidates; for a signed manifest
@@ -2762,6 +2762,9 @@ function addSub(tabId, url, extra) {
     url,
     language,
     label,
+    ...(Number.isInteger(extra?.frameId) ? { frameId: extra.frameId } : {}),
+    ...(extra?.frameUrl ? { frameUrl: extra.frameUrl } : {}),
+    ...(state.requestHeaders.has(url) ? { headers: requestHeaderMap(state.requestHeaders.get(url)) } : {}),
     kind: ((url.match(SUB_RE) || [, (fmtMatch && fmtMatch[1]) || "vtt"])[1] || "vtt").toLowerCase(),
   }, (s) => subtitleStorageKey(s.url));
   persist(tabId);
@@ -2817,7 +2820,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (details.tabId < 0) return;
     const hasMediaContentType = (details.responseHeaders || []).some((h) =>
       h && /^content-type$/i.test(h.name || "") &&
-      /^(?:video|audio)\/|mpegurl|dash\+xml/i.test(h.value || ""));
+      /^(?:video|audio)\/|mpegurl|dash\+xml|text\/vtt|application\/(?:ttml|x-subrip)|subtitle/i.test(h.value || ""));
     if (!CAPTURE_HINT_RE.test(details.url) && !looksLikeSegmentPath(details.tabId, details.url) &&
         !hasMediaContentType) return;
     const response = captureResponseMetadata(details);
@@ -2880,7 +2883,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       }
     }
     if (classification === "subtitle") {
-      addSub(details.tabId, url, { headers });
+      addSub(details.tabId, url, { headers, kind: "subtitles", frameId: details.frameId, frameUrl: details.documentUrl });
     }
   },
   { urls: ["<all_urls>"] },
@@ -2979,7 +2982,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "mseChunk") {
     const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
     const entry = tabId != null ? activeMseTabs.get(tabId) : null;
-    const active = entry?.port && entry.token && (!entry.frameId || sender.frameId === entry.frameId);
+    const active = entry?.port && entry.token && (entry.frameId == null || sender.frameId === entry.frameId);
     if (active) {
       try {
         entry.port.postMessage({
@@ -3009,7 +3012,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         };
       }
       for (const t of msg.tracks || []) {
-        addSub(tabId, t.src, { language: t.srclang, label: t.label, kind: t.kind });
+        addSub(tabId, t.src, { language: t.srclang, label: t.label, kind: t.kind,
+          frameId: sender.frameId ?? 0, frameUrl: sender.url || msg.page?.url });
       }
       if (Array.isArray(msg.adUrls) && msg.adUrls.length) {
         if (!state.adUrls) state.adUrls = new Set();
@@ -3056,7 +3060,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           if (frame.tracks && Array.isArray(frame.tracks)) {
             for (const t of frame.tracks) {
-              addSub(tabId, t.src, { language: t.srclang, label: t.label });
+              addSub(tabId, t.src, { language: t.srclang, label: t.label, kind: t.kind });
             }
           }
         }
@@ -3524,6 +3528,7 @@ function candidateFromVideo(state, video, pageTitle, selectedAudioTrack) {
     : (inferQualityLabel(video.url) || (() => { try { return new URL(video.url).hostname; } catch { return "Source"; } })());
   return {
     id: video.id || generateId(),
+    frameId: video.frameId ?? null,
     url: video.playUrl || video.url,
     streamType: video.streamType || getStreamType(video.url),
     audioUrl: audio,
@@ -3635,6 +3640,34 @@ function rankedCandidates(state, selectedVideo, selectedAudioTrack) {
   return ordered.slice(0, 8);
 }
 
+// Blob URLs belong to their creating document. Snapshot timed cues on click
+// while that document is alive. Keep caption bodies out of tab storage.
+async function browserSubtitleCues(tabId, sub) {
+  if (!Number.isInteger(tabId)) return "";
+  try {
+    const target = Number.isInteger(sub.frameId) ? { tabId, frameIds: [sub.frameId] } : { tabId, allFrames: true };
+    const results = await chrome.scripting.executeScript({
+      target, args: [sub.url],
+      func: (src) => {
+        const el = Array.from(document.querySelectorAll("track")).find((item) =>
+          item.src === src && /^(captions|subtitles)$/.test(item.kind));
+        const cues = el?.track?.cues;
+        if (!cues?.length || cues.length > 8000) return "";
+        const stamp = (seconds) => new Date(Math.round(seconds * 1000)).toISOString().slice(11, 23);
+        let body = "WEBVTT\n\n";
+        for (const cue of cues) {
+          if (!(cue.startTime >= 0 && cue.endTime > cue.startTime && cue.endTime < 86400) ||
+              typeof cue.text !== "string" || !cue.text.trim()) continue;
+          body += stamp(cue.startTime) + " --> " + stamp(cue.endTime) + "\n" + cue.text + "\n\n";
+          if (body.length > 262144) return "";
+        }
+        return body;
+      },
+    });
+    return results.find((item) => item.result)?.result || "";
+  } catch { return ""; }
+}
+
 async function buildPayload(tab, url, extra) {
   const state = tab ? getState(tab.id) : emptyState();
   const pageUrl = (tab && tab.url) || url;
@@ -3652,13 +3685,11 @@ async function buildPayload(tab, url, extra) {
     hasUnpairedVideoOnly: displayVideos.some(isUnpairedHlsVideoOnly),
     hasFreshOrLive: hasFreshOrLiveVideo(state.videos, now),
   };
-  const bestStateVideo = displayVideos
-    .slice()
-    .sort((a, b) => effectiveVideoScore(b, pickContext) - effectiveVideoScore(a, pickContext))[0] ||
-    state.videos[0] || null;
-  const selected = extra?.forcePageUrl === true
-    ? pageUrl
-    : (url || (bestStateVideo && bestStateVideo.url) || pageUrl);
+  const bestStateVideo = displayVideos.sort((a, b) =>
+    effectiveVideoScore(b, pickContext) - effectiveVideoScore(a, pickContext))[0];
+  const automaticPage = !suppliedCandidate && (!url || url === pageUrl) && !isYoutubeVideoPage(pageUrl);
+  const selected = extra?.forcePageUrl === true ? pageUrl
+    : suppliedCandidate?.url || (automaticPage && bestStateVideo?.url) || url || pageUrl;
   const cfg = (await chrome.storage.sync.get("extension")).extension || {};
   const storedVideo = state.videos.find(v => v.url.split("?")[0] === selected.split("?")[0]);
   let selectedVideo = suppliedCandidate
@@ -3809,19 +3840,28 @@ async function buildPayload(tab, url, extra) {
   // The planner materializes the first tracks it sees, so a labelled/known
   // sidecar must reach it before any unlabeled "und" duplicate captured from a
   // later scan.
-  const subtitles = (Array.isArray(state.subs) ? state.subs : [])
+  const orderedSubs = (Array.isArray(state.subs) ? state.subs : [])
     .slice()
     .sort((a, b) => {
       const rank = (sub) => (
         sub && ((sub.language && sub.language.toLowerCase() !== "und") || sub.label)
       ) ? 0 : 1;
-      return rank(a) - rank(b);
-    }).map((sub) => ({ ...sub, headers: backfillStreamHeaders(
-      state.requestHeaders.get(sub.url) || sub.headers || {}, sub.url, "", pageUrl) }));
+      return Number(b.url === extra?.selectedSubtitleUrl) - Number(a.url === extra?.selectedSubtitleUrl) || rank(a) - rank(b);
+    }).slice(0, 20);
+  const subtitles = await Promise.all(orderedSubs.map(async (sub) => {
+    const selected = sub.url === extra?.selectedSubtitleUrl;
+    if (sub.url.startsWith("blob:")) {
+      return { ...sub, selected, inlineVtt: extra?.preparing ? "" : await browserSubtitleCues(tab?.id, sub) };
+    }
+    const headers = backfillStreamHeaders(state.requestHeaders.get(sub.url) || sub.headers || {},
+      sub.url, sub.frameUrl || frameGraphFor(state, sub.frameId)?.origin, pageUrl);
+    return { ...sub, selected, headers: withCookie(headers, await cookiesForUrl(sub.url)) };
+  }));
 
   return {
     action: extra && extra.action ? extra.action : "play",
-    candidateId: candidates[0] && candidates[0].id || selectedVideo?.id || playUrl,
+    ...(extra?.forcePageUrl ? { forcePageUrl: true } : {}),
+    candidateId: candidates[0] && candidates[0].id || selectedVideo?.id || "",
     playerArchetype: capturedPlayerArchetype(state,
       state.videos.find((video) => video.id && video.id === candidates[0]?.id) || selectedVideo),
     tabId: tab && Number.isInteger(tab.id) ? tab.id : 0,
@@ -3848,15 +3888,34 @@ async function buildPayload(tab, url, extra) {
   };
 }
 
+// Native message limits apply to the UTF-8 JSON, including escaped newlines.
+function fitSubtitleMessage(message, tracks) {
+  if (!tracks?.some((track) => track.inlineVtt)) return message;
+  const encoder = new TextEncoder();
+  const size = (value) => encoder.encode(JSON.stringify(value)).length;
+  let bytes = size(message);
+  const limit = 1024 * 1024;
+  if (bytes <= limit) return message;
+  const drop = (entry, key) => {
+    if (bytes <= limit || !entry[key]) return;
+    bytes -= size(entry[key]) + key.length + 4;
+    delete entry[key];
+  };
+  for (const track of tracks.slice().reverse()) if (!track.selected) drop(track, "inlineVtt");
+  for (const entry of (message.intent?.candidates || []).slice().reverse()) drop(entry, "manifestBody");
+  for (const track of tracks) drop(track, "inlineVtt");
+  return message;
+}
+
 function buildThinLaunchMessage(payload) {
   const rawStart = payload && payload.start !== undefined ? payload.start : payload && payload.startTime;
   const start = Number.isFinite(Number(rawStart)) ? Math.max(0, Math.floor(Number(rawStart))) : 0;
-  return {
-    ...(payload || {}),
-    action: "launch",
-    mode: (payload && payload.action) || "play",
-    start,
-  };
+  const message = { ...(payload || {}), action: "launch", mode: payload?.action || "play", start };
+  if (payload?.subtitles?.some((track) => track.inlineVtt)) {
+    message.subtitles = payload.subtitles.map((track) => ({ ...track }));
+    return fitSubtitleMessage(message, message.subtitles);
+  }
+  return message;
 }
 
 function nativeSend(payload) {
@@ -4257,7 +4316,9 @@ function buildLaunchPlanMessage(payload) {
     let href;
     try {
       const parsed = new URL(raw.url);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const inline = parsed.protocol === "blob:" && typeof raw.inlineVtt === "string" &&
+        raw.inlineVtt.startsWith("WEBVTT\n") && raw.inlineVtt.length <= 262144;
+      if (!inline && parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
       href = parsed.href;
     } catch {
       return null;
@@ -4272,6 +4333,8 @@ function buildLaunchPlanMessage(payload) {
     return {
       url: href,
       kind,
+      ...(raw.selected ? { selected: true } : {}),
+      ...(href.startsWith("blob:") ? { inlineVtt: raw.inlineVtt } : {}),
       language: String(raw.language || raw.srclang || "").slice(0, 20),
       srclang: String(raw.srclang || raw.language || "").slice(0, 20),
       label: String(raw.label || raw.name || "").slice(0, 80),
@@ -4288,7 +4351,7 @@ function buildLaunchPlanMessage(payload) {
   // yt-dlp when the plan finds nothing, and that fallback needs url/headers.
   // nowPlaying is dropped because a frame URL can carry tokens; the intent has
   // the cleaned copy the plan needs.
-  const fallbackPayload = buildThinLaunchMessage(source);
+  const fallbackPayload = buildThinLaunchMessage({ ...source, subtitles: undefined });
   delete fallbackPayload.nowPlaying;
   // The intent already carries each captured manifest once, and the thin
   // fallback never reads a body, so do not ship a second copy of up to 256 KB.
@@ -4300,7 +4363,7 @@ function buildLaunchPlanMessage(payload) {
       return thinCandidate;
     });
   }
-  return {
+  const message = {
     ...fallbackPayload,
     action: "launchPlan",
     intent: {
@@ -4310,7 +4373,6 @@ function buildLaunchPlanMessage(payload) {
       title: typeof source.title === "string" ? source.title.slice(0, 300) : "",
       candidates,
       tracks: subtitles,
-      subtitles,
       currentTime: Number.isFinite(Number(source.startTime)) ? Math.max(0, Number(source.startTime)) : 0,
       duration: Number.isFinite(Number(source.duration)) ? Math.max(0, Number(source.duration)) : 0,
       nowPlaying: now ? {
@@ -4322,6 +4384,7 @@ function buildLaunchPlanMessage(payload) {
     },
     prefs: { maxHeight: Number.isFinite(height) && height > 0 ? Math.round(height) : 0 },
   };
+  return fitSubtitleMessage(message, subtitles);
 }
 
 const MAX_LAUNCH_EVENTS = 20;
@@ -4567,7 +4630,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
           sawEvent = true;
           const status = recordLaunchEvent(message);
           if (message.event === "started") {
-            settle({ result: { ok: true, error: null, code: "OK", pid: Number(message.pid) || null, planned: true, command: [] } });
+            if (!mseAttempt) settle({ result: { ok: true, error: null, code: "OK", pid: Number(message.pid) || null, planned: true, command: [] } });
           } else if (message.event === "first-frame") {
             settle({ result: { ok: true, error: null, code: "OK", planned: true, firstFrameMs: status.firstFrameMs, command: [] } });
           } else if (message.event === "failed") {
@@ -4590,7 +4653,11 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
             if (mseAttempt) stopMseRelay(plannedTabId, mseAttempt);
             pruneTabAfterLaunch(plannedTabId, "ended",
               Number.isFinite(Number(message.code)) ? Number(message.code) : null);
-            settle({ result: { ok: status.state !== "failed", error: null, code: "OK", planned: true, command: [] } });
+            if (mseAttempt && !settled) {
+              settle({ result: { ok: false, error: "MSE relay ended before playback", code: "PLAN_NO_FRAME", command: [] } });
+            } else {
+              settle({ result: { ok: status.state !== "failed", error: null, code: status.code || "OK", planned: true, command: [] } });
+            }
           }
           return;
         }
@@ -4643,8 +4710,8 @@ function hasRelayableCandidate(payload) {
 function sendMseStop(tabId, frameId) {
   try {
     // A frame-targeted stop keeps a hook armed in a sibling frame untouched.
-    // Frame 0 means "not resolved": broadcast to every frame as before.
-    const pending = Number.isInteger(frameId) && frameId > 0
+    // An unresolved frame uses the same broadcast as the start request.
+    const pending = Number.isInteger(frameId)
       ? chrome.tabs.sendMessage(tabId, { type: "mseStop" }, { frameId })
       : chrome.tabs.sendMessage(tabId, { type: "mseStop" });
     if (pending && typeof pending.catch === "function") pending.catch(() => {});
@@ -4673,13 +4740,13 @@ async function tryMseFallbackLaunch(tabId, payload) {
   if (!Number.isInteger(tabId) || tabId < 0) return null;
   if (!payload || (payload.action && payload.action !== "play")) return null;
   stopMseRelay(tabId);
-  if (hasRelayableCandidate(payload)) return null;
+  if (payload.forcePageUrl || hasRelayableCandidate(payload)) return null;
   const state = getState(tabId);
   if (!state || state.mse !== true) return null;
   if (typeof chrome.runtime.connectNative !== "function") return null;
   const activeFrameId = Number.isInteger(payload.frameId) ? payload.frameId
     : (Number.isInteger(state.mseFrameId) ? state.mseFrameId
-      : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : 0));
+      : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : null));
   let abort;
   const aborted = new Promise((resolve) => { abort = () => resolve(null); });
   const attempt = { frameId: activeFrameId, port: null, token: null, cancelled: false, abort };
@@ -4687,7 +4754,7 @@ async function tryMseFallbackLaunch(tabId, payload) {
   const ownsRelay = () => activeMseTabs.get(tabId) === attempt;
   const cleanup = () => stopMseRelay(tabId, attempt);
   let hook = null;
-  if (activeFrameId > 0) {
+  if (Number.isInteger(activeFrameId)) {
     hook = await Promise.race([
       aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart" }, { frameId: activeFrameId }).catch(() => null),
     ]);
@@ -4695,7 +4762,7 @@ async function tryMseFallbackLaunch(tabId, payload) {
   // A page may have armed its hook before the frame id was known; broadcast is
   // the old behaviour and stays the fallback.
   if (!hook && ownsRelay()) {
-    attempt.frameId = 0;
+    attempt.frameId = null;
     hook = await Promise.race([aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null)]);
   }
   if (!ownsRelay()) return MSE_LAUNCH_CANCELLED;
@@ -4759,13 +4826,17 @@ async function tryMseFallbackLaunch(tabId, payload) {
     return null;
   }
   attempt.token = ready.token;
+  // The native relay can now receive appendBuffer chunks. Resume its source
+  // muted until mseStop, otherwise a paused browser eventually stops appending.
+  await chrome.tabs.sendMessage(tabId, { type: "mseFeed" },
+    Number.isInteger(attempt.frameId) ? { frameId: attempt.frameId } : {}).catch(() => {});
+  if (!ownsRelay()) return MSE_LAUNCH_CANCELLED;
   const relayPayload = {
     ...payload,
     url: ready.videoRelayUrl,
     audioUrl: ready.audioRelayUrl || "",
     headers: {},
     audioHeaders: {},
-    subtitles: [],
     candidates: [{
       url: ready.videoRelayUrl,
       kind: "progressive",
@@ -4795,6 +4866,14 @@ async function tryMseFallbackLaunch(tabId, payload) {
   return outcome.result;
 }
 
+async function recoverCapturedLadder(payload) {
+  if (!payload || payload.forcePageUrl || hasRelayableCandidate(payload) || !Number.isInteger(payload.tabId)) return payload;
+  const state = getState(payload.tabId);
+  if (!state.mse || !state.videos?.some(isDisplayVideo)) return payload;
+  const tab = { id: payload.tabId, url: payload.pageUrl };
+  return buildPayload(tab, tab.url, { ...payload, selectedSubtitleUrl: payload.subtitles?.find((sub) => sub.selected)?.url });
+}
+
 async function launchPlanDispatch(payload) {
   // A YouTube watch/shorts page must go through yt-dlp's page launch: a raw
   // googlevideo.com plan has no captionTracks. Keep this gate before the plan
@@ -4807,11 +4886,16 @@ async function launchPlanDispatch(payload) {
   }
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
+  payload = await recoverCapturedLadder(payload);
   const mseResult = await tryMseFallbackLaunch(payload && payload.tabId, payload);
   if (mseResult === MSE_LAUNCH_CANCELLED) {
     return { ok: false, error: "Launch superseded", code: "LAUNCH_SUPERSEDED", command: [] };
   }
-  if (mseResult && mseResult.ok) return mseResult;
+  if (mseResult?.ok) return mseResult;
+  if (mseResult) {
+    payload = await recoverCapturedLadder(payload);
+    if (!hasRelayableCandidate(payload) && !isYtdlPage(payload.pageUrl)) return mseResult;
+  }
   const freshness = await refreshStaleCandidate(payload);
   if (freshness.pageLaunch) {
     const result = await nativeSend(buildThinLaunchMessage({ ...payload, url: payload.pageUrl }));
@@ -4978,6 +5062,7 @@ async function launch(tab, url, action, extra) {
       action,
       candidate: extra && extra.candidate,
       selectedAudioTrack: extra && extra.selectedAudioTrack,
+      selectedSubtitleUrl: extra && extra.selectedSubtitleUrl,
       forcePageUrl: extra && extra.forcePageUrl === true,
       startTime,
       start: extra && extra.start,

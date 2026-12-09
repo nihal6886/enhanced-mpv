@@ -35,3 +35,24 @@ test("every async branch keeps the channel open with a synchronous return true",
   assert.match(body, /pauseVideos[\s\S]{0,200}return true;/);
   assert.match(body, /getVideoState[\s\S]{0,200}return true;/);
 });
+
+test("repeated takeover and MSE relay handoff preserve the source player's playback state", async () => {
+  const video = { currentSrc: "blob:https://page.test/video", paused: false, muted: false,
+    play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; } };
+  let listener;
+  const context = { chrome: { runtime: { onMessage: { addListener(fn) { listener = fn; } } } },
+    deepVideos: () => [video], hookRequest: async () => ({ ok: true }) };
+  require("node:vm").runInNewContext("let takeoverRestore = [];\n" + listenerBody(), context);
+  const send = (type) => new Promise((resolve) => listener({ type }, {}, resolve));
+  await send("TAKEOVER_PAUSE");
+  await send("TAKEOVER_PAUSE");
+  await send("mseStart");
+  await send("mseFeed");
+  assert.equal(video.paused, false, "the browser must keep producing relay chunks");
+  assert.equal(video.muted, true);
+  await send("mseStop");
+  assert.equal(video.paused, true);
+  await send("TAKEOVER_RESUME");
+  assert.equal(video.paused, false);
+  assert.equal(video.muted, false);
+});

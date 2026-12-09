@@ -737,7 +737,9 @@ document.addEventListener("visibilitychange", observeVideos);
 // keeps the port open until sendResponse is called.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "TAKEOVER_PAUSE") {
-    takeoverRestore = deepVideos().map((element) => ({ element, paused: element.paused, muted: element.muted }));
+    takeoverRestore = deepVideos().map((element) =>
+      (element.paused && element.muted && takeoverRestore.find((item) => item.element === element)) ||
+      { element, paused: element.paused, muted: element.muted });
     for (const v of deepVideos()) try { v.pause(); v.muted = true; } catch { /* ignore */ }
     void hookRequest("pause");
     sendResponse({ ok: true });
@@ -747,7 +749,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     for (const item of takeoverRestore) {
       try {
         item.element.muted = item.muted;
-        if (!item.paused) void item.element.play().catch(() => {});
+        if (item.paused) item.element.pause();
+        else void item.element.play().catch(() => {});
       } catch { /* the page may have navigated */ }
     }
     takeoverRestore = [];
@@ -758,8 +761,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     pauseAllMedia().then(() => sendResponse({ ok: true }));
     return true;
   }
+  if (msg.type === "mseFeed") {
+    for (const item of takeoverRestore) {
+      if (!item.relayArmed || !item.element.currentSrc?.startsWith("blob:") || item.element.mediaKeys) continue;
+      item.feeding = true;
+      item.element.muted = true;
+      void item.element.play().catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg.type === "mseStart" || msg.type === "mseStop") {
+    if (msg.type === "mseStop") {
+      for (const item of takeoverRestore) {
+        if (item.feeding) item.element.pause();
+        item.feeding = false;
+        item.relayArmed = false;
+      }
+    }
     void hookRequest(msg.type).then((res) => {
+      if (msg.type === "mseStart" && res?.ok) {
+        for (const item of takeoverRestore) item.relayArmed = true;
+      }
       try { sendResponse(res || { ok: false }); } catch { /* channel closed */ }
     });
     return true;

@@ -2,6 +2,7 @@
 
 const os = require("os");
 const path = require("path");
+const { hasBrowserCues } = require("./vtt-converter");
 const { PLAYER_ARCHETYPES } = require("../browser-extension/shared/player-taxonomy.js");
 
 const MAX_MESSAGE = 1024 * 1024;
@@ -244,12 +245,15 @@ function validateLaunchPlan(msg, options = {}) {
   const subEntry = (raw) => {
     if (!raw || typeof raw !== "object") return null;
     const rawUrl = raw.url || raw.src;
-    if (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, strictUrlPolicy)) return null;
+    const inline = hasBrowserCues(raw);
+    if (!inline && (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, strictUrlPolicy))) return null;
     const kind = String(raw.kind || "subtitles").toLowerCase();
     if (!/^(subtitles|captions|vtt|srt|ass|ssa|dfxp|ttml)$/.test(kind)) return null;
     return {
       url: String(rawUrl),
       kind,
+      ...(inline ? { inlineVtt: raw.inlineVtt } : {}),
+      ...(raw.selected === true ? { selected: true } : {}),
       language: cleanText(raw.language || raw.srclang, 20),
       label: cleanText(raw.label || raw.name, 80),
       headers: cleanHeaders(raw.headers, sanitizeHeaderValue),

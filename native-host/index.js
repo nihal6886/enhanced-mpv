@@ -587,6 +587,7 @@ async function launchThin(msg, deps = {}) {
     subtitlePromise = Promise.resolve()
       .then(() => (deps.materializeSubtitles || materializeSubtitles)({
         subtitles: pendingSubtitles,
+        url: msg.url,
         headers: msg.headers,
         onSkip: (reason) => subtitleSkips.push(String(reason)),
       }))
@@ -1349,6 +1350,7 @@ function preferredSubLangSet(msg, deps = {}) {
 // 0 = a language the user asked for, 1 = a known language or label,
 // 2 = unlabeled "und". A stable sort keeps the page order inside each rank.
 function subtitleRank(sub, preferred) {
+  if (sub?.selected === true) return -1;
   const lang = String((sub && sub.language) || "").toLowerCase();
   const base = lang.split(/[-_]/)[0];
   if (lang && (preferred.has(lang) || preferred.has(base))) return 0;
@@ -1368,7 +1370,11 @@ async function preparePlannedSubtitles(msg, subs, deps = {}) {
   const materialized = await mapPool(candidates, 4, async (sub) => {
     const files = await materialize({
       subtitles: [sub],
-      headers: { ...((msg && msg.headers) || {}), ...((sub && sub.headers) || {}) },
+      headers: sub.headers || {},
+      onSkip: (reason) => {
+        const safe = /^(http-status \d{3}|timeout|unsafe-url|network [A-Z0-9_]{2,32}|network unknown|storyboard|empty)$/.test(reason);
+        (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=" + (safe ? reason : "unavailable"));
+      },
     });
     return (Array.isArray(files) ? files : []).map((file) => {
       let lang = String(sub.language || "").trim();
@@ -1414,7 +1420,8 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
         if (deps.canAttach && !await deps.canAttach()) return;
         const reply = await ipcSend(["sub-add", item.file, "auto", subTitle, subLang], target, 900);
         if (reply?.error === "success") attached.push(item.file);
-      } catch { /* a missing sub must not stop playback */ }
+        else (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=ipc-rejected");
+      } catch { (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=ipc-unavailable"); }
     });
     // "auto" only selects a track when nothing else is selected yet, and the
     // track list can settle after the add. Prefer a track in the configured
@@ -1439,9 +1446,13 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
           return Boolean(lang && (preferred.has(lang) || (base && preferred.has(base))));
         };
         const currentTrack = external.find((track) => String(track.id) === String(sid));
-        const currentWanted = currentTrack ? wantedTrack(currentTrack) : false;
+        const picked = pending.find((item) => item.sub.selected && attached.includes(item.file));
+        const pickedTrack = picked && external.find((track) =>
+          path.normalize(track["external-filename"] || track.externalFilename || "").toLowerCase() ===
+          path.normalize(picked.file).toLowerCase());
+        const currentWanted = pickedTrack ? String(pickedTrack.id) === String(sid) : currentTrack && wantedTrack(currentTrack);
         if (sid === "no" || sid == null || !currentWanted) {
-          const best = external.find((track) => isAttached(track) && wantedTrack(track));
+          const best = pickedTrack || external.find((track) => isAttached(track) && wantedTrack(track)) || external.find(isAttached);
           if (best && best.id !== undefined && String(best.id) !== String(sid)) {
             if (deps.canAttach && !await deps.canAttach()) return attached;
             await ipcSend(["set_property", "sid", best.id], target, 500);
@@ -1843,6 +1854,7 @@ function prepareStreams(msg, deps = {}) {
 // click's page URL from the intent is what the thin fallback launches.
 function thinFallbackMessage(msg, validated, plan) {
   const intent = validated?.intent;
+  if (intent?.subs?.length) msg = { ...msg, subtitles: intent.subs };
   const pageUrl = intent?.pageUrl;
   const matched = intent?.candidates?.find((candidate) => candidate.url === msg?.url);
   const fallbackTitle = mediaDisplayTitle(matched?.title) ||
@@ -1951,7 +1963,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   let plan = null;
   let planSource = "probe";
   if (validated.ladder.length) {
-    plan = { primary: validated.ladder[0], fallbacks: validated.ladder.slice(1), reasons: [] };
+    const primary = validated.ladder[0];
+    plan = { primary, fallbacks: validated.ladder.slice(1), reasons: [],
+      subs: primary.subs.length ? primary.subs : validated.intent.subs, audioFiles: primary.audioFiles };
     planSource = "ladder";
   } else {
     // Warm cache only supplies probe results; buildPlan is the sole planner.
@@ -1978,7 +1992,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     " decision_ms=" + (Date.now() - startedAt) +
     " candidates=" + validated.intent.candidates.length +
     " primary=" + (plan && plan.primary ? "yes" : "no") +
-    " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0));
+    " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0) +
+    " subtitles=" + validated.intent.subs.length + " planned_subtitles=" + (plan?.subs?.length || 0));
 
   const intentTitle = mediaDisplayTitle(validated.intent.title) || mediaDisplayTitle(msg.title);
   for (const rung of [plan?.primary, ...(plan?.fallbacks || [])]) {
@@ -2101,6 +2116,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const preparedSubsPromise = Array.isArray(plan.subs) && plan.subs.length
     ? preparePlannedSubtitles(msg, plan.subs, {
       materializeSubtitles: deps.materializeSubtitles,
+      appendLaunchLog: deps.appendLaunchLog,
       subtitleLangs: cfg.subtitleLangs,
     }).catch(() => [])
     : null;

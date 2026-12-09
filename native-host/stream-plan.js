@@ -7,6 +7,7 @@ const { isSafeUrl, isSafePlanUrl, redirectTarget, redirectHeaders, launchHeaders
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 const { armForEntry, hostnameForPlan } = require("./origin-strategy");
 const { detectDisguisedMediaOffset } = require("./stream-relay");
+const { hasBrowserCues } = require("./vtt-converter");
 const { mediaDisplayTitle } = require("./mpv-launcher");
 const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
@@ -891,7 +892,12 @@ async function verifyCandidates(candidates, options = {}) {
     if (!bestVerified || aborted) return;
     const grace = Number.isFinite(Number(options.scoreGraceMs))
       ? Math.max(0, Number(options.scoreGraceMs)) : SCORE_GRACE_MS;
-    if (grace === 0 || !hasHigherPendingCandidate(bestVerified)) {
+    // Independent split playlists can be the entire ladder. Give a second
+    // video its existing score grace to finish verifying before cancelling.
+    const waitingForMirror = bestVerified.candidate?.kind === "hls-video-only" &&
+      !results.some((other) => other !== bestVerified && other.ok && !isAudioOnlyResult(other)) &&
+      [...pending].some((index) => selected[index].kind === "hls-video-only");
+    if (grace === 0 || (!waitingForMirror && !hasHigherPendingCandidate(bestVerified))) {
       if (loserTimer) {
         clearTimeout(loserTimer);
         loserTimer = null;
@@ -1302,10 +1308,15 @@ function intentSubs(intent, baseUrl, headers, options) {
   for (const track of tracks) {
     if (!track) continue;
     if (track.kind && !/^(subtitles|captions|vtt|srt|ass|ssa|dfxp|ttml)$/i.test(String(track.kind))) continue;
+    if (hasBrowserCues(track)) {
+      subs.push({ ...track, headers: {} });
+      continue;
+    }
     const trackUrl = absoluteUrl(track.url || track.src, intent.pageUrl || baseUrl);
     if (!trackUrl || !isSafePlanUrl(trackUrl, options) || /(?:thumbs?|storyboard|sprite|\.bif)(?:[/.?#]|$)/i.test(trackUrl)) continue;
     const label = track.label || track.name || "";
     subs.push({ url: trackUrl, language: track.language || track.srclang || "", name: label, label,
+      ...(track.selected === true ? { selected: true } : {}),
       headers: { ...headersForUrl(headers, baseUrl, trackUrl), ...headerMap(track.headers) } });
   }
   return subs;
@@ -1520,8 +1531,12 @@ function synthesizedRenditions(items, baseUrl, kinds) {
 // Raw .vtt/.srt/.ass files written there are invalid for FFmpeg/mpv, so keep
 // them as sidecars for the host's sub-add pass instead.
 function sidecarSubtitles(items, baseUrl) {
-  return synthesizedRenditions(items, baseUrl).filter((item) =>
-    !/\.m3u8$/i.test(String(item.url).split(/[?#]/)[0]));
+  const sidecars = new Map();
+  for (const item of items || []) {
+    const url = hasBrowserCues(item) ? item.url : absoluteUrl(item?.url, baseUrl);
+    if (url && !/\.m3u8$/i.test(url.split(/[?#]/)[0])) sidecars.set(url, { ...item, url });
+  }
+  return [...sidecars.values()];
 }
 
 function synthesizedMasterPath() {
@@ -1835,18 +1850,25 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     isSignedManifestCandidate(candidates[0]);
   const skipLiveDirectProbe = prepared.length === 0 && !browserManifest &&
     options.verifiedPrimary !== false && isLiveDirectCandidate(candidates[0]);
+  // A captured manifest proves that rung only. Verify the other captured
+  // split-video rungs in the same bounded race, leaving audio for pairing.
+  const probePool = browserManifest ? candidates.filter((candidate) => candidate === candidates[0] ||
+    (!isAudioOnlyCandidate(candidate) && (candidate.manifestBody || candidate.kind === "hls-video-only"))) : candidates;
   const race = prepared.length
     ? { results: prepared.slice(), winner: prepared[0] }
-    : browserManifest
+    : browserManifest && probePool.length === 1
       ? { results: [browserManifest], winner: browserManifest.ok ? browserManifest : null, elapsedMs: 0 }
       : skipLiveDirectProbe
         ? { results: [liveDirectResult(candidates[0])], winner: null, elapsedMs: 0 }
         : skipSignedProbe
           ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
-          : await verifyCandidates(candidates, {
+          : await verifyCandidates(probePool, {
             ...options,
             variantHint: { currentHeight: intentCurrentHeight(intent), maxHeight: prefs.maxHeight },
           });
+  // An equally fast mirror can finish in the same millisecond. Preserve the
+  // selected browser-proven primary while retaining the verified alternates.
+  if (browserManifest?.ok) race.winner = race.results.find((result) => result.candidate === candidates[0]) || race.winner;
   const playable = race.results.filter((result) => result.ok && !isAudioOnlyResult(result) && !previewGate(result, intent));
   let winner = race.winner && !isAudioOnlyResult(race.winner) && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {
@@ -2006,7 +2028,6 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
         effectiveUrl: rawUrl,
       });
     }
-    pushPageRung(entries, intent, primary);
   }
   // The same last rung for a variant+master capture: the master shares the
   // variant's signature, so one dead token exhausts both manifests.

@@ -2539,3 +2539,62 @@ test("the no-frame stall deadline keeps the loop alive (not unref'd)", () => {
   assert.ok(!/stallTimer\.unref/.test(source),
     "the awaited stall deadline must not be unref'd");
 });
+
+test("the explicitly picked subtitle wins over the configured language after sub-add", async () => {
+  const subs = ["en", "es"].map((language) => ({
+    url: "https://subs.test/" + language + ".srt", language, selected: language === "es",
+  }));
+  const calls = [];
+  await attachPlannedSubtitles({}, subs, "test", {
+    materializeSubtitles: async ({ subtitles }) => ["web-" + subtitles[0].language + ".srt"],
+    sendIpc: async (command) => {
+      calls.push(command);
+      const listing = subs.map((sub, i) => ({ type: "sub", id: i + 1, external: true, lang: sub.language,
+        "external-filename": "web-" + sub.language + ".srt" }));
+      return { error: "success", data: command[1] === "track-list" ? listing : 1 };
+    },
+  });
+  assert.ok(calls.some(([op, key, id]) => op === "set_property" && key === "sid" && id === 2));
+});
+
+test("a failed planned subtitle download reports its bounded reason and uses the track headers", async () => {
+  const log = [];
+  let names;
+  await attachPlannedSubtitles({ headers: { Authorization: require("node:crypto").randomUUID() } },
+    [{ url: "https://subs.test/a.vtt", headers: { Referer: "https://player.test/" } }], "test", {
+      appendLaunchLog: (line) => log.push(line),
+      materializeSubtitles: async ({ headers, onSkip }) => {
+        names = Object.keys(headers);
+        onSkip("http-status 403");
+        return [];
+      },
+    });
+  assert.deepEqual(names, ["Referer"]);
+  assert.ok(log.some((line) => line.includes("http-status 403")));
+});
+
+test("a rejected sub-add records a fixed reason", async () => {
+  const logs = [];
+  await attachPlannedSubtitles({}, [{ url: "https://subs.test/a.srt", language: "en" }], "test", {
+    materializeSubtitles: async () => ["fake.en.srt"],
+    sendIpc: async () => ({ error: "failure" }),
+    appendLaunchLog: (line) => logs.push(line),
+  });
+  assert.ok(logs.includes("planned subtitle skipped=ipc-rejected"));
+});
+
+test("an explicit ladder materializes its primary subtitle before starting IPC", async () => {
+  const child = new FakeChild();
+  const prepared = [];
+  const url = "https://media.test/v.mp4";
+  const caption = "https://subs.test/en.srt";
+  const pending = launchPlanned({ ladder: [entry(url, { subs: [{ url: caption }] })] }, () => {}, {
+    findMpv: () => "mpv", spawn: () => child, config: { keepWarm: false },
+    materializeSubtitles: async (payload) => { prepared.push(payload.subtitles[0].url); return []; },
+    sendIpc: async () => ({ error: "success" }), ipcWaitMs: 30, noFrameTimeoutMs: 100,
+  });
+  await until(() => child.listenerCount("exit") > 0);
+  child.emit("exit", 0);
+  await pending;
+  assert.deepEqual(prepared, [caption]);
+});

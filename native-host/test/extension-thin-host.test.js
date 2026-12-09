@@ -144,6 +144,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
   const sandbox = {
     chrome,
     navigator: { userAgent: "test-agent" },
+    TextEncoder,
     URL,
     fetch: async (url, init) => {
       fetchCalls.push({ url, init });
@@ -2009,4 +2010,105 @@ it("associates split proxy manifests with the sole blob player and its DOM engin
     mediaTitle: { src, title: "", solePlayer: true, engine: "artplayer" } }, { tab, frameId: 3 });
   assert.equal(h.bg.titleForCapturedVideo(state, opaque), "Watch The Detective Is Already Dead");
   assert.equal(h.bg.capturedPlayerArchetype(state, opaque), "artplayer");
+});
+
+it("page launches keep the tab's captured HLS ladder ahead of MSE", async () => {
+  const h = createBackgroundHarness();
+  const tab = { id: 41, url: "https://page.test/watch" };
+  const state = h.bg.getState(tab.id);
+  state.mse = true;
+  state.videos = Array.from({ length: 12 }, (_, i) => ({
+    url: "https://cdn.test/video/" + i + ".m3u8", kind: "hls-video-only",
+    score: 1200 - i, verified: true, frameId: 7, response: { status: 200 },
+  }));
+  const payload = await h.bg.buildPayload(tab, tab.url, { action: "play" });
+  assert.equal(payload.url, "https://cdn.test/video/0.m3u8");
+  assert.ok(payload.candidates.length >= 2);
+  assert.equal(payload.candidates[0].frameId, 7);
+  assert.equal(await h.bg.tryMseFallbackLaunch(tab.id, payload), null);
+  assert.ok(!h.tabMessages.some((m) => m.type === "mseStart"));
+});
+
+it("the launch keeps a protected sidecar's iframe headers after the request cache rolls over", async () => {
+  const h = createBackgroundHarness();
+  const tab = { id: 42, url: "https://page.test/watch" };
+  const url = "https://subs.test/english.vtt";
+  const frame = "https://player.test/embed";
+  const state = h.bg.getState(tab.id);
+  h.bg.captureRequestMetadata(tab.id, { url, frameId: 7, requestHeaders: [{ name: "Referer", value: frame }] });
+  h.bg.addSub(tab.id, url, { kind: "captions", frameId: 7 });
+  state.requestHeaders.clear();
+  const payload = await h.bg.buildPayload(tab, tab.url, { action: "play" });
+  assert.equal(payload.subtitles[0].headers.referer, frame);
+});
+
+it("a browser-local caption reaches the planner as timed text without probing its blob URL", async () => {
+  const h = createBackgroundHarness();
+  const tab = { id: 43, url: "https://page.test/watch" };
+  const url = "blob:https://player.test/caption";
+  const video = { url: "https://media.test/file.mp4", kind: "progressive", score: 99 };
+  h.bg.getState(tab.id).videos.push(video);
+  h.bg.addSub(tab.id, url, { kind: "captions", frameId: 7 });
+  h.bg.chrome.scripting.executeScript = async ({ func, args, target }) => {
+    assert.deepEqual([...target.frameIds], [7]);
+    const document = { querySelectorAll: () => [{ src: url, kind: "captions",
+      track: { cues: [{ startTime: 445, endTime: 447, text: "You scum." }] } }] };
+    return [{ result: await vm.runInNewContext("(" + func + ")", { document })(...args) }];
+  };
+  const payload = await h.bg.buildPayload(tab, video.url, { action: "play" });
+  const validated = validateLaunchPlan(h.bg.buildLaunchPlanMessage(payload));
+  const plan = await buildPlan(validated.intent, {}, { probe: async (candidate) =>
+    ({ ok: true, candidate, effectiveUrl: candidate.url, kind: "mp4" }) });
+  assert.match(plan.subs[0]?.inlineVtt || "", /00:07:25\.000 --> 00:07:27\.000\nYou scum\./);
+});
+
+it("a popup subtitle choice survives the launch handoff", async () => {
+  const subs = ["en", "es"].map((language) => ({ language, url: "https://subs.test/" + language + ".srt" }));
+  const p = createPopupHarness({ getStateResponse: { videos: [], subs } });
+  await p.popup.load();
+  const list = p.elements.get("subs");
+  list.dispatch("click", list.querySelectorAll('input[type="radio"]')[1]);
+  await p.popup.go("play");
+  const choice = p.runtimeMessages.find((m) => m.type === "launch").selectedSubtitleUrl;
+  assert.equal(choice, subs[1].url);
+  const h = createBackgroundHarness();
+  const tab = { id: 44, url: "https://page.test/watch" };
+  h.bg.getState(tab.id).subs = subs;
+  const payload = await h.bg.buildPayload(tab, tab.url, { action: "play", selectedSubtitleUrl: choice });
+  assert.equal(payload.subtitles[0].url, choice);
+  assert.equal(h.bg.buildLaunchPlanMessage(payload).intent.tracks[0].selected, true);
+});
+
+it("large caption tracks fit the native message and keep the selected track", () => {
+  const h = createBackgroundHarness();
+  const subtitles = Array.from({ length: 8 }, (_, i) => ({
+    url: "blob:https://frame.test/" + i, inlineVtt: "WEBVTT\n\n" + "字".repeat(85000), selected: i === 0,
+  }));
+  const message = h.bg.buildLaunchPlanMessage({ candidates: [{ url: "https://media.test/v.mp4" }], subtitles });
+  assert.ok(Buffer.byteLength(JSON.stringify(message)) <= require("../protocol").MAX_MESSAGE);
+  assert.equal(validateLaunchPlan(message).intent.subs[0].inlineVtt, subtitles[0].inlineVtt);
+});
+
+it("a late HTTP capture replaces an empty snapshot before opening an MSE relay", async () => {
+  const h = createBackgroundHarness();
+  const tabId = 58;
+  const pageUrl = "https://page.test/watch";
+  const state = h.bg.getState(tabId);
+  state.mse = true;
+  const payload = await h.bg.buildPayload({ id: tabId, url: pageUrl }, pageUrl, { action: "play" });
+  const url = "https://media.test/new.m3u8";
+  state.videos.push({ url, kind: "hls-media", score: 1500, time: Date.now() });
+  const result = await h.bg.launchPlanDispatch(payload);
+  assert.ok(result.ok);
+  assert.equal(h.ports[0]?.posted[0]?.intent?.candidates[0]?.url, url);
+});
+
+it("an MSE player that ends before first frame reports a launch failure", async () => {
+  const h = createBackgroundHarness({ launchEvents: [
+    { event: "started", pid: 42 }, { event: "ended", code: 0, cause: "eof" },
+  ] });
+  const message = h.bg.buildLaunchPlanMessage({ tabId: 59, candidates: [{ url: "http://127.0.0.1/video" }] });
+  const outcome = await h.bg.openLaunchPort(message, null, {});
+  assert.equal(outcome.result.ok, false);
+  assert.equal(outcome.result.code, "PLAN_NO_FRAME");
 });
