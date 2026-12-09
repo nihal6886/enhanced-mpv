@@ -720,3 +720,19 @@ test("a hanging probe settles as 'probe timeout' instead of a pending handle", a
   assert.equal(result.ok, false);
   assert.equal(result.reason, "probe timeout");
 });
+
+// Cold/warm parity for the height cap: with no picked variant the master is
+// launched as-is, so the cap has to travel as mpv's --hls-bitrate.
+test("cold master with an unknown page height still applies prefs.maxHeight as hlsBitrate", async () => {
+  const intent = { candidates: [{ url: "https://cdn.example/hls/master.m3u8", staticScore: 100 }] };
+  const capped = await buildPlan(intent, { maxHeight: 1080 }, { fetch: routingFetch(MEDIA_VOD), raceBudgetMs: 200 });
+  assert.equal(capped.primary.kind, "hls-master");
+  assert.equal(capped.mpvOptions.hlsBitrate, 5000000);
+  const uncapped = await buildPlan(intent, {}, { fetch: routingFetch(MEDIA_VOD), raceBudgetMs: 200 });
+  assert.equal(uncapped.primary.kind, "hls-master");
+  assert.equal(uncapped.mpvOptions.hlsBitrate, 0);
+  const picked = await buildPlan({ ...intent, currentHeight: 1080 }, { maxHeight: 1080 },
+    { fetch: routingFetch(MEDIA_VOD), raceBudgetMs: 200 });
+  assert.equal(picked.primary.kind, "hls-media");
+  assert.equal(picked.mpvOptions.hlsBitrate, 0);
+});
