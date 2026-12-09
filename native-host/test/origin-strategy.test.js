@@ -200,6 +200,67 @@ describe("buildPlan origin routing", () => {
     }
   });
 
+  it("unpins synthesized-master and promotes ipc-audio-add after failure history", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-unpin-"));
+    const prev = process.env.ENHANCED_MPV_CONFIG_DIR;
+    process.env.ENHANCED_MPV_CONFIG_DIR = dir;
+    try {
+      const videoUrl = "https://split-cdn.example.test/proxy/1/video_720.m3u8";
+      const audioUrl = "https://split-cdn.example.test/proxy/1/audio_128.m3u8";
+      const makeProbe = () => async (candidate) => ({
+        candidate,
+        ok: true,
+        kind: candidate.kind === "hls-audio-only" ? "hls-audio-only" : "hls-media",
+        parsed: null,
+        headers: headerMap(candidate.headers),
+        effectiveUrl: candidate.url,
+        completedAt: Date.now(),
+      });
+      const intent = {
+        playerArchetype: "hls-js",
+        candidates: [
+          { url: videoUrl, kind: "hls-video-only", staticScore: 3000, headers: { Referer: "https://page.test/" } },
+          { url: audioUrl, kind: "hls-audio-only", staticScore: 100, headers: { Referer: "https://page.test/" } },
+        ],
+      };
+
+      assert.equal(strategy.hasSynthesizedFailureHistory("split-cdn.example.test", { playerArchetype: "hls-js" }), false);
+      const firstPlan = await buildPlan(intent, {}, { originStrategy: strategy, probe: makeProbe(), raceBudgetMs: 100 });
+      try {
+        assert.equal(firstPlan.primary.kind, "hls-synthesized");
+      } finally {
+        for (const r of [firstPlan.primary, ...firstPlan.fallbacks]) {
+          if (r && r.localPath) try { fs.unlinkSync(r.localPath); } catch { /* already gone */ }
+        }
+      }
+
+      // Record a failed synthesized-master launch and a healthy ipc-audio-add failover win.
+      strategy.recordOutcome("split-cdn.example.test", "synthesized-master", {
+        firstFrame: false, failoverCount: 1, playerArchetype: "hls-js", cdnArchetype: "hls-media",
+      });
+      strategy.recordOutcome("split-cdn.example.test", "ipc-audio-add", {
+        firstFrame: true, firstFrameMs: 900, audioOk: true, failoverCount: 0,
+        playerArchetype: "hls-js", cdnArchetype: "hls-media",
+      });
+      assert.equal(strategy.hasSynthesizedFailureHistory("split-cdn.example.test", { playerArchetype: "hls-js" }), true);
+
+      const secondPlan = await buildPlan(intent, {}, { originStrategy: strategy, probe: makeProbe(), raceBudgetMs: 100 });
+      try {
+        assert.equal(secondPlan.primary.kind, "hls-media");
+        assert.equal(secondPlan.primary.url, videoUrl);
+        assert.equal(secondPlan.strategyArm, "ipc-audio-add");
+      } finally {
+        for (const r of [secondPlan.primary, ...secondPlan.fallbacks]) {
+          if (r && r.localPath) try { fs.unlinkSync(r.localPath); } catch { /* already gone */ }
+        }
+      }
+    } finally {
+      if (prev === undefined) delete process.env.ENHANCED_MPV_CONFIG_DIR;
+      else process.env.ENHANCED_MPV_CONFIG_DIR = prev;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the planner order when the router is absent or throws", async () => {
     const videoUrl = "https://hls.example.test/proxy/2/video.m3u8";
     const intent = { candidates: [

@@ -1721,7 +1721,9 @@ function applyOriginStrategy(entries, strategy, intent, options = {}) {
       const bRank = rank.has(armForEntry(b)) ? rank.get(armForEntry(b)) : unranked;
       return aRank - bRank;
     };
-    if (options.pinFirst === true && entries.length > 1) {
+    const unpinSynthesized = typeof strategy.hasSynthesizedFailureHistory === "function" &&
+      strategy.hasSynthesizedFailureHistory(hostname, context) === true;
+    if (options.pinFirst === true && !unpinSynthesized && entries.length > 1) {
       const pinned = entries.shift();
       entries.sort(byRank);
       entries.unshift(pinned);
