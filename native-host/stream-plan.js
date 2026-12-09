@@ -614,7 +614,11 @@ async function verifySignedCandidate(candidate, options = {}) {
     let mediaParsed = parsed;
     let fetchedVariant = null;
     if (parsed.kind === "hls-master") {
-      const variant = parsed.variants[0];
+      // Verify the variant planEntry will launch (same pickVariant inputs), so the
+      // segment check proves the stream that plays and planEntry can reuse the
+      // fetched body. Without a hint (or a pick) the first variant is checked.
+      const hint = options.variantHint || {};
+      const variant = pickVariant(parsed.variants, hint.currentHeight, hint.maxHeight) || parsed.variants[0];
       if (!variant || !variant.url) {
         return fail("media segment missing", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
       }
@@ -946,6 +950,13 @@ async function probeRace(candidates, options = {}) {
 // Dolby Vision profile 5 renders wrong without libplacebo; prefer a compatible
 // rung, but fail forward to it when it is the only variant.
 const UNSUPPORTED_CODECS_RE = /(?:^|[,\s])(?:dvhe|dvh1)\.0?5(?:[.,\s]|$)/i;
+// Page height the player is showing now: the one input pickVariant needs that
+// both the verifier and planEntry must read identically.
+function intentCurrentHeight(intent) {
+  return intent.currentHeight ||
+    (intent.nowPlaying && (intent.nowPlaying.height || intent.nowPlaying.videoHeight));
+}
+
 function pickVariant(variants, currentHeight, maxHeight) {
   const list = Array.isArray(variants) ? variants.filter((variant) => variant && variant.url) : [];
   const supported = list.filter((variant) => !UNSUPPORTED_CODECS_RE.test(String(variant.codecs || "")));
@@ -1099,8 +1110,7 @@ async function planEntry(result, intent, prefs, options) {
   }
   const parsed = result.parsed;
   const baseUrl = result.effectiveUrl || result.candidate.url;
-  const currentHeight = intent.currentHeight ||
-    (intent.nowPlaying && (intent.nowPlaying.height || intent.nowPlaying.videoHeight));
+  const currentHeight = intentCurrentHeight(intent);
   const variant = parsed && parsed.kind === "hls-master" ? pickVariant(parsed.variants, currentHeight, prefs.maxHeight) : null;
   const url = variant ? variant.url : result.candidate.url;
   // A signed master's variant was already fetched (and its first segment
@@ -1111,6 +1121,12 @@ async function planEntry(result, intent, prefs, options) {
     ? fetchedVariant.parsed
     : variant ? await readHlsMedia(url, result.headers, options) : parsed;
   if (media && media.drm) return null; // master was clean but the variant is encrypted
+  // Warm parity: a master launched as-is (no picked variant) must still honor
+  // the user's height cap, or mpv's default hls-bitrate=max plays the top rung.
+  // Lazy require: prepare-cache requires this module, so a top-level require
+  // would be a cycle.
+  const capBitrate = !variant && parsed && parsed.kind === "hls-master" && Number(prefs.maxHeight) > 0
+    ? require("./prepare-cache").hlsBitrateCap(parsed.variants, currentHeight, prefs.maxHeight) : 0;
   const live = media ? media.live : null;
   const pageLive = intent.live === true ||
     (intent.nowPlaying && (intent.nowPlaying.isLive === true || intent.nowPlaying.live === true));
@@ -1142,6 +1158,7 @@ async function planEntry(result, intent, prefs, options) {
     headers: result.headers,
     start,
     parsed: media,
+    ...(capBitrate > 0 ? { hlsBitrate: capBitrate } : {}),
     audioFiles,
     subs,
     effectiveUrl: baseUrl,
@@ -1704,7 +1721,9 @@ function applyOriginStrategy(entries, strategy, intent, options = {}) {
       const bRank = rank.has(armForEntry(b)) ? rank.get(armForEntry(b)) : unranked;
       return aRank - bRank;
     };
-    if (options.pinFirst === true && entries.length > 1) {
+    const unpinSynthesized = typeof strategy.hasSynthesizedFailureHistory === "function" &&
+      strategy.hasSynthesizedFailureHistory(hostname, context) === true;
+    if (options.pinFirst === true && !unpinSynthesized && entries.length > 1) {
       const pinned = entries.shift();
       entries.sort(byRank);
       entries.unshift(pinned);
@@ -1742,7 +1761,10 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
         ? { results: [liveDirectResult(candidates[0])], winner: null, elapsedMs: 0 }
         : skipSignedProbe
           ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
-          : await verifyCandidates(candidates, options);
+          : await verifyCandidates(candidates, {
+            ...options,
+            variantHint: { currentHeight: intentCurrentHeight(intent), maxHeight: prefs.maxHeight },
+          });
   const playable = race.results.filter((result) => result.ok && !isAudioOnlyResult(result) && !previewGate(result, intent));
   let winner = race.winner && !isAudioOnlyResult(race.winner) && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {

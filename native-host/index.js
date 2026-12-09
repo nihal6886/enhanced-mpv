@@ -475,6 +475,15 @@ async function raisePlayerWindow(pipe, deps = {}) {
 const THIN_SUBTITLE_LIMIT = 3;
 const THIN_SUBTITLE_BUDGET_MS = 1500;
 
+// One greppable line per thin (page-URL) launch: did the click find a warm
+// entry, did it wait on an in-flight prewarm, and how long the resolve took.
+function formatThinResolveLog(resolved, resolveMs) {
+  const ms = Number.isFinite(Number(resolveMs)) && Number(resolveMs) > 0 ? Math.round(Number(resolveMs)) : 0;
+  const source = resolved || {};
+  return "thin resolve cacheHit=" + Boolean(source.cacheHit) + " ytdl=" + Boolean(source.useYtdl) +
+    " inFlightWaited=" + Boolean(source.inFlightWaited) + " resolve_ms=" + ms;
+}
+
 async function launchThin(msg, deps = {}) {
   if (!msg || typeof msg !== "object" || !isSafeUrl(msg.url)) {
     return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
@@ -495,6 +504,7 @@ async function launchThin(msg, deps = {}) {
   const launchId = "thin-" + process.pid + "-" + launchNumber;
 
   let resolved;
+  let resolveStartedAt = 0;
   try {
     const cacheOptions = { ...(deps.cacheOptions || {}) };
     if (cacheOptions.ytdlpUnpackedDir === undefined) cacheOptions.ytdlpUnpackedDir = cfg.ytdlpUnpackedDir;
@@ -502,6 +512,7 @@ async function launchThin(msg, deps = {}) {
     // inherit the worker's full 20 s in-flight wait: 1.5 s is enough for a
     // resolve that is already nearly done, and a cold click spawns immediately.
     if (cacheOptions.inFlightWaitMs === undefined) cacheOptions.inFlightWaitMs = 1500;
+    resolveStartedAt = Date.now();
     resolved = await cacheResolver(msg, cacheOptions);
   } catch {
     resolved = {
@@ -515,6 +526,11 @@ async function launchThin(msg, deps = {}) {
       cacheHit: false,
       inFlightWaited: false,
     };
+  }
+
+  if (resolved.videoId) {
+    appendLaunchLog("[" + new Date().toISOString() + "] " +
+      formatThinResolveLog(resolved, resolveStartedAt ? Date.now() - resolveStartedAt : 0));
   }
 
   // Sidecar subtitles are materialized before the launch so a fresh player can
@@ -780,6 +796,15 @@ const PLAN_AUDIO_WAIT_MS = 5000;
 // A plan player that is alive but never renders a frame must not hold the
 // launch port open; after this deadline the host retries via launchThin.
 const PLAN_NO_FRAME_TIMEOUT_MS = 12000;
+
+// Telemetry labels are a fixed shape (a short lowercase word, optionally one
+// short token such as "exit 1" or "no frame"). Anything else, such as a stderr
+// fragment that could carry a URL, becomes "other".
+function sanitizeTelemetryLabel(value) {
+  if (typeof value !== "string" || !value) return "";
+  const label = value.toLowerCase().trim();
+  return /^[a-z][a-z0-9-]{0,23}(?: [a-z0-9-]{1,12})?$/.test(label) ? label : "other";
+}
 // Before the thin fallback spawns, the planned player is killed and given this
 // long to actually exit, so its force-window=immediate window cannot linger
 // beside the new player (FebBox left pid 13384 dark on screen).
@@ -1148,8 +1173,9 @@ async function waitForPlanIpc(target, deps = {}) {
 // sub-add must land after file-loaded: the primary's track list (and sid=auto)
 // only exists once the file is open, and an add issued during the load can be
 // ignored, which reads as "no subtitles". Bounded, best effort, never fatal.
-// Cold HLS opens can take ~6 s (Lua's pre-load stall ceiling is 8.5 s), so
-// wait up to 9 s for file-loaded before letting seek/sub-add time out early.
+// Cold HLS opens can take ~6 s, so wait up to 9 s for file-loaded before
+// letting seek/sub-add time out early; the Lua pre-load stall (4.5 s) fails a
+// dead rung over in parallel.
 const PLAN_FILE_LOADED_TIMEOUT_MS = 9000;
 const PLAN_FILE_LOADED_POLL_MS = 50;
 
@@ -1953,6 +1979,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const features = telemetryFeatures();
     const failoverCount = failoverTargets.size;
     const actualHeight = Number(observed.height) || 0;
+    const failedRung = Array.isArray(rungs) ? rungs.find((rung) => rung && rung.failed) : null;
     const record = {
       at: Date.now(),
       firstFrame: firstFrame === true,
@@ -1965,6 +1992,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       cdnArchetype: features.cdnArchetype,
       playerArchetype: features.playerArchetype,
       arm: strategyOutcome ? strategyOutcome.arm : "",
+      primaryKind: sanitizeTelemetryLabel(plan && plan.primary && plan.primary.kind),
+      firstFailReason: sanitizeTelemetryLabel(failedRung && failedRung.reason),
+      firstFailStatus: failedRung ? Math.max(0, Math.round(Number(failedRung.httpStatus) || 0)) : 0,
     };
     if (strategyOutcome && strategy.recordOutcome && typeof strategy.recordOutcome === "function") {
       try {
@@ -2597,9 +2627,18 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           sleepUnref(PLAN_AUDIO_WAIT_MS).then(() => false),
         ]);
         if (!loaded || index !== currentRung) return;
-        await attachRungAudio(rungEntry);
+        const subsForRung = Array.isArray(rungEntry.subs) && rungEntry.subs.length
+          ? rungEntry.subs
+          : (Array.isArray(plan.subs) ? plan.subs : []);
+        const subDeps = subsForRung.length ? await attachDepsForSession() : null;
+        await Promise.all([
+          attachRungAudio(rungEntry),
+          subsForRung.length
+            ? attachPlannedSubtitles(msg, subsForRung, ipcPipe, subDeps)
+            : Promise.resolve(),
+        ]);
       } catch {
-        // A missing audio track must never disturb the video that is playing.
+        // A missing audio or subtitle track must never disturb the video that is playing.
       }
     })();
   };
@@ -2956,6 +2995,24 @@ function startClipboardWatch() {
   if (typeof timer.unref === "function") timer.unref();
 }
 
+// The sweep is a synchronous readdir of os.tmpdir(), which can hold thousands of
+// entries on Windows. A host is spawned per click, so run it from an unref'd
+// timer after the first message has had the event loop instead of before stdin
+// is attached.
+const STARTUP_SWEEP_DELAY_MS = 2000;
+function scheduleStartupSweep(deps = {}) {
+  const sweep = deps.sweep || sweepSynthesizedMasters;
+  const config = deps.readConfig || readConfig;
+  const setTimer = deps.setTimer || setTimeout;
+  const timer = setTimer(() => {
+    try {
+      sweep({ synthesizedMasterTtlMs: config().synthesizedMasterTtlMs });
+    } catch { /* best effort */ }
+  }, STARTUP_SWEEP_DELAY_MS);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return timer;
+}
+
 function main() {
   if (process.argv.includes("--prepare-worker")) {
     prepareCache.runPrepareWorkerFromArgv(process.argv)
@@ -2974,9 +3031,7 @@ function main() {
   ensureDir(configDir());
   // Remove masters a previous hover prepared but the click never used; the
   // prepare worker's own TTL timer cannot outlive the worker process.
-  try {
-    sweepSynthesizedMasters({ synthesizedMasterTtlMs: readConfig().synthesizedMasterTtlMs });
-  } catch { /* best effort */ }
+  scheduleStartupSweep();
   if (process.argv.includes("--clipboard-watch")) {
     startClipboardWatch();
   }
@@ -3043,10 +3098,14 @@ module.exports = {
   attachAudioToPlayer,
   appendLaunchTelemetry,
   launchTelemetryPath,
+  sanitizeTelemetryLabel,
   registerSynthesizedMasterCleanup,
   releaseSynthesizedMasters,
   cleanupSynthesizedMasters,
+  formatThinResolveLog,
   pageUrlForState,
   playerWindowVisible,
   players,
+  scheduleStartupSweep,
+  STARTUP_SWEEP_DELAY_MS,
 };

@@ -287,6 +287,29 @@ function blendedUcbScore(hostStats, archetypeStats, totalHostPulls) {
   return mean + EXPLORATION * Math.sqrt(Math.log(totalHostPulls + 2) / (pulls + 1));
 }
 
+// Returns true when synthesized-master has net-negative reward on this host
+// (or across its archetype during host cold-start), so stream-plan can stop
+// pinning hls-synthesized to rung 0 and let rankArms() promote ipc-audio-add.
+function hasSynthesizedFailureHistory(hostname, context) {
+  const hostnameKey = normalizeHostname(hostname);
+  if (!hostnameKey) return false;
+  const store = loadStore();
+  const node = store.hosts[hostnameKey];
+  const hostArm = node && node.arms && node.arms["synthesized-master"];
+  const hostPulls = Number(hostArm && hostArm.pulls) || 0;
+  if (hostPulls > 0) {
+    return (Number(hostArm.reward) || 0) / hostPulls < 0;
+  }
+  const archetypeKey = archetypeKeyFor(context);
+  const archetypeNode = archetypeKey ? store.archetypes[archetypeKey] : null;
+  const archArm = archetypeNode && archetypeNode.arms && archetypeNode.arms["synthesized-master"];
+  const archPulls = Number(archArm && archArm.pulls) || 0;
+  if (archPulls >= 1.5) {
+    return (Number(archArm.reward) || 0) / archPulls < 0;
+  }
+  return false;
+}
+
 function rankArms(hostname, availableArms, context) {
   const hostnameKey = normalizeHostname(hostname);
   const available = (Array.isArray(availableArms) ? availableArms : ARMS)
@@ -423,6 +446,7 @@ module.exports = {
   normalizeArchetypeKey,
   archetypeKeyFor,
   rewardFor,
+  hasSynthesizedFailureHistory,
   rankArms,
   siteMemoryScore,
   recordOutcome,

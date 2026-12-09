@@ -218,12 +218,12 @@ check("seeking pauses the 2.5 s post-load stall clock",
   seek.on_health_tick({ video_expected = true, decoded_vf = 0, seeking = true, playlist_count = 2 }, 5.0) == nil)
 
 -- Pre-load stalls: a rung whose manifest never opens is failed over after
--- 8.5 s even though file-loaded (and therefore every post-load rule) never ran.
+-- 4.5 s even though file-loaded (and therefore every post-load rule) never ran.
 local pre = core.create()
 pre.on_start_file(0)
-check("pre-load: under 8.5 s returns nil", pre.on_health_tick({ playlist_count = 2 }, 8.4) == nil)
-local pev = pre.on_health_tick({ playlist_count = 2 }, 8.6)
-check("pre-load: 8.5 s fails over to the next rung", pev ~= nil and pev.event == "failover"
+check("pre-load: under 4.5 s returns nil", pre.on_health_tick({ playlist_count = 2 }, 4.4) == nil)
+local pev = pre.on_health_tick({ playlist_count = 2 }, 4.6)
+check("pre-load: 4.5 s fails over to the next rung", pev ~= nil and pev.event == "failover"
   and pev.from == 0 and pev.to == 1 and pev.reason == "pre-load-stall")
 check("pre-load: one failover per rung", pre.on_health_tick({ playlist_count = 2 }, 9.0) == nil)
 local pre_single = core.create()
