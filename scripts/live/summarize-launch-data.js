@@ -6,7 +6,8 @@
 // header or token value is read into the output.
 //
 //   launch-telemetry.jsonl  firstFrameMs, failoverCount, heightRatio per launch
-//   last-launch.log         "plan decision source=<s> decision_ms=<n>" lines
+//   last-launch.log         "plan decision source=<s> decision_ms=<n>" lines and
+//                           "thin resolve cacheHit=.. inFlightWaited=.. resolve_ms=<n>" lines
 //
 // Run from the repo root: node scripts/live/summarize-launch-data.js [dir]
 
@@ -44,6 +45,39 @@ function summarizeDecisions(lines) {
   return [...bySource].map(([source, values]) => ({ source, ...stats(values) }));
 }
 
+// YouTube thin launches. inFlightLost is the case a longer wait would fix: the
+// click found a prewarm still running, gave up, and paid a second cold yt-dlp.
+function summarizeThinResolve(lines) {
+  const buckets = { warmHit: [], inFlightWon: [], inFlightLost: [], cold: [] };
+  for (const line of lines) {
+    const match = /thin resolve cacheHit=(true|false) ytdl=(?:true|false) inFlightWaited=(true|false) resolve_ms=(\d+)/.exec(line);
+    if (!match) continue;
+    const hit = match[1] === "true";
+    const waited = match[2] === "true";
+    const key = waited ? (hit ? "inFlightWon" : "inFlightLost") : (hit ? "warmHit" : "cold");
+    buckets[key].push(Number(match[3]));
+  }
+  const total = Object.values(buckets).reduce((sum, values) => sum + values.length, 0);
+  const out = { total };
+  for (const [key, values] of Object.entries(buckets)) out[key] = stats(values);
+  return out;
+}
+
+// Telemetry is written for planned launches only (launchPlanned), not for thin
+// page-URL launches. firstFrame:false means the PRIMARY rung missed before any
+// frame; the launch may still have played through a fallback rung. So the time
+// to first frame is read from firstFrameMs > 0 for every launch, split by
+// whether a failover happened, and firstFrameMs === 0 means nothing rendered.
+function countBy(records, keyOf) {
+  const counts = {};
+  for (const record of records) {
+    const key = keyOf(record);
+    if (!key) continue;
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  return counts;
+}
+
 function summarizeTelemetry(lines) {
   const records = [];
   for (const line of lines) {
@@ -54,12 +88,34 @@ function summarizeTelemetry(lines) {
       // skip a torn line
     }
   }
-  const framed = records.filter((r) => r.firstFrame === true);
+  const failedOver = (r) => Number(r.failoverCount) > 0;
+  const rendered = records.filter((r) => Number(r.firstFrameMs) > 0);
+  const byCdn = {};
+  for (const record of records) {
+    const key = String(record.cdnArchetype || "unknown");
+    if (!byCdn[key]) byCdn[key] = [];
+    byCdn[key].push(record);
+  }
   return {
     launches: records.length,
-    firstFrameRate: records.length ? framed.length / records.length : null,
-    firstFrameMs: stats(framed.map((r) => Number(r.firstFrameMs))),
-    withFailover: records.filter((r) => Number(r.failoverCount) > 0).length,
+    primaryMiss: records.filter((r) => r.firstFrame !== true).length,
+    withFailover: records.filter(failedOver).length,
+    nothingRendered: records.filter((r) => !(Number(r.firstFrameMs) > 0)).length,
+    timeToFrameMs: {
+      all: stats(rendered.map((r) => Number(r.firstFrameMs))),
+      noFailover: stats(rendered.filter((r) => !failedOver(r)).map((r) => Number(r.firstFrameMs))),
+      withFailover: stats(rendered.filter(failedOver).map((r) => Number(r.firstFrameMs))),
+    },
+    byCdn: Object.fromEntries(Object.entries(byCdn).map(([key, list]) => [key, {
+      n: list.length,
+      primaryMiss: list.filter((r) => r.firstFrame !== true).length,
+      withFailover: list.filter(failedOver).length,
+      medianMs: stats(list.filter((r) => Number(r.firstFrameMs) > 0).map((r) => Number(r.firstFrameMs))).median,
+    }])),
+    // Present only for launches recorded after the failure-attribution change.
+    primaryKind: countBy(records, (r) => r.primaryKind),
+    firstFailReason: countBy(records, (r) => r.firstFailReason),
+    firstFailStatus: countBy(records, (r) => (Number(r.firstFailStatus) > 0 ? String(r.firstFailStatus) : "")),
     capKnown: records.filter((r) => Number(r.targetHeight) > 0).length,
     capExceeded: records.filter((r) => Number(r.targetHeight) > 0 && Number(r.actualHeight) > Number(r.targetHeight)).length,
   };
@@ -67,10 +123,12 @@ function summarizeTelemetry(lines) {
 
 function main(argv) {
   const dir = argv[2] || path.join(os.homedir(), ".enhanced-mpv");
-  const decisions = summarizeDecisions(readLines(path.join(dir, "last-launch.log")));
+  const logLines = readLines(path.join(dir, "last-launch.log"));
+  const decisions = summarizeDecisions(logLines);
+  const thinResolve = summarizeThinResolve(logLines);
   const telemetry = summarizeTelemetry(readLines(path.join(dir, "launch-telemetry.jsonl")));
-  console.log(JSON.stringify({ decisions, telemetry }, null, 2));
+  console.log(JSON.stringify({ decisions, thinResolve, telemetry }, null, 2));
 }
 
-module.exports = { percentile, stats, summarizeDecisions, summarizeTelemetry };
+module.exports = { percentile, stats, summarizeDecisions, summarizeThinResolve, summarizeTelemetry };
 if (require.main === module) main(process.argv);
