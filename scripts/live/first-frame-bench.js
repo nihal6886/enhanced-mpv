@@ -1,10 +1,11 @@
 "use strict";
 
 // Live baseline benchmark for Card O5-0: click-to-first-frame on the S0
-// fixture server (HLS master, progressively fetched mp4). N runs per scenario.
+// fixture server (split HLS, ordinary HLS master, progressive mp4).
 // Real YouTube is opt-in (YT_BENCH=1) because it needs the network and yt-dlp.
 //
-// It reports two clocks per run:
+// The planned event marks the completed decision. The real spawn and the
+// first-frame event mark the player startup interval separately.
 //   host = the host's first-frame event ms (planned launches)
 //   wall = the script's own launch-to-first-frame time
 // The thin path has no first-frame event, so its host value is the wall clock.
@@ -23,14 +24,15 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { execFileSync } = require("child_process");
+const { execFileSync, spawn } = require("child_process");
+const { performance } = require("perf_hooks");
 const { start, stop } = require("../fixtures/server");
 const { launchPlanned, launchThin } = require("../../native-host/index");
 const { findMpv, sendIpc } = require("../../native-host/mpv-launcher");
 
 const ROOT = path.join(__dirname, "..", "..");
 const MPV_CONFIG = path.join(ROOT, "mpv-config");
-const RUNS = Number(process.env.BENCH_RUNS) > 0 ? Number(process.env.BENCH_RUNS) : 5;
+const RUNS = Math.min(5, Math.max(1, Math.floor(Number(process.env.BENCH_RUNS) || 5)));
 const YOUTUBE_URL = process.env.YT_BENCH_URL || "https://www.youtube.com/watch?v=jNQXAC9IVRw";
 
 function delay(ms) {
@@ -51,20 +53,7 @@ function versionOf(bin, args) {
   }
 }
 
-function median(sorted) {
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function stats(values) {
-  const sorted = values.slice().sort((a, b) => a - b);
-  return {
-    n: sorted.length,
-    median: median(sorted),
-    min: sorted[0],
-    max: sorted[sorted.length - 1],
-  };
-}
+const { stats } = require("./summarize-launch-data");
 
 function plannedExtraArgs() {
   const args = [
@@ -78,27 +67,69 @@ function plannedExtraArgs() {
   return args;
 }
 
-async function plannedRun(entry) {
-  const startedAt = Date.now();
+function fetchRole(request) {
+  const pathname = request.url.split("?")[0];
+  if (pathname === "/hls/master.m3u8") return "master";
+  if (pathname === "/split/video.m3u8") return "videoPlaylist";
+  if (pathname === "/split/audio.m3u8") return "audioPlaylist";
+  if (pathname.endsWith(".m3u8")) return "variant";
+  if (pathname.endsWith(".mp4")) return "progressive";
+  if (pathname.startsWith("/split/audio_")) return "audioSegment";
+  if (pathname.startsWith("/split/video_")) return "videoSegment";
+  return "otherSegment";
+}
+
+const FETCH_ROLES = [
+  "master", "videoPlaylist", "audioPlaylist", "variant",
+  "videoSegment", "audioSegment", "otherSegment", "progressive",
+];
+
+async function plannedRun(fixture, candidates) {
+  const startedAt = performance.now();
+  const requests = { planning: {}, playback: {} };
+  const onRequest = (req) => {
+    const counts = decisionMs === null ? requests.planning : requests.playback;
+    const role = fetchRole(req);
+    counts[role] = (counts[role] || 0) + 1;
+  };
+  let decisionMs = null;
+  let spawnedAt = null;
+  let primaryKind = null;
   let wallMs = null;
-  let failure = null;
-  const result = await launchPlanned({
-    allowLoopback: true,
-    ladder: [entry],
-  }, (event) => {
-    if (!event || typeof event !== "object") return;
-    if (event.event === "first-frame" && wallMs === null) wallMs = Date.now() - startedAt;
-    if (event.event === "failed") failure = event.reason || event.code || "failed";
-  }, {
-    allowLoopback: true,
-    pollMs: 100,
-    idleQuitGraceMs: 800,
-    extraMpvArgs: plannedExtraArgs(),
-  });
-  if (!(result && result.firstFrameMs > 0) || wallMs === null) {
-    throw new Error(failure || "no first frame");
+  let playerMs = null;
+  let watchdog;
+  const mediaServer = fixture.servers[2];
+  mediaServer.prependListener("request", onRequest);
+  try {
+    const result = await launchPlanned({ intent: { candidates } }, (event) => {
+      if (event.event === "planned") {
+        decisionMs = performance.now() - startedAt;
+        primaryKind = event.primary?.kind;
+      }
+      if (event.event === "first-frame" && wallMs === null) {
+        const frameAt = performance.now();
+        wallMs = frameAt - startedAt;
+        if (spawnedAt !== null) playerMs = frameAt - spawnedAt;
+      }
+    }, {
+      allowLoopback: true,
+      originStrategy: false,
+      pollMs: 100,
+      idleQuitGraceMs: 800,
+      noFrameTimeoutMs: 10000,
+      extraMpvArgs: plannedExtraArgs(),
+      spawn(bin, args, options) {
+        spawnedAt = performance.now();
+        const child = spawn(bin, args, options);
+        watchdog = setTimeout(() => child.kill(), 15000);
+        return child;
+      },
+    });
+    return { primaryKind, decisionMs, hostMs: result.firstFrameMs || null, wallMs, playerMs, requests };
+  } finally {
+    clearTimeout(watchdog);
+    mediaServer.removeListener("request", onRequest);
   }
-  return { hostMs: result.firstFrameMs, wallMs };
 }
 
 async function youtubeRun(tempRoot) {
@@ -126,32 +157,29 @@ async function youtubeRun(tempRoot) {
   return { hostMs: wallMs, wallMs };
 }
 
-async function benchScenario(label, run) {
+async function benchScenario({ label, run, expectedKind }) {
   const rows = [];
   for (let i = 1; i <= RUNS; i += 1) {
     try {
       const row = await run();
       rows.push(row);
-      console.log(label + " run " + i + "/" + RUNS + " host=" + Math.round(row.hostMs) +
-        "ms wall=" + Math.round(row.wallMs) + "ms");
-    } catch (error) {
-      console.log(label + " run " + i + "/" + RUNS + " FAILED " + String((error && error.message) || error));
+    } catch {
+      rows.push({});
     }
   }
-  if (!rows.length) throw new Error(label + ": every run failed");
   return {
     label,
-    host: stats(rows.map((row) => row.hostMs)),
-    wall: stats(rows.map((row) => row.wallMs)),
+    runs: rows.length,
+    noFrame: rows.filter((row) => !(row.wallMs > 0)).length,
+    expectedPrimary: expectedKind ? rows.filter((row) => row.primaryKind === expectedKind).length : null,
+    mediansMs: Object.fromEntries(["decisionMs", "hostMs", "wallMs", "playerMs"].map((clock) =>
+      [clock, stats(rows.map((row) => row[clock])).median])),
+    medianFetches: Object.fromEntries(["planning", "playback"].map((phase) => [
+      phase, Object.fromEntries(FETCH_ROLES.map((role) => [
+        role, stats(rows.filter((row) => row.requests).map((row) => row.requests[phase][role] || 0)).median,
+      ])),
+    ])),
   };
-}
-
-function formatRow(result) {
-  const round = (value) => String(Math.round(value));
-  return "| " + result.label + " | " + result.wall.n + " | " + round(result.host.median) +
-    " | " + round(result.host.min) + " | " + round(result.host.max) +
-    " | " + round(result.wall.median) + " | " + round(result.wall.min) +
-    " | " + round(result.wall.max) + " |";
 }
 
 async function main() {
@@ -172,16 +200,30 @@ async function main() {
     // The fixture media routes require the page Referer, exactly like a real
     // site; sending it also exercises the planned header path.
     const headers = { Referer: fixture.appOrigin + "/watch", Origin: fixture.appOrigin };
+    const candidate = (url, kind) => ({ url, kind, headers });
     const scenarios = [
-      { label: "fixture hls-master", run: () => plannedRun({ url: fixture.urls.master, kind: "hls-master", headers }) },
-      { label: "fixture mp4", run: () => plannedRun({ url: fixture.urls.mp4, kind: "mp4", headers }) },
+      {
+        label: "fixture split HLS", expectedKind: "hls-synthesized",
+        run: () => plannedRun(fixture, [
+          candidate(fixture.urls.splitVideo, "hls-video-only"),
+          candidate(fixture.urls.splitAudio, "hls-audio-only"),
+        ]),
+      },
+      {
+        label: "fixture ordinary HLS", expectedKind: "hls-master",
+        run: () => plannedRun(fixture, [candidate(fixture.urls.master, "hls-master")]),
+      },
+      {
+        label: "fixture mp4", expectedKind: "mp4",
+        run: () => plannedRun(fixture, [candidate(fixture.urls.mp4, "mp4")]),
+      },
     ];
     if (process.env.YT_BENCH === "1") {
       scenarios.push({ label: "youtube page-ytdl", run: () => youtubeRun(tempRoot) });
     }
 
     const results = [];
-    for (const scenario of scenarios) results.push(await benchScenario(scenario.label, scenario.run));
+    for (const scenario of scenarios) results.push(await benchScenario(scenario));
 
     const mpv = findMpv();
     const ytdlp = process.env.YT_DLP_PATH || "yt-dlp";
@@ -190,14 +232,14 @@ async function main() {
     console.log("- OS: " + os.type() + " " + os.release() + " (" + os.arch() + ")");
     console.log("- Node: " + process.version);
     console.log("- mpv: " + versionOf(mpv));
-    console.log("- yt-dlp: " + versionOf(ytdlp));
+    if (process.env.YT_BENCH === "1") console.log("- yt-dlp: " + versionOf(ytdlp));
     console.log("- VO: " + (process.env.BENCH_VO || "null") + ", runs per scenario: " + RUNS);
     console.log("");
-    console.log("| Scenario | n | host median | host min | host max | wall median | wall min | wall max |");
-    console.log("|---|---:|---:|---:|---:|---:|---:|---:|");
-    for (const result of results) console.log(formatRow(result));
+    for (const result of results) console.log(JSON.stringify(result));
     for (const result of results) {
-      if (result.wall.n !== RUNS) throw new Error(result.label + ": only " + result.wall.n + "/" + RUNS + " runs succeeded");
+      if (result.noFrame || (result.expectedPrimary !== null && result.expectedPrimary !== RUNS)) {
+        process.exitCode = 1;
+      }
     }
   } finally {
     await stop(fixture);
@@ -209,7 +251,7 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error("BENCH FAIL " + String((error && error.stack) || error));
+main().catch(() => {
+  console.error("BENCH FAIL: setup or cleanup failed");
   process.exit(1);
 });

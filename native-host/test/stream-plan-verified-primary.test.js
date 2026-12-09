@@ -256,6 +256,134 @@ test("a signed master's variant playlist is fetched once and reused by the plann
   assert.equal(plan.fallbacks[0].url, masterUrl);
 });
 
+test("a verified variant satisfies an equivalent secondary master without waiting for its read", async () => {
+  const signed = signedVideo({ kind: "hls-master" });
+  const alternate = { ...signed, url: "https://cdn.test/alternate.m3u8", staticScore: 100 };
+  const variantUrl = "https://cdn.test/video_720.m3u8";
+  const subtitle = "https://page.test/captions.vtt";
+  const master = Buffer.concat([
+    Buffer.from('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",URI="audio.m3u8"\n'),
+    Buffer.from('#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="aud"\nvideo_720.m3u8\n'),
+  ]);
+  let variantReads = 0;
+  let segmentReads = 0;
+  let secondaryRead;
+  let release;
+  const secondaryStarted = new Promise((resolve) => { secondaryRead = resolve; });
+  const slow = new Promise((resolve) => { release = resolve; });
+  const planning = buildPlan({
+    candidates: [signed, alternate],
+    currentHeight: 720,
+    tracks: [{ url: subtitle, language: "en" }],
+  }, {}, {
+    fetch: async (url, init) => {
+      if (url === signed.url || url === alternate.url) return fakeResponse({ body: master, headers: HLS_TYPE, url });
+      if (url === variantUrl) {
+        variantReads += 1;
+        if (variantReads > 1) {
+          secondaryRead();
+          await slow;
+        }
+        return fakeResponse({ body: MEDIA, headers: HLS_TYPE, url });
+      }
+      segmentReads += 1;
+      assert.equal(init.headers.Range, "bytes=0-2047");
+      return fakeResponse({ status: 206, body: Buffer.from([0x47]), url });
+    },
+  });
+  try {
+    const outcome = await Promise.race([planning, secondaryStarted.then(() => null)]);
+    assert.ok(outcome, "a redundant secondary read held up the plan");
+    assert.equal(outcome.primary.url, variantUrl);
+    assert.deepEqual(outcome.fallbacks.map((rung) => rung.url === signed.url), [true]);
+    assert.deepEqual(outcome.primary.audioFiles.map((track) => track.url), ["https://cdn.test/audio.m3u8"]);
+    assert.deepEqual(outcome.primary.subs.map((track) => track.url), [subtitle]);
+    assert.deepEqual(outcome.primary.headers, outcome.primary.audioFiles[0].headers);
+    assert.equal(variantReads, 1);
+    assert.equal(segmentReads, 1);
+    assert.equal(outcome.probes.length, 2);
+  } finally {
+    release();
+    await planning;
+  }
+});
+
+test("reusing a signed fallback's variant preserves the winning variant's ad-marker evidence", async () => {
+  const signed = signedVideo({ kind: "hls-master" });
+  const first = { ...signed, url: "https://cdn.test/master.m3u8", staticScore: 4000 };
+  const variant = "https://cdn.test/video_720.m3u8";
+  const media = MEDIA.toString().replace("#EXTINF", '#EXT-X-DATERANGE:ID="ad",CLASS="twitch-stitched-ad"\n#EXTINF');
+  let variantReads = 0;
+  const plan = await buildPlan({ candidates: [first, signed], currentHeight: 720 }, {}, {
+    fetch: async (url) => {
+      if (url === first.url || url === signed.url) return fakeResponse({ body: MASTER, headers: HLS_TYPE, url });
+      if (url === variant) {
+        variantReads += 1;
+        return fakeResponse({ body: media, headers: HLS_TYPE, url });
+      }
+      return fakeResponse({ status: 206, body: Buffer.from([0x47]), url });
+    },
+  });
+  assert.equal(plan.primary.sourceUrl, first.url);
+  assert.equal(plan.primary.ssaiAds, true);
+  assert.equal(variantReads, 1);
+});
+
+test("parallel fallback planning shares only identical variant requests within a launch", async (t) => {
+  const origin = "https://cdn.test";
+  const variantUrl = origin + "/video_720.m3u8";
+  for (const scenario of [
+    { name: "identical", expectedReads: 1 },
+    { name: "different headers", expectedReads: 2, headers: { Referer: origin + "/other-page" } },
+    { name: "different selection", expectedReads: 2, alternateBody: MASTER.toString().replace("2000000", "3000000") },
+    { name: "different redirect base", expectedReads: 2, redirect: origin + "/other/alternate.m3u8" },
+    { name: "failed read", expectedReads: 2, status: 404 },
+    { name: "unsafe redirect", expectedReads: 2, variantRedirect: "http://127.0.0.1/playlist.m3u8" },
+    { name: "unsafe first segment", expectedReads: 2, unsafeChild: true,
+      variantBody: MEDIA.toString().replace("seg-0.ts", "http://127.0.0.1/segment.ts") },
+    { name: "protected variant", expectedReads: 2, variantBody: "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT=widevine\n" },
+    { name: "short preview", expectedReads: 2, duration: 90 },
+  ]) {
+    await t.test(scenario.name, async () => {
+      const first = { url: origin + "/master.m3u8", kind: "hls-master", staticScore: 200 };
+      const second = { url: origin + "/alternate.m3u8", kind: "hls-master", staticScore: 100, headers: scenario.headers };
+      let variantReads = 0;
+      const fetch = async (url) => {
+        if (url === first.url || url === second.url) {
+          const body = url === second.url && scenario.alternateBody ? scenario.alternateBody : MASTER.toString();
+          return fakeResponse({
+            body: body.replace("\nvideo_720.m3u8", "\n" + variantUrl), headers: HLS_TYPE,
+            url: url === second.url && scenario.redirect ? scenario.redirect : url,
+          });
+        }
+        assert.equal(url, variantUrl);
+        variantReads += 1;
+        return fakeResponse({
+          body: scenario.variantBody || MEDIA, status: scenario.status, headers: HLS_TYPE,
+          url: scenario.variantRedirect || url,
+        });
+      };
+      const launch = () => buildPlan({
+        candidates: [first, second], currentHeight: 720, duration: scenario.duration,
+      }, {}, { fetch });
+      const plan = await launch();
+      assert.equal(variantReads, scenario.expectedReads);
+      if (scenario.name === "protected variant") {
+        assert.equal(plan.primary, null);
+        assert.deepEqual(plan.reasons, ["DRM protected"]);
+      } else if (scenario.duration) {
+        assert.equal(plan.primary, null);
+        assert.deepEqual(plan.reasons, ["short preview"]);
+      } else if (!scenario.unsafeChild) {
+        assert.equal(plan.primary.url, variantUrl);
+        assert.deepEqual(plan.fallbacks.map((rung) => rung.url), [first.url]);
+      }
+      await launch();
+      assert.equal(variantReads, 2 * scenario.expectedReads);
+    });
+  }
+});
+
 test("the verification opt-out restores the old blind signed promotion", async () => {
   const videoUrl = "https://cdn.test/video.m3u8?KEY2=1796111259&sign=video";
   const audioUrl = "https://cdn.test/audio.m3u8?token=audio";

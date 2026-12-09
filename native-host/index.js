@@ -810,6 +810,14 @@ function sanitizeTelemetryLabel(value) {
   const label = value.toLowerCase().trim();
   return /^[a-z][a-z0-9-]{0,23}(?: [a-z0-9-]{1,12})?$/.test(label) ? label : "other";
 }
+
+function rungFailureReason(reason, httpStatus) {
+  if (reason === "pre-load-stall" || reason === "health" || reason === "no-audio") return reason;
+  if (httpStatus) return "http-error";
+  if (reason === "timeout" || reason === "exit-before-frame") return reason;
+  if (reason === "error" || reason === "loading failed" || reason === "unrecognized file format") return "load-error";
+  return "other";
+}
 // Before the thin fallback spawns, the planned player is killed and given this
 // long to actually exit, so its force-window=immediate window cannot linger
 // beside the new player (FebBox left pid 13384 dark on screen).
@@ -2012,7 +2020,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const audible = (rung) => rung.observation
       ? Boolean(rung.observation.aid !== "no" && rung.observation.samplerate > 0)
       : rung.audioAttached === true;
-    const failedRung = Array.isArray(rungs) ? rungs.find((rung) => rung && rung.failed) : null;
     const record = {
       at: Date.now(),
       firstFrame: winner?.index === 0,
@@ -2026,8 +2033,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       playerArchetype: features.playerArchetype,
       arm: strategyOutcome ? strategyOutcome.arm : "",
       primaryKind: sanitizeTelemetryLabel(plan && plan.primary && plan.primary.kind),
-      firstFailReason: sanitizeTelemetryLabel(failedRung && failedRung.reason),
-      firstFailStatus: failedRung ? Math.max(0, Math.round(Number(failedRung.httpStatus) || 0)) : 0,
+      firstFailReason: firstFailedRung?.reason || "",
+      firstFailStatus: firstFailedRung?.httpStatus || 0,
     };
     if (strategyOutcome) {
       try {
@@ -2359,12 +2366,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   let registered = false;
   let forgotPlayer;
   let plannedSession = deps.ipcSession || null;
-  const earlyStdout = [];
-  const earlyStderr = [];
-  const earlyStdoutSink = (chunk) => earlyStdout.push(chunk);
-  const earlyStderrSink = (chunk) => earlyStderr.push(chunk);
+  const earlyOutput = [];
+  const earlyStdoutSink = (chunk) => earlyOutput.push(["stdout", chunk]);
+  const earlyStderrSink = (chunk) => earlyOutput.push(["stderr", chunk]);
   let stdoutSink = earlyStdoutSink;
   let stderrSink = earlyStderrSink;
+  let flushOutput = () => {};
   const forgetPlayer = () => {
     if (!registered) return Promise.resolve();
     return forgotPlayer ||= players.withLock(registryFile, () => {
@@ -2392,6 +2399,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   };
   child.once("exit", (code) => {
     observedExit = true;
+    flushOutput();
     releaseOwned();
     resolveExit(code);
   });
@@ -2462,6 +2470,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       failovers: 0,
     }));
   let currentRung = 0;
+  let firstFailedRung = null;
+  const noteRungFailure = (rung, reason) => {
+    if (!rung || rung.failed) return;
+    rung.failed = true;
+    rung.reason = reason.slice(0, 60);
+    // Snapshot at the transition. Later rungs cannot fill in an unknown status.
+    firstFailedRung ||= { reason: rungFailureReason(rung.reason, rung.httpStatus), httpStatus: rung.httpStatus };
+  };
   const rungSummary = () => rungs.map((rung) => ({
     index: rung.index,
     kind: rung.kind,
@@ -2484,7 +2500,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const noteRungStatus = (line) => {
     const rung = rungs[currentRung];
     if (!rung) return;
-    const match = /\bHTTP error (\d{3})\b/i.exec(line);
+    const match = /\bHTTP error ([1-5]\d{2})\b/i.exec(line);
     if (match && rung.httpStatus === null) rung.httpStatus = Number(match[1]);
     if (/\b(segment|fragment)\b/i.test(line)) rung.phase = "segment";
     else if (!rung.phase && /\b(failed to open|failed to load|error opening|manifest)\b/i.test(line)) {
@@ -2497,8 +2513,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     if (isHarmlessOptionWarning(line)) return;
     if (!/error|failed|cannot|unable|forbidden|not found|403|401|404|timeout|invalid/i.test(line)) return;
     const clean = redactMpvStderr(line);
-    if (!clean || stderrLines.includes(clean)) return;
+    if (!clean) return;
     noteRungStatus(clean);
+    if (stderrLines.includes(clean)) return;
     stderrLines.push(clean);
     if (stderrLines.length > PLAN_STDERR_MAX_LINES) stderrLines.shift();
   };
@@ -2529,9 +2546,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const fromIndex = Number.isFinite(Number(from)) ? Number(from) : currentRung;
     const fromRung = rungs[fromIndex];
     if (fromRung) {
-      fromRung.failed = true;
+      noteRungFailure(fromRung, String(reason || "error"));
       fromRung.failovers += 1;
-      if (!fromRung.reason) fromRung.reason = String(reason || "error").slice(0, 60);
     }
     const toIndex = Number.isFinite(Number(to)) ? Number(to) : fromIndex + 1;
     if (toIndex >= 0 && toIndex < rungs.length) {
@@ -2566,41 +2582,43 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
   };
 
-  if (child.stdout) {
-    if (typeof child.stdout.removeListener === "function") child.stdout.removeListener("data", earlyStdoutSink);
-    const handleStdout = (chunk) => {
-      stdoutBuffer += chunk.toString("utf8");
-      let index = stdoutBuffer.indexOf("\n");
-      while (index !== -1) {
-        const line = stdoutBuffer.slice(0, index).trim();
-        stdoutBuffer = stdoutBuffer.slice(index + 1);
-        if (line.startsWith(PLAN_EVENT_PREFIX)) {
-          try { handleMarker(JSON.parse(line.slice(PLAN_EVENT_PREFIX.length))); } catch { /* ignore malformed markers */ }
-        } else if (line) {
-          captureLogLine(line);
-        }
-        index = stdoutBuffer.indexOf("\n");
-      }
-    };
-    for (const chunk of earlyStdout) handleStdout(chunk);
-    stdoutSink = handleStdout;
-    if (!childExited) child.stdout.on("data", stdoutSink);
-  }
-  if (child.stderr) {
-    if (typeof child.stderr.removeListener === "function") child.stderr.removeListener("data", earlyStderrSink);
-    if (child.stderr.setEncoding) child.stderr.setEncoding("utf8");
-    let pending = "";
-    const handleStderr = (chunk) => {
-      pending += chunk.toString("utf8");
-      const lines = pending.split(/\r?\n/);
-      pending = lines.pop() || "";
-      for (const line of lines) {
+  child.stdout?.removeListener("data", earlyStdoutSink);
+  child.stderr?.removeListener("data", earlyStderrSink);
+  child.stderr?.setEncoding?.("utf8");
+  stdoutSink = (chunk) => {
+    const lines = (stdoutBuffer + chunk.toString("utf8")).split("\n");
+    stdoutBuffer = lines.pop();
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.startsWith(PLAN_EVENT_PREFIX)) {
+        try { handleMarker(JSON.parse(line.slice(PLAN_EVENT_PREFIX.length))); } catch { /* ignore malformed markers */ }
+      } else if (line) {
         captureLogLine(line);
       }
-    };
-    for (const chunk of earlyStderr) handleStderr(chunk);
-    stderrSink = handleStderr;
-    if (!childExited) child.stderr.on("data", stderrSink);
+    }
+  };
+  let stderrBuffer = "";
+  stderrSink = (chunk) => {
+    const lines = (stderrBuffer + chunk.toString("utf8")).split(/\r?\n/);
+    stderrBuffer = lines.pop();
+    for (const line of lines) captureLogLine(line);
+  };
+  flushOutput = () => {
+    if (stderrBuffer) stderrSink("\n");
+    if (stdoutBuffer) stdoutSink("\n");
+  };
+  // Replay both pipes in arrival order so an early stderr status stays with
+  // the rung active before a buffered stdout failover marker.
+  for (const [stream, chunk] of earlyOutput) {
+    if (stream === "stdout") stdoutSink(chunk);
+    else stderrSink(chunk);
+  }
+  earlyOutput.length = 0;
+  if (childExited) {
+    flushOutput();
+  } else {
+    child.stdout?.on("data", stdoutSink);
+    child.stderr?.on("data", stderrSink);
   }
 
   // The player exists the moment mpv is spawned: report it now. Gating
@@ -2818,17 +2836,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // and a false "ended" (measured: 403 -> failover, then started, then ended).
   if (firstFrameMs === null) firstFrameMs = 0;
   if (firstFrameMs === 0) {
+    noteRungFailure(rungs[currentRung], stalledWithoutFrame ? "timeout" : "exit-before-frame");
     // taskkill /T /F the whole tree (mpv plus a yt-dlp child) and wait for the
     // window to actually go, so a dark force-window=immediate player is never
     // left behind.
     if (!observedExit) await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
     releaseOwned();
     await forgetPlayer();
-    const rung = rungs[currentRung];
-    if (rung && !rung.failed) {
-      rung.failed = true;
-      rung.reason = stalledWithoutFrame ? "no frame" : "exit " + String(code);
-    }
     const loadDetail = loadFailure
       ? " (load: " + redactMpvStderr(String(loadFailure.message || loadFailure)) + ")"
       : "";

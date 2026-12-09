@@ -974,14 +974,13 @@ function pickVariant(variants, currentHeight, maxHeight) {
   )[0];
 }
 
-async function readHlsMedia(url, headers, options = {}) {
+async function readHlsMediaEvidence(url, headers, options, deadline = Date.now() + PROBE_TIMEOUT_MS) {
   const allowLoopback = options.allowLoopback === true;
   if (!isSafePlanUrl(url, { allowLoopback })) return null;
-  const deadline = Date.now() + PROBE_TIMEOUT_MS;
   const fetchImpl = options.fetch || globalThis.fetch;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const remaining = deadline - Date.now();
-    if (attempt > 0 && remaining < 50) return null;
+    if (remaining <= 0 || (attempt > 0 && remaining < 50)) return null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(1, remaining));
     try {
@@ -999,15 +998,16 @@ async function readHlsMedia(url, headers, options = {}) {
       if (response.status !== 200 && response.status !== 206) return null;
       const { buffer, truncated } = await readProbeBody(response, MEDIA_PLAYLIST_CAP);
       if (classifyBody(buffer, response.headers && response.headers.get("content-type")) !== "hls") return null;
-      const parsedMedia = parseHls(buffer, response.url || url, { truncated, allowLoopback });
+      const effectiveUrl = response.url || url;
+      const text = buffer.toString("utf8");
+      const parsedMedia = parseHls(text, effectiveUrl, { truncated, allowLoopback });
       // A master's ad pod and disguised-segment evidence only exist in the
       // variant playlist, which this fetch just read. Carry both onto the parsed
       // media so planEntry can preserve them for an hls-master launch.
-      const flags = {
-        ...(detectDisguisedMediaOffset(buffer) ? { disguisedSegment: true } : {}),
-        ...(hasSsaiAdMarkers(buffer.toString("utf8")) ? { ssaiAds: true } : {}),
+      return {
+        parsed: variantWithFlags(parsedMedia, text, buffer),
+        reusable: reusableVariant(parsedMedia) && Boolean(firstMediaSegmentUrl(text, effectiveUrl, options)),
       };
-      return Object.keys(flags).length ? { ...parsedMedia, ...flags } : parsedMedia;
     } catch {
       return null;
     } finally {
@@ -1015,6 +1015,59 @@ async function readHlsMedia(url, headers, options = {}) {
     }
   }
   return null;
+}
+
+async function readHlsMedia(url, headers, options = {}) {
+  return (await readHlsMediaEvidence(url, headers, options))?.parsed ?? null;
+}
+
+function reusableVariant(parsed) {
+  return parsed?.kind === "hls-media" && parsed.complete && !parsed.drm;
+}
+
+function variantWithFlags(parsed, text, buffer = Buffer.from(text)) {
+  return {
+    ...parsed,
+    ...(detectDisguisedMediaOffset(buffer) ? { disguisedSegment: true } : {}),
+    ...(hasSsaiAdMarkers(text) ? { ssaiAds: true } : {}),
+  };
+}
+
+function selectedVariant(result, intent, prefs) {
+  return result.parsed?.kind === "hls-master"
+    ? pickVariant(result.parsed.variants, intentCurrentHeight(intent), prefs.maxHeight)
+    : null;
+}
+
+function variantReadKey(variant, effectiveMasterUrl, headers) {
+  const base = new URL(".", effectiveMasterUrl);
+  const headerPairs = Object.entries(headers || {}).map(([name, value]) => [name.toLowerCase(), value]);
+  headerPairs.sort(([a], [b]) => compareStrings(a, b));
+  // Use the resolved media URI and the master's effective directory after
+  // redirects. The parsed evidence keeps the variant response's own URL base.
+  return JSON.stringify([variant, base.href, headerPairs]);
+}
+
+async function readPlanVariant(variant, baseUrl, headers, intent, options, variantReads) {
+  const key = variantReadKey(variant, baseUrl, headers);
+  if (variantReads.verified.has(key)) return variantReads.verified.get(key);
+  const deadline = Date.now() + PROBE_TIMEOUT_MS;
+  const read = () => readHlsMediaEvidence(variant.url, headers, options, deadline);
+  const pending = variantReads.pending.get(key);
+  if (pending) {
+    const evidence = await pending;
+    // Failed, unsafe, DRM, or incomplete bodies do not replace another rung's
+    // own read. A later request may still get a usable playlist.
+    if (evidence?.reusable && !previewGate(evidence, intent)) return evidence.parsed;
+    return (await read())?.parsed ?? null;
+  }
+  const request = read();
+  variantReads.pending.set(key, request);
+  try {
+    return (await request)?.parsed ?? null;
+  } finally {
+    variantReads.pending.delete(key);
+  }
 }
 
 function pickAudioRendition(groups, variant, prefs = {}, intent = {}) {
@@ -1035,7 +1088,7 @@ function pickAudioRendition(groups, variant, prefs = {}, intent = {}) {
   return pool.find((item) => item.default) || pool[0];
 }
 
-async function planEntry(result, intent, prefs, options) {
+async function planEntry(result, intent, prefs, options, variantReads) {
   // A warm-cache result already carries the variant metadata the probe would
   // have found. Replaying it here (rather than in a second planner) keeps warm
   // and cold clicks on the same entry shape and ladder.
@@ -1115,7 +1168,7 @@ async function planEntry(result, intent, prefs, options) {
   const parsed = result.parsed;
   const baseUrl = result.effectiveUrl || result.candidate.url;
   const currentHeight = intentCurrentHeight(intent);
-  const variant = parsed && parsed.kind === "hls-master" ? pickVariant(parsed.variants, currentHeight, prefs.maxHeight) : null;
+  const variant = selectedVariant(result, intent, prefs);
   const url = variant ? variant.url : result.candidate.url;
   // A signed master's variant was already fetched (and its first segment
   // checked) by verifyCandidate; reusing that body keeps the token single-use.
@@ -1123,7 +1176,7 @@ async function planEntry(result, intent, prefs, options) {
     ? result.fetchedVariant : null;
   const media = fetchedVariant
     ? fetchedVariant.parsed
-    : variant ? await readHlsMedia(url, result.headers, options) : parsed;
+    : variant ? await readPlanVariant(variant, baseUrl, result.headers, intent, options, variantReads) : parsed;
   if (media && media.drm) return null; // master was clean but the variant is encrypted
   // Warm parity: a master launched as-is (no picked variant) must still honor
   // the user's height cap, or mpv's default hls-bitrate=max plays the top rung.
@@ -1799,7 +1852,21 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   };
   if (!winner) return failPlan();
   const ordered = orderLadder(winner, playable);
-  const settled = await Promise.all(ordered.map((result) => planEntry(result, intent, prefs, options)));
+  const variantReads = { verified: new Map(), pending: new Map() };
+  if (!options.probe && (!options.fetchImpl || options.fetchImpl === (options.fetch || globalThis.fetch))) {
+    for (const result of ordered) {
+      const fetched = result.fetchedVariant;
+      if (!result.segmentVerified || !reusableVariant(fetched?.parsed) || previewGate(fetched, intent) ||
+          classifyBody(fetched.text) !== "hls" ||
+          !isSafePlanUrl(fetched.effectiveUrl, options)) continue;
+      const variant = selectedVariant(result, intent, prefs);
+      if (variant?.url !== fetched.url) continue;
+      const baseUrl = result.effectiveUrl || result.candidate.url;
+      const requestHeaders = headersForUrl(headerMap(result.candidate.headers), baseUrl, variant.url);
+      variantReads.verified.set(variantReadKey(variant, baseUrl, requestHeaders), variantWithFlags(fetched.parsed, fetched.text));
+    }
+  }
+  const settled = await Promise.all(ordered.map((result) => planEntry(result, intent, prefs, options, variantReads)));
   const entries = [];
   const seenEntryUrls = new Set();
   for (const entry of settled) {
