@@ -1,6 +1,6 @@
 {
   "name": "enhanced-mpv",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "private": true,
   "description": "Cross-platform mpv media ecosystem with ModernZ UI, custom ASS menus, subtitle automation, and a Manifest V3 browser bridge",
   "license": "MIT",

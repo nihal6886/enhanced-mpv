@@ -5,7 +5,7 @@ const https = require("https");
 const { URL } = require("url");
 const crypto = require("crypto");
 const os = require("os");
-const { isSafeUrl } = require("./sanitizer");
+const { isSafeUrl, redirectTarget, redirectHeaders } = require("./sanitizer");
 
 const RELAY_TIMEOUT_MS = 3000;
 const MAX_RELAYS = 10;
@@ -305,7 +305,7 @@ function parseM3U8(content, baseUrl) {
   return { isMaster, bandwidth, variantUrl, variants, renditions, segments, baseUrl };
 }
 
-async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS) {
+async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS, redirects = 0) {
   return new Promise((resolve, reject) => {
     if (!isSafeUrl(url)) {
       reject(new Error("unsafe URL"));
@@ -327,16 +327,12 @@ async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS) {
         res.resume();
         let next;
         try {
-          next = new URL(res.headers.location, url).toString();
+          next = redirectTarget(url, res.headers.location, redirects);
         } catch {
           fail(new Error("unsafe redirect"));
           return;
         }
-        if (!isSafeUrl(next)) {
-          fail(new Error("unsafe redirect"));
-          return;
-        }
-        fetchWithHeaders(next, headers, timeoutMs).then(resolve, fail);
+        fetchWithHeaders(next, redirectHeaders(headers, url, next), timeoutMs, redirects + 1).then(resolve, fail);
         return;
       }
       const chunks = [];
@@ -635,12 +631,12 @@ function openUpstream(url, headers, redirects = 0) {
         }
         let next;
         try {
-          next = new URL(res.headers.location, url).toString();
+          next = redirectTarget(url, res.headers.location, redirects);
         } catch {
           reject(new Error("unsafe redirect"));
           return;
         }
-        openUpstream(next, headers, redirects + 1).then(resolve, reject);
+        openUpstream(next, redirectHeaders(headers, url, next), redirects + 1).then(resolve, reject);
         return;
       }
       resolve({ res, finalUrl: url });

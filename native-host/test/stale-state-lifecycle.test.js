@@ -155,6 +155,21 @@ function seedTelemetry(bg, tabId, pageUrl) {
 }
 
 describe("stale tab state lifecycle", () => {
+  it("keeps captured captions when a relay is the only video", async () => {
+    const h = createBackgroundHarness();
+    const tabId = 91;
+    const sub = { url: "https://subs.test/en.vtt", language: "en" };
+    h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, tracks: [{ mime: "video/mp4" }] });
+    h.bg.getState(tabId).mse = true;
+    let message;
+    h.bg.openLaunchPort = async (plan) => { message = plan; return { result: { ok: true } }; };
+    const result = h.bg.tryMseFallbackLaunch(tabId, { action: "play", tabId, subtitles: [sub] });
+    await flush();
+    h.ports[0].receive({ ok: true, token: String(tabId), videoRelayUrl: "http://127.0.0.1:11000/video" });
+    await result;
+    assert.equal(message.intent.tracks[0]?.url, sub.url);
+    h.bg.stopMseRelay(tabId);
+  });
   for (const invalidate of ["removed", "reset", "superseded", "disconnected"]) {
     it("cancels a pending MSE startup when " + invalidate, async () => {
       const h = createBackgroundHarness();

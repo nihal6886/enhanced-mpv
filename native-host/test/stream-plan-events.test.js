@@ -707,7 +707,7 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
     assert.deepEqual(writes.filter(([cmd]) => cmd === "sub-add" || cmd === "audio-add"),
-      [["sub-add", "second.en.srt", "auto", "en", "EN (auto)"]]);
+      [["sub-add", "second.en.srt", "auto", "EN (auto)", "en"]]);
   });
 
   for (const failure of ["missing binary", "spawn error", "early exit", "retire rejection", "register rejection"]) {
@@ -1160,7 +1160,7 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
     assert.deepEqual(calls.find((command) => command[0] === "sub-add"),
-      ["sub-add", "C:/tmp/web-en.srt", "auto", "en", "English"]);
+      ["sub-add", "C:/tmp/web-en.srt", "auto", "English", "en"]);
     assert.deepEqual(calls.find((command) => command[0] === "script-message-to"),
       ["script-message-to", "smart_sub_manager", "set-sub-pref", "en"]);
     assert.equal(planLaunchArgs("pipe-1").includes("--sid=auto"), true);
@@ -1205,7 +1205,7 @@ describe("launchPlanned ladder", () => {
           const added = calls.filter((call) => call[0] === "sub-add");
           return {
             error: "success",
-            data: added.map((call, i) => ({ type: "sub", external: true, id: 100 + i, lang: call[3] })),
+            data: added.map((call, i) => ({ type: "sub", external: true, id: 100 + i, lang: call[4] })),
           };
         }
         return { error: "success", data: null };
@@ -1221,12 +1221,12 @@ describe("launchPlanned ladder", () => {
       assert.equal(attached.length, 8, "only 8 tracks may attach");
       assert.equal(adds.length, 8, "the cap must bound sub-add, not just the return value");
       assert.equal(adds[0][1], enFile, "English must be attached before Spanish");
-      assert.equal(adds[0][3], "en", "English must be detected from its cues");
-      assert.equal(adds[0][4], "EN (auto)");
+      assert.equal(adds[0][4], "en", "English must be detected from its cues");
+      assert.equal(adds[0][3], "EN (auto)");
       assert.equal(adds[1][1], esFile, "Spanish is next but still below English");
-      assert.equal(adds[1][3], "es", "Spanish must be detected from its cues");
-      assert.equal(adds[1][4], "ES (auto)");
-      assert.deepEqual(adds.slice(2).map((call) => call[3]), Array(6).fill("und"),
+      assert.equal(adds[1][4], "es", "Spanish must be detected from its cues");
+      assert.equal(adds[1][3], "ES (auto)");
+      assert.deepEqual(adds.slice(2).map((call) => call[4]), Array(6).fill("und"),
         "the remaining slots keep unlabeled tracks");
       const selection = calls.find((call) => call[0] === "set_property" && call[1] === "sid");
       assert.deepEqual(selection, ["set_property", "sid", 100],
@@ -2351,6 +2351,7 @@ describe("launchPlanned ladder", () => {
     const batches = [];
     const relayCalls = [];
     const stoppedTokens = [];
+    let relayReadyAtLoad = false;
     const session = {
       closed: false,
       send() { return Promise.resolve({ error: "success", data: null }); },
@@ -2358,7 +2359,7 @@ describe("launchPlanned ladder", () => {
         batches.push(commands);
         return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
       },
-      async waitForFileLoadedEvent() { return true; },
+      async waitForFileLoadedEvent() { relayReadyAtLoad = relayCalls.length > 0; return true; },
       close() { this.closed = true; },
     };
     const audioUrl = "https://cdn.example.test/split/audio.m4a";
@@ -2409,6 +2410,7 @@ describe("launchPlanned ladder", () => {
     child.emit("exit", 0);
     await pending;
     assert.deepEqual(stoppedTokens, ["tok1"]);
+    assert.ok(relayReadyAtLoad, "start relay preparation before the file-loaded gate");
   });
 
   it("skips the audio relay when audioFiles headers match promoted global flags", async () => {
@@ -2536,4 +2538,63 @@ test("the no-frame stall deadline keeps the loop alive (not unref'd)", () => {
   assert.match(source, /stallTimer = setTimeout\(\(\) => resolve\(STALL\), stallMs\);/);
   assert.ok(!/stallTimer\.unref/.test(source),
     "the awaited stall deadline must not be unref'd");
+});
+
+test("the explicitly picked subtitle wins over the configured language after sub-add", async () => {
+  const subs = ["en", "es"].map((language) => ({
+    url: "https://subs.test/" + language + ".srt", language, selected: language === "es",
+  }));
+  const calls = [];
+  await attachPlannedSubtitles({}, subs, "test", {
+    materializeSubtitles: async ({ subtitles }) => ["web-" + subtitles[0].language + ".srt"],
+    sendIpc: async (command) => {
+      calls.push(command);
+      const listing = subs.map((sub, i) => ({ type: "sub", id: i + 1, external: true, lang: sub.language,
+        "external-filename": "web-" + sub.language + ".srt" }));
+      return { error: "success", data: command[1] === "track-list" ? listing : 1 };
+    },
+  });
+  assert.ok(calls.some(([op, key, id]) => op === "set_property" && key === "sid" && id === 2));
+});
+
+test("a failed planned subtitle download reports its bounded reason and uses the track headers", async () => {
+  const log = [];
+  let names;
+  await attachPlannedSubtitles({ headers: { Authorization: require("node:crypto").randomUUID() } },
+    [{ url: "https://subs.test/a.vtt", headers: { Referer: "https://player.test/" } }], "test", {
+      appendLaunchLog: (line) => log.push(line),
+      materializeSubtitles: async ({ headers, onSkip }) => {
+        names = Object.keys(headers);
+        onSkip("http-status 403");
+        return [];
+      },
+    });
+  assert.deepEqual(names, ["Referer"]);
+  assert.ok(log.some((line) => line.includes("http-status 403")));
+});
+
+test("a rejected sub-add records a fixed reason", async () => {
+  const logs = [];
+  await attachPlannedSubtitles({}, [{ url: "https://subs.test/a.srt", language: "en" }], "test", {
+    materializeSubtitles: async () => ["fake.en.srt"],
+    sendIpc: async () => ({ error: "failure" }),
+    appendLaunchLog: (line) => logs.push(line),
+  });
+  assert.ok(logs.includes("planned subtitle skipped=ipc-rejected"));
+});
+
+test("an explicit ladder materializes its primary subtitle before starting IPC", async () => {
+  const child = new FakeChild();
+  const prepared = [];
+  const url = "https://media.test/v.mp4";
+  const caption = "https://subs.test/en.srt";
+  const pending = launchPlanned({ ladder: [entry(url, { subs: [{ url: caption }] })] }, () => {}, {
+    findMpv: () => "mpv", spawn: () => child, config: { keepWarm: false },
+    materializeSubtitles: async (payload) => { prepared.push(payload.subtitles[0].url); return []; },
+    sendIpc: async () => ({ error: "success" }), ipcWaitMs: 30, noFrameTimeoutMs: 100,
+  });
+  await until(() => child.listenerCount("exit") > 0);
+  child.emit("exit", 0);
+  await pending;
+  assert.deepEqual(prepared, [caption]);
 });

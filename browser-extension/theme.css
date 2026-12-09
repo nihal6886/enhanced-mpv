@@ -11,7 +11,7 @@
   --empv-surface-hover: #E3E7E6;
   --empv-text: #141514;
   --empv-text-secondary: #555956;
-  --empv-muted: #8E928F;
+  --empv-muted: #676D69;
   --empv-dim: #AFB2AF;
   --empv-accent: #141514;
   --empv-accent-bright: #2E302E;
@@ -99,6 +99,7 @@
 }
 
 * { box-sizing: border-box; }
+:focus-visible { outline: 2px solid var(--empv-outline); outline-offset: 3px; }
 html, body {
   margin: 0;
   background: var(--bg);

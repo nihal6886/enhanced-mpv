@@ -327,8 +327,10 @@ local function build_menu_ass(title, items, selected)
       display_label = display_label .. "  [" .. item.hint .. "]"
     end
 
-    table.insert(ass, string.format("{\\an7\\pos(%d,%d)\\fs22\\bord0\\shad0\\1c%s}%s%s", x + 6,
-       row_y + 2, ass_rgb(text_color), prefix, flatten_ass_label(display_label)))
+    table.insert(ass, string.format(
+      "{\\an7\\q2\\pos(%d,%d)\\clip(%d,%d,%d,%d)\\fs22\\bord0\\shad0\\1c%s}%s%s",
+      x + 6, row_y + 2, x + 4, row_y - 3, x + w - 32, row_y + row_h - 10,
+      ass_rgb(text_color), prefix, flatten_ass_label(display_label)))
   end
 
   return table.concat(ass, "\n")

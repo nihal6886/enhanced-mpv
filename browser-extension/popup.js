@@ -146,6 +146,8 @@ function renderList(el, items, empty, radioName) {
   }
 }
 
+let pickedSubtitleUrl = "";
+
 function bindList(el) {
   el.addEventListener("click", async (e) => {
     const copy = e.target.closest(".copy-url");
@@ -166,6 +168,7 @@ function bindList(el) {
     if (radio) {
       radio.checked = true;
       if (el === $("videos")) showSelectedMediaTitle();
+      if (el === $("subs")) pickedSubtitleUrl = renderedItems.get(el)?.[radio.value]?.url || "";
     }
   });
 }
@@ -344,6 +347,9 @@ $("pageTitle")?.addEventListener("click", () => {
   heading.setAttribute("aria-expanded", String(heading.getAttribute("aria-expanded") !== "true"));
 });
 $("videos").addEventListener("change", () => showSelectedMediaTitle());
+$("subs").addEventListener("change", (event) => {
+  pickedSubtitleUrl = renderedItems.get($("subs"))?.[event.target.value]?.url || "";
+});
 
 function applyPopupState(state) {
   const videos = (state && Array.isArray(state.videos)) ? state.videos : [];
@@ -811,6 +817,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
       duration: playback.duration,
       startTimeSource: playback.startTimeSource,
       forcePageUrl,
+      selectedSubtitleUrl: pickedSubtitleUrl,
       selectedAudioTrack,
     });
 

@@ -14,6 +14,9 @@ let titleRoute = 0;
 let titleSequence = 0;
 let lastRouteTitles = new Set();
 let previousRouteTitles = new Set();
+let lastMediaSrc = "";
+let previousMediaSrc = "";
+let routeStartTime = 0;
 
 function mediaCapture() {
   return {
@@ -57,7 +60,7 @@ function scrapePerformanceResources() {
   try {
     const entries = performance.getEntriesByType("resource");
     for (const entry of entries) {
-      if (entry.name && RESOURCE_RE.test(entry.name)) {
+      if (entry.startTime >= routeStartTime && entry.name && RESOURCE_RE.test(entry.name)) {
         resources.push({
           url: entry.name,
           type: isManifestUrl(entry.name) ? "manifest" : "subtitle",
@@ -284,6 +287,9 @@ async function videoState() {
       index,
       src,
       title: el.getAttribute?.("title") || "",
+      engine: globalThis.EnhancedMpvTaxonomy?.detectPlayerArchetype({
+        domClass: el.closest?.(".artplayer-app,.plyr,.video-js,.jwplayer,.shaka-video-container")?.className,
+      }),
       currentTime: finiteOrZero(el.currentTime),
       duration: Number.isNaN(duration) ? 0 : duration,
       paused: Boolean(el.paused),
@@ -538,13 +544,17 @@ function titleForMedia(active, pageUrl, onlyPlayer = false) {
   const videoPage = /^video(?:\.|$)/i.test(meta("og:type"));
   const relevantOg = (videoPage || (active && (ogUrl || sameTitleUrl(meta("og:video"), active.src)))) &&
     (!ogUrl || sameTitleUrl(ogUrl, pageUrl));
+  if (active?.src) lastMediaSrc = active.src;
+  const freshMedia = previousMediaSrc && active?.src && active.src !== previousMediaSrc;
   const sources = [
     active?.title, session, relevantOg ? meta("og:title") : "",
     structuredVideoTitle(active?.src, pageUrl), document.title,
   ].map((value) => displayMediaTitle(value, site)).filter(Boolean);
   for (const title of sources) lastRouteTitles.add(title);
   while (lastRouteTitles.size > 20) lastRouteTitles.delete(lastRouteTitles.values().next().value);
-  return sources.find((title) => !previousRouteTitles.has(title)) || "";
+  const ownedTitle = displayMediaTitle(active?.title, site) ||
+    (relevantOg && sameTitleUrl(ogUrl, pageUrl) ? displayMediaTitle(meta("og:title"), site) : "");
+  return sources.find((title) => freshMedia || title === ownedTitle || !previousRouteTitles.has(title)) || "";
 }
 
 async function collect() {
@@ -609,7 +619,7 @@ async function collect() {
     type: "tracks",
     capture,
     page: { title: normalizeMediaTitle(document.title), url: capture.url, referer: document.referrer, userAgent: navigator.userAgent },
-    mediaTitle: { title, src: titlePlayer?.src || "" },
+    mediaTitle: { title, src: titlePlayer?.src || "", solePlayer: titlePlayers.length === 1, engine: titlePlayer?.engine },
     videos,
     tracks,
     adUrls,
@@ -660,6 +670,9 @@ function refreshMediaRoute() {
   if (!url || url === titleRouteUrl) return;
   titleRouteUrl = url;
   titleRoute += 1;
+  previousMediaSrc = lastMediaSrc;
+  lastMediaSrc = "";
+  routeStartTime = performance.now();
   previousRouteTitles = lastRouteTitles;
   lastRouteTitles = new Set();
   takeoverRestore = [];
@@ -724,7 +737,9 @@ document.addEventListener("visibilitychange", observeVideos);
 // keeps the port open until sendResponse is called.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "TAKEOVER_PAUSE") {
-    takeoverRestore = deepVideos().map((element) => ({ element, paused: element.paused, muted: element.muted }));
+    takeoverRestore = deepVideos().map((element) =>
+      (element.paused && element.muted && takeoverRestore.find((item) => item.element === element)) ||
+      { element, paused: element.paused, muted: element.muted });
     for (const v of deepVideos()) try { v.pause(); v.muted = true; } catch { /* ignore */ }
     void hookRequest("pause");
     sendResponse({ ok: true });
@@ -734,7 +749,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     for (const item of takeoverRestore) {
       try {
         item.element.muted = item.muted;
-        if (!item.paused) void item.element.play().catch(() => {});
+        if (item.paused) item.element.pause();
+        else void item.element.play().catch(() => {});
       } catch { /* the page may have navigated */ }
     }
     takeoverRestore = [];
@@ -745,8 +761,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     pauseAllMedia().then(() => sendResponse({ ok: true }));
     return true;
   }
+  if (msg.type === "mseFeed") {
+    for (const item of takeoverRestore) {
+      if (!item.relayArmed || !item.element.currentSrc?.startsWith("blob:") || item.element.mediaKeys) continue;
+      item.feeding = true;
+      item.element.muted = true;
+      void item.element.play().catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg.type === "mseStart" || msg.type === "mseStop") {
+    if (msg.type === "mseStop") {
+      for (const item of takeoverRestore) {
+        if (item.feeding) item.element.pause();
+        item.feeding = false;
+        item.relayArmed = false;
+      }
+    }
     void hookRequest(msg.type).then((res) => {
+      if (msg.type === "mseStart" && res?.ok) {
+        for (const item of takeoverRestore) item.relayArmed = true;
+      }
       try { sendResponse(res || { ok: false }); } catch { /* channel closed */ }
     });
     return true;

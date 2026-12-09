@@ -19,7 +19,7 @@ test("shared tokens use high-contrast Paper & Ink editorial palette", () => {
   assert.equal(tokens.colors.surfaceHover, "#E3E7E6");
   assert.equal(tokens.colors.text, "#141514");
   assert.equal(tokens.colors.textSecondary, "#555956");
-  assert.equal(tokens.colors.muted, "#8E928F");
+  assert.equal(tokens.colors.muted, "#676D69");
   assert.equal(tokens.colors.dim, "#AFB2AF");
   assert.equal(tokens.colors.border, "#CDD2D0");
   assert.equal(tokens.colors.outline, "#141514");
@@ -73,4 +73,25 @@ test("extension and onboarding CSS use ink/paper tokens outside the generated ro
     const body = source.replace(/:root\s*\{[^}]*\}/s, "");
     assert.doesNotMatch(body, literal, file + " must reference ink/paper tokens");
   }
+});
+
+test("muted text meets AA on canvas", () => {
+  const { colors } = require("../../shared/tokens.json");
+  const luminance = (hex) => hex.slice(1).match(/../g).reduce((sum, pair, i) => {
+    const c = parseInt(pair, 16) / 255;
+    return sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  }, 0);
+  assert.ok((luminance(colors.canvas) + 0.05) / (luminance(colors.muted) + 0.05) >= 4.5);
+});
+
+test("onboarding copy is an independent native button with keyboard focus styling", () => {
+  const html = fs.readFileSync(path.resolve(__dirname, "../../installer/onboarding/index.html"), "utf8");
+  assert.ok(/<button\b[^>]*id="ext-path"/.test(html));
+  assert.ok(!/<label\b(?:(?!<\/label>)[\s\S])*id="ext-path"/.test(html));
+  assert.ok(html.includes("button:focus-visible"));
+});
+
+test("player menu clips track text to the row bounds", () => {
+  const lua = fs.readFileSync(path.resolve(__dirname, "../../mpv-config/scripts/player-menus.lua"), "utf8");
+  assert.ok(lua.includes("clip(%d,%d,%d,%d)"));
 });

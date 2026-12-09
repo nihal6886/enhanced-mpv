@@ -397,7 +397,7 @@ async function attachSubtitleFiles(files, pipe, deps = {}) {
     const lang = m ? m[1] : "";
     try {
       if (deps.canAttach && !await deps.canAttach()) break;
-      await ipcSend(["sub-add", file, "auto", lang, lang || "YouTube"], pipe, 900);
+      await ipcSend(["sub-add", file, "auto", lang || "YouTube", lang], pipe, 900);
       attached += 1;
     } catch {
       // A missing sidecar must not stop playback.
@@ -494,6 +494,16 @@ function isYouTubePlaybackUrl(url) {
   }
 }
 
+// A failed Node spawn returns a ChildProcess without a PID and emits error on
+// the next turn. Install the listener before yielding or registering the PID.
+function detachedSpawnReady(child) {
+  return new Promise((resolve) => {
+    if (typeof child.once === "function") child.once("error", () => resolve(false));
+    if (Number.isInteger(child.pid) && child.pid > 0) resolve(true);
+    else if (typeof child.once !== "function") resolve(false);
+  });
+}
+
 async function launchThin(msg, deps = {}) {
   if (!msg || typeof msg !== "object" || !isSafeUrl(msg.url)) {
     return { ok: false, error: "Rejected URL", code: "BAD_URL", command: [] };
@@ -577,6 +587,7 @@ async function launchThin(msg, deps = {}) {
     subtitlePromise = Promise.resolve()
       .then(() => (deps.materializeSubtitles || materializeSubtitles)({
         subtitles: pendingSubtitles,
+        url: msg.url,
         headers: msg.headers,
         onSkip: (reason) => subtitleSkips.push(String(reason)),
       }))
@@ -754,7 +765,12 @@ async function launchThin(msg, deps = {}) {
         command: publicCommand(mpvBin, args),
       };
     }
+    const ready = await detachedSpawnReady(child);
     await retireTask.catch(() => {});
+    if (!ready) {
+      players.writeRegistry(registryFile, registry);
+      return { ok: false, error: "Could not start mpv", code: "LAUNCH_FAILED", command: [] };
+    }
     if (typeof child.unref === "function") {
       child.unref();
     }
@@ -1334,6 +1350,7 @@ function preferredSubLangSet(msg, deps = {}) {
 // 0 = a language the user asked for, 1 = a known language or label,
 // 2 = unlabeled "und". A stable sort keeps the page order inside each rank.
 function subtitleRank(sub, preferred) {
+  if (sub?.selected === true) return -1;
   const lang = String((sub && sub.language) || "").toLowerCase();
   const base = lang.split(/[-_]/)[0];
   if (lang && (preferred.has(lang) || preferred.has(base))) return 0;
@@ -1353,7 +1370,11 @@ async function preparePlannedSubtitles(msg, subs, deps = {}) {
   const materialized = await mapPool(candidates, 4, async (sub) => {
     const files = await materialize({
       subtitles: [sub],
-      headers: { ...((msg && msg.headers) || {}), ...((sub && sub.headers) || {}) },
+      headers: sub.headers || {},
+      onSkip: (reason) => {
+        const safe = /^(http-status \d{3}|timeout|unsafe-url|network [A-Z0-9_]{2,32}|network unknown|storyboard|empty)$/.test(reason);
+        (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=" + (safe ? reason : "unavailable"));
+      },
     });
     return (Array.isArray(files) ? files : []).map((file) => {
       let lang = String(sub.language || "").trim();
@@ -1392,14 +1413,15 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
     const attached = [];
     await mapPool(pending, 4, async (item, idx) => {
       const subLang = String(item.sub.language || "und").trim() || "und";
-      const subTitle = item.sub.label || (subLang.toLowerCase() !== "und"
+      const subTitle = item.sub.label || item.sub.name || (subLang.toLowerCase() !== "und"
         ? subLang.toUpperCase() + " (auto)"
         : "External #" + (idx + 1));
       try {
         if (deps.canAttach && !await deps.canAttach()) return;
-        await ipcSend(["sub-add", item.file, "auto", subLang, subTitle], target, 900);
-        attached.push(item.file);
-      } catch { /* a missing sub must not stop playback */ }
+        const reply = await ipcSend(["sub-add", item.file, "auto", subTitle, subLang], target, 900);
+        if (reply?.error === "success") attached.push(item.file);
+        else (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=ipc-rejected");
+      } catch { (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=ipc-unavailable"); }
     });
     // "auto" only selects a track when nothing else is selected yet, and the
     // track list can settle after the add. Prefer a track in the configured
@@ -1424,9 +1446,13 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
           return Boolean(lang && (preferred.has(lang) || (base && preferred.has(base))));
         };
         const currentTrack = external.find((track) => String(track.id) === String(sid));
-        const currentWanted = currentTrack ? wantedTrack(currentTrack) : false;
+        const picked = pending.find((item) => item.sub.selected && attached.includes(item.file));
+        const pickedTrack = picked && external.find((track) =>
+          path.normalize(track["external-filename"] || track.externalFilename || "").toLowerCase() ===
+          path.normalize(picked.file).toLowerCase());
+        const currentWanted = pickedTrack ? String(pickedTrack.id) === String(sid) : currentTrack && wantedTrack(currentTrack);
         if (sid === "no" || sid == null || !currentWanted) {
-          const best = external.find((track) => isAttached(track) && wantedTrack(track));
+          const best = pickedTrack || external.find((track) => isAttached(track) && wantedTrack(track)) || external.find(isAttached);
           if (best && best.id !== undefined && String(best.id) !== String(sid)) {
             if (deps.canAttach && !await deps.canAttach()) return attached;
             await ipcSend(["set_property", "sid", best.id], target, 500);
@@ -1598,7 +1624,8 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
         shell: false,
         detached: true,
       });
-      if (child && typeof child.unref === "function") child.unref();
+      if (!await detachedSpawnReady(child)) throw new Error("Could not start standby mpv");
+      if (typeof child.unref === "function") child.unref();
     } catch (error) {
       spawnError = error;
       return { ok: false, error: String((error && error.message) || error), command: [] };
@@ -1634,7 +1661,7 @@ async function reuseStandbyPlayer(options) {
   try {
     session = openSession(standby.pipe, deps.ipcBatch || {});
     const pidReply = await session.send(["get_property", "pid"], STANDBY_REUSE_TIMEOUT_MS);
-    if (!pidReply || pidReply.error !== "success") throw new Error("standby pid query failed");
+    if (pidReply?.error !== "success" || pidReply.data !== standby.pid) throw new Error("standby pid query failed");
     const previousIds = await readPlaylistIds(standby.pipe, {
       sendIpc: (command, _pipe, timeout) => session.send(command, timeout),
     });
@@ -1730,6 +1757,10 @@ async function superviseStandbyPlayback(options) {
   let lastProgressAt = Date.now();
   let idleStreak = 0;
   let cause = "";
+  const ladder = [plan.primary, ...plan.fallbacks];
+  const attempted = new Set([0]);
+  let winnerIndex = null;
+  let observation = null;
   for (;;) {
     await sleep(pollMs);
     let running = false;
@@ -1738,11 +1769,24 @@ async function superviseStandbyPlayback(options) {
       cause = firstFrameMs === null ? "exit" : "eof";
       break;
     }
+    const playlist = firstFrameMs === null ? await ipcSend(["get_property", "playlist"]) : null;
+    const playingIndex = Array.isArray(playlist?.data) ? playlist.data.findIndex((entry, index) =>
+      entry.playing && entry.filename === ladder[index]?.url &&
+      !options.previousIds?.has(entry.id)) : -1;
+    if (playingIndex >= 0) attempted.add(playingIndex);
     const timeReply = await ipcSend(["get_property", "time-pos"]);
     const position = Number(timeReply && timeReply.data);
     if (firstFrameMs === null && Number.isFinite(position) && position > 0) {
       firstFrameMs = Math.max(0, Date.now() - startedAt);
       lastProgressAt = Date.now();
+      const confirmed = await ipcSend(["get_property", "playlist"]);
+      if (playingIndex >= 0 && confirmed?.data?.[playingIndex]?.playing &&
+          confirmed.data[playingIndex].id === playlist.data[playingIndex].id) {
+        winnerIndex = playingIndex;
+        const [aid, rate, height] = await Promise.all(["aid", "audio-params/samplerate", "height"]
+          .map((name) => ipcSend(["get_property", name])));
+        observation = { aid: aid?.data, samplerate: Number(rate?.data) || 0, height: Number(height?.data) || 0 };
+      }
       send("first-frame", { ms: firstFrameMs });
     }
     if (firstFrameMs === null) {
@@ -1761,7 +1805,7 @@ async function superviseStandbyPlayback(options) {
       }
     }
   }
-  return { firstFrameMs, cause };
+  return { firstFrameMs, cause, attempted, winnerIndex, observation };
 }
 
 function prepareStreams(msg, deps = {}) {
@@ -1810,6 +1854,7 @@ function prepareStreams(msg, deps = {}) {
 // click's page URL from the intent is what the thin fallback launches.
 function thinFallbackMessage(msg, validated, plan) {
   const intent = validated?.intent;
+  if (intent?.subs?.length) msg = { ...msg, subtitles: intent.subs };
   const pageUrl = intent?.pageUrl;
   const matched = intent?.candidates?.find((candidate) => candidate.url === msg?.url);
   const fallbackTitle = mediaDisplayTitle(matched?.title) ||
@@ -1918,7 +1963,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   let plan = null;
   let planSource = "probe";
   if (validated.ladder.length) {
-    plan = { primary: validated.ladder[0], fallbacks: validated.ladder.slice(1), reasons: [] };
+    const primary = validated.ladder[0];
+    plan = { primary, fallbacks: validated.ladder.slice(1), reasons: [],
+      subs: primary.subs.length ? primary.subs : validated.intent.subs, audioFiles: primary.audioFiles };
     planSource = "ladder";
   } else {
     // Warm cache only supplies probe results; buildPlan is the sole planner.
@@ -1945,7 +1992,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     " decision_ms=" + (Date.now() - startedAt) +
     " candidates=" + validated.intent.candidates.length +
     " primary=" + (plan && plan.primary ? "yes" : "no") +
-    " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0));
+    " fallbacks=" + (plan && Array.isArray(plan.fallbacks) ? plan.fallbacks.length : 0) +
+    " subtitles=" + validated.intent.subs.length + " planned_subtitles=" + (plan?.subs?.length || 0));
 
   const intentTitle = mediaDisplayTitle(validated.intent.title) || mediaDisplayTitle(msg.title);
   for (const rung of [plan?.primary, ...(plan?.fallbacks || [])]) {
@@ -2036,7 +2084,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       firstFailReason: firstFailedRung?.reason || "",
       firstFailStatus: firstFailedRung?.httpStatus || 0,
     };
-    if (strategyOutcome) {
+    if (strategyOutcome && (winner || !firstFrameMs)) {
       try {
         const attempts = rungs.filter((rung) => rung.attempted).map((rung) => ({
           arm: rung.index === 0 ? strategyOutcome.arm : strategyRouter.armForEntry(ladderEntries[rung.index]),
@@ -2068,6 +2116,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const preparedSubsPromise = Array.isArray(plan.subs) && plan.subs.length
     ? preparePlannedSubtitles(msg, plan.subs, {
       materializeSubtitles: deps.materializeSubtitles,
+      appendLaunchLog: deps.appendLaunchLog,
       subtitleLangs: cfg.subtitleLangs,
     }).catch(() => [])
     : null;
@@ -2164,7 +2213,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const relayedAudioByUrl = new Map();
   let childExited = false;
   const stopAudioRelay = deps.stopAudioRelay || relay.stopRelay;
+  let relaysClosed = false;
   const stopAudioRelays = () => {
+    relaysClosed = true;
     stopPrimaryRelay();
     while (audioRelayTokens.length) {
       const token = audioRelayTokens.pop();
@@ -2197,7 +2248,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         const relayed = await startAudioRelay(audio.url, audio.headers);
         const relayUrl = relayed && typeof relayed === "object" ? relayed.relayUrl : relayed;
         const token = relayed && typeof relayed === "object" ? relayed.token : null;
-        if (childExited) {
+        if (relaysClosed) {
           if (token) {
             try { stopAudioRelay(token); } catch { /* already closed */ }
           }
@@ -2230,6 +2281,28 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // One ladder list: mpv gets one per-file group per rung, and the rung summary
   // and the failover audio attach both index into this same array.
   const ladderEntries = [plan.primary, ...plan.fallbacks].filter((rung) => rung && rung.url);
+  const rungs = ladderEntries
+    .map((rung, index) => ({
+      index,
+      kind: String(rung.kind || "").slice(0, 24),
+      attempted: index === 0,
+      played: false,
+      failed: false,
+      httpStatus: null,
+      phase: "",
+      reason: "",
+      failovers: 0,
+    }));
+  let currentRung = 0;
+  let firstFailedRung = null;
+  const noteRungFailure = (rung, reason) => {
+    if (!rung || rung.failed) return;
+    rung.failed = true;
+    rung.reason = reason.slice(0, 60);
+    // Snapshot at the transition. Later rungs cannot fill in an unknown status.
+    firstFailedRung ||= { reason: rungFailureReason(rung.reason, rung.httpStatus), httpStatus: rung.httpStatus };
+  };
+  const failoverTargets = new Set();
   const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
   // A pre-warmed standby player is already running and only needs the ladder
   // loaded over its pipe. An hls-synthesized master is a host-owned local file
@@ -2242,15 +2315,23 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     // must not hand back a record that is already being retired.
     const standby = await players.withLock(
       registryFile,
-      async () => players.findStandby(players.readRegistry(registryFile), deps),
+      async () => {
+        const registry = players.readRegistry(registryFile);
+        const available = players.findStandby(registry, deps);
+        if (!available) return null;
+        players.updateLaunch(registry, available.id, { kind: "planned" });
+        players.writeRegistry(registryFile, registry);
+        return available;
+      },
       deps,
     ).catch(() => null);
     const reused = standby
       ? await reuseStandbyPlayer({ standby, ladderEntries, cfg, deps, promoteValues })
       : null;
     if (reused) {
-      await players.withLock(registryFile, async () => {
+      const promoted = await players.withLock(registryFile, async () => {
         const registry = players.readRegistry(registryFile);
+        if (!registry.launches.some((entry) => entry.id === standby.id)) return false;
         // The reused player is now the launch: retire every other recorded
         // player so two windows still never coexist, and keep this one.
         await players.retireAll(registry, { ...deps, keepIds: [standby.id] });
@@ -2259,7 +2340,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           pageUrl: pageUrlForState(msg.pageUrl || msg.url || ""),
         });
         players.writeRegistry(registryFile, registry);
-      }, deps).catch(() => {});
+        return true;
+      }, deps).catch(() => false);
+      if (!promoted) {
+        reused.session.close();
+        stopAudioRelays();
+        releaseSynthesized();
+        send("failed", { code: "LAUNCH_SUPERSEDED", reason: "Standby launch superseded" });
+        return { ok: false, code: "LAUNCH_SUPERSEDED", events, command: [] };
+      }
       appendLaunchLog("[" + new Date().toISOString() + "] planned launch reused standby pid=" +
         standby.pid + " in " + (Date.now() - startedAt) + "ms");
       send("started", { pid: reused.pid, thin: false, standbyReused: true });
@@ -2286,12 +2375,30 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         stopAudioRelays();
       }
       try { reused.session.close(); } catch { /* already closed */ }
+      const winner = rungs[supervised.winnerIndex];
+      for (const index of supervised.attempted) {
+        const rung = rungs[index];
+        rung.attempted = true;
+        if (index > 0) failoverTargets.add(index);
+        if (rung === winner) {
+          rung.played = true;
+          rung.frameMs = supervised.firstFrameMs;
+          rung.observation = supervised.observation;
+        } else if (winner || supervised.firstFrameMs === null) {
+          rung.failovers = index < Math.max(...supervised.attempted) ? 1 : 0;
+          const reason = supervised.cause === "exit" ? "exit-before-frame" : "timeout";
+          noteRungFailure(rung, rung.failovers ? "no frame" : reason);
+        }
+      }
+      recordStrategyOutcome(supervised.firstFrameMs, winner);
       if (supervised.firstFrameMs === null) {
         // A standby that never rendered is dead weight in the registry: retire
         // it so the next click spawns a clean player instead of reusing it.
         await players.withLock(registryFile, async () => {
           const registry = players.readRegistry(registryFile);
-          await players.retireAll(registry, { ...deps, keepIds: [] });
+          const owned = registry.launches.find((entry) => entry.id === standby.id);
+          if (owned) await players.retireLaunch(owned, deps);
+          players.removeLaunch(registry, standby.id);
           players.writeRegistry(registryFile, registry);
         }, deps).catch(() => {});
         const reason = supervised.cause === "no-frame"
@@ -2314,7 +2421,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       // registry and get picked up by the next click.
       await players.withLock(registryFile, async () => {
         const registry = players.readRegistry(registryFile);
-        await players.retireLaunch(standby, deps).catch(() => false);
+        if (registry.launches.some((entry) => entry.id === standby.id)) await players.retireLaunch(standby, deps).catch(() => false);
         players.removeLaunch(registry, standby.id);
         players.writeRegistry(registryFile, registry);
       }, deps).catch(() => {});
@@ -2334,6 +2441,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }, deps);
   // Observe retirement before requesting the registration lock. A rejection
   // can otherwise go unhandled while the registration is still pending.
+  const primaryAudio = isSynthesizedEntry(plan.primary) && (plan.primary.embeddedAudioUrls?.length || plan.primary.embeddedAudio)
+    ? null : relayAudioFiles(plan.primary.audioFiles);
   const retiring = retirePlayers().then(() => true, () => false);
   const failedToStart = (reason) => {
     send("failed", { reason, code: "LAUNCH_FAILED" });
@@ -2457,27 +2566,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // One row per ladder rung: which the player tried, which rendered a frame and
   // what stopped it. No URL is kept here, so the summary that travels in the
   // failed event cannot leak a signed link.
-  const rungs = ladderEntries
-    .map((rung, index) => ({
-      index,
-      kind: String(rung.kind || "").slice(0, 24),
-      attempted: index === 0,
-      played: false,
-      failed: false,
-      httpStatus: null,
-      phase: "",
-      reason: "",
-      failovers: 0,
-    }));
-  let currentRung = 0;
-  let firstFailedRung = null;
-  const noteRungFailure = (rung, reason) => {
-    if (!rung || rung.failed) return;
-    rung.failed = true;
-    rung.reason = reason.slice(0, 60);
-    // Snapshot at the transition. Later rungs cannot fill in an unknown status.
-    firstFailedRung ||= { reason: rungFailureReason(rung.reason, rung.httpStatus), httpStatus: rung.httpStatus };
-  };
   const rungSummary = () => rungs.map((rung) => ({
     index: rung.index,
     kind: rung.kind,
@@ -2519,7 +2607,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     stderrLines.push(clean);
     if (stderrLines.length > PLAN_STDERR_MAX_LINES) stderrLines.shift();
   };
-  const failoverTargets = new Set();
   // Assigned once the ladder IPC helpers exist (a failover can only be heard
   // after the pipes are wired, but the buffer replay must not hit a TDZ).
   let attachFailoverAudio = null;
@@ -2685,11 +2772,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Split audio for a failover rung. Rung 0's attach gives up when the primary
   // fails over, so the rung mpv actually landed on must announce and add its own
   // paired audio playlist.
-  const attachRungAudio = async (index, audioDeps) => {
+  const attachRungAudio = async (index, audioDeps, preparedAudio) => {
     const rungEntry = ladderEntries[index];
     const embedded = isSynthesizedEntry(rungEntry) && (rungEntry.embeddedAudioUrls?.length || rungEntry.embeddedAudio);
     if (embedded || !rungEntry.audioFiles?.length) return [];
-    const audioFiles = await relayAudioFiles(rungEntry.audioFiles);
+    const audioFiles = await (preparedAudio || relayAudioFiles(rungEntry.audioFiles));
     if (!audioFiles.length) return [];
     const hintUrl = audioFiles[0].url;
     const attached = await attachPlannedAudio(audioFiles, ipcPipe, {
@@ -2766,7 +2853,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // A slow audio relay or rejected attach must not delay the video or launch reply.
   if (plan.primary.audioFiles?.length &&
       !(isSynthesizedEntry(plan.primary) && (plan.primary.embeddedAudioUrls?.length || plan.primary.embeddedAudio))) {
-    void getFileLoadedPromise().then((loaded) => loaded && attachRungAudio(0, loaded)).catch(() => {});
+    void getFileLoadedPromise().then((loaded) => loaded && attachRungAudio(0, loaded, primaryAudio)).catch(() => {});
   }
 
   const pollMs = Math.max(75, Number(deps.pollMs) || 250);
@@ -3073,6 +3160,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  prewarmStandbyPlayer,
   HOST_NAME,
   buildRegistryKeys,
   buildManifestPaths,

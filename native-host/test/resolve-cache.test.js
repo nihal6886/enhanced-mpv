@@ -640,3 +640,15 @@ it("prefers matching resolved metadata for generic titles and current media evid
   const direct = await resolveLaunchSource({ url: "https://media.example.test/episode.mp4" }, { cacheDir });
   assert.equal(direct.title, "");
 });
+
+it("protects resolved credentials and signed URLs across host processes", (t) => {
+  const cacheDir = makeTempDir();
+  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
+  const marker = require("node:crypto").randomUUID();
+  const videoUrl = "https://media.example.test/video" + String.fromCharCode(63) + new URLSearchParams({ access: marker });
+  writeEntry("privateclip", { videoUrl, headers: { Authorization: marker } }, { cacheDir });
+  assert.equal(fs.readFileSync(path.join(cacheDir, "privateclip.json"), "utf8").includes(marker), false);
+  const child = require("node:child_process").spawnSync(process.execPath, ["-e",
+    "const e=require('./native-host/resolve-cache').readEntry('privateclip',{cacheDir:process.argv[1]});process.exit(e?.headers.Authorization && e.videoUrl.endsWith(e.headers.Authorization) ? 0 : 1)", cacheDir]);
+  assert.equal(child.status, 0);
+});

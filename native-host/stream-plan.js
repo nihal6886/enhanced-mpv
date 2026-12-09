@@ -3,10 +3,11 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const { isSafeUrl, isSafePlanUrl, launchHeaders, ytdlSupported } = require("./sanitizer");
+const { isSafeUrl, isSafePlanUrl, redirectTarget, redirectHeaders, launchHeaders, ytdlSupported } = require("./sanitizer");
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 const { armForEntry, hostnameForPlan } = require("./origin-strategy");
 const { detectDisguisedMediaOffset } = require("./stream-relay");
+const { hasBrowserCues } = require("./vtt-converter");
 const { mediaDisplayTitle } = require("./mpv-launcher");
 const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
@@ -474,6 +475,18 @@ async function readProbeBody(response, maxBytes) {
   return { buffer: full, truncated: false };
 }
 
+async function fetchPlanUrl(fetchImpl, url, init, options) {
+  let headers = init.headers;
+  for (let hops = 0; ; hops++) {
+    const response = await fetchImpl(url, { ...init, headers, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return { response, headers };
+    await response.body?.cancel?.();
+    const next = redirectTarget(url, response.headers.get("location"), hops, options);
+    headers = redirectHeaders(headers, url, next);
+    url = next;
+  }
+}
+
 async function probeCandidate(candidate, options = {}) {
   const startedAt = Date.now();
   const timeoutMs = Math.min(PROBE_TIMEOUT_MS, Math.max(1, Number(options.timeoutMs) || PROBE_TIMEOUT_MS));
@@ -494,7 +507,7 @@ async function probeCandidate(candidate, options = {}) {
     try {
       const headers = { ...baseHeaders };
       if (attempt === 0 && !manifestRequest) headers.Range = `bytes=0-${PROBE_RANGE_BYTES - 1}`;
-      const response = await fetchImpl(url, { method: "GET", headers, signal: link.signal });
+      const { response, headers: sentHeaders } = await fetchPlanUrl(fetchImpl, url, { method: "GET", headers, signal: link.signal }, options);
       const ttfbMs = Date.now() - startedAt;
       if (response.url && !isSafePlanUrl(response.url, { allowLoopback: options.allowLoopback === true })) {
         try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
@@ -529,7 +542,7 @@ async function probeCandidate(candidate, options = {}) {
         kind: parsed ? parsed.kind : kind,
         parsed,
         manifestText,
-        headers: headersForUrl(baseHeaders, url, effectiveUrl),
+        headers: headersForUrl(headerMap(sentHeaders), url, effectiveUrl),
         effectiveUrl,
         ...(disguisedSegment ? { disguisedSegment: true } : {}),
         ...(hasSsaiAdMarkers(manifestText) ? { ssaiAds: true } : {}),
@@ -556,7 +569,7 @@ async function fetchPlaylistText(url, headers, options = {}) {
   if (!isSafePlanUrl(url, { allowLoopback })) return { ok: false, status: 403 };
   const link = linkedAbort(options.timeoutMs || VERIFY_TIMEOUT_MS, options.signal);
   try {
-    const response = await fetchImpl(url, { method: "GET", headers, signal: link.signal });
+    const { response, headers: sentHeaders } = await fetchPlanUrl(fetchImpl, url, { method: "GET", headers, signal: link.signal }, options);
     if (response.url && !isSafePlanUrl(response.url, { allowLoopback })) {
       try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
       return { ok: false, status: 403 };
@@ -572,6 +585,7 @@ async function fetchPlaylistText(url, headers, options = {}) {
       buffer,
       truncated,
       effectiveUrl: response.url || url,
+      headers: headersForUrl(sentHeaders, url, response.url || url),
     };
   } finally {
     link.release();
@@ -611,6 +625,7 @@ async function verifySignedCandidate(candidate, options = {}) {
     // A signed master cannot expose the segment itself; fetch its first media
     // variant once, then use that playlist's first segment for the ranged check.
     let mediaUrl = effectiveUrl;
+    let mediaHeaders = manifest.headers;
     let mediaText = manifestText;
     let mediaParsed = parsed;
     let fetchedVariant = null;
@@ -623,11 +638,12 @@ async function verifySignedCandidate(candidate, options = {}) {
       if (!variant || !variant.url) {
         return fail("media segment missing", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
       }
-      const variantBody = await fetchPlaylistText(variant.url, headersForUrl(baseHeaders, effectiveUrl, variant.url), { ...options, timeoutMs });
+      const variantBody = await fetchPlaylistText(variant.url, headersForUrl(manifest.headers, effectiveUrl, variant.url), { ...options, timeoutMs });
       if (!variantBody.ok) {
         return fail("not playable", { status: variantBody.status || undefined, kind: parsed.kind, parsed, manifestText, effectiveUrl });
       }
       mediaUrl = variantBody.effectiveUrl;
+      mediaHeaders = variantBody.headers;
       mediaText = variantBody.buffer.toString("utf8");
       mediaParsed = parseHls(mediaText, mediaUrl, {
         truncated: variantBody.truncated,
@@ -646,7 +662,7 @@ async function verifySignedCandidate(candidate, options = {}) {
       return fail("media segment missing", { status: manifest.status, kind: parsed.kind, parsed, manifestText, effectiveUrl });
     }
     const segmentHeaders = {
-      ...headersForUrl(baseHeaders, mediaUrl, segmentUrl),
+      ...headersForUrl(mediaHeaders, mediaUrl, segmentUrl),
       Range: VERIFY_SEGMENT_RANGE,
     };
     const segment = await fetchPlaylistText(segmentUrl, segmentHeaders, { ...options, timeoutMs });
@@ -671,7 +687,7 @@ async function verifySignedCandidate(candidate, options = {}) {
       manifestText,
       mediaManifestText: mediaText,
       fetchedVariant,
-      headers: headersForUrl(baseHeaders, url, effectiveUrl),
+      headers: manifest.headers,
       effectiveUrl,
       signed: true,
       segmentVerified: true,
@@ -876,7 +892,12 @@ async function verifyCandidates(candidates, options = {}) {
     if (!bestVerified || aborted) return;
     const grace = Number.isFinite(Number(options.scoreGraceMs))
       ? Math.max(0, Number(options.scoreGraceMs)) : SCORE_GRACE_MS;
-    if (grace === 0 || !hasHigherPendingCandidate(bestVerified)) {
+    // Independent split playlists can be the entire ladder. Give a second
+    // video its existing score grace to finish verifying before cancelling.
+    const waitingForMirror = bestVerified.candidate?.kind === "hls-video-only" &&
+      !results.some((other) => other !== bestVerified && other.ok && !isAudioOnlyResult(other)) &&
+      [...pending].some((index) => selected[index].kind === "hls-video-only");
+    if (grace === 0 || (!waitingForMirror && !hasHigherPendingCandidate(bestVerified))) {
       if (loserTimer) {
         clearTimeout(loserTimer);
         loserTimer = null;
@@ -986,7 +1007,7 @@ async function readHlsMediaEvidence(url, headers, options, deadline = Date.now()
     try {
       const requestHeaders = { ...headers };
       if (attempt === 0 && !isManifestUrl(url)) requestHeaders.Range = `bytes=0-${MEDIA_PLAYLIST_CAP - 1}`;
-      const response = await fetchImpl(url, { method: "GET", headers: requestHeaders, signal: controller.signal });
+      const { response } = await fetchPlanUrl(fetchImpl, url, { method: "GET", headers: requestHeaders, signal: controller.signal }, options);
       if (response.url && !isSafePlanUrl(response.url, { allowLoopback })) {
         try { if (response.body && typeof response.body.cancel === "function") await response.body.cancel(); } catch { /* ignore */ }
         return null;
@@ -1120,7 +1141,7 @@ async function planEntry(result, intent, prefs, options, variantReads) {
         headers: headerMap(headers),
       };
     }
-    const preparedSubs = intentSubs(intent, result.candidate.url, preparedHeaders);
+    const preparedSubs = intentSubs(intent, result.candidate.url, preparedHeaders, options);
     const title = mediaDisplayTitle(result.candidate.title) || mediaDisplayTitle(intent.title);
     // The prepare worker may have already written the synthesized master into
     // os.tmpdir(). Use that file instead of re-fetching or re-writing it; the
@@ -1174,9 +1195,10 @@ async function planEntry(result, intent, prefs, options, variantReads) {
   // checked) by verifyCandidate; reusing that body keeps the token single-use.
   const fetchedVariant = variant && result.fetchedVariant && result.fetchedVariant.url === variant.url
     ? result.fetchedVariant : null;
+  const variantHeaders = variant ? headersForUrl(result.headers, baseUrl, variant.url) : result.headers;
   const media = fetchedVariant
     ? fetchedVariant.parsed
-    : variant ? await readPlanVariant(variant, baseUrl, result.headers, intent, options, variantReads) : parsed;
+    : variant ? await readPlanVariant(variant, baseUrl, variantHeaders, intent, options, variantReads) : parsed;
   if (media && media.drm) return null; // master was clean but the variant is encrypted
   // Warm parity: a master launched as-is (no picked variant) must still honor
   // the user's height cap, or mpv's default hls-bitrate=max plays the top rung.
@@ -1206,7 +1228,7 @@ async function planEntry(result, intent, prefs, options, variantReads) {
     if (subGroup && sub.groupId !== subGroup) continue;
     subs.push({ url: sub.url, language: sub.language || "", name: sub.name || "", headers: headersForUrl(result.headers, baseUrl, sub.url) });
   }
-  subs.push(...intentSubs(intent, baseUrl, result.headers));
+  subs.push(...intentSubs(intent, baseUrl, result.headers, options));
   const title = mediaDisplayTitle(result.candidate.title) || mediaDisplayTitle(intent.title);
 
   return {
@@ -1214,7 +1236,7 @@ async function planEntry(result, intent, prefs, options, variantReads) {
     url,
     sourceUrl: result.candidate.url,
     kind: variant ? "hls-media" : result.kind,
-    headers: result.headers,
+    headers: variantHeaders,
     start,
     parsed: media,
     ...(capBitrate > 0 ? { hlsBitrate: capBitrate } : {}),
@@ -1278,17 +1300,24 @@ function orderLadder(winner, playable) {
 // The video is the top candidate; its audio sibling is probed in the same race
 // but classified hls-audio-only, so attach it to the chosen entry explicitly.
 // Page-reported subtitle/caption tracks, valid for cold and warm entries alike.
-function intentSubs(intent, baseUrl, headers) {
+function intentSubs(intent, baseUrl, headers, options) {
   const tracks = Array.isArray(intent.tracks) ? intent.tracks
     : Array.isArray(intent.subtitles) ? intent.subtitles
       : Array.isArray(intent.subs) ? intent.subs : [];
   const subs = [];
   for (const track of tracks) {
     if (!track) continue;
-    if (track.kind && !/^(subtitles|captions)$/i.test(String(track.kind))) continue;
+    if (track.kind && !/^(subtitles|captions|vtt|srt|ass|ssa|dfxp|ttml)$/i.test(String(track.kind))) continue;
+    if (hasBrowserCues(track)) {
+      subs.push({ ...track, headers: {} });
+      continue;
+    }
     const trackUrl = absoluteUrl(track.url || track.src, intent.pageUrl || baseUrl);
-    if (!trackUrl || !/\.(?:vtt|srt|ass)(?:$|[?#])/i.test(trackUrl)) continue;
-    subs.push({ url: trackUrl, language: track.language || track.srclang || "", name: track.label || "", headers });
+    if (!trackUrl || !isSafePlanUrl(trackUrl, options) || /(?:thumbs?|storyboard|sprite|\.bif)(?:[/.?#]|$)/i.test(trackUrl)) continue;
+    const label = track.label || track.name || "";
+    subs.push({ url: trackUrl, language: track.language || track.srclang || "", name: label, label,
+      ...(track.selected === true ? { selected: true } : {}),
+      headers: { ...headersForUrl(headers, baseUrl, trackUrl), ...headerMap(track.headers) } });
   }
   return subs;
 }
@@ -1502,8 +1531,12 @@ function synthesizedRenditions(items, baseUrl, kinds) {
 // Raw .vtt/.srt/.ass files written there are invalid for FFmpeg/mpv, so keep
 // them as sidecars for the host's sub-add pass instead.
 function sidecarSubtitles(items, baseUrl) {
-  return synthesizedRenditions(items, baseUrl).filter((item) =>
-    !/\.m3u8$/i.test(String(item.url).split(/[?#]/)[0]));
+  const sidecars = new Map();
+  for (const item of items || []) {
+    const url = hasBrowserCues(item) ? item.url : absoluteUrl(item?.url, baseUrl);
+    if (url && !/\.m3u8$/i.test(url.split(/[?#]/)[0])) sidecars.set(url, { ...item, url });
+  }
+  return [...sidecars.values()];
 }
 
 function synthesizedMasterPath() {
@@ -1817,18 +1850,25 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
     isSignedManifestCandidate(candidates[0]);
   const skipLiveDirectProbe = prepared.length === 0 && !browserManifest &&
     options.verifiedPrimary !== false && isLiveDirectCandidate(candidates[0]);
+  // A captured manifest proves that rung only. Verify the other captured
+  // split-video rungs in the same bounded race, leaving audio for pairing.
+  const probePool = browserManifest ? candidates.filter((candidate) => candidate === candidates[0] ||
+    (!isAudioOnlyCandidate(candidate) && (candidate.manifestBody || candidate.kind === "hls-video-only"))) : candidates;
   const race = prepared.length
     ? { results: prepared.slice(), winner: prepared[0] }
-    : browserManifest
+    : browserManifest && probePool.length === 1
       ? { results: [browserManifest], winner: browserManifest.ok ? browserManifest : null, elapsedMs: 0 }
       : skipLiveDirectProbe
         ? { results: [liveDirectResult(candidates[0])], winner: null, elapsedMs: 0 }
         : skipSignedProbe
           ? { results: [signedManifestResult(candidates[0])], winner: null, elapsedMs: 0 }
-          : await verifyCandidates(candidates, {
+          : await verifyCandidates(probePool, {
             ...options,
             variantHint: { currentHeight: intentCurrentHeight(intent), maxHeight: prefs.maxHeight },
           });
+  // An equally fast mirror can finish in the same millisecond. Preserve the
+  // selected browser-proven primary while retaining the verified alternates.
+  if (browserManifest?.ok) race.winner = race.results.find((result) => result.candidate === candidates[0]) || race.winner;
   const playable = race.results.filter((result) => result.ok && !isAudioOnlyResult(result) && !previewGate(result, intent));
   let winner = race.winner && !isAudioOnlyResult(race.winner) && !previewGate(race.winner, intent) ? race.winner : orderLadder(null, playable)[0];
   if (!winner && !race.results.some((result) => result.reason === "DRM protected" || previewGate(result, intent))) {
@@ -1862,7 +1902,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
       const variant = selectedVariant(result, intent, prefs);
       if (variant?.url !== fetched.url) continue;
       const baseUrl = result.effectiveUrl || result.candidate.url;
-      const requestHeaders = headersForUrl(headerMap(result.candidate.headers), baseUrl, variant.url);
+      const requestHeaders = headersForUrl(result.headers, baseUrl, variant.url);
       variantReads.verified.set(variantReadKey(variant, baseUrl, requestHeaders), variantWithFlags(fetched.parsed, fetched.text));
     }
   }
@@ -1988,7 +2028,6 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
         effectiveUrl: rawUrl,
       });
     }
-    pushPageRung(entries, intent, primary);
   }
   // The same last rung for a variant+master capture: the master shares the
   // variant's signature, so one dead token exhausts both manifests.

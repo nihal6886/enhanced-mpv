@@ -250,3 +250,42 @@ describe("materializeSubtitles", () => {
     }
   });
 });
+
+it("materializes browser cues as SRT and rejects a cue-less blob", async () => {
+  const url = "blob:https://player.test/captions";
+  const files = await materializeSubtitles({ subtitles: [
+    { url, language: "en", inlineVtt: "WEBVTT\n\n00:07:25.000 --> 00:07:27.000\nYou scum.\n" },
+    { url, language: "es", inlineVtt: "WEBVTT\n\nNOTE no cues" },
+  ] });
+  try {
+    assert.equal(files.length, 1);
+    assert.equal(path.extname(files[0]), ".srt");
+    assert.match(fs.readFileSync(files[0], "utf8"), /00:07:25,000 --> 00:07:27,000\nYou scum\./);
+  } finally {
+    for (const file of files) fs.rmSync(file, { force: true });
+  }
+});
+
+it("skips a proxy's HTML response and saves ordinary dialogue SRT with its correct extension", async () => {
+  const replies = ["<html>Access denied</html>", "1\n00:00:01,000 --> 00:00:02,000\nPlease go.\n"];
+  const files = await materializeSubtitles({ subtitles: replies.map((_, i) => ({
+    url: "https://subs.test/proxy/" + i, language: "en",
+  })) }, { download: async (url) => Buffer.from(replies[Number(url.slice(-1))]) });
+  try {
+    assert.equal(files.length, 1);
+    assert.equal(path.extname(files[0]), ".srt");
+  } finally {
+    for (const file of files) fs.rmSync(file, { force: true });
+  }
+});
+
+it("uses the caption origin's own request context on thin fallback", async () => {
+  const url = "https://subs.test/en.srt";
+  let request;
+  await materializeSubtitles({ url: "https://media.test/video", headers: { Authorization: randomUUID() },
+    subtitles: [{ url, headers: { Referer: "https://frame.test/" } }] }, {
+    download: async (_url, headers) => { request = headers; return Buffer.alloc(0); },
+  });
+  assert.deepEqual(Object.keys(request), ["Referer"]);
+  assert.equal(request.Referer, "https://frame.test/");
+});
