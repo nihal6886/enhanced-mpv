@@ -180,6 +180,18 @@ function langFromSub(sub, index) {
   return lang || ("trk" + index);
 }
 
+// Preserve .ass/.ssa extensions when convertSubtitle leaves ASS/SSA text
+// untouched; writing [Script Info]/[Events] into .srt breaks mpv's demuxer.
+function subtitleExtension(text, url) {
+  const lower = String(url || "").toLowerCase();
+  const body = String(text || "");
+  if (/\.ssa(?:$|[?#])/i.test(lower)) return ".ssa";
+  if (/\.ass(?:$|[?#])/i.test(lower) || /^[Script Info]/im.test(body) || /^[Events]/im.test(body)) {
+    return ".ass";
+  }
+  return ".srt";
+}
+
 async function materializeSubtitles(payload) {
   const subs = Array.isArray(payload.subtitles) ? payload.subtitles : [];
   const dir = tempSubDir();
@@ -223,7 +235,8 @@ async function materializeSubtitles(payload) {
         return null;
       }
       const lang = langFromSub(sub, i);
-      const dest = path.join(dir, "web-" + crypto.randomUUID() + "." + lang + ".srt");
+      const ext = subtitleExtension(converted, sub.url);
+      const dest = path.join(dir, "web-" + crypto.randomUUID() + "." + lang + ext);
       const resolved = path.resolve(dest);
       if (!resolved.startsWith(path.resolve(dir) + path.sep)) return null;
       fs.writeFileSync(resolved, converted, "utf8");

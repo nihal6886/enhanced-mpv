@@ -1664,6 +1664,54 @@ describe("launchPlanned ladder", () => {
     assert.ok(added.includes(secondAudio), "rung 1 must announce and add its own split audio");
   });
 
+  it("re-attaches plan.subs to the rung mpv fails over to", async () => {
+    const child = new FakeChild();
+    const calls = [];
+    const ipc = async (command) => {
+      calls.push(command);
+      if (command[0] !== "get_property") return { error: "success", data: null };
+      if (command[1] === "idle-active") return { error: "success", data: false };
+      if (command[1] === "filename") return { error: "success", data: "raw.m3u8" };
+      return { error: "success", data: 0 };
+    };
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: ipc,
+      allowLoopback: true,
+      ipcWaitMs: 20,
+      hlsDurationWaitMs: 20,
+      fileLoadedWaitMs: 200,
+      fileLoadedPollMs: 10,
+      pollMs: 200,
+      retireTimeoutMs: 10,
+      isProcessAlive: () => false,
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+      buildPlan: async () => ({
+        primary: entry("http://127.0.0.1:9000/video.m3u8", { kind: "hls-media" }),
+        fallbacks: [entry("http://127.0.0.1:9000/raw.m3u8", { kind: "hls-video-only" })],
+        reasons: [],
+        subs: [{ url: "https://cdn.example.test/en.vtt", language: "en", label: "English", headers: {} }],
+      }),
+      materializeSubtitles: async () => ["C:/tmp/web-en.srt"],
+    };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      intent: { candidates: [{ url: "http://127.0.0.1:9000/video.m3u8", kind: "hls-video-only" }] },
+    }, () => {}, deps);
+    await until(() => calls.some((command) => command[0] === "sub-add"));
+    const before = calls.filter((command) => command[0] === "sub-add").length;
+    child.stdout.emit("data", Buffer.from(
+      'ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"http 403"}\n'));
+    await until(() => calls.filter((command) => command[0] === "sub-add").length > before);
+    child.emit("exit", 0);
+    await pending;
+    assert.ok(
+      calls.filter((command) => command[0] === "sub-add").length > before,
+      "the failover rung must re-add plan.subs to its own playlist entry"
+    );
+  });
+
   it("keeps working when the click payload url is not usable", async () => {
     const emitted = [];
     const deps = {

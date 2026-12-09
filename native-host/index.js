@@ -1173,8 +1173,9 @@ async function waitForPlanIpc(target, deps = {}) {
 // sub-add must land after file-loaded: the primary's track list (and sid=auto)
 // only exists once the file is open, and an add issued during the load can be
 // ignored, which reads as "no subtitles". Bounded, best effort, never fatal.
-// Cold HLS opens can take ~6 s (Lua's pre-load stall ceiling is 8.5 s), so
-// wait up to 9 s for file-loaded before letting seek/sub-add time out early.
+// Cold HLS opens can take ~6 s, so wait up to 9 s for file-loaded before
+// letting seek/sub-add time out early; the Lua pre-load stall (4.5 s) fails a
+// dead rung over in parallel.
 const PLAN_FILE_LOADED_TIMEOUT_MS = 9000;
 const PLAN_FILE_LOADED_POLL_MS = 50;
 
@@ -2626,9 +2627,18 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           sleepUnref(PLAN_AUDIO_WAIT_MS).then(() => false),
         ]);
         if (!loaded || index !== currentRung) return;
-        await attachRungAudio(rungEntry);
+        const subsForRung = Array.isArray(rungEntry.subs) && rungEntry.subs.length
+          ? rungEntry.subs
+          : (Array.isArray(plan.subs) ? plan.subs : []);
+        const subDeps = subsForRung.length ? await attachDepsForSession() : null;
+        await Promise.all([
+          attachRungAudio(rungEntry),
+          subsForRung.length
+            ? attachPlannedSubtitles(msg, subsForRung, ipcPipe, subDeps)
+            : Promise.resolve(),
+        ]);
       } catch {
-        // A missing audio track must never disturb the video that is playing.
+        // A missing audio or subtitle track must never disturb the video that is playing.
       }
     })();
   };

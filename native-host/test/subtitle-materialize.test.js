@@ -173,6 +173,33 @@ describe("materializeSubtitles", () => {
     }
   });
 
+  it("preserves .ass and .ssa extensions instead of saving ASS content as .srt", async () => {
+    const assText = "[Script Info]\nTitle: Test\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello ASS\n";
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(assText);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = "http://127.0.0.1:" + server.address().port;
+    let files = [];
+    try {
+      files = await materializeSubtitles({
+        subtitles: [
+          { url: base + "/sub.ass", language: "en" },
+          { url: base + "/sub.ssa", language: "ja" },
+          { url: base + "/sub-no-ext", language: "es" },
+        ],
+      });
+      assert.equal(files.length, 3);
+      assert.ok(files[0].endsWith(".en.ass"), "expected .ass extension, got " + files[0]);
+      assert.ok(files[1].endsWith(".ja.ssa"), "expected .ssa extension, got " + files[1]);
+      assert.ok(files[2].endsWith(".es.ass"), "expected .ass from [Script Info], got " + files[2]);
+    } finally {
+      for (const file of files) fs.rmSync(file, { force: true });
+      server.close();
+    }
+  });
+
   it("maps every download error to one fixed reason token", () => {
     const status = (code) => Object.assign(new Error("download failed: " + code), {});
     const networked = (code) => Object.assign(new Error("read ECONNRESET"), { code });
