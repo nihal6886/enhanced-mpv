@@ -184,6 +184,7 @@ function createPopupHarness({
   getStateResponse = { videos: [{ url: "https://www.youtube.com/watch?v=O8yWDJDyu70" }], subs: [] },
   tabScanResponse = null,
   launchStatus = null,
+  lastLaunch = null,
 } = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "popup.js");
   const code = fs.readFileSync(file, "utf8");
@@ -192,6 +193,8 @@ function createPopupHarness({
   const runtimeMessageListeners = [];
   const fetchCalls = [];
   const docListeners = {};
+  const copiedText = [];
+  const announcementChanges = [];
 
   function makeClassList(initial = []) {
     const set = new Set(initial);
@@ -204,6 +207,7 @@ function createPopupHarness({
   }
 
   function makeElement(id) {
+    const listeners = new Map();
     return {
       id,
       hidden: false,
@@ -213,7 +217,10 @@ function createPopupHarness({
       innerHTML: "",
       style: {},
       classList: makeClassList(),
-      addEventListener: () => {},
+      addEventListener: (event, listener) => listeners.set(event, listener),
+      dispatch: (event, target) => listeners.get(event)?.({
+        target, preventDefault() {}, stopPropagation() {},
+      }),
       querySelector: () => null,
       querySelectorAll: () => [],
     };
@@ -254,22 +261,86 @@ function createPopupHarness({
     ["subs", makeElement("subs")],
     ["launchStatus", makeElement("launchStatus")],
     ["launchStatusText", makeElement("launchStatusText")],
+    ["launchAnnouncement", makeElement("launchAnnouncement")],
+    ["firstLaunchStep", makeElement("firstLaunchStep")],
     ["telPlan", makeElement("telPlan")],
     ["telFirstFrame", makeElement("telFirstFrame")],
     ["telFailover", makeElement("telFailover")],
     ["telQuality", makeElement("telQuality")],
   ]);
   elements.get("errorBox").hidden = true;
+  elements.get("launchStatus").hidden = true;
+  Object.defineProperty(elements.get("launchAnnouncement"), "textContent", {
+    get: () => announcementChanges.at(-1) || "",
+    set: (value) => { announcementChanges.push(value); },
+  });
 
   const document = {
     visibilityState: "visible",
+    activeElement: null,
     getElementById: (id) => elements.get(id) || null,
-    querySelector: (sel) => (sel === ".primary-actions" ? primaryActions : null),
+    querySelector: (sel) => {
+      if (sel === ".primary-actions") return primaryActions;
+      const group = /^input\[name=(video-stream|sub-stream)\]:checked$/.exec(sel)?.[1];
+      const list = elements.get(group === "video-stream" ? "videos" : "subs");
+      return group ? list.querySelector('input[type="radio"]:checked') : null;
+    },
     addEventListener: (ev, fn) => {
       docListeners[ev] = docListeners[ev] || [];
       docListeners[ev].push(fn);
     },
   };
+
+  for (const id of ["videos", "subs"]) {
+    const list = elements.get(id);
+    let html = "";
+    let rows = [];
+    function replaceRows(nextHtml) {
+      if (rows.some(({ radio, copy }) => [radio, copy].includes(document.activeElement))) {
+        document.activeElement = null;
+      }
+      html = nextHtml;
+      rows = Array.from(html.matchAll(/<input type="radio" ([^>]+)>.*?<button[^>]+data-url="([^"]*)"/g),
+        ([, attrs, url]) => {
+          const radio = makeElement();
+          radio.value = /value="(\d+)"/.exec(attrs)[1];
+          radio.name = /name="([^"]+)"/.exec(attrs)[1];
+          radio.ariaLabel = /aria-label="([^"]*)"/.exec(attrs)?.[1];
+          const copy = makeElement();
+          copy.getAttribute = (name) => name === "data-url" ? url : null;
+          const row = { querySelector: (sel) => sel === 'input[type="radio"]' ? radio : null };
+          for (const control of [radio, copy]) {
+            control.focus = () => { document.activeElement = control; };
+            control.closest = (sel) => sel === ".stream-row" ? row : sel === ".copy-url" && control === copy ? copy : null;
+          }
+          let checked = /\bchecked\b/.test(attrs);
+          Object.defineProperty(radio, "checked", {
+            get: () => checked,
+            set: (value) => {
+              if (value) {
+                for (const control of document.querySelectorAllRadios()) {
+                  if (control !== radio && control.name === radio.name) control.checked = false;
+                }
+              }
+              checked = value;
+            },
+          });
+          return { radio, copy };
+        });
+    }
+    Object.defineProperty(list, "innerHTML", { get: () => html, set: replaceRows });
+    let emptyText = "";
+    Object.defineProperty(list, "textContent", {
+      get: () => emptyText,
+      set: (value) => { emptyText = value; replaceRows(""); },
+    });
+    list.querySelectorAll = (sel) => sel === 'input[type="radio"]' ? rows.map(({ radio }) => radio)
+      : sel === ".copy-url" ? rows.map(({ copy }) => copy) : [];
+    list.querySelector = (sel) => sel === 'input[type="radio"]:checked'
+      ? rows.find(({ radio }) => radio.checked)?.radio || null : null;
+  }
+  document.querySelectorAllRadios = () => ["videos", "subs"]
+    .flatMap((id) => elements.get(id).querySelectorAll('input[type="radio"]'));
 
   const chrome = {
     runtime: {
@@ -326,7 +397,7 @@ function createPopupHarness({
         set: async () => {},
       },
       local: {
-        get: async () => ({}),
+        get: async () => ({ lastLaunch }),
       },
       session: {
         get: async () => (launchStatus ? { launchStatus } : {}),
@@ -339,7 +410,7 @@ function createPopupHarness({
     chrome,
     document,
     window: { addEventListener: () => {}, matchMedia: () => ({ matches: true }) },
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: { clipboard: { writeText: async (value) => copiedText.push(value) } },
     URL,
     AbortSignal,
     setTimeout,
@@ -367,6 +438,8 @@ function createPopupHarness({
     runtimeMessageListeners,
     fetchCalls,
     docListeners,
+    copiedText,
+    announcementChanges,
   };
 }
 
@@ -1301,10 +1374,193 @@ describe("Card 6d: popup stream list rendering", () => {
   });
 });
 
+describe("Popup UI polish", () => {
+  const videoA = { url: "https://media.example/low.mp4" };
+  const videoB = { url: "https://media.example/high.mp4" };
+  const videoC = { url: "https://media.example/standard.mp4" };
+  const subA = { url: "https://media.example/en.vtt", language: "en" };
+  const subB = { url: "https://media.example/fr.vtt", label: 'French "CC"', language: "fr" };
+  const subC = { url: "https://media.example/es.vtt", language: "es" };
+
+  for (const [path, video, playPause] of [
+    ["targeted script", { src: videoB.url }, "pausePlaybackFrame"],
+    ["targeted message", {}, "pauseVideos:5"],
+    ["tab-wide message", null, "pauseVideos:tab"],
+  ]) {
+    it(`collects resume data without pausing on Queue and preserves Play's ${path}`, async () => {
+      for (const action of ["queue", "play"]) {
+        const p = createPopupHarness({ getStateResponse: { videos: [videoA, videoB], subs: [] } });
+        await p.popup.load();
+        p.elements.get("videos").querySelectorAll('input[type="radio"]')[1].checked = true;
+        const pauses = [];
+        let collected = 0;
+        p.popup.chrome.tabs.sendMessage = async (_tabId, { type }, target) => {
+          if (type === "getVideoState") return { videos: [] };
+          pauses.push(type === "pauseVideos" ? `pauseVideos:${target?.frameId ?? "tab"}` : type);
+          return null;
+        };
+        p.popup.chrome.scripting.executeScript = async ({ func }) => {
+          if (func.name === "collectPlaybackFrame") {
+            collected += 1;
+            return [{ frameId: 5, result: {
+              videos: video ? [{ ...video, currentTime: 40, duration: 120 }] : [],
+            } }];
+          }
+          if (func.name === "pausePlaybackFrame") pauses.push(func.name);
+          return [];
+        };
+
+        await p.popup.go(action);
+
+        const launch = p.runtimeMessages.find((msg) => msg.type === "launch");
+        assert.equal(launch.action, action);
+        assert.equal(launch.candidate.url, videoB.url);
+        assert.equal(launch.start, video ? 40 : undefined);
+        assert.equal(launch.duration, video ? 120 : undefined);
+        assert.equal(collected, 1);
+        assert.deepEqual(pauses, action === "play" ? ["TAKEOVER_PAUSE", playPause] : []);
+        assert.equal(
+          p.elements.get("firstLaunchStep").textContent,
+          action === "play" ? "Pausing browser player" : "Reading playback position",
+        );
+      }
+    });
+  }
+
+  it("keeps selections and focus on reordered rows, with separately named radios and Copy", async () => {
+    let completeScan;
+    const p = createPopupHarness({
+      getStateResponse: { videos: [videoA, videoB, videoC], subs: [subA, subB, subC] },
+      tabScanResponse: new Promise((resolve) => { completeScan = resolve; }),
+    });
+    await p.popup.load();
+    const videos = p.elements.get("videos");
+    const subs = p.elements.get("subs");
+    const radios = (list) => list.querySelectorAll('input[type="radio"]');
+    radios(videos)[1].checked = true;
+    radios(subs)[1].checked = true;
+    radios(subs)[1].focus();
+
+    completeScan({ videos: [videoC, videoA, videoB], subs: [subC, subB, subA] });
+    await new Promise(setImmediate);
+
+    assert.equal(radios(videos)[0].name, "video-stream");
+    assert.equal(radios(subs)[0].name, "sub-stream");
+    assert.equal(radios(videos)[2].ariaLabel, "media.example/high.mp4");
+    assert.equal(radios(subs)[1].ariaLabel, "French &quot;CC&quot;");
+    assert.equal(radios(videos)[2].checked, true);
+    assert.equal(radios(subs)[1].checked, true);
+    assert.equal(p.popup.document.activeElement, radios(subs)[1]);
+
+    await videos.dispatch("click", videos.querySelectorAll(".copy-url")[1]);
+    assert.deepEqual(p.copiedText, [videoA.url]);
+    assert.equal(radios(videos)[2].checked, true);
+    assert.equal(radios(subs)[1].checked, true);
+
+    await videos.dispatch("click", radios(videos)[1]);
+    assert.equal(radios(videos)[1].checked, true);
+    assert.equal(radios(subs)[1].checked, true);
+  });
+
+  it("selects the first available replacement when each checked item disappears", async () => {
+    let completeScan;
+    const p = createPopupHarness({
+      getStateResponse: { videos: [videoA, videoB], subs: [subA, subB] },
+      tabScanResponse: new Promise((resolve) => { completeScan = resolve; }),
+    });
+    await p.popup.load();
+    const videos = p.elements.get("videos");
+    const subs = p.elements.get("subs");
+    videos.querySelectorAll('input[type="radio"]')[1].focus();
+    subs.querySelectorAll('input[type="radio"]')[1].checked = true;
+
+    completeScan({ videos: [videoA], subs: [subA] });
+    await new Promise(setImmediate);
+
+    assert.equal(videos.querySelector('input[type="radio"]:checked').value, "0");
+    assert.equal(subs.querySelector('input[type="radio"]:checked').value, "0");
+    assert.equal(p.popup.document.activeElement, videos.querySelectorAll('input[type="radio"]')[0]);
+  });
+
+  it("restores only active-tab errors and clears them when a newer state supersedes them", async () => {
+    const result = { ok: false, error: "Could not open stream" };
+    const foreign = createPopupHarness({
+      lastLaunch: { payload: { tabId: 8 }, result, at: 10 },
+      launchStatus: { tabId: 8, state: "failed", error: result.error, updatedAt: 10 },
+    });
+    await foreign.popup.load();
+    assert.equal(foreign.elements.get("errorBox").hidden, true);
+    assert.deepEqual(foreign.announcementChanges, []);
+
+    const own = createPopupHarness({ lastLaunch: { payload: { tabId: 7 }, result, at: 10 } });
+    await own.popup.load();
+    assert.equal(own.elements.get("errorText").textContent, result.error);
+    const listener = own.runtimeMessageListeners[0];
+    listener({ type: "launchStatus", status: { tabId: 8, state: "playing", updatedAt: 30 } });
+    assert.equal(own.elements.get("errorBox").hidden, false);
+    listener({ type: "launchStatus", status: { tabId: 7, state: "planning", updatedAt: 20 } });
+    assert.equal(own.elements.get("errorBox").hidden, true);
+    assert.deepEqual(own.announcementChanges, [result.error, "Planning stream…"]);
+
+    const superseded = createPopupHarness({
+      lastLaunch: { payload: { tabId: 7 }, result, at: 10 },
+      launchStatus: { tabId: 7, state: "playing", updatedAt: 20 },
+    });
+    await superseded.popup.load();
+    assert.equal(superseded.elements.get("errorBox").hidden, true);
+    assert.deepEqual(superseded.announcementChanges, ["Playing"]);
+
+    const recovered = createPopupHarness({
+      lastLaunch: { payload: { tabId: 7 }, result: { ok: true }, at: 20 },
+      launchStatus: { tabId: 7, state: "failed", error: result.error, updatedAt: 10 },
+    });
+    await recovered.popup.load();
+    assert.equal(recovered.elements.get("errorBox").hidden, true);
+    assert.equal(recovered.elements.get("launchStatus").hidden, true);
+    assert.deepEqual(recovered.announcementChanges, []);
+  });
+
+  it("announces failover, first frame and errors once despite telemetry and repeated events", async () => {
+    const p = createPopupHarness({
+      launchStatus: { tabId: 7, state: "failover", firstFrameMs: null, updatedAt: 10 },
+    });
+    await p.popup.load();
+    assert.equal(p.elements.get("launchStatusText").textContent, "Trying backup source…");
+    assert.equal(p.elements.get("telFirstFrame").textContent, "–");
+    const status = (state, detail) => p.runtimeMessageListeners[0]({
+      type: "launchStatus", status: { tabId: 7, state, ...detail },
+    });
+    status("failover", { updatedAt: 11, quality: { height: 720 } });
+    status("playing", { updatedAt: 12, firstFrameMs: 230 });
+    assert.equal(p.elements.get("telFirstFrame").textContent, "230 ms");
+    status("failed", { updatedAt: 13, error: "Player closed unexpectedly" });
+    status("failed", { updatedAt: 14, error: "Player closed unexpectedly" });
+    assert.deepEqual(p.announcementChanges, ["Trying backup source…", "Playing", "Player closed unexpectedly"]);
+  });
+
+  it("announces one failure when both the launch reply and the live event report it", async () => {
+    const error = { ok: false, error: "Player closed unexpectedly" };
+    const p = createPopupHarness({
+      launchResponse: () => {
+        p.runtimeMessageListeners[0]({
+          type: "launchStatus",
+          status: { tabId: 7, state: "failed", error: error.error, updatedAt: Date.now() },
+        });
+        return { result: error };
+      },
+    });
+    await p.popup.load();
+    await p.popup.go("play");
+    assert.deepEqual(p.announcementChanges, ["Pausing browser player", error.error]);
+    assert.equal(p.elements.get("errorBox").hidden, false);
+  });
+});
+
 describe("Card S4b: popup live launch status", () => {
   it("renders the stored playing status and telemetry without a spinner", { timeout: 60000 }, async () => {
     const p = createPopupHarness({
       launchStatus: {
+        tabId: 7,
         state: "playing",
         firstFrameMs: 225,
         failoverCount: 1,
@@ -1328,6 +1584,7 @@ describe("Card S4b: popup live launch status", () => {
   it("shows the failover state and a dash for missing telemetry values", { timeout: 60000 }, async () => {
     const p = createPopupHarness({
       launchStatus: {
+        tabId: 7,
         state: "failover",
         firstFrameMs: null,
         failoverCount: 1,
@@ -1339,7 +1596,7 @@ describe("Card S4b: popup live launch status", () => {
 
     await p.popup.load();
 
-    assert.equal(p.elements.get("launchStatusText").textContent, "Switched to backup source");
+    assert.equal(p.elements.get("launchStatusText").textContent, "Trying backup source…");
     assert.equal(p.elements.get("telPlan").textContent, "0 fallbacks");
     assert.equal(p.elements.get("telFirstFrame").textContent, "–");
     assert.equal(p.elements.get("telQuality").textContent, "–");
@@ -1347,10 +1604,11 @@ describe("Card S4b: popup live launch status", () => {
 
   it("shows a live failed event from the background as an actionable error", { timeout: 60000 }, async () => {
     const p = createPopupHarness();
+    await p.popup.load();
     const listener = p.runtimeMessageListeners[0];
     assert.equal(typeof listener, "function");
 
-    listener({ type: "launchStatus", status: { state: "failed", error: "HTTP 403", code: "PLAN_LOAD_FAILED" } });
+    listener({ type: "launchStatus", status: { tabId: 7, state: "failed", error: "HTTP 403", code: "PLAN_LOAD_FAILED" } });
 
     assert.equal(p.elements.get("launchStatus").hidden, false);
     assert.equal(p.elements.get("launchStatusText").textContent, "Player failed");
