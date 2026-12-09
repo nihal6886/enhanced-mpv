@@ -8,6 +8,22 @@ const RESOURCE_RE = /\.(m3u8|mpd|vtt|srt)(?:$|[?#])/i;
 const MANIFEST_RE = /\.(m3u8|mpd)(?:$|[?#])/i;
 let speculativeTimer = null;
 let takeoverRestore = [];
+const titleDocumentStartedAt = performance.timeOrigin || Date.now();
+let titleRouteUrl = location.href;
+let titleRoute = 0;
+let titleSequence = 0;
+let lastRouteTitles = new Set();
+let previousRouteTitles = new Set();
+
+function mediaCapture() {
+  return {
+    url: location.href,
+    documentStartedAt: titleDocumentStartedAt,
+    route: titleRoute,
+    sequence: ++titleSequence,
+    startedAt: Date.now(),
+  };
+}
 
 function scheduleSpeculativeScan() {
   if (document.visibilityState !== "visible") return;
@@ -267,6 +283,7 @@ async function videoState() {
     return {
       index,
       src,
+      title: el.getAttribute?.("title") || "",
       currentTime: finiteOrZero(el.currentTime),
       duration: Number.isNaN(duration) ? 0 : duration,
       paused: Boolean(el.paused),
@@ -457,9 +474,85 @@ function scrapeInlineMediaUrls() {
   return found.slice(0, 10);
 }
 
+function normalizeMediaTitle(value) {
+  if (typeof value !== "string") return "";
+  const title = value.slice(0, 4096).replace(/[\p{Cc}\s]+/gu, " ").trim();
+  if (!title || /^(?:[a-z][a-z\d+.-]*:\/\/|blob:|data:|[a-z]:[\\/]|[\\/]|\.{1,2}[\\/])/i.test(title) ||
+      /^(?:www\.|\S+\.(?:m3u8|mpd|m4s|mp4|mkv|webm|mov|ts)(?:[?#]|$))/i.test(title)) return "";
+  return title.slice(0, 300);
+}
+
+function sameTitleUrl(value, target) {
+  if (typeof value !== "string" || !value || !target) return false;
+  try {
+    const url = new URL(value, location.href);
+    const expected = new URL(target, location.href);
+    url.hash = expected.hash = "";
+    return url.href === expected.href;
+  } catch { return false; }
+}
+
+function structuredVideoTitle(src, pageUrl) {
+  const scripts = document.querySelectorAll('script[type="application/ld+json"]');
+  for (let i = 0; i < scripts.length && i < 20; i++) {
+    const text = scripts[i].textContent || "";
+    if (!text || text.length > 65536) continue;
+    let root;
+    try { root = JSON.parse(text); } catch { continue; }
+    const queue = [root];
+    for (let i = 0; i < queue.length && i < 120; i++) {
+      const node = queue[i];
+      if (!node || typeof node !== "object") continue;
+      if (Array.isArray(node)) {
+        queue.push(...node.slice(0, 120));
+        continue;
+      }
+      queue.push(node["@graph"], node.mainEntity, node.video);
+      const types = [].concat(node["@type"] || []);
+      if (!types.some((type) => typeof type === "string" && /(?:^|[/#])VideoObject$/i.test(type))) continue;
+      const pageRefs = [node.url, node.embedUrl, node.mainEntityOfPage?.["@id"], node.mainEntityOfPage];
+      if (sameTitleUrl(node.contentUrl, src) || pageRefs.some((url) => sameTitleUrl(url, pageUrl))) {
+        const title = normalizeMediaTitle(node.name);
+        if (title) return title;
+      }
+    }
+  }
+  return "";
+}
+
+function displayMediaTitle(value, site) {
+  const title = normalizeMediaTitle(value);
+  if (!site) return title;
+  const suffix = title.match(/^(.*\S)(?:\s+[-|???]\s+)(.+)$/u);
+  return suffix && suffix[2].toLowerCase() === site.toLowerCase()
+    ? suffix[1] : title;
+}
+
+function titleForMedia(active, pageUrl, onlyPlayer = false) {
+  const meta = (property) => document.querySelector('meta[property="' + property + '"]')?.content || "";
+  const site = normalizeMediaTitle(meta("og:site_name"));
+  // Media Session belongs to the document, so a paused video only has a
+  // reliable association when it is the frame's sole eligible player.
+  const session = active && (!active.paused || onlyPlayer) ? navigator.mediaSession?.metadata?.title : "";
+  const ogUrl = meta("og:url");
+  const videoPage = /^video(?:\.|$)/i.test(meta("og:type"));
+  const relevantOg = (videoPage || (active && (ogUrl || sameTitleUrl(meta("og:video"), active.src)))) &&
+    (!ogUrl || sameTitleUrl(ogUrl, pageUrl));
+  const sources = [
+    active?.title, session, relevantOg ? meta("og:title") : "",
+    structuredVideoTitle(active?.src, pageUrl), document.title,
+  ].map((value) => displayMediaTitle(value, site)).filter(Boolean);
+  for (const title of sources) lastRouteTitles.add(title);
+  while (lastRouteTitles.size > 20) lastRouteTitles.delete(lastRouteTitles.values().next().value);
+  return sources.find((title) => !previousRouteTitles.has(title)) || "";
+}
+
 async function collect() {
+  refreshMediaRoute();
+  const capture = mediaCapture();
   const media = await videoState();
-  const nowPlaying = nowPlayingFor(activeVideo(media));
+  const active = activeVideo(media);
+  const nowPlaying = nowPlayingFor(active);
   const adSources = new Set();
   try {
     for (const el of document.querySelectorAll(AD_VIDEO_SELECTOR)) {
@@ -508,9 +601,15 @@ async function collect() {
   const adUrls = [...adUrlSet].slice(0, 20);
 
   const inlineStreams = scrapeInlineMediaUrls();
+  const titlePlayers = media.filter((video) => !isAdVideo(video, primary, adSources) && video.area > 0 && !video.ended);
+  const titlePlayer = activeVideo(titlePlayers);
+  const title = capture.route === titleRoute && capture.url === location.href
+    ? titleForMedia(titlePlayer, capture.url, titlePlayers.length === 1) : "";
   return {
     type: "tracks",
-    page: { title: document.title, url: location.href, referer: document.referrer, userAgent: navigator.userAgent },
+    capture,
+    page: { title: normalizeMediaTitle(document.title), url: capture.url, referer: document.referrer, userAgent: navigator.userAgent },
+    mediaTitle: { title, src: titlePlayer?.src || "" },
     videos,
     tracks,
     adUrls,
@@ -524,7 +623,10 @@ async function collect() {
 
 async function post() {
   try {
-    await safeRuntimeSendMessage(await collect());
+    const message = await collect();
+    if (message.capture.route === titleRoute && message.capture.url === location.href) {
+      await safeRuntimeSendMessage(message);
+    }
   } catch {
     // extension reloaded
   }
@@ -537,35 +639,46 @@ document.addEventListener(HOOK_MEDIA, (event) => {
   const manifestBody = typeof observation.manifestBody === "string" &&
     observation.manifestBody.length > 0 && observation.manifestBody.length <= 262144
     ? observation.manifestBody : undefined;
-  void videoState().then((media) => safeRuntimeSendMessage({
-    type: "mediaObserved",
-    url: observation.url || "",
-    kind: observation.kind,
-    ...(manifestBody ? { manifestBody } : {}),
-    nowPlaying: nowPlayingFor(activeVideo(media)),
-  }));
+  refreshMediaRoute();
+  const capture = mediaCapture();
+  void videoState().then((media) => {
+    if (capture.route !== titleRoute || capture.url !== location.href) return;
+    return safeRuntimeSendMessage({
+      type: "mediaObserved",
+      capture,
+      url: observation.url || "",
+      kind: observation.kind,
+      ...(manifestBody ? { manifestBody } : {}),
+      nowPlaying: nowPlayingFor(activeVideo(media)),
+    });
+  });
 });
 
-// media-hook.js patches history in the MAIN world and echoes route changes on
-// window; only the top frame may speak for the tab.
-window.addEventListener("empv-route", (event) => {
-  if (window !== window.top) return;
-  let url = "";
-  try { url = String((event.detail && event.detail.url) || ""); } catch { return; }
-  if (!url) return;
+// media-hook.js patches history in the MAIN world for each frame.
+function refreshMediaRoute() {
+  const url = location.href;
+  if (!url || url === titleRouteUrl) return;
+  titleRouteUrl = url;
+  titleRoute += 1;
+  previousRouteTitles = lastRouteTitles;
+  lastRouteTitles = new Set();
   takeoverRestore = [];
   clearTimeout(speculativeTimer);
   speculativeTimer = null;
-  safeRuntimeSendMessage({ type: "spaNavigate", url });
+  safeRuntimeSendMessage({ type: "spaNavigate", url, capture: mediaCapture() });
   scheduleSpeculativeScan();
-});
+}
+window.addEventListener("empv-route", refreshMediaRoute);
 
 if (document.visibilityState === "visible") post();
 const obs = new MutationObserver(() => {
   if (document.visibilityState === "visible") post();
 });
-obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srclang"] });
-setInterval(() => { if (document.visibilityState === "visible") post(); }, 4000);
+obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srclang", "content", "title"] });
+setInterval(() => {
+  refreshMediaRoute();
+  if (document.visibilityState === "visible") post();
+}, 4000);
 
 function watchVideo(video) {
   if (video.__empvObserved) return;
@@ -657,8 +770,10 @@ window.addEventListener("message", async (event) => {
   if (!data || data.source !== "content-extractor") return;
 
   if (data.type === "EMPV_STREAM_EXTRACTED" && data.data) {
+    refreshMediaRoute();
     safeRuntimeSendMessage({
       type: "extractedStreams",
+      capture: mediaCapture(),
       data: data.data,
     });
     scheduleSpeculativeScan();

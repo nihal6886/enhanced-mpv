@@ -24,6 +24,7 @@ const {
   ytdlSupported,
 } = require("./sanitizer");
 const { videoIdFromUrl, chooseFormats } = require("./youtube-resolver");
+const { mediaDisplayTitle } = require("./mpv-launcher");
 
 // Card O5-3a: prefer the unpacked yt-dlp that install.ps1 provisions, so an
 // onedir build loads without a PATH entry. Windows only; other platforms keep
@@ -472,7 +473,7 @@ function buildLaunchArgs({
   // browser-only metadata dropped.
   const joinedHeaders = launchHeaders(headersPayload).fields;
   const safeAudio = audioUrl && isSafeUrl(audioUrl) ? audioUrl : "";
-  const cleanTitle = sanitizeTitle(title);
+  const cleanTitle = mediaDisplayTitle(title);
   const start = computeStartSeconds(startTime, duration, startTimeSource);
 
   // Card O5-2: override the shared fast-start value instead of adding a second
@@ -1069,6 +1070,11 @@ async function resolveLaunchSource(msg, options = {}) {
   const pageUrl = msg && msg.url ? String(msg.url).trim() : "";
   const videoId = extractVideoId(pageUrl);
   const cacheDir = options.cacheDir || defaultCacheDir();
+  const candidates = Array.isArray(msg?.candidates) ? msg.candidates : [];
+  const matching = candidates.find((candidate) => candidate?.url === pageUrl) ||
+    (videoId && msg?.candidateId && candidates.find((candidate) => candidate?.id === msg.candidateId));
+  const currentTitle = mediaDisplayTitle(matching?.title);
+  const fallbackTitle = mediaDisplayTitle(msg?.title);
 
   if (!videoId) {
     const isDirect = DIRECT_STREAM_RE.test(pageUrl) || !ytdlSupported(pageUrl);
@@ -1077,7 +1083,7 @@ async function resolveLaunchSource(msg, options = {}) {
       playUrl: pageUrl,
       audioUrl: msg && isSafeUrl(msg.audioUrl) ? msg.audioUrl : null,
       headersPayload: msg || {},
-      title: (msg && msg.title) || "",
+      title: currentTitle || fallbackTitle,
       duration: Number(msg && msg.duration) || 0,
       useYtdl: !isDirect,
       cacheHit: false,
@@ -1093,7 +1099,7 @@ async function resolveLaunchSource(msg, options = {}) {
       playUrl: pageUrl,
       audioUrl: null,
       headersPayload: {},
-      title: (msg && msg.title) || "",
+      title: currentTitle || fallbackTitle,
       duration: Number(msg && msg.duration) || 0,
       useYtdl: true,
       cacheHit: false,
@@ -1122,7 +1128,7 @@ async function resolveLaunchSource(msg, options = {}) {
         audioUrl: entry.audioUrl || null,
         headersPayload: entry.headers ? { headers: entry.headers } : {},
         subtitles: cachedSubtitles,
-        title: (msg && msg.title) || entry.title || "",
+        title: currentTitle || mediaDisplayTitle(entry.title) || fallbackTitle,
         duration: Number(msg && msg.duration) || Number(entry.duration) || 0,
         useYtdl: false,
         cacheHit: true,
@@ -1140,7 +1146,7 @@ async function resolveLaunchSource(msg, options = {}) {
       playUrl: pageUrl,
       audioUrl: null,
       headersPayload: {},
-      title: (msg && msg.title) || entry.title || "",
+      title: currentTitle || mediaDisplayTitle(entry.title) || fallbackTitle,
       duration: Number(msg && msg.duration) || Number(entry.duration) || 0,
       useYtdl: true,
       cacheHit: true,
@@ -1154,7 +1160,7 @@ async function resolveLaunchSource(msg, options = {}) {
     playUrl: pageUrl,
     audioUrl: null,
     headersPayload: {},
-    title: (msg && msg.title) || "",
+    title: currentTitle || fallbackTitle,
     duration: Number(msg && msg.duration) || 0,
     useYtdl: true,
     cacheHit: false,

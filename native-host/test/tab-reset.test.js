@@ -24,6 +24,7 @@ function createBackgroundHarness() {
   const onUpdatedListeners = [];
   const onRemovedListeners = [];
   const onMessageListeners = [];
+  const onBeforeRequestListeners = [];
   const sessionStore = {};
 
   const noop = () => {};
@@ -48,7 +49,7 @@ function createBackgroundHarness() {
       }),
     },
     webRequest: {
-      onBeforeRequest: emptyListener,
+      onBeforeRequest: collect(onBeforeRequestListeners),
       onBeforeSendHeaders: emptyListener,
       onSendHeaders: emptyListener,
       onHeadersReceived: emptyListener,
@@ -103,7 +104,7 @@ function createBackgroundHarness() {
   vm.createContext(sandbox);
   vm.runInContext(code, sandbox, { filename: "background.js" });
 
-  return { bg: sandbox, clock, onUpdatedListeners, onRemovedListeners, onMessageListeners, sessionStore };
+  return { bg: sandbox, clock, onUpdatedListeners, onRemovedListeners, onMessageListeners, onBeforeRequestListeners, sessionStore };
 }
 
 function seedCandidate(bg, tabId, url) {
@@ -228,4 +229,48 @@ describe("tab state reset", () => {
     assert.equal(h.bg.getState(7).videos.length, 1, "an ad iframe must not clear tab media");
     assert.equal(h.bg.getState(7).page.url, "https://www.example.com/show/episode-1");
   });
+});
+it("keeps titles with matching frame media and ignores late scans after a frame route", async (t) => {
+  const h = createBackgroundHarness();
+  const tabId = 95;
+  t.after(() => h.onRemovedListeners[0](tabId));
+  const top = "https://page.example.test/series";
+  const player = "https://player.example.test/episode";
+  const next = "https://player.example.test/next";
+  const media = "https://cdn.example.test/episode.mp4";
+  const send = (frameId, url, route, sequence, src, title) => sendToBackground(h, tabId, {
+    type: "tracks", page: { url, title: frameId ? "Embed page" : "Series headline" },
+    capture: { url, documentStartedAt: 100, route, sequence },
+    videos: src ? [{ src }] : [], mediaTitle: { title, src },
+  }, frameId);
+  await send(0, top, 0, 1, "", "");
+  await send(3, player, 0, 1, media, "Actual episode");
+  await send(8, "https://ad.example.test", 0, 1, "https://ad.example.test/spot.mp4", "Advert");
+  h.onUpdatedListeners[0](tabId, { title: "New generic headline" }, { url: top });
+  assert.equal((await h.bg.buildPayload({ id: tabId, url: top }, media)).title, "Actual episode");
+  assert.equal((await h.bg.buildPayload({ id: tabId, url: top }, "https://cdn.example.test/unseen.mp4")).title, "");
+  await sendToBackground(h, tabId, {
+    type: "spaNavigate", url: next, capture: { url: next, documentStartedAt: 100, route: 1, sequence: 2 },
+  }, 3);
+  await send(3, player, 0, 3, media, "Delayed old episode");
+  assert.equal((await h.bg.buildPayload({ id: tabId, url: top }, media)).title, "");
+  await send(3, next, 1, 4, media, "New episode");
+  assert.equal((await h.bg.buildPayload({ id: tabId, url: top }, media)).title, "New episode");
+  assert.equal(h.bg.getState(tabId).page.url, top);
+  const outgoing = h.bg.buildLaunchPlanMessage(await h.bg.buildPayload({ id: tabId, url: top }, media));
+  const { validateLaunchPlan } = require("../protocol");
+  const validated = validateLaunchPlan(outgoing);
+  assert.equal(validated.ok, true);
+  assert.equal(validated.intent.title, "New episode");
+  assert.equal(validated.intent.candidates.find((candidate) => candidate.url === media).title, "New episode");
+  h.onBeforeRequestListeners[0]({ tabId, frameId: 3, type: "sub_frame", timeStamp: 500, url: player });
+  await send(3, next, 1, 5, media, "Stale document");
+  assert.equal((await h.bg.buildPayload({ id: tabId, url: top }, media)).title, "");
+  assert.equal((await h.bg.buildPayload({ id: tabId, url: top }, "https://ad.example.test/spot.mp4")).title, "Advert");
+  await sendToBackground(h, tabId, {
+    type: "tracks", page: { url: player },
+    capture: { url: player, documentStartedAt: 490, route: 0, sequence: 1, startedAt: 530 },
+    videos: [{ src: media }], mediaTitle: { title: "Iframe reload", src: media },
+  }, 3);
+  assert.equal((await h.bg.buildPayload({ id: tabId, url: top }, media)).title, "Iframe reload");
 });

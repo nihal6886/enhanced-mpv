@@ -409,6 +409,15 @@ function redactStderr(text) {
     .replace(/--demuxer-lavf-o=headers=[^\s]*/gi, "--demuxer-lavf-o=headers=<redacted>");
 }
 
+function mediaDisplayTitle(value) {
+  if (typeof value !== "string") return "";
+  // eslint-disable-next-line no-control-regex -- mpv receives one line of plain text.
+  const title = sanitizeTitle(value.replace(/[\u0000-\u001f\u007f]/g, " ")).replace(/\s+/gu, " ").trim();
+  if (!title || /^(?:[a-z][a-z\d+.-]*:\/\/|blob:|data:|[a-z]:[\\/]|[\\/]|\.{1,2}[\\/])/i.test(title) ||
+      /^(?:www\.|\S+\.(?:m3u8|mpd|m4s|mp4|mkv|webm|mov|ts)(?:[?#]|$))/i.test(title)) return "";
+  return title;
+}
+
 const PER_FILE_OPTIONS = new Set([
   "http-header-fields",
   "force-media-title",
@@ -468,6 +477,8 @@ function loadfilePlan(args) {
 async function loadFileIpc(url, mode, startTime, target, extra) {
     const opts = extra || {};
     const options = { ...(opts.options || {}) };
+    const title = mediaDisplayTitle(opts.title ?? options["force-media-title"]);
+    options["force-media-title"] = title;
     // Popup/content.js already validate resume positions (>3s, >15s duration, <duration-10s).
     // Only apply resumeStart filter for context-menu / auto-intercept launches that bypass popup.
     const start = (opts.startTimeSource && opts.startTimeSource !== "none") ? Math.floor(startTime) : resumeStart(startTime, opts.duration);
@@ -511,8 +522,14 @@ async function loadFileIpc(url, mode, startTime, target, extra) {
         throw new Error("ipc loadfile rejected");
       }
     }
-    await sendScriptMessage("enhanced-mpv-loading", target, 1000, sanitizeTitle(opts.title || ""));
-    if (mode !== "append" && mode !== "append-play") {
+    if (mode === "replace") {
+      // A play event can precede or follow the reply. The loader only applies
+      // the hint to the new playlist entry, even if another item starts first.
+      const entryId = r.data?.playlist_entry_id ??
+        (await sendIpc(["get_property", "playlist/0/id"], target, 300).catch(() => null))?.data;
+      if (Number.isSafeInteger(entryId)) {
+        await sendScriptMessage("enhanced-mpv-loading", target, 300, title, String(entryId)).catch(() => {});
+      }
       await sendIpc(["set_property", "pause", false], target, 500).catch(() => {});
     }
     return true;
@@ -523,6 +540,7 @@ async function loadFileIpc(url, mode, startTime, target, extra) {
 // the relay helpers) is gone: launchThin and launchPlanned own the process
 // lifecycle through players.js now.
 module.exports = {
+  mediaDisplayTitle,
   findMpv: resolveMpvBin,
   resolveMpvBin,
   isNativeMpv,

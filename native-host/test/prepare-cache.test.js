@@ -244,6 +244,8 @@ describe("prepare cache", () => {
     }
 
     // A click consumes the same file and keeps the raw playlist as fallback.
+    intent.title = "Series page";
+    intent.candidates[0].title = "Prepared episode";
     const prepared = prepare.preparedResults(intent, {}, { cacheDir, now: 5001 });
     assert.equal(prepared[0].synthesizedLocalPath, localPath);
     const plan = await buildPlan(intent, {}, {
@@ -253,6 +255,8 @@ describe("prepare cache", () => {
     });
     assert.equal(plan.primary.kind, "hls-synthesized");
     assert.equal(plan.primary.localPath, localPath);
+    assert.equal(plan.primary.title, "Prepared episode");
+    assert.equal(plan.fallbacks[0].title, "Prepared episode");
     assert.equal(plan.primary.audioFiles.length, 1);
     assert.equal(plan.primary.subs.length, 1);
     assert.equal(plan.primary.subs[0].url, "https://pages.example.test/subs/en.vtt");

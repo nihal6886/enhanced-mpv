@@ -92,6 +92,7 @@ local raw_stage_status = ""
 -- Stage telemetry lives in the window titlebar instead of an ASS pill.
 local last_window_title = nil
 local saved_title_template = nil
+local load_title = { entry_id = nil, hint = nil, pending_id = nil, pending_hint = nil }
 -- Odometer columns: [1] ones (a spring chasing an integer), [2] tens (derived).
 local cols = { { pos = 0, vel = 0 }, { pos = 0, vel = 0 } }
 local cache_x, cache_y = 0, 0
@@ -338,14 +339,29 @@ local function remove_overlay()
     visible = false
     cold_armed, fade_started = false, nil
 end
--- The base name shown before the stage suffix: the launcher's forced title
--- wins, then mpv's own media title, then the product name.
+local function display_title(value)
+    local title = type(value) == "string" and value:match("^%s*(.-)%s*$") or ""
+    if title == "" or title:find("^[%a][%w+.-]*://") or title:find("^[/\\]") or
+        title:find("^%a:[/\\]") or title:find("^%.%.?[/\\]") then return nil end
+    local filename = mp.get_property("filename", "")
+    local path = mp.get_property("path", "")
+    if title == filename or title == path or title:lower():match("^enhanced%-mpv%-[%w%-]+%.m3u8$") then
+        return nil
+    end
+    return title
+end
+
 local function resolve_base_title()
-    local forced = mp.get_property("force-media-title", "") or ""
-    if forced ~= "" then return forced end
-    local media = mp.get_property("media-title", "") or ""
-    if media ~= "" then return media end
-    return "Enhanced MPV"
+    if load_title.hint then return load_title.hint end
+    local forced = display_title(mp.get_property("force-media-title", ""))
+    if forced then
+        if file_loaded then load_title.hint = forced end
+        return forced
+    end
+    if file_loaded then
+        load_title.metadata = display_title(mp.get_property("media-title", "")) or load_title.metadata
+    end
+    return load_title.metadata or "Enhanced MPV"
 end
 
 -- While the loader is up the window title reads "<name> · Buffering…", so the
@@ -356,7 +372,8 @@ local function update_titlebar_stage()
         saved_title_template = mp.get_property("title", "") or ""
     end
     local stage = CORE.stage_title(raw_stage_status, file_loaded, tracks_ready)
-    local next_title = resolve_base_title() .. " \194\183 " .. stage
+    local base = resolve_base_title():gsub("%$", "$$")
+    local next_title = base .. " \194\183 " .. stage
     if next_title ~= last_window_title then
         last_window_title = next_title
         mp.set_property("title", next_title)
@@ -367,11 +384,7 @@ end
 function restore_titlebar()
     if last_window_title == nil then return end
     last_window_title = nil
-    if saved_title_template and saved_title_template:find("${", 1, true) then
-        mp.set_property("title", saved_title_template)
-    else
-        mp.set_property("title", resolve_base_title())
-    end
+    if saved_title_template ~= nil then mp.set_property("title", saved_title_template) end
     saved_title_template = nil
 end
 
@@ -831,7 +844,14 @@ arm_cold = function(restart)
     timer = mp.add_timeout(0.001, first_tick)
 end
 
-mp.register_event("start-file", function()
+mp.register_event("start-file", function(event)
+    local entry_id = type(event) == "table" and event.playlist_entry_id or nil
+    load_title.entry_id = entry_id
+    load_title.metadata = nil
+    load_title.hint = entry_id ~= nil and entry_id == load_title.pending_id and load_title.pending_hint or nil
+    if entry_id == nil or (load_title.pending_id and entry_id >= load_title.pending_id) then
+        load_title.pending_id, load_title.pending_hint = nil, nil
+    end
     start_file_seen = true
     if end_file_timer then end_file_timer:kill(); end_file_timer = nil end
     file_loaded, tracks_ready, current_frame_ready = false, false, false
@@ -842,10 +862,12 @@ mp.register_event("start-file", function()
     -- Arm here so a fresh CLI launch and an IPC replacement both draw while
     -- the window is visible but no video frame exists yet.
     arm_cold(true)
+    update_titlebar_stage()
 end)
 mp.register_event("file-loaded", function()
     file_loaded = true
     set_progress(32)
+    update_titlebar_stage()
 end)
 mp.observe_property("track-list", "native", function(_, value)
     if type(value) == "table" and #value > 0 then
@@ -905,7 +927,16 @@ mp.register_event("end-file", on_end_file)
 mp.register_event("shutdown", cleanup)
 
 -- Hosts may arm early too; start-file is the reliable cold and reuse fallback.
-mp.register_script_message("enhanced-mpv-loading", function() arm_cold(true) end)
+mp.register_script_message("enhanced-mpv-loading", function(title, entry_id)
+    local id = tonumber(entry_id)
+    if not id then return end
+    if id == load_title.entry_id then
+        load_title.hint = display_title(title) or load_title.hint
+        update_titlebar_stage()
+    elseif not load_title.entry_id or id > load_title.entry_id then
+        load_title.pending_id, load_title.pending_hint = id, display_title(title)
+    end
+end)
 mp.register_script_message("loading-screen-status", function(status)
     raw_stage_status = tostring(status or "")
     update_titlebar_stage()

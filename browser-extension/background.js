@@ -615,6 +615,82 @@ function touchFrameGraph(state, details) {
   return node;
 }
 
+function meaningfulMediaTitle(value) {
+  if (typeof value !== "string") return "";
+  const title = value.slice(0, 4096).replace(/[\p{Cc}\s]+/gu, " ").trim();
+  if (!title || /^(?:[a-z][a-z\d+.-]*:\/\/|blob:|data:|[a-z]:[\\/]|[\\/]|\.{1,2}[\\/])/i.test(title) ||
+      /^(?:www\.|\S+\.(?:m3u8|mpd|m4s|mp4|mkv|webm|mov|ts)(?:[?#]|$))/i.test(title)) return "";
+  return title.slice(0, 300);
+}
+
+// Scans can finish in a different order than they started. Frame ownership
+// follows the document and its SPA revision, with scan order inside a revision.
+function acceptMediaCapture(state, msg, sender, kind) {
+  const capture = msg.capture;
+  if (!capture) return true;
+  const { url, documentStartedAt, route, sequence, startedAt } = capture;
+  if (typeof url !== "string" || !url || url.length > 4096 ||
+      !Number.isFinite(documentStartedAt) || !Number.isSafeInteger(route) || !Number.isSafeInteger(sequence)) return false;
+  const frameId = sender.frameId ?? 0;
+  if (documentStartedAt <= (state.previousTitleDocuments?.[frameId] || 0) ||
+      (Number.isFinite(startedAt) && startedAt < (state.titleResetAt || 0))) return false;
+  const frame = frameGraphNode(state, frameId);
+  const before = frame.titleCapture;
+  if (documentStartedAt <= (frame.previousTitleDocument || 0) ||
+      (Number.isFinite(startedAt) && startedAt < (frame.titleNavigationAt || 0))) return false;
+  if (before && (documentStartedAt < before.documentStartedAt ||
+      (documentStartedAt === before.documentStartedAt && route < before.route))) return false;
+  if (!before || documentStartedAt !== before.documentStartedAt || route !== before.route) {
+    frame.mediaTitle = null;
+    frame.youtubeTitle = null;
+    frame.titleCapture = { documentStartedAt, route, url };
+  } else if (before.url !== url || sequence <= (before[kind] || 0)) {
+    return false;
+  }
+  frame.titleCapture[kind] = sequence;
+  frame.updatedAt = Date.now();
+  return true;
+}
+
+function setFrameMediaTitle(frame, evidence, msg) {
+  const title = meaningfulMediaTitle(evidence?.title);
+  if (!title) {
+    frame.mediaTitle = null;
+    return;
+  }
+  const graphs = (Array.isArray(msg.playerGraphs) ? msg.playerGraphs : []).slice(0, 16).filter(Boolean);
+  const src = typeof evidence.src === "string" ? evidence.src : "";
+  const matching = graphs.filter((graph) => graph.masterUrl === src ||
+    (Array.isArray(graph.levels) && graph.levels.some((level) => level?.url === src)));
+  const manifestUrls = (Array.isArray(msg.pageResources) ? msg.pageResources : [])
+    .filter((resource) => resource?.type === "manifest").map((resource) => resource.url);
+  const graph = matching.length === 1 ? matching[0] : src.startsWith("blob:") && graphs.length === 1 ? graphs[0] : null;
+  const singleManifest = src.startsWith("blob:") && !graphs.length && new Set(manifestUrls).size === 1
+    ? manifestUrls[0] : "";
+  const levels = Array.isArray(graph?.levels) ? graph.levels.slice(0, 16) : [];
+  const urls = [src, singleManifest, graph?.masterUrl, ...levels.map((level) => level?.url)]
+    .filter((url) => typeof url === "string" && url.length <= 4096 && /^https?:\/\//i.test(url));
+  frame.mediaTitle = { title, urls: [...new Set(urls)] };
+}
+
+function titleForCapturedVideo(state, video) {
+  if (!video?.url) return "";
+  const frame = frameGraphFor(state, video.frameId ?? 0);
+  if (!frame) return "";
+  const youtube = frame.youtubeTitle;
+  if (youtube?.urls.includes(video.url)) return youtube.title;
+  if (frame.mediaTitle?.urls.includes(video.url)) return frame.mediaTitle.title;
+  return "";
+}
+
+function titleForPage(state, url) {
+  const frame = frameGraphFor(state, 0);
+  if (frame?.titleCapture?.url !== url || typeof url !== "string" || !url) return "";
+  if (youtubeVideoIdFromUrl(url) && frame.youtubeTitle) return frame.youtubeTitle.title;
+  if (/\.(?:m3u8|mpd|mp4|mkv|webm|mov|ts)(?:[?#]|$)/i.test(url)) return "";
+  return frame.mediaTitle?.title || "";
+}
+
 function updateFrameGraphFromTracks(state, msg, sender) {
   const frameId = sender && Number.isInteger(sender.frameId) ? sender.frameId : 0;
   const node = frameGraphNode(state, frameId);
@@ -649,6 +725,7 @@ function updateFrameGraphFromTracks(state, msg, sender) {
       language: String(track.srclang || "").slice(0, 20),
       label: String(track.label || "").slice(0, 60),
     }));
+  if (msg.mediaTitle) setFrameMediaTitle(node, msg.mediaTitle, msg);
   const audioLanguage = String((msg.nowPlaying && msg.nowPlaying.audioLang) || (active && active.audioLang) || "");
   node.audioTrack = normalizeAudioTrack({ language: audioLanguage }) || node.audioTrack;
   node.updatedAt = Date.now();
@@ -983,10 +1060,15 @@ function viewState(tabId, pageUrl) {
   const videos = [...byPath.values()].sort(
     (a, b) => effectiveVideoScore(b, rankContext) - effectiveVideoScore(a, rankContext)
   );
+  const displayVideos = item ? [item, ...videos] : videos;
   return {
-    videos: item ? [item, ...videos] : videos,
+    videos: displayVideos.map((video) => ({
+      ...video,
+      title: video === item ? titleForPage(state, item.url) : titleForCapturedVideo(state, video),
+    })),
     subs: state.subs,
     page: state.page,
+    mediaTitle: titleForPage(state, pageUrl || state.page.url),
   };
 }
 
@@ -2684,6 +2766,16 @@ function updateBadge(tabId) {
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
+    if (details.type === "sub_frame" && Number.isInteger(details.frameId) &&
+        Number.isFinite(details.timeStamp)) {
+      const node = frameGraphNode(getState(details.tabId), details.frameId);
+      node.mediaTitle = null;
+      node.youtubeTitle = null;
+      node.previousTitleDocument = node.titleCapture?.documentStartedAt || node.previousTitleDocument;
+      node.titleNavigationAt = Math.floor(details.timeStamp);
+      node.updatedAt = Date.now();
+      void persist(details.tabId);
+    }
     if (!CAPTURE_HINT_RE.test(details.url) && !looksLikeSegmentPath(details.tabId, details.url)) return;
     const url = details.url;
     const state = getState(details.tabId);
@@ -2891,10 +2983,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     if (msg.type === "tracks") {
       const state = getState(tabId);
+      if (!acceptMediaCapture(state, msg, sender, "tracks")) {
+        sendResponse({ ok: true, ignored: true }); return;
+      }
       if (msg.nowPlaying && typeof msg.nowPlaying === "object") state.nowPlaying = msg.nowPlaying;
-      if (msg.page) {
+      if (msg.page && (sender.frameId ?? 0) === 0) {
         state.page = {
-          title: msg.page.title || state.page.title,
+          ...state.page,
+          title: meaningfulMediaTitle(msg.page.title),
           url: msg.page.url || state.page.url,
         };
       }
@@ -2917,10 +3013,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (v.src) addVideo(tabId, v.src, { type: "media", frameId: sender.frameId ?? v.frameId, currentTime: v.currentTime, duration: v.duration });
       }
       if (msg.pageResources && Array.isArray(msg.pageResources)) {
-        state.pageResources = msg.pageResources;
+        if ((sender.frameId ?? 0) === 0) state.pageResources = msg.pageResources;
         for (const res of msg.pageResources) {
           if (res.type === "manifest") {
-            addVideo(tabId, res.url, { type: "performance", frameId: null });
+            addVideo(tabId, res.url, { type: "performance", frameId: sender.frameId });
           } else if (res.type === "subtitle") {
             addSub(tabId, res.url, {});
           }
@@ -2964,6 +3060,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === "mediaObserved") {
       const state = getState(tabId);
+      if (!acceptMediaCapture(state, msg, sender, "media")) {
+        sendResponse({ ok: true, ignored: true }); return;
+      }
       if (msg.nowPlaying && typeof msg.nowPlaying === "object") state.nowPlaying = msg.nowPlaying;
       if (msg.kind === "mse") {
         state.mse = true;
@@ -2994,15 +3093,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "spaNavigate") {
-      // Only the top frame owns the tab's route. A pushState from an ad or an
-      // embedded player iframe must not wipe the main frame's media captures.
-      if (sender.frameId != null && sender.frameId !== 0) {
+      const state = getState(tabId);
+      const frameId = sender.frameId ?? 0;
+      const url = String(msg.url || "");
+      const previous = state.frameGraph.get(String(frameId));
+      const priorUrls = previous?.mediaTitle?.urls || [];
+      if ((frameId !== 0 && !msg.capture) || !acceptMediaCapture(state, msg, sender, "navigation")) {
         sendResponse({ ok: true, ignored: true }); return;
       }
-      const state = getState(tabId);
-      const url = String(msg.url || "");
-      if (url && url !== state.page.url) {
+      if (frameId !== 0) {
+        const bodies = manifestBodyCache.get(tabId);
+        for (const mediaUrl of priorUrls) bodies?.delete(mediaUrl);
+        void persist(tabId);
+      } else if (url && url !== state.page.url) {
         resetTabState(tabId, { reason: "spa-route", preserveTelemetry: { url, origin: safeOrigin(url) } });
+        const fresh = getState(tabId);
+        fresh.titleResetAt = msg.capture?.startedAt || Date.now();
+        fresh.previousTitleDocuments = state.previousTitleDocuments;
+        acceptMediaCapture(fresh, msg, sender, "navigation");
+        void persist(tabId);
         void maybePrewarmYoutubeUrl(url);
       }
       sendResponse({ ok: true }); return;
@@ -3027,6 +3136,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const frameIds = new Set([0]);
         if (state.frameResources && typeof state.frameResources.keys === "function") {
           for (const frameId of state.frameResources.keys()) frameIds.add(frameId);
+        }
+        for (const frame of state.frameGraph.values()) {
+          if (Number.isInteger(frame.frameId)) frameIds.add(frame.frameId);
         }
         await Promise.all([...frameIds].map((frameId) =>
           chrome.tabs.sendMessage(id, { type: "scan" }, { frameId }).catch(() => null)
@@ -3158,15 +3270,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const state = getState(tabId);
       const data = msg.data;
       if (data && data.videoStreams) {
-        state.page.title = data.title || state.page.title;
-        if (Object.prototype.hasOwnProperty.call(data, "selectedAudioTrack")) {
+        const frameId = sender.frameId ?? 0;
+        const routeUrl = msg.capture?.url || sender.url || state.page.url;
+        const currentId = youtubeVideoIdFromUrl(routeUrl);
+        if ((msg.capture && (!currentId || currentId !== data.videoId)) ||
+            !acceptMediaCapture(state, msg, sender, "youtube")) {
+          sendResponse({ ok: true, ignored: true }); return;
+        }
+        const title = currentId && currentId === data.videoId ? meaningfulMediaTitle(data.title) : "";
+        if (title) {
+          const node = frameGraphNode(state, frameId);
+          node.youtubeTitle = {
+            title,
+            urls: data.videoStreams.length
+              ? data.videoStreams.slice(0, MAX_CANDIDATES_PER_TAB).map((stream) => stream.url)
+              : node.youtubeTitle?.urls || [],
+          };
+          node.updatedAt = Date.now();
+        }
+        if (frameId === 0 && Object.prototype.hasOwnProperty.call(data, "selectedAudioTrack")) {
           state.page.selectedAudioTrack = normalizeAudioTrack(data.selectedAudioTrack);
         }
         for (const stream of data.videoStreams) {
           const headers = pageCaptureHeaders(state);
           addVideo(tabId, stream.url, {
             type: "youtube-extracted",
-            frameId: null,
+            frameId,
             headers,
             currentTime: 0,
             duration: stream.approxDuration / 1000,
@@ -3201,7 +3330,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             addAudioStream(tabId, audio.url, {
               source: "youtube-extracted",
               headers,
-              frameId: null,
+              frameId,
               bitrate: audio.bitrate,
               audioTrack: audio.audioTrack,
               audioIsDefault: audio.audioIsDefault,
@@ -3348,7 +3477,7 @@ function bestAudioForVideo(state, video, selectedTrack) {
   return ordered[0] || null;
 }
 
-function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
+function candidateFromVideo(state, video, pageTitle, selectedAudioTrack) {
   if (!video || !video.url) return null;
   const headers = video.headers || {};
   const info = video.manifestInfo || null;
@@ -3389,7 +3518,8 @@ function candidateFromVideo(state, video, titleFallback, selectedAudioTrack) {
     referer: headers.referer || "",
     userAgent: headers.userAgent || "",
     cookies: headers.cookie || "",
-    title: video.title || titleFallback || "",
+    title: titleForCapturedVideo(state, video) ||
+      (video.type === "ytdlp" ? titleForPage(state, video.url) || meaningfulMediaTitle(pageTitle) : ""),
     language: typeof video.language === "string"
       ? video.language
       : (video.audioTrack && typeof video.audioTrack.language === "string" ? video.audioTrack.language : ""),
@@ -3425,7 +3555,7 @@ function videoNeedsSeparateAudio(state, video, videos) {
         isSplitAudioEligibleVideo(video, state.audioStreams, videos)));
 }
 
-function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrack) {
+function rankedCandidates(state, selectedVideo, selectedAudioTrack) {
   if (!selectedVideo) return [];
   const selectedKey = selectedVideo.url.split("?")[0];
   const videos = state.videos || [];
@@ -3439,7 +3569,7 @@ function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrac
     if (!video || typeof video.url !== "string" || !video.url) continue;
     if (seenUrls.has(video.url)) continue;
     seenUrls.add(video.url);
-    const candidate = candidateFromVideo(state, video, titleFallback, selectedAudioTrack);
+    const candidate = candidateFromVideo(state, video, "", selectedAudioTrack);
     if (!candidate) continue;
     displaySources.push({ source: video, candidate });
   }
@@ -3480,7 +3610,7 @@ function rankedCandidates(state, selectedVideo, titleFallback, selectedAudioTrac
   for (const audio of rawAudioPool) {
     if (!audio || typeof audio.url !== "string" || !audio.url || seenUrls.has(audio.url)) continue;
     seenUrls.add(audio.url);
-    const mapped = candidateFromVideo(state, audio, titleFallback, selectedAudioTrack);
+    const mapped = candidateFromVideo(state, audio, "", selectedAudioTrack);
     if (mapped) audioCandidates.push(mapped);
   }
 
@@ -3603,8 +3733,8 @@ async function buildPayload(tab, url, extra) {
     audioHeaders = { ...(selectedVideo?.headers || {}), ...((audioVideo && audioVideo.headers) || {}) };
   }
 
-  const title = (tab && tab.title) || state.page.title || "";
-  const candidates = rankedCandidates(state, selectedVideo, title, selectedAudioTrack);
+  const title = titleForCapturedVideo(state, selectedVideo) || (selected === pageUrl ? titleForPage(state, pageUrl) : "");
+  const candidates = rankedCandidates(state, selectedVideo, selectedAudioTrack);
   const qualities = selectedVideo ? buildQualityTiers(selectedVideo, manifestInfo) : [];
   // nowPlaying is forwarded to the plan worker; keep it free of the frame URL
   // (it can carry signed query tokens) and of anything not needed to plan.
@@ -4712,7 +4842,15 @@ async function persist(tabId) {
     requestMeta: Object.fromEntries(state.requestMeta || []),
     segmentEvidence: Object.fromEntries(state.segmentEvidence || []),
     frameResources: Object.fromEntries(state.frameResources || []),
-    frameGraph: Object.fromEntries(state.frameGraph || []),
+    frameGraph: Object.fromEntries([...state.frameGraph].map(([key, node]) => {
+      const saved = { ...node };
+      // Live title ownership uses exact URLs and document revisions. A worker
+      // restart gets fresh evidence from the content scripts.
+      delete saved.mediaTitle;
+      delete saved.youtubeTitle;
+      delete saved.titleCapture;
+      return [key, saved];
+    })),
     adUrls: [...(state.adUrls || [])],
   };
   try {
@@ -4941,8 +5079,8 @@ function youtubeVideoIdFromUrl(value) {
   try {
     const url = new URL(value);
     if (url.hostname === "youtu.be") return url.pathname.split("/").filter(Boolean)[0] || null;
-    if (!/(^|\.)youtube\.com$/i.test(url.hostname)) return null;
-    return url.searchParams.get("v") || url.pathname.match(/^\/(?:shorts|live)\/([^/?]+)/)?.[1] || null;
+    if (!/(^|\.)youtube(?:-nocookie)?\.com$/i.test(url.hostname)) return null;
+    return url.searchParams.get("v") || url.pathname.match(/^\/(?:shorts|live|embed)\/([^/?]+)/)?.[1] || null;
   } catch {
     return null;
   }
@@ -5001,7 +5139,12 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (isRealNavigation(tabId, change)) {
     // The document is gone, so its telemetry is gone with it. Only a same-origin
     // pushState (spaNavigate) keeps nowPlaying/lastLaunch alive.
+    const previous = getState(tabId);
     resetTabState(tabId, { reason: navigationResetReason(tabId, change), preserveTelemetry: null });
+    const state = getState(tabId);
+    state.titleResetAt = Date.now();
+    state.previousTitleDocuments = Object.fromEntries([...previous.frameGraph].map(([frameId, frame]) =>
+      [frameId, frame.titleCapture?.documentStartedAt || previous.previousTitleDocuments?.[frameId] || 0]));
   }
   const tabUrl = (change && change.url) || (tab && tab.url) || "";
   if (tabUrl) {
@@ -5009,7 +5152,7 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   }
   if (change.title) {
     const s = getState(tabId);
-    s.page.title = change.title;
+    s.page.title = meaningfulMediaTitle(change.title);
   }
 });
 

@@ -163,7 +163,10 @@ function bindList(el) {
     }
     const row = e.target.closest(".stream-row");
     const radio = row && row.querySelector('input[type="radio"]');
-    if (radio) radio.checked = true;
+    if (radio) {
+      radio.checked = true;
+      if (el === $("videos")) showSelectedMediaTitle();
+    }
   });
 }
 
@@ -323,11 +326,31 @@ function needsAudioScan(state) {
 
 let lastState = null;
 
+function showSelectedMediaTitle(state = lastState) {
+  const heading = $("pageTitle");
+  if (!heading) return;
+  const radio = $("videos").querySelector('input[type="radio"]:checked');
+  const selected = state?.videos?.[radio ? Number(radio.value) : 0];
+  const title = (selected ? selected.title : state?.mediaTitle) || "";
+  heading.hidden = !title;
+  if (heading.textContent !== title) {
+    heading.textContent = title;
+    heading.setAttribute("aria-expanded", "false");
+  }
+}
+
+$("pageTitle")?.addEventListener("click", () => {
+  const heading = $("pageTitle");
+  heading.setAttribute("aria-expanded", String(heading.getAttribute("aria-expanded") !== "true"));
+});
+$("videos").addEventListener("change", () => showSelectedMediaTitle());
+
 function applyPopupState(state) {
   const videos = (state && Array.isArray(state.videos)) ? state.videos : [];
   const subs = (state && Array.isArray(state.subs)) ? state.subs : [];
   renderList($("videos"), videos, "None yet. Play the page video once.", "video-stream");
   renderList($("subs"), subs, "None captured.", "sub-stream");
+  showSelectedMediaTitle(state);
   if ($("count")) $("count").textContent = String(videos.length + subs.length);
 }
 
@@ -335,7 +358,6 @@ async function load() {
   const tab = await activeTab();
   popupTabId = tab && tab.id != null ? tab.id : null;
   if (tab) {
-    if ($("pageTitle")) $("pageTitle").textContent = tab.title || tab.url || "";
     let state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
     if (needsAudioScan(state)) {
       const rescanned = await chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url });
