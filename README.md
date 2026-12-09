@@ -220,7 +220,7 @@ Two adjustments keep the ranking honest. A muxed master gains 1500 when the tab 
 - **Probe race.** The host races up to three video candidates and reserves up to two audio slots. The default audio grace is 400 ms. On the signed-HLS verification path, the host checks the chosen variant and requests a range from its first segment.
 - **Zero-probe handoff.** Manifest bodies captured from `fetch()` and `XMLHttpRequest` are parsed in memory, and live HLS.js and Shaka graphs supply exact masters, levels, paired audio and subtitle tracks, so many clicks need no HTTP probe at all.
 - **Token horizon.** [`token-horizon.js`](browser-extension/shared/token-horizon.js) reads the expiry already inside a signed URL and skips preparing anything about to die.
-- **Discounted Gaussian Thompson sampling.** The router samples playback strategies using the host’s history and a player/CDN archetype prior during cold start. For a spawned planned launch it discounts history once, scores each attempted rung on its own outcome, and credits the first-frame winner with zero failovers. A repeatedly underperforming synthesized master can lose its pinned first position. [Routing implementation](native-host/origin-strategy.js)
+- **Discounted Gaussian Thompson sampling.** The router samples playback strategies using the host’s history and a player/CDN archetype prior during cold start. For a planned launch it discounts history once, scores each attempted rung on its own outcome, and credits the first-frame winner with zero failovers. A repeatedly underperforming synthesized master can lose its pinned first position. [Routing implementation](native-host/origin-strategy.js)
 - **Failover ladder.** The winner is rung one. If it dies, mpv moves to the next rung, and the page itself stays as the last rung so a fresh signature can be minted.
 
 ![Example of per-rung credit after split-HLS failover](docs/images/rung-credit.svg)
@@ -645,7 +645,7 @@ The measurements below come from repository verification runs. Host playback eve
 | 144 Hz frame pacing on real hardware | Not measured |
 | Linux, macOS, Firefox runtime | Not verified |
 
-For local outcomes, run `node scripts/live/summarize-launch-data.js`. It groups spawned planned launches by primary kind, failover and first-frame time, and counts no-frame cases by the first failed rung’s bounded reason and observed HTTP status. Missing observations stay unknown. Standby reuse bypasses this outcome recorder.
+For local outcomes, run `node scripts/live/summarize-launch-data.js`. It groups planned launches by primary kind, failover and first-frame time, and counts no-frame cases by the first failed rung’s bounded reason and observed HTTP status. Missing observations stay unknown. Reused standby players contribute an outcome too. The host credits the strategy when the playlist entry identifies which rung rendered.
 
 `node scripts/benchmark-launch.js --runs=25` measures mock transport dispatch only. It is not a launch-latency benchmark. Full write-ups live in [`docs/`](docs).
 
