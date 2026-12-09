@@ -7,6 +7,41 @@ const os = require("os");
 const path = require("path");
 const { launchThin, pageUrlForState, launchPlanned } = require("../index");
 const players = require("../players");
+const { EventEmitter } = require("node:events");
+const { randomUUID } = require("node:crypto");
+const net = require("node:net");
+const { loadFileIpc } = require("../mpv-launcher");
+
+it("logs only loadfile operation, mode and outcome across an indexed-to-legacy retry", async (t) => {
+  const opaque = randomUUID();
+  const url = "https://media.example.test/" + opaque;
+  const options = { "http-header-fields": opaque };
+  const logs = [];
+  const commands = [];
+  t.mock.method(fs, "appendFileSync", (_file, line) => logs.push(line));
+  t.mock.method(net, "connect", () => {
+    const socket = new EventEmitter();
+    socket.end = socket.destroy = () => {};
+    socket.write = (body) => {
+      const { command, request_id } = JSON.parse(body);
+      let error = "success";
+      if (command[0] === "loadfile") {
+        commands.push(command);
+        error = (command.length === 5 ? "invalid parameter " : "rejected ") + opaque;
+      }
+      socket.emit("data", JSON.stringify({ request_id, error, data: opaque }) + "\n");
+    };
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  });
+  const failure = await loadFileIpc(url, "replace", 0, "fake", { options }).catch((error) => error);
+  assert.equal(failure instanceof Error && !failure.message.includes(opaque), true);
+  assert.equal(commands.length, 2);
+  assert.equal(commands.every((command) => command[1] === url && command.at(-1)["http-header-fields"] === opaque), true);
+  assert.deepEqual(commands.map((command) => command.length), [5, 4]);
+  assert.equal(logs.length, 2);
+  assert.equal(logs.every((line) => /^\[[^\]]+\] loadfile mode=replace form=(indexed|legacy) outcome=rejected\n$/.test(line)), true);
+});
 
 const PAGE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw&token=SECRET";
 
@@ -74,6 +109,34 @@ describe("launchThin player registry", () => {
         pageUrl: "https://www.youtube.com/watch",
         ...overrides,
       }],
+    });
+  }
+
+  for (const replacement of [false, true]) {
+    it("reuses the player and requires a new playlist id before attaching sidecars: " + replacement, async () => {
+      const sent = [];
+      writeLivePlayer();
+      const url = resolvedSource().playUrl;
+      let id = 1;
+      const deps = baseDeps(registryFile, {
+        fileLoadedWaitMs: 35,
+        fileLoadedPollMs: 10,
+        resolveLaunchSource: async () => ({
+          ...resolvedSource(), subtitles: [{ url: "https://media.example.test/en.vtt", language: "en" }],
+        }),
+        materializeSubtitles: async () => ["reused.en.srt"],
+        loadFileIpc: async () => { if (replacement) id += 1; return true; },
+        sendIpc: async (command) => {
+          sent.push(command);
+          if (command[1] === "pid") return { error: "success", data: 4321 };
+          if (command[1] === "playlist") return { error: "success", data: [{ id, filename: url, playing: true }] };
+          if (command[1] === "time-pos") return { error: "success", data: 0 };
+          return { error: "success" };
+        },
+      });
+      const result = await launchThin({ url: "https://page.example.test/watch" }, deps);
+      assert.equal(result.reused, true);
+      assert.equal(sent.filter(([operation]) => operation === "sub-add").length, replacement ? 1 : 0);
     });
   }
 
@@ -319,10 +382,13 @@ describe("standby player reuse", () => {
   it("launchPlanned supervises a reused standby, attaching subs and audio before ended", async () => {
     const pipe = writeStandby();
     const sent = [];
+    let loaded = false;
     const session = {
       send(command) {
         sent.push(command);
         const name = command[0] === "get_property" ? command[1] : "";
+        if (name === "playlist") return Promise.resolve({ error: "success", data: loaded
+          ? [{ id: 2, filename: "https://cdn.example.test/video.m3u8", playing: true }] : [] });
         if (name === "pid") return Promise.resolve({ error: "success", data: 7001 });
         if (name === "time-pos") return Promise.resolve({ error: "success", data: 3.5 });
         if (name === "idle-active") return Promise.resolve({ error: "success", data: true });
@@ -330,6 +396,7 @@ describe("standby player reuse", () => {
       },
       batchSend(commands) {
         sent.push(...commands);
+        if (commands.some(([operation]) => operation === "loadfile")) loaded = true;
         return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
       },
       close() { /* the standby keeps running */ },
@@ -463,12 +530,15 @@ describe("standby player reuse", () => {
   it("relays header-bearing audio when a standby is reused without global headers", async () => {
     const pipe = writeStandby();
     const sent = [];
+    let loaded = false;
     const relayCalls = [];
     const stopped = [];
     const session = {
       send(command) {
         sent.push(command);
         const name = command[0] === "get_property" ? command[1] : "";
+        if (name === "playlist") return Promise.resolve({ error: "success", data: loaded
+          ? [{ id: 2, filename: "https://cdn.example.test/video.m3u8", playing: true }] : [] });
         if (name === "pid") return Promise.resolve({ error: "success", data: 7001 });
         if (name === "time-pos") return Promise.resolve({ error: "success", data: 3.5 });
         if (name === "idle-active") return Promise.resolve({ error: "success", data: true });
@@ -476,6 +546,7 @@ describe("standby player reuse", () => {
       },
       batchSend(commands) {
         sent.push(...commands);
+        if (commands.some(([operation]) => operation === "loadfile")) loaded = true;
         return Promise.resolve(commands.map(() => ({ error: "success", data: null })));
       },
       close() { /* the standby keeps running */ },

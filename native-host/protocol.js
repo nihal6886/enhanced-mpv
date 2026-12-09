@@ -2,6 +2,7 @@
 
 const os = require("os");
 const path = require("path");
+const { PLAYER_ARCHETYPES } = require("../browser-extension/shared/player-taxonomy.js");
 
 const MAX_MESSAGE = 1024 * 1024;
 const SYNTHESIZED_MASTER_RE = /^enhanced-mpv-[A-Za-z0-9_-]+\.m3u8$/;
@@ -352,6 +353,7 @@ function validateLaunchPlan(msg, options = {}) {
   const intent = {
     pageUrl: isSafePlanUrl(rawIntent.pageUrl, strictUrlPolicy) ? String(rawIntent.pageUrl) : "",
     tabId: finite(rawIntent.tabId),
+    playerArchetype: PLAYER_ARCHETYPES.includes(rawIntent.playerArchetype) ? rawIntent.playerArchetype : "unknown",
     // The planned launch names its window after this, not after the temp master.
     title: cleanText(rawIntent.title, 300),
     candidates,

@@ -261,8 +261,11 @@ describe("click-path latency regression locks", () => {
         if (command[0] === "get_property" && command[1] === "idle-active") {
           return { error: "success", data: !loaded };
         }
-        if (command[0] === "get_property" && command[1] === "filename") {
-          return { error: "success", data: loaded ? "https://cdn.example.test/video.mp4" : "" };
+        if (command[0] === "get_property" && command[1] === "playlist") {
+          return { error: "success", data: [{ id: 1, filename: "https://cdn.example.test/video.mp4", playing: loaded }] };
+        }
+        if (command[0] === "get_property" && command[1] === "time-pos") {
+          return { error: "success", data: loaded ? 0 : null };
         }
         return { error: "success", data: null };
       },
@@ -419,10 +422,10 @@ describe("click-path latency regression locks", () => {
     }
   });
 
-  it("falls back to ytdl_hook when every warm-cache caption download fails", async () => {
+  it("falls back to ytdl_hook when every warm-cache caption download fails on non-YouTube pages", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-warm-subs-fail-"));
     let spawnArgs = null;
-    const page = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+    const page = "https://player.example.test/watch";
     const deps = {
       registryFile: path.join(dir, "players.json"),
       lockTimeoutMs: 500,

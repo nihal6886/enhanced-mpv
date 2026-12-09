@@ -8,9 +8,41 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const { randomUUID } = require("node:crypto");
+const { scheduleStartupSweep } = require("../index");
 const { materializeSubtitles, subtitleSkipReason } = require("../mpv-launcher");
 
 const REASON_RE = /^(http-status \d{3}|timeout|unsafe-url|network [A-Z0-9_]{2,32}|network unknown|storyboard|empty)$/;
+
+it("the deferred startup sweep deletes only expired owned subtitle files", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-sub-sweep-"));
+  try {
+    const ownedName = (ext) => "web-" + randomUUID() + ".en-US." + ext;
+    const expired = ownedName("ass");
+    const recent = ownedName("srt");
+    const unrelated = "custom.srt";
+    const directory = ownedName("ssa");
+    const time = new Date(Date.now() - 8 * 86400000);
+    for (const name of [expired, recent, unrelated]) fs.writeFileSync(path.join(dir, name), "");
+    fs.mkdirSync(path.join(dir, directory));
+    for (const name of [expired, unrelated, directory]) fs.utimesSync(path.join(dir, name), time, time);
+    let tick;
+    let masters = 0;
+    scheduleStartupSweep({
+      subtitleDir: dir,
+      sweep: () => { masters += 1; },
+      setTimer: (fn) => { tick = fn; },
+    });
+    assert.equal(fs.existsSync(path.join(dir, expired)), true);
+    tick();
+    assert.equal(masters, 1);
+    assert.deepEqual(fs.readdirSync(dir).sort(), [directory, recent, unrelated].sort());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function serve(handler) {
   return new Promise((resolve) => {

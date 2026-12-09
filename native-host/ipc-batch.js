@@ -7,11 +7,34 @@
 // property-change) are forwarded instead of being mistaken for a reply.
 
 const net = require("net");
+const path = require("path");
 
 const DEFAULT_TIMEOUT_MS = 500;
 
 function defaultConnect(target) {
   return process.platform === "win32" ? net.connect(target) : net.connect({ path: target });
+}
+
+function samePlaylistPath(actual, expected) {
+  if (actual === expected) return true;
+  return process.platform === "win32" && typeof actual === "string" &&
+    path.isAbsolute(actual) && path.isAbsolute(expected) &&
+    path.normalize(actual).toLowerCase() === path.normalize(expected).toLowerCase();
+}
+
+async function readPlaylistEntry(send, expected) {
+  const reply = await send(["get_property", "playlist"], DEFAULT_TIMEOUT_MS);
+  const entry = Array.isArray(reply?.data) ? reply.data[expected.index] : null;
+  if (reply?.error !== "success" || !Number.isSafeInteger(entry?.id) || entry.playing !== true ||
+      !samePlaylistPath(entry.filename, expected.url) || expected.previousIds?.has(entry.id) ||
+      (expected.entryId != null && expected.entryId !== entry.id)) return null;
+  return entry.id;
+}
+
+async function pollLoadedEntry(send, expected, entryId) {
+  const position = await send(["get_property", "time-pos"], DEFAULT_TIMEOUT_MS);
+  return position?.error === "success" && Number.isFinite(position.data) &&
+    await readPlaylistEntry(send, expected) === entryId;
 }
 
 function openIpcSession(target, deps = {}) {
@@ -23,8 +46,25 @@ function openIpcSession(target, deps = {}) {
   let buffer = "";
   let closed = false;
   let requestSeq = 1000;
+  let startedEntryId = null;
+  let loadedEntryId = null;
+  let endedEntryId = null;
+  let loadGeneration = 0;
 
   const emit = (name, message) => {
+    if (name === "start-file") {
+      loadGeneration += 1;
+      startedEntryId = message.playlist_entry_id ?? null;
+      loadedEntryId = null;
+    } else if (name === "file-loaded") {
+      const id = message.playlist_entry_id ?? startedEntryId;
+      if (startedEntryId == null || id === startedEntryId) loadedEntryId = id;
+    } else if (name === "end-file" &&
+        (startedEntryId == null || message.playlist_entry_id == null || message.playlist_entry_id === startedEntryId)) {
+      loadGeneration += 1;
+      endedEntryId = message.playlist_entry_id ?? startedEntryId ?? loadedEntryId;
+      startedEntryId = loadedEntryId = null;
+    }
     const set = listeners.get(name);
     if (set) for (const fn of [...set]) fn(message);
     const all = listeners.get("*");
@@ -124,8 +164,64 @@ function openIpcSession(target, deps = {}) {
   // Event-driven wait: subscribe first, then observe the two properties mpv
   // exposes for "a file is loaded". No polling backoff, no repeated socket
   // handshakes. Resolves false on timeout, never rejects.
-  function waitForFileLoadedEvent(timeoutMs = 2000) {
+  async function ownsFileLoad(expected) {
+    if (closed) return false;
+    const generation = loadGeneration;
+    try {
+      const id = await readPlaylistEntry(send, expected);
+      if (id == null || (startedEntryId == null && id === endedEntryId) ||
+          closed || generation !== loadGeneration) return false;
+      if (startedEntryId != null && (startedEntryId !== id || loadedEntryId !== id)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function waitForScopedLoad(timeoutMs, expected) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let checking = false;
+      let poll;
+      const finish = (loaded) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearTimeout(poll);
+        offClose();
+        offFileLoaded();
+        resolve(loaded);
+      };
+      const check = async () => {
+        if (checking || settled) return;
+        checking = true;
+        clearTimeout(poll);
+        try {
+          const generation = loadGeneration;
+          const id = await readPlaylistEntry(send, expected);
+          if (id != null && (loadedEntryId === id ||
+              (startedEntryId == null && id !== endedEntryId && await pollLoadedEntry(send, expected, id))) &&
+              !settled && !closed && generation === loadGeneration) {
+            expected.entryId = id;
+            finish(true);
+          }
+        } catch {
+          finish(false);
+        } finally {
+          checking = false;
+          if (!settled) poll = setTimeout(check, 50);
+        }
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      const offClose = onEvent("close", () => finish(false));
+      const offFileLoaded = onEvent("file-loaded", check);
+      void check();
+    });
+  }
+
+  function waitForFileLoadedEvent(timeoutMs = 2000, expected) {
     if (closed) return Promise.resolve(false);
+    if (expected) return waitForScopedLoad(timeoutMs, expected);
     return new Promise((resolve) => {
       let idleActive = null;
       let filename = "";
@@ -170,10 +266,11 @@ function openIpcSession(target, deps = {}) {
     batchSend,
     onEvent,
     waitForFileLoadedEvent,
+    ownsFileLoad,
     close,
     get closed() { return closed; },
     get pendingCount() { return pending.size; },
   };
 }
 
-module.exports = { openIpcSession };
+module.exports = { openIpcSession, readPlaylistEntry, pollLoadedEntry };

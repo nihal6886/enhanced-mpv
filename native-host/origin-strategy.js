@@ -100,7 +100,8 @@ function sanitizeArmStats(raw) {
   const reward = Number(raw && raw.reward);
   if (!Number.isFinite(pulls) || pulls < 0) return null;
   if (!Number.isFinite(reward)) return null;
-  return { pulls: round(Math.max(0, pulls)), reward: round(reward) };
+  const roundedPulls = round(pulls);
+  return { pulls: roundedPulls, reward: roundedPulls > 0 ? round(reward) : 0 };
 }
 
 function sanitizeHost(raw) {
@@ -340,47 +341,45 @@ function siteMemoryScore(hostname) {
 // Discount every arm's history before adding this outcome, so a CDN that was
 // fixed (or broken) recently outweighs its older record without ever throwing
 // the history away. Pulls converge to 1 / (1 - GAMMA) = 10 per arm.
-function recordOutcome(hostname, arm, outcome = {}) {
+function discountArms(node) {
+  for (const stats of Object.values(node.arms)) {
+    stats.pulls = round(stats.pulls * GAMMA);
+    stats.reward = stats.pulls > 0 ? round(stats.reward * GAMMA) : 0;
+  }
+}
+
+function addAttempt(node, arm, reward) {
+  const stats = node.arms[arm] || { pulls: 0, reward: 0 };
+  stats.pulls = round(stats.pulls + 1);
+  stats.reward = round(stats.reward + reward);
+  node.arms[arm] = stats;
+  return stats;
+}
+
+function recordLaunchOutcomes(hostname, attempts, context = {}) {
   const hostnameKey = normalizeHostname(hostname);
-  const armKey = String(arm || "");
-  if (!hostnameKey || !ARM_SET.has(armKey)) return null;
+  const valid = (Array.isArray(attempts) ? attempts : []).filter((item) => ARM_SET.has(item?.arm));
+  if (!hostnameKey || !valid.length) return [];
   const store = loadStore();
   const node = touchHost(store, hostnameKey);
   node.observations = (Number(node.observations) || 0) + 1;
-  for (const key of Object.keys(node.arms)) {
-    const stats = node.arms[key];
-    stats.pulls = round(stats.pulls * GAMMA);
-    stats.reward = round(stats.reward * GAMMA);
-  }
-  const stats = node.arms[armKey] || { pulls: 0, reward: 0 };
-  const reward = rewardFor(outcome);
-  stats.pulls = round(stats.pulls + 1);
-  stats.reward = round(stats.reward + reward);
-  node.arms[armKey] = stats;
-  // The same outcome also teaches the (cdn|player) archetype bucket. The
-  // context comes from the outcome itself, never from the URL.
-  const archetypeKey = archetypeKeyFor(outcome);
-  if (archetypeKey) {
-    const archetypeNode = touchArchetype(store, archetypeKey);
-    for (const key of Object.keys(archetypeNode.arms)) {
-      const arm = archetypeNode.arms[key];
-      arm.pulls = round(arm.pulls * GAMMA);
-      arm.reward = round(arm.reward * GAMMA);
-    }
-    const archetypeStats = archetypeNode.arms[armKey] || { pulls: 0, reward: 0 };
-    archetypeStats.pulls = round(archetypeStats.pulls + 1);
-    archetypeStats.reward = round(archetypeStats.reward + reward);
-    archetypeNode.arms[armKey] = archetypeStats;
-  }
+  discountArms(node);
+  const archetypeKey = archetypeKeyFor(context);
+  const archetypeNode = archetypeKey ? touchArchetype(store, archetypeKey) : null;
+  if (archetypeNode) discountArms(archetypeNode);
+  const results = valid.map((outcome) => {
+    const { arm } = outcome;
+    const reward = rewardFor({ ...context, ...outcome });
+    const stats = addAttempt(node, arm, reward);
+    if (archetypeNode) addAttempt(archetypeNode, arm, reward);
+    return { hostname: hostnameKey, arm, reward, pulls: stats.pulls, rewardSum: stats.reward };
+  });
   const saved = saveStore(store);
-  return {
-    hostname: hostnameKey,
-    arm: armKey,
-    reward,
-    pulls: stats.pulls,
-    rewardSum: stats.reward,
-    saved,
-  };
+  return results.map((result) => ({ ...result, saved }));
+}
+
+function recordOutcome(hostname, arm, outcome = {}) {
+  return recordLaunchOutcomes(hostname, [{ ...outcome, arm: String(arm || "") }], outcome)[0] || null;
 }
 
 function armForEntry(entry) {
@@ -436,6 +435,7 @@ module.exports = {
   rankArms,
   siteMemoryScore,
   recordOutcome,
+  recordLaunchOutcomes,
   armForEntry,
   hostnameForEntry,
   hostnameForPlan,

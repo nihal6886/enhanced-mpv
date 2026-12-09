@@ -31,6 +31,43 @@ function readStore() {
 }
 
 describe("archetype store migration", () => {
+  it("records all attempted arms with one launch count and one discount", () => {
+    for (const winner of ["direct-primary", "ipc-audio-add"]) {
+      withTempProfile(() => {
+        const host = "cdn.example.test";
+        const miss = { firstFrame: false };
+        const win = { firstFrame: true, firstFrameMs: 800, audioOk: true };
+        strategy.recordOutcome(host, "direct-primary", { ...CONTEXT, ...win });
+        const before = readStore();
+        strategy.recordLaunchOutcomes(host, [
+          { arm: "direct-primary", ...miss },
+          { arm: winner, ...win },
+        ], CONTEXT);
+        const after = readStore();
+        assert.equal(after.seq, before.seq + 1);
+        assert.equal(after.hosts[host].observations, 2);
+        for (const node of [after.hosts[host], after.archetypes["mux|hls-js"]]) {
+          const primary = node.arms["direct-primary"];
+          assert.equal(primary.pulls, winner === "direct-primary" ? 2.9 : 1.9);
+          const expected = strategy.rewardFor(win) * 0.9 + strategy.rewardFor(miss) +
+            (winner === "direct-primary" ? strategy.rewardFor(win) : 0);
+          assert.ok(Math.abs(primary.reward - expected) < 0.001);
+          if (winner !== "direct-primary") assert.equal(node.arms[winner].pulls, 1);
+        }
+      });
+    }
+  });
+
+  it("zeros stray reward when a stored arm has no pulls", () => {
+    withTempProfile(() => {
+      const host = "cdn.example.test";
+      fs.writeFileSync(strategy.storePath(), JSON.stringify({
+        version: strategy.STORE_VERSION,
+        hosts: { [host]: { arms: { "direct-primary": { pulls: 0, reward: 99 } } } },
+      }), "utf8");
+      assert.equal(strategy.loadStore().hosts[host].arms["direct-primary"].reward, 0);
+    });
+  });
   it("reads a v1 store, keeps host stats and writes v2 on the next outcome", () => {
     withTempProfile(() => {
       fs.writeFileSync(strategy.storePath(), JSON.stringify({

@@ -6,6 +6,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const taxonomy = require("../../browser-extension/shared/player-taxonomy.js");
+const { validateLaunchPlan } = require("../protocol");
+const { buildPlan } = require("../stream-plan");
 
 function createFakeNativePort(eventsFor) {
   const messageListeners = [];
@@ -154,6 +157,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
     console: { log: noop, warn: noop, error: noop },
   };
   sandbox.globalThis = sandbox;
+  sandbox.EnhancedMpvTaxonomy = taxonomy;
   vm.createContext(sandbox);
   // Same globals importScripts installs in the service worker.
   vm.runInContext(
@@ -1365,6 +1369,34 @@ function messageBackground(harness, msg, sender) {
     harness.onMessageListeners[0](msg, sender, resolve);
   });
 }
+
+it("takes player archetype from the selected capture frame through the planner strategy context", async () => {
+  const h = createBackgroundHarness();
+  const tab = { id: 73, url: "https://page.example.test/watch" };
+  const selected = "https://media.example.test/watch/master.m3u8";
+  const other = "https://media.example.test/preview/manifest.mpd";
+  for (const [frameId, masterUrl, engine] of [[3, selected, "hls.js"], [5, other, "shaka"]]) {
+    await messageBackground(h, { type: "tracks", tracks: [], playerGraphs: [{ masterUrl, engine }] }, { tab, frameId });
+  }
+  const outgoing = h.bg.buildLaunchPlanMessage(await h.bg.buildPayload(tab, selected));
+  assert.equal(outgoing.intent.candidates[0].url, selected);
+  assert.equal(outgoing.intent.playerArchetype, "hls-js");
+  for (const [intent, expected] of [
+    [outgoing.intent, "hls-js"],
+    [{ ...outgoing.intent, playerArchetype: undefined }, "unknown"],
+    [{ ...outgoing.intent, playerArchetype: "https://other.example.test/shaka" }, "unknown"],
+  ]) {
+    const validated = validateLaunchPlan({ ...outgoing, intent });
+    assert.equal(validated.ok, true);
+    assert.equal(validated.intent.playerArchetype, expected);
+    let player;
+    await buildPlan(validated.intent, validated.prefs, {
+      probe: async (candidate) => ({ ok: true, kind: "progressive", effectiveUrl: candidate.url }),
+      originStrategy: { rankArms: (_host, arms, context) => { player = context.playerArchetype; return arms; } },
+    });
+    assert.equal(player, expected);
+  }
+});
 
 describe("behavioral autoPrewarm intent", () => {
   it("schedules nothing from a background tab", async () => {
