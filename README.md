@@ -4,7 +4,7 @@
 
 [![Version](https://img.shields.io/badge/version-1.7.3-B6E548?style=flat-square&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/nihal6886/enhanced-mpv/ci.yml?branch=main&style=flat-square&label=CI&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/actions/workflows/ci.yml)
-![Tests](https://img.shields.io/badge/tests-773%20passing-B6E548?style=flat-square&labelColor=141514)
+![Tests](https://img.shields.io/badge/tests-782%20passing-B6E548?style=flat-square&labelColor=141514)
 ![Runtime deps](https://img.shields.io/badge/runtime%20deps-0-56CBEF?style=flat-square&labelColor=141514)
 [![License: MIT](https://img.shields.io/badge/license-MIT-EFF3F3?style=flat-square&labelColor=141514)](LICENSE)
 ![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-EFF3F3?style=flat-square&labelColor=141514)
@@ -121,7 +121,7 @@ Good to know:
 
 <img src="docs/images/playback-flow.svg" alt="Play requests browser takeover. A planned launch selects streams and loads the titled playlist in mpv. Queue leaves the tab playing." width="100%" />
 
-| **773** | **0** | **3 + 2** | **400 ms** | **5** |
+| **782** | **0** | **3 + 2** | **400 ms** | **5** |
 |:---:|:---:|:---:|:---:|:---:|
 | automated tests | runtime npm dependencies | max video and audio probe slots | default split-audio probe grace | browsers (Firefox is experimental) |
 
