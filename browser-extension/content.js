@@ -349,6 +349,119 @@ async function requestPlayerGraphs() {
   }
 }
 
+let lateSubtitleCapture = null;
+
+function deepSubtitleTracks(root = document, out = []) {
+  try {
+    for (const el of root.querySelectorAll("*")) {
+      if (el instanceof HTMLTrackElement) out.push(el);
+      if (el.shadowRoot) deepSubtitleTracks(el.shadowRoot, out);
+    }
+  } catch { /* closed or restricted roots are covered by the MAIN-world player hook */ }
+  return out;
+}
+
+function stopLateSubtitleCapture(expected = null, notifyBackground = false) {
+  const watch = lateSubtitleCapture;
+  if (!watch || (expected && watch.id !== expected)) return false;
+  lateSubtitleCapture = null;
+  clearTimeout(watch.expiry);
+  clearInterval(watch.fallback);
+  clearTimeout(watch.scanTimer);
+  watch.observer?.disconnect();
+  for (const cleanup of watch.cleanups) {
+    try { cleanup(); } catch { /* the frame may be unloading */ }
+  }
+  document.removeEventListener("__empv_subtitle_update", watch.playerEvent);
+  void hookRequest("lateSubsStop");
+  if (notifyBackground) {
+    safeRuntimeSendMessage({ type: "lateSubtitleWatchEnded", watchId: watch.id });
+  }
+  return true;
+}
+
+function postLateSubtitleCapture(watch) {
+  if (!watch || watch !== lateSubtitleCapture || watch.scanTimer) return;
+  watch.scanTimer = setTimeout(async () => {
+    watch.scanTimer = null;
+    if (watch !== lateSubtitleCapture) return;
+    refreshMediaRoute();
+    const capture = mediaCapture();
+    const tracks = deepSubtitleTracks().map((el) => ({
+      src: el.src || "",
+      srclang: el.srclang || el.getAttribute("srclang") || "",
+      label: el.label || "",
+      kind: (el.kind || "subtitles").toLowerCase(),
+    })).filter((track) => track.src && /^(subtitles|captions)$/.test(track.kind)).slice(0, 20);
+    const playerGraphs = await requestPlayerGraphs();
+    if (watch !== lateSubtitleCapture || capture.route !== titleRoute || capture.url !== location.href) return;
+    safeRuntimeSendMessage({ type: "lateSubtitleCapture", watchId: watch.id, capture, tracks, playerGraphs });
+  }, 35);
+}
+
+function refreshLateTextTrackListeners(watch) {
+  if (watch !== lateSubtitleCapture) return;
+  for (const video of deepVideos()) {
+    let list;
+    try { list = video.textTracks; } catch { continue; }
+    if (!list || watch.lists.has(list)) continue;
+    const changed = () => {
+      refreshLateTextTrackListeners(watch);
+      postLateSubtitleCapture(watch);
+    };
+    try {
+      list.addEventListener("addtrack", changed);
+      watch.cleanups.push(() => list.removeEventListener("addtrack", changed));
+      watch.lists.add(list);
+    } catch { /* TextTrackList events are not exposed in every browser */ }
+    try {
+      for (const track of list) {
+        if (watch.tracks.has(track)) continue;
+        track.addEventListener("cuechange", changed);
+        watch.cleanups.push(() => track.removeEventListener("cuechange", changed));
+        watch.tracks.add(track);
+      }
+    } catch { /* cuechange is an optional hydration signal */ }
+  }
+}
+
+function startLateSubtitleCapture(watchId, durationMs) {
+  stopLateSubtitleCapture();
+  const duration = Math.min(10000, Math.max(1000, Number(durationMs) || 9000));
+  const watch = {
+    id: String(watchId || ""),
+    cleanups: [],
+    lists: new Set(),
+    tracks: new Set(),
+    observer: null,
+    scanTimer: null,
+    expiry: null,
+    fallback: null,
+    playerEvent: null,
+  };
+  if (!watch.id) return false;
+  lateSubtitleCapture = watch;
+  watch.playerEvent = () => postLateSubtitleCapture(watch);
+  document.addEventListener("__empv_subtitle_update", watch.playerEvent);
+  refreshLateTextTrackListeners(watch);
+  watch.observer = new MutationObserver(() => {
+    refreshLateTextTrackListeners(watch);
+    postLateSubtitleCapture(watch);
+  });
+  watch.observer.observe(document.documentElement, {
+    childList: true, subtree: true, attributes: true,
+    attributeFilter: ["src", "srclang", "kind", "label"],
+  });
+  watch.fallback = setInterval(() => {
+    refreshLateTextTrackListeners(watch);
+    postLateSubtitleCapture(watch);
+  }, 650);
+  watch.expiry = setTimeout(() => stopLateSubtitleCapture(watch.id, true), duration);
+  void hookRequest("lateSubsStart");
+  postLateSubtitleCapture(watch);
+  return true;
+}
+
 async function pauseAllMedia() {
   await hookRequest("pause");
   for (const v of deepVideos()) {
@@ -668,6 +781,7 @@ document.addEventListener(HOOK_MEDIA, (event) => {
 function refreshMediaRoute() {
   const url = location.href;
   if (!url || url === titleRouteUrl) return;
+  stopLateSubtitleCapture(null, true);
   titleRouteUrl = url;
   titleRoute += 1;
   previousMediaSrc = lastMediaSrc;
@@ -736,6 +850,27 @@ document.addEventListener("visibilitychange", observeVideos);
 // async branches below run inside an IIFE and the synchronous `return true`
 // keeps the port open until sendResponse is called.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === "startLateSubtitleCapture") {
+    const ok = startLateSubtitleCapture(msg.watchId, msg.durationMs);
+    sendResponse({ ok });
+    return false;
+  }
+  if (msg.type === "extendLateSubtitleCapture") {
+    const watch = lateSubtitleCapture;
+    if (!watch || watch.id !== msg.watchId) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    clearTimeout(watch.expiry);
+    const duration = Math.min(10000, Math.max(1000, Number(msg.durationMs) || 9000));
+    watch.expiry = setTimeout(() => stopLateSubtitleCapture(watch.id, true), duration);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === "stopLateSubtitleCapture") {
+    sendResponse({ ok: stopLateSubtitleCapture(msg.watchId) });
+    return false;
+  }
   if (msg.type === "TAKEOVER_PAUSE") {
     takeoverRestore = deepVideos().map((element) =>
       (element.paused && element.muted && takeoverRestore.find((item) => item.element === element)) ||
@@ -799,6 +934,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   return false;
 });
+
+window.addEventListener("pagehide", () => stopLateSubtitleCapture(null, true));
 
 window.addEventListener("message", async (event) => {
   if (event.source !== window) return;

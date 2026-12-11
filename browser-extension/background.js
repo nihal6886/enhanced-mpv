@@ -194,6 +194,9 @@ let launchStatus = null;
 const activeMseTabs = new Map();
 const MSE_START_TIMEOUT_MS = 5000;
 let activeLaunchPort = null;
+const LATE_SUBTITLE_WATCH_MS = 9000;
+let lateSubtitleWatchSeq = 0;
+let activeLateSubtitleWatch = null;
 const manifestResolution = new Map();
 const preResolveInFlight = new Map();
 const liveTraffic = new Map();
@@ -2768,6 +2771,9 @@ function addSub(tabId, url, extra) {
     kind: ((url.match(SUB_RE) || [, (fmtMatch && fmtMatch[1]) || "vtt"])[1] || "vtt").toLowerCase(),
   }, (s) => subtitleStorageKey(s.url));
   persist(tabId);
+  if (activeLateSubtitleWatch && Number.isInteger(extra?.frameId)) {
+    void dispatchLateSubtitles(tabId, extra.frameId);
+  }
 }
 
 function updateBadge(tabId) {
@@ -2970,7 +2976,7 @@ function applyPlayerGraphs(tabId, graphs, frameId) {
     }
     for (const sub of subtitleTracks) {
       if (sub && sub.url) {
-        addSub(tabId, sub.url, { language: sub.lang || "", label: sub.name || "", kind: "subtitles" });
+        addSub(tabId, sub.url, { language: sub.lang || "", label: sub.name || "", kind: "subtitles", frameId });
       }
     }
   }
@@ -2998,6 +3004,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   (async () => {
+    if (msg.type === "lateSubtitleWatchEnded") {
+      const watch = activeLateSubtitleWatch;
+      if (watch && watch.id === msg.watchId && watch.tabId === tabId && watch.frameId === sender.frameId) {
+        cancelLateSubtitleWatch(watch);
+      }
+      sendResponse({ ok: true }); return;
+    }
+    if (msg.type === "lateSubtitleCapture") {
+      const watch = activeLateSubtitleWatch;
+      if (!watch || watch.cancelled || msg.watchId !== watch.id || watch.tabId !== tabId ||
+          watch.frameId !== sender.frameId || Date.now() > watch.expiresAt) {
+        sendResponse({ ok: true, ignored: true }); return;
+      }
+      const state = getState(tabId);
+      if (!acceptMediaCapture(state, msg, sender, "tracks")) {
+        sendResponse({ ok: true, ignored: true }); return;
+      }
+      for (const track of (Array.isArray(msg.tracks) ? msg.tracks : []).slice(0, 20)) {
+        if (!track || typeof track.src !== "string") continue;
+        addSub(tabId, track.src, {
+          language: track.srclang || track.language || "",
+          label: track.label || track.name || "",
+          kind: track.kind || "subtitles",
+          frameId: sender.frameId,
+          frameUrl: sender.url || "",
+        });
+      }
+      applyPlayerGraphs(tabId, msg.playerGraphs, sender.frameId);
+      void dispatchLateSubtitles(tabId, sender.frameId);
+      sendResponse({ ok: true }); return;
+    }
     if (msg.type === "tracks") {
       const state = getState(tabId);
       if (!acceptMediaCapture(state, msg, sender, "tracks")) {
@@ -3113,6 +3150,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "spaNavigate") {
       const state = getState(tabId);
       const frameId = sender.frameId ?? 0;
+      cancelLateSubtitleWatch(tabId, frameId);
       const url = String(msg.url || "");
       const previous = state.frameGraph.get(String(frameId));
       const priorUrls = previous?.mediaTitle?.urls || [];
@@ -3880,7 +3918,7 @@ async function buildPayload(tab, url, extra) {
       ) ? 0 : 1;
       return Number(b.url === extra?.selectedSubtitleUrl) - Number(a.url === extra?.selectedSubtitleUrl) || rank(a) - rank(b);
     }).slice(0, 20);
-  const subtitles = await Promise.all(orderedSubs.map(async (sub) => {
+  const subtitles = extra?.subtitlesDisabled === true ? [] : await Promise.all(orderedSubs.map(async (sub) => {
     const selected = sub.url === extra?.selectedSubtitleUrl;
     if (sub.url.startsWith("blob:")) {
       const inlineVtt = extra?.preparing ? "" : await browserSubtitleCues(tab?.id, { ...sub, selected });
@@ -3904,6 +3942,7 @@ async function buildPayload(tab, url, extra) {
     title,
     headers: launchHeaderMap,
     subtitles,
+    subtitlesDisabled: extra?.subtitlesDisabled === true,
     quality: cfg.videoQuality || "best",
     height: Number(selectedVideo && selectedVideo.height) || 0,
     width: Number(selectedVideo && selectedVideo.width) || 0,
@@ -4421,6 +4460,176 @@ function buildLaunchPlanMessage(payload) {
   return fitSubtitleMessage(message, subtitles);
 }
 
+function canWatchLateSubtitles(payload, planMessage) {
+  const intent = planMessage && planMessage.intent;
+  const plannedSubtitles = Array.isArray(intent?.subs) ? intent.subs : intent?.tracks;
+  if (!payload || payload.action !== "play" || payload.forcePageUrl ||
+      payload.subtitlesDisabled === true || !Array.isArray(payload.subtitles) || payload.subtitles.length ||
+      !Array.isArray(plannedSubtitles) || plannedSubtitles.length ||
+      isYoutubeVideoPage(payload.pageUrl) || isYoutubeMediaUrl(payload.url)) return false;
+  const candidates = Array.isArray(intent.candidates) ? intent.candidates : [];
+  if (!candidates.length || candidates.some((candidate) => isYoutubeMediaUrl(candidate.url))) return false;
+  return Number.isInteger(candidates[0].frameId);
+}
+
+function sendLateSubtitleBatch(watch, subtitles) {
+  if (!watch || watch.cancelled || Date.now() > watch.expiresAt || !watch.started ||
+      !watch.port || !watch.launchId || !subtitles.length) return false;
+  try {
+    watch.port.postMessage({
+      action: "attachLateSubtitles",
+      launchId: watch.launchId,
+      tabId: watch.tabId,
+      frameId: watch.frameId,
+      subtitles: subtitles.slice(0, 8),
+    });
+    return true;
+  } catch {
+    cancelLateSubtitleWatch(watch);
+    return false;
+  }
+}
+
+function cancelLateSubtitleWatch(expected = null, frameId = null) {
+  const byTab = Number.isInteger(expected);
+  const watch = byTab ? activeLateSubtitleWatch : (expected || activeLateSubtitleWatch);
+  if (!watch || watch.cancelled || (byTab && watch.tabId !== expected) ||
+      (byTab && Number.isInteger(frameId) && watch.frameId !== frameId) ||
+      (!byTab && expected && activeLateSubtitleWatch !== expected)) return false;
+  watch.cancelled = true;
+  if (watch.timer) clearTimeout(watch.timer);
+  if (activeLateSubtitleWatch === watch) activeLateSubtitleWatch = null;
+  try {
+    const pending = chrome.tabs.sendMessage(watch.tabId, {
+      type: "stopLateSubtitleCapture", watchId: watch.id,
+    }, { frameId: watch.frameId });
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch { /* the frame may already be gone */ }
+  if (watch.port && watch.launchId) {
+    try {
+      watch.port.postMessage({ action: "cancelLateSubtitles", launchId: watch.launchId,
+        tabId: watch.tabId, frameId: watch.frameId });
+    } catch { /* the native port is already closed */ }
+  }
+  return true;
+}
+
+function armLateSubtitleWatch(payload, planMessage) {
+  const candidate = planMessage?.intent?.candidates?.[0];
+  if (!canWatchLateSubtitles(payload, planMessage) || !Number.isInteger(payload.tabId) ||
+      !Number.isInteger(candidate?.frameId)) return null;
+  cancelLateSubtitleWatch();
+  const watch = {
+    id: "late-sub-" + Date.now() + "-" + (++lateSubtitleWatchSeq),
+    tabId: payload.tabId,
+    frameId: candidate.frameId,
+    pageUrl: payload.pageUrl || "",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + LATE_SUBTITLE_WATCH_MS,
+    started: false,
+    launchId: "",
+    port: null,
+    cancelled: false,
+    busy: false,
+    needsScan: false,
+    seen: new Set(),
+    preparing: new Set(),
+    lastTry: new Map(),
+    pending: [],
+    timer: null,
+  };
+  activeLateSubtitleWatch = watch;
+  watch.timer = setTimeout(() => cancelLateSubtitleWatch(watch), LATE_SUBTITLE_WATCH_MS);
+  if (watch.timer && typeof watch.timer.unref === "function") watch.timer.unref();
+  try {
+    const pending = chrome.tabs.sendMessage(watch.tabId, {
+      type: "startLateSubtitleCapture", watchId: watch.id, durationMs: LATE_SUBTITLE_WATCH_MS,
+    }, { frameId: watch.frameId });
+    Promise.resolve(pending).then((reply) => {
+      if (activeLateSubtitleWatch !== watch || watch.cancelled) return;
+      if (!reply || reply.ok !== true) {
+        cancelLateSubtitleWatch(watch);
+        return;
+      }
+      void dispatchLateSubtitles(watch.tabId, watch.frameId);
+    }).catch(() => {
+      cancelLateSubtitleWatch(watch);
+    });
+  } catch {
+    cancelLateSubtitleWatch(watch);
+  }
+  return watch;
+}
+
+async function dispatchLateSubtitles(tabId, frameId) {
+  const watch = activeLateSubtitleWatch;
+  if (!watch || watch.cancelled || watch.tabId !== tabId || watch.frameId !== frameId ||
+      Date.now() > watch.expiresAt) return;
+  if (watch.busy) {
+    watch.needsScan = true;
+    return;
+  }
+  watch.busy = true;
+  try {
+    const state = getState(tabId);
+    const candidates = (state.subs || []).filter((sub) => sub && sub.url && sub.frameId === frameId).slice(0, 20);
+    const ready = [];
+    const maxReady = watch.started ? candidates.length : Math.max(0, 8 - watch.pending.length);
+    for (const sub of candidates) {
+      if (ready.length >= maxReady) break;
+      if (watch.cancelled || activeLateSubtitleWatch !== watch) break;
+      const key = subtitleStorageKey(sub.url);
+      if (watch.seen.has(key) || watch.preparing.has(key)) continue;
+      const lastTry = Number(watch.lastTry.get(key)) || 0;
+      if (Date.now() - lastTry < 500) continue;
+      watch.lastTry.set(key, Date.now());
+      watch.preparing.add(key);
+      try {
+        let candidate = { ...sub, selected: false };
+        if (/^blob:/i.test(candidate.url)) {
+          candidate.inlineVtt = await browserSubtitleCues(tabId, {
+            ...candidate, frameId, selected: false,
+          });
+          if (!candidate.inlineVtt) continue;
+        } else {
+          const frameUrl = candidate.frameUrl || frameGraphFor(state, frameId)?.origin || "";
+          const rawHeaders = state.requestHeaders.get(candidate.url) || candidate.headers || {};
+          const headers = backfillStreamHeaders(rawHeaders, candidate.url, frameUrl, watch.pageUrl);
+          const cookie = await cookiesForUrl(candidate.url);
+          if (cookie && !Object.keys(headers).some((name) => name.toLowerCase() === "cookie")) {
+            headers.Cookie = cookie;
+          }
+          candidate = { ...candidate, headers };
+        }
+        if (watch.cancelled || activeLateSubtitleWatch !== watch) break;
+        const cleaned = buildLaunchPlanMessage({ tabId, pageUrl: watch.pageUrl, subtitles: [candidate] })
+          ?.intent?.tracks?.[0];
+        if (!cleaned) continue;
+        watch.seen.add(key);
+        ready.push(cleaned);
+      } finally {
+        watch.preparing.delete(key);
+      }
+    }
+    if (ready.length) {
+      if (watch.started) {
+        for (let offset = 0; offset < ready.length; offset += 8) {
+          if (!sendLateSubtitleBatch(watch, ready.slice(offset, offset + 8))) break;
+        }
+      } else {
+        watch.pending.push(...ready);
+      }
+    }
+  } catch { /* late captions are best effort and never disturb playback */ }
+  finally {
+    watch.busy = false;
+    if (watch.needsScan && !watch.cancelled) {
+      watch.needsScan = false;
+      void dispatchLateSubtitles(tabId, frameId);
+    }
+  }
+}
+
 const MAX_LAUNCH_EVENTS = 20;
 const LAUNCH_PORT_TIMEOUT_MS = 8000;
 
@@ -4606,6 +4815,38 @@ function pruneTabAfterLaunch(tabId, eventName, exitCode = null) {
   void persist(tabId);
 }
 
+function handleLateSubtitleLaunchEvent(watch, port, message) {
+  if (!watch || watch.cancelled || activeLateSubtitleWatch !== watch) return;
+  if (message.event === "started") {
+    if (message.thin === true || typeof message.launchId !== "string" ||
+        message.frameId !== watch.frameId) {
+      cancelLateSubtitleWatch(watch);
+      return;
+    }
+    watch.started = true;
+    watch.launchId = message.launchId;
+    watch.port = port;
+    watch.expiresAt = Date.now() + LATE_SUBTITLE_WATCH_MS;
+    if (watch.timer) clearTimeout(watch.timer);
+    watch.timer = setTimeout(() => cancelLateSubtitleWatch(watch), LATE_SUBTITLE_WATCH_MS);
+    if (watch.timer && typeof watch.timer.unref === "function") watch.timer.unref();
+    try {
+      const pending = chrome.tabs.sendMessage(watch.tabId, {
+        type: "extendLateSubtitleCapture", watchId: watch.id,
+        durationMs: LATE_SUBTITLE_WATCH_MS,
+      }, { frameId: watch.frameId });
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch { /* the frame may have navigated */ }
+    if (watch.pending.length) {
+      const pending = watch.pending.splice(0, 8);
+      sendLateSubtitleBatch(watch, pending);
+    }
+    void dispatchLateSubtitles(watch.tabId, watch.frameId);
+  } else if (message.event === "failover" || message.event === "failed" || message.event === "ended") {
+    cancelLateSubtitleWatch(watch);
+  }
+}
+
 function markThinLaunchFallback(result) {
   const base = launchStatus || launchStatusBase();
   return emitLaunchStatus({
@@ -4621,7 +4862,7 @@ function markThinLaunchFallback(result) {
 // Opens the connectNative launch port and resolves as soon as playback has
 // started (or failed). The port stays open across playback so host events keep
 // updating the stored status, and is closed on ended/failed.
-function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
+function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lateWatch = null) {
   const plannedTabId = planMessage && planMessage.intent && Number.isInteger(planMessage.intent.tabId)
     ? planMessage.intent.tabId
     : null;
@@ -4637,6 +4878,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
       resolve(result);
     };
     const closePort = () => {
+      if (lateWatch && activeLateSubtitleWatch === lateWatch) cancelLateSubtitleWatch(lateWatch);
       if (activeLaunchPort === port) activeLaunchPort = null;
       try { if (port) port.disconnect(); } catch { /* already closed */ }
     };
@@ -4662,6 +4904,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
         if (mseAttempt?.cancelled || !message || typeof message !== "object") return;
         if (typeof message.event === "string") {
           sawEvent = true;
+          handleLateSubtitleLaunchEvent(lateWatch, port, message);
           const status = recordLaunchEvent(message);
           if (message.event === "started") {
             if (!mseAttempt) settle({ result: { ok: true, error: null, code: "OK", pid: Number(message.pid) || null, planned: true, command: [] } });
@@ -4695,6 +4938,10 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
           }
           return;
         }
+        if (message.lateSubtitleReply === true) {
+          if (message.ok === false) cancelLateSubtitleWatch(lateWatch);
+          return;
+        }
         // The host's final framed reply arrives after mpv exits.
         if (message.ok === false) {
           closePort();
@@ -4704,6 +4951,9 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
     }
     if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
       port.onDisconnect.addListener(() => {
+        if (lateWatch && (lateWatch.port === port || activeLateSubtitleWatch === lateWatch)) {
+          cancelLateSubtitleWatch(lateWatch);
+        }
         if (mseAttempt?.stopLaunch === stopOwnedLaunch) mseAttempt.stopLaunch = null;
         const lastError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
         if (activeLaunchPort === port) activeLaunchPort = null;
@@ -4722,6 +4972,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null) {
       });
     }
     timer = setTimeout(() => {
+      if (lateWatch) cancelLateSubtitleWatch(lateWatch);
       closePort();
       settle({ result: { ok: false, error: "native host did not respond", code: "HOST_TIMEOUT", command: [] } });
     }, LAUNCH_PORT_TIMEOUT_MS);
@@ -4909,6 +5160,7 @@ async function recoverCapturedLadder(payload) {
 }
 
 async function launchPlanDispatch(payload) {
+  cancelLateSubtitleWatch();
   // A YouTube watch/shorts page must go through yt-dlp's page launch: a raw
   // googlevideo.com plan has no captionTracks. Keep this gate before the plan
   // message so a selected candidate cannot bypass it.
@@ -4945,14 +5197,21 @@ async function launchPlanDispatch(payload) {
     markThinLaunchFallback(result);
     return result;
   }
-  const outcome = await openLaunchPort(planMessage, payload);
+  let lateWatch = null;
+  if (canWatchLateSubtitles(payload, planMessage)) {
+    planMessage.intent.allowLateSubtitles = true;
+    lateWatch = armLateSubtitleWatch(payload, planMessage);
+  }
+  const outcome = await openLaunchPort(planMessage, payload, null, lateWatch);
   if (outcome && outcome.portFailed) {
+    if (lateWatch) cancelLateSubtitleWatch(lateWatch);
     bgLog("launchPlan port unavailable: " + String(outcome.error || "unknown") + "; falling back to thin launch");
     const result = await nativeSend(buildThinLaunchMessage(payload));
     markThinLaunchFallback(result);
     return result;
   }
   if (outcome && isStaleLaunchFailure(outcome.result)) {
+    if (lateWatch) cancelLateSubtitleWatch(lateWatch);
     const retried = await retryWithLiveCandidate(payload);
     if (retried) return retried;
   }
@@ -5065,6 +5324,7 @@ function redactPayload(payload) {
 }
 
 async function launch(tab, url, action, extra) {
+  cancelLateSubtitleWatch();
   await sessionRestorePromise;
   if (tab && Number.isInteger(tab.id)) flushPersist(tab.id);
   const takeover = action === "play" && tab && Number.isInteger(tab.id)
@@ -5097,6 +5357,7 @@ async function launch(tab, url, action, extra) {
       candidate: extra && extra.candidate,
       selectedAudioTrack: extra && extra.selectedAudioTrack,
       selectedSubtitleUrl: extra && extra.selectedSubtitleUrl,
+      subtitlesDisabled: extra && extra.subtitlesDisabled === true,
       forcePageUrl: extra && extra.forcePageUrl === true,
       startTime,
       start: extra && extra.start,
@@ -5173,6 +5434,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  cancelLateSubtitleWatch(tabId);
   const closing = tabState.get(tabId);
   if (closing) {
     clearTabLivenessCache([...(closing.videos || []), ...(closing.audioStreams || [])]
@@ -5268,6 +5530,7 @@ function navigationResetReason(tabId, change) {
 
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (isRealNavigation(tabId, change)) {
+    cancelLateSubtitleWatch(tabId);
     // The document is gone, so its telemetry is gone with it. Only a same-origin
     // pushState (spaNavigate) keeps nowPlaying/lastLaunch alive.
     const previous = getState(tabId);

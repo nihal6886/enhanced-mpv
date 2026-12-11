@@ -322,7 +322,77 @@
     return /^https?:\/\//i.test(s) ? s : "";
   }
 
+  function normalizeSubtitleUrl(value) {
+    const s = String(value || "").trim();
+    return /^https?:\/\//i.test(s) || /^blob:https?:\/\//i.test(s) ? s : "";
+  }
+
   const trackedPlayers = new Set();
+  const subtitlePlayerCleanups = new Map();
+  let subtitleWatchActive = false;
+
+  function signalSubtitleUpdate() {
+    if (!subtitleWatchActive) return;
+    try { document.dispatchEvent(new CustomEvent("__empv_subtitle_update")); } catch { /* ignore */ }
+  }
+
+  function listenPlayerSubtitleEvents(inst) {
+    if (!subtitleWatchActive || !inst || typeof inst !== "object" || subtitlePlayerCleanups.has(inst)) return;
+    const cleanups = [];
+    const changed = () => signalSubtitleUpdate();
+    const eventNames = new Set(["hlsSubtitleTracksUpdated", "hlsSubtitleTrackLoaded", "trackschanged", "texttrackvisibility"]);
+    const hlsEvents = window.Hls && window.Hls.Events;
+    if (hlsEvents && typeof hlsEvents === "object") {
+      for (const [key, value] of Object.entries(hlsEvents)) {
+        if (/SUBTITLE_TRACKS_UPDATED|SUBTITLE_TRACK_LOADED/.test(key) && typeof value === "string") {
+          eventNames.add(value);
+        }
+      }
+    }
+    if (typeof inst.on === "function") {
+      for (const name of eventNames) {
+        try {
+          inst.on(name, changed);
+          cleanups.push(() => {
+            if (typeof inst.off === "function") inst.off(name, changed);
+            else if (typeof inst.removeListener === "function") inst.removeListener(name, changed);
+          });
+        } catch { /* this player does not support that event */ }
+      }
+    }
+    if (typeof inst.addEventListener === "function") {
+      for (const name of ["trackschanged", "texttrackvisibility", "texttrack"]) {
+        try {
+          inst.addEventListener(name, changed);
+          cleanups.push(() => inst.removeEventListener(name, changed));
+        } catch { /* Shaka and browser event targets vary by version */ }
+      }
+    }
+    if (cleanups.length) subtitlePlayerCleanups.set(inst, cleanups);
+  }
+
+  function stopSubtitlePlayerEvents() {
+    subtitleWatchActive = false;
+    for (const cleanups of subtitlePlayerCleanups.values()) {
+      for (const cleanup of cleanups) {
+        try { cleanup(); } catch { /* player may already be destroyed */ }
+      }
+    }
+    subtitlePlayerCleanups.clear();
+  }
+
+  function watchSubtitlePlayers() {
+    const candidates = new Set(trackedPlayers);
+    for (const el of live()) {
+      for (const prop of ["hls", "_hls", "player", "shaka", "shakaPlayer", "dashPlayer"]) {
+        try { if (el[prop]) candidates.add(el[prop]); } catch { /* page-controlled getter */ }
+      }
+    }
+    for (const prop of ["hls", "player", "shakaPlayer", "dashPlayer"]) {
+      try { if (window[prop]) candidates.add(window[prop]); } catch { /* page-controlled getter */ }
+    }
+    for (const inst of candidates) listenPlayerSubtitleEvents(inst);
+  }
 
   function trackPlayerInstance(inst) {
     if (!inst || typeof inst !== "object") return;
@@ -331,6 +401,7 @@
       if (oldest !== undefined) trackedPlayers.delete(oldest);
     }
     trackedPlayers.add(inst);
+    if (subtitleWatchActive) listenPlayerSubtitleEvents(inst);
   }
 
   function patchHlsClass(HlsCtor) {
@@ -416,7 +487,7 @@
     const subIdx = Number.isInteger(inst.subtitleTrack) ? inst.subtitleTrack : -1;
     const subtitleTracks = Array.isArray(inst.subtitleTracks)
       ? inst.subtitleTracks.slice(0, 12).map((t, idx) => ({
-          url: normalizeHttpUrl(t && t.url),
+          url: normalizeSubtitleUrl(t && t.url),
           lang: String((t && t.lang) || ""),
           name: String((t && t.name) || ""),
           active: idx === subIdx,
@@ -446,7 +517,7 @@
     try {
       if (typeof inst.getTextTracks === "function") {
         textTracks = (inst.getTextTracks() || []).slice(0, 12).map((t) => ({
-          url: normalizeHttpUrl(t && t.originalTextUri),
+          url: normalizeSubtitleUrl(t && t.originalTextUri),
           lang: String((t && t.language) || ""),
           name: String((t && t.label) || ""),
           active: Boolean(t && t.active),
@@ -491,6 +562,17 @@
     let req;
     try { req = JSON.parse(String(event.detail || "{}")); } catch { return; }
     const media = live();
+    if (req.op === "lateSubsStart") {
+      subtitleWatchActive = true;
+      watchSubtitlePlayers();
+      respond({ id: req.id, ok: true });
+      return;
+    }
+    if (req.op === "lateSubsStop") {
+      stopSubtitlePlayerEvents();
+      respond({ id: req.id, ok: true });
+      return;
+    }
     if (req.op === "state") {
       respond({ id: req.id, media: media.map(describe), playerGraphs: collectPlayerGraphs(media) });
       return;
@@ -530,6 +612,7 @@
   // belong to a different stream: drop the old page's relay state with it.
   function resetRouteState() {
     mseRelayActive = false;
+    stopSubtitlePlayerEvents();
     mseTracks.length = 0;
     observedBodies.clear();
     observedUrls.clear();
