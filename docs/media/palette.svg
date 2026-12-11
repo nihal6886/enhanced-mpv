@@ -1,14 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 200" width="1280" height="200" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, 'Helvetica Neue', Arial, sans-serif">
-<title id="t">Design palette</title><desc id="d">Palette swatches from shared/tokens.json: alabaster, lime, cyan, coral, yellow, pink, cream on an ink background.</desc>
-<rect x="32" y="24" width="1216" height="152" rx="28" fill="#141514"/>
-<text x="76" y="80" font-size="28" font-weight="800" letter-spacing="-0.4" fill="#EFF3F3">Paper and ink</text>
-<text x="76" y="114" font-size="16.5" font-weight="400" fill="#EFF3F3" fill-opacity=".78">One token file drives the player,</text>
-<text x="76" y="138" font-size="16.5" font-weight="400" fill="#EFF3F3" fill-opacity=".78">extension, installer, and onboarding.</text>
-<circle cx="470" cy="80" r="32" fill="#EFF3F3" stroke="#EFF3F3" stroke-opacity=".22" stroke-width="2.5"/><text x="470" y="144" font-family="'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" font-weight="600" fill="#EFF3F3" fill-opacity=".88" text-anchor="middle" letter-spacing="0.5">#EFF3F3</text>
-<circle cx="588" cy="80" r="32" fill="#B6E548" stroke="#EFF3F3" stroke-opacity=".22" stroke-width="2.5"/><text x="588" y="144" font-family="'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" font-weight="600" fill="#EFF3F3" fill-opacity=".88" text-anchor="middle" letter-spacing="0.5">#B6E548</text>
-<circle cx="706" cy="80" r="32" fill="#56CBEF" stroke="#EFF3F3" stroke-opacity=".22" stroke-width="2.5"/><text x="706" y="144" font-family="'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" font-weight="600" fill="#EFF3F3" fill-opacity=".88" text-anchor="middle" letter-spacing="0.5">#56CBEF</text>
-<circle cx="824" cy="80" r="32" fill="#EB4C42" stroke="#EFF3F3" stroke-opacity=".22" stroke-width="2.5"/><text x="824" y="144" font-family="'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" font-weight="600" fill="#EFF3F3" fill-opacity=".88" text-anchor="middle" letter-spacing="0.5">#EB4C42</text>
-<circle cx="942" cy="80" r="32" fill="#F6D649" stroke="#EFF3F3" stroke-opacity=".22" stroke-width="2.5"/><text x="942" y="144" font-family="'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" font-weight="600" fill="#EFF3F3" fill-opacity=".88" text-anchor="middle" letter-spacing="0.5">#F6D649</text>
-<circle cx="1060" cy="80" r="32" fill="#F478B8" stroke="#EFF3F3" stroke-opacity=".22" stroke-width="2.5"/><text x="1060" y="144" font-family="'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" font-weight="600" fill="#EFF3F3" fill-opacity=".88" text-anchor="middle" letter-spacing="0.5">#F478B8</text>
-<circle cx="1178" cy="80" r="32" fill="#F5EEDB" stroke="#EFF3F3" stroke-opacity=".22" stroke-width="2.5"/><text x="1178" y="144" font-family="'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" font-weight="600" fill="#EFF3F3" fill-opacity=".88" text-anchor="middle" letter-spacing="0.5">#F5EEDB</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 188" width="960" height="188" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, system-ui, sans-serif">
+<title id="t">Design palette</title>
+<desc id="d">Palette swatches from shared/tokens.json: canvas, card, ink, lime, cyan, yellow, coral, pink and cream.</desc>
+<rect width="960" height="188" rx="16" fill="#EFF3F3"/>
+<rect x="40" y="32" width="888" height="124" rx="12" fill="#141514"/><rect x="36" y="28" width="888" height="124" rx="12" fill="#FFFFFF" stroke="#141514" stroke-width="2"/>
+<text x="64" y="78" font-size="26" font-weight="800" fill="#141514" letter-spacing="-0.4">Paper and ink</text>
+<text x="64" y="104" font-size="15" font-weight="400" fill="#555956">One token file drives the player,</text>
+<text x="64" y="124" font-size="15" font-weight="400" fill="#555956">extension, installer, and onboarding.</text>
+<circle cx="386" cy="76" r="22" fill="#EFF3F3" stroke="#141514" stroke-width="2"/>
+<text x="386" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Canvas</text>
+<text x="386" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#EFF3F3</text>
+<circle cx="448" cy="76" r="22" fill="#FFFFFF" stroke="#141514" stroke-width="2"/>
+<text x="448" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Card</text>
+<text x="448" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#FFFFFF</text>
+<circle cx="510" cy="76" r="22" fill="#141514" stroke="#141514" stroke-width="2"/>
+<text x="510" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Ink</text>
+<text x="510" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#141514</text>
+<circle cx="572" cy="76" r="22" fill="#B6E548" stroke="#141514" stroke-width="2"/>
+<text x="572" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Lime</text>
+<text x="572" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#B6E548</text>
+<circle cx="634" cy="76" r="22" fill="#56CBEF" stroke="#141514" stroke-width="2"/>
+<text x="634" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Cyan</text>
+<text x="634" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#56CBEF</text>
+<circle cx="696" cy="76" r="22" fill="#F6D649" stroke="#141514" stroke-width="2"/>
+<text x="696" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Yellow</text>
+<text x="696" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#F6D649</text>
+<circle cx="758" cy="76" r="22" fill="#EB4C42" stroke="#141514" stroke-width="2"/>
+<text x="758" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Coral</text>
+<text x="758" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#EB4C42</text>
+<circle cx="820" cy="76" r="22" fill="#F478B8" stroke="#141514" stroke-width="2"/>
+<text x="820" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Pink</text>
+<text x="820" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#F478B8</text>
+<circle cx="882" cy="76" r="22" fill="#F5EEDB" stroke="#141514" stroke-width="2"/>
+<text x="882" y="120" font-size="12.5" font-weight="700" fill="#141514" text-anchor="middle">Cream</text>
+<text x="882" y="137" font-size="11.5" font-weight="600" fill="#555956" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace">#F5EEDB</text>
 </svg>
