@@ -15,6 +15,7 @@
 // Run from the repo root: node scripts/live/first-frame-bench.js
 // Env:
 //   BENCH_RUNS=5          runs per scenario
+//   BENCH_STAGES=1        sample mpv event/curtain milestones on the host clock
 //   BENCH_VO=gpu-next     real video output instead of the null VO
 //                         (needed to measure shader-cache cold/warm runs)
 //   BENCH_RAMP=1          seed the temp config with readaheadRamp on
@@ -26,6 +27,7 @@ const os = require("os");
 const path = require("path");
 const { execFileSync, spawn } = require("child_process");
 const { performance } = require("perf_hooks");
+const { createInterface } = require("node:readline");
 const { start, stop } = require("../fixtures/server");
 const { launchPlanned, launchThin } = require("../../native-host/index");
 const { findMpv, sendIpc } = require("../../native-host/mpv-launcher");
@@ -86,6 +88,7 @@ const FETCH_ROLES = [
 
 async function plannedRun(fixture, candidates) {
   const startedAt = performance.now();
+  const stages = {};
   const requests = { planning: {}, playback: {} };
   const onRequest = (req) => {
     const counts = decisionMs === null ? requests.planning : requests.playback;
@@ -120,12 +123,27 @@ async function plannedRun(fixture, candidates) {
       extraMpvArgs: plannedExtraArgs(),
       spawn(bin, args, options) {
         spawnedAt = performance.now();
+        stages.spawn = spawnedAt - startedAt;
+        if (process.env.BENCH_STAGES === "1") {
+          args = [...args, "--script=" + path.join(__dirname, "loader-probe.lua"),
+            "--msg-level=loader_probe=info,loading_screen=info"];
+        }
         const child = spawn(bin, args, options);
+        if (process.env.BENCH_STAGES === "1") {
+          for (const stream of [child.stdout, child.stderr].filter(Boolean)) {
+            createInterface({ input: stream }).on("line", (line) => {
+              const probe = /PROBE t=[\d.]+ (start-file|file-loaded|playback-restart) /.exec(line);
+              const curtain = /enhanced-mpv-loading: t=[\d.]+ (overlay visible|real frame ready|overlay removed)/.exec(line);
+              const stage = probe?.[1] || curtain?.[1];
+              if (stage) stages[stage] ??= performance.now() - startedAt;
+            });
+          }
+        }
         watchdog = setTimeout(() => child.kill(), 15000);
         return child;
       },
     });
-    return { primaryKind, decisionMs, hostMs: result.firstFrameMs || null, wallMs, playerMs, requests };
+    return { primaryKind, decisionMs, hostMs: result.firstFrameMs || null, wallMs, playerMs, requests, stages };
   } finally {
     clearTimeout(watchdog);
     mediaServer.removeListener("request", onRequest);
@@ -174,6 +192,9 @@ async function benchScenario({ label, run, expectedKind }) {
     expectedPrimary: expectedKind ? rows.filter((row) => row.primaryKind === expectedKind).length : null,
     mediansMs: Object.fromEntries(["decisionMs", "hostMs", "wallMs", "playerMs"].map((clock) =>
       [clock, stats(rows.map((row) => row[clock])).median])),
+    ...(process.env.BENCH_STAGES === "1" && { stageMediansMs: Object.fromEntries(
+      ["spawn", "start-file", "overlay visible", "file-loaded", "playback-restart", "real frame ready", "overlay removed"]
+        .map((stage) => [stage, stats(rows.map((row) => row.stages?.[stage])).median])) }),
     medianFetches: Object.fromEntries(["planning", "playback"].map((phase) => [
       phase, Object.fromEntries(FETCH_ROLES.map((role) => [
         role, stats(rows.filter((row) => row.requests).map((row) => row.requests[phase][role] || 0)).median,
