@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan,
-  synthesizedMasterPath } = require("./protocol");
+  cleanPlanSubtitle, synthesizedMasterPath } = require("./protocol");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
@@ -23,6 +23,9 @@ const prepareCache = require("./prepare-cache");
 const { openIpcSession, readPlaylistEntry, pollLoadedEntry } = require("./ipc-batch");
 const strategyRouter = require("./origin-strategy");
 const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
+
+const LATE_SUBTITLE_SESSION_MS = 18000;
+const lateSubtitleSessions = new Map();
 
 // Bounded, anonymized launch telemetry: feature vectors and outcomes only. No
 // URL, header, cookie or token is ever written; the offline calibrator reads it.
@@ -278,6 +281,10 @@ async function handle(msg, deps = {}) {
       return launchThin({ ...msg, action: "launch", mode: "play" });
     case "attachAudio":
       return attachAudioToPlayer(msg, deps);
+    case "attachLateSubtitles":
+      return attachLatePlannedSubtitles(msg);
+    case "cancelLateSubtitles":
+      return { ok: true, cancelled: cancelLateSubtitleSession(msg), lateSubtitleReply: true };
     case "prewarm":
       return resolveCache.prewarm(msg.url || msg.videoId, msg);
     case "prepare":
@@ -1466,6 +1473,72 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
   }
 }
 
+function lateSubtitleKey(url) {
+  return String(url || "").split("#")[0];
+}
+
+function cancelLateSubtitleSession(value) {
+  const request = typeof value === "string" ? { launchId: value } : (value || {});
+  const id = String(request.launchId || "");
+  const session = lateSubtitleSessions.get(id);
+  if (!session) return false;
+  if ((request.tabId !== undefined && request.tabId !== session.tabId) ||
+      (request.frameId !== undefined && request.frameId !== session.frameId)) return false;
+  session.active = false;
+  clearTimeout(session.timer);
+  lateSubtitleSessions.delete(id);
+  return true;
+}
+
+function registerLateSubtitleSession(options) {
+  const launchId = String(options && options.launchId || "");
+  if (!launchId || !Number.isInteger(options.tabId) || !Number.isInteger(options.frameId) ||
+      typeof options.attach !== "function") return null;
+  cancelLateSubtitleSession(launchId);
+  const session = {
+    launchId,
+    tabId: options.tabId,
+    frameId: options.frameId,
+    active: true,
+    expiresAt: Date.now() + LATE_SUBTITLE_SESSION_MS,
+    isCurrent: typeof options.isCurrent === "function" ? options.isCurrent : () => true,
+    attach: options.attach,
+    seenUrls: new Set((options.seenUrls || []).map(lateSubtitleKey)),
+    timer: null,
+  };
+  session.timer = setTimeout(() => cancelLateSubtitleSession(launchId), LATE_SUBTITLE_SESSION_MS);
+  if (session.timer && typeof session.timer.unref === "function") session.timer.unref();
+  lateSubtitleSessions.set(launchId, session);
+  return session;
+}
+
+async function attachLatePlannedSubtitles(msg) {
+  const launchId = String(msg && msg.launchId || "");
+  const session = lateSubtitleSessions.get(launchId);
+  if (!session || !session.active || Date.now() > session.expiresAt ||
+      msg.tabId !== session.tabId || msg.frameId !== session.frameId || !session.isCurrent()) {
+    return { ok: false, error: "late subtitle session expired", code: "BAD_STATE", command: [], lateSubtitleReply: true };
+  }
+  const pending = [];
+  for (const raw of (Array.isArray(msg.subtitles) ? msg.subtitles : []).slice(0, 8)) {
+    const sub = cleanPlanSubtitle(raw);
+    if (!sub) continue;
+    const key = lateSubtitleKey(sub.url);
+    if (session.seenUrls.has(key)) continue;
+    session.seenUrls.add(key);
+    pending.push(sub);
+  }
+  if (!pending.length) return { ok: true, attached: 0, command: [], lateSubtitleReply: true };
+  try {
+    const attached = await session.attach(pending, () => session.active &&
+      Date.now() <= session.expiresAt && session.isCurrent());
+    return { ok: true, attached: Array.isArray(attached) ? attached.length : 0,
+      command: [], lateSubtitleReply: true };
+  } catch {
+    return { ok: true, attached: 0, command: [], lateSubtitleReply: true };
+  }
+}
+
 // Split HLS audio: per-file audio-files options do not reliably initialise the
 // nested HLS demuxer in mpv 0.42. Once loadfile has been issued, attach each
 // paired audio playlist over the same IPC pipe, the way sub-add attaches subs.
@@ -1756,6 +1829,7 @@ async function superviseStandbyPlayback(options) {
   let firstFrameMs = null;
   let lastProgressAt = Date.now();
   let idleStreak = 0;
+  let lastPlayingIndex = 0;
   let cause = "";
   const ladder = [plan.primary, ...plan.fallbacks];
   const attempted = new Set([0]);
@@ -1773,7 +1847,17 @@ async function superviseStandbyPlayback(options) {
     const playingIndex = Array.isArray(playlist?.data) ? playlist.data.findIndex((entry, index) =>
       entry.playing && entry.filename === ladder[index]?.url &&
       !options.previousIds?.has(entry.id)) : -1;
-    if (playingIndex >= 0) attempted.add(playingIndex);
+    if (playingIndex >= 0) {
+      attempted.add(playingIndex);
+      if (playingIndex !== lastPlayingIndex) {
+        const previousIndex = lastPlayingIndex;
+        lastPlayingIndex = playingIndex;
+        try { options.onRungChange?.(playingIndex); } catch { /* best effort */ }
+        if (playingIndex > 0) {
+          send("failover", { from: previousIndex, to: playingIndex, reason: "playlist" });
+        }
+      }
+    }
     const timeReply = await ipcSend(["get_property", "time-pos"]);
     const position = Number(timeReply && timeReply.data);
     if (firstFrameMs === null && Number.isFinite(position) && position > 0) {
@@ -2003,6 +2087,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const title = mediaDisplayTitle(matched?.title) || mediaDisplayTitle(rung.title) || intentTitle;
     if (title) rung.title = title;
   }
+  const primarySourceUrls = new Set([plan?.primary?.url, plan?.primary?.sourceUrl, plan?.primary?.effectiveUrl]
+    .filter((url) => typeof url === "string" && url));
+  const primaryFrameCandidate = validated.intent.candidates.find((candidate) =>
+    primarySourceUrls.has(candidate.url));
+  const plannedFrameId = Number.isInteger(primaryFrameCandidate?.frameId)
+    ? primaryFrameCandidate.frameId : null;
 
   // Never spawn mpv with an empty playlist. A null/URL-less primary exits
   // ~10 ms later with code 0, which the extension reports as a crash. The
@@ -2351,7 +2441,46 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       }
       appendLaunchLog("[" + new Date().toISOString() + "] planned launch reused standby pid=" +
         standby.pid + " in " + (Date.now() - startedAt) + "ms");
-      send("started", { pid: reused.pid, thin: false, standbyReused: true });
+      let lateSessionRecord = null;
+      const standbyExpected = { index: 0, url: plan.primary.url, previousIds: reused.previousIds };
+      if (validated.intent.allowLateSubtitles && plannedFrameId !== null &&
+          validated.intent.subs.length === 0 && reused.previousIds) {
+        lateSessionRecord = registerLateSubtitleSession({
+          launchId: plannedId,
+          tabId: validated.intent.tabId,
+          frameId: plannedFrameId,
+          seenUrls: (plan.subs || []).map((sub) => sub && sub.url),
+          isCurrent: () => lateSessionRecord?.active === true,
+          attach: async (subs, canContinue) => {
+            const waitMs = deps.fileLoadedWaitMs ?? PLAN_FILE_LOADED_TIMEOUT_MS;
+            const loaded = typeof reused.session.waitForFileLoadedEvent === "function"
+              ? await reused.session.waitForFileLoadedEvent(waitMs, standbyExpected)
+              : await waitForPlanFileLoaded(standby.pipe, {
+                sendIpc: (command, _target, timeout) => reused.session.send(command, timeout),
+                ipcSession: reused.session,
+                fileLoadedWaitMs: waitMs,
+              }, standbyExpected);
+            if (!loaded || !canContinue()) return [];
+            const standbyDeps = {
+              sendIpc: (command, _target, timeout) => reused.session.send(command, timeout),
+              ipcSession: reused.session,
+            };
+            const ownsLoad = loadStillCurrent(standby.pipe, standbyExpected, standbyDeps);
+            const checkedSend = async (command, target, timeout) => {
+              if (!canContinue() || !await ownsLoad()) return { error: "cancelled" };
+              return reused.session.send(command, timeout);
+            };
+            return attachPlannedSubtitles(msg, subs, standby.pipe, {
+              ...standbyDeps,
+              sendIpc: checkedSend,
+              preparedSubsPromise: null,
+              canAttach: async () => canContinue() && await ownsLoad(),
+            });
+          },
+        });
+      }
+      send("started", { pid: reused.pid, thin: false, standbyReused: true,
+        ...(plannedFrameId === null ? {} : { frameId: plannedFrameId }) });
       // The standby was spawned without this launch's global header args, so
       // judge every audio header against an empty promotion map: even a
       // Referer matching the video needs the localhost relay here.
@@ -2368,8 +2497,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           audioFiles: standbyAudioFiles,
           preparedSubsPromise,
           subtitleLangs: cfg.subtitleLangs,
+          onRungChange: (index) => { if (index > 0) cancelLateSubtitleSession(plannedId); },
         });
       } finally {
+        cancelLateSubtitleSession(plannedId);
         // The relay lives for the standby playback only, exactly like the
         // spawned-player path closes its relays on child exit.
         stopAudioRelays();
@@ -2492,6 +2623,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const releaseOwned = () => {
     if (childExited) return;
     childExited = true;
+    cancelLateSubtitleSession(plannedId);
     process.removeListener("exit", killOnHostExit);
     child.stdout?.removeListener("data", stdoutSink);
     child.stderr?.removeListener("data", stderrSink);
@@ -2628,6 +2760,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const emitFailover = (from, to, reason, position) => {
     const key = String(to);
     if (failoverTargets.has(key)) return;
+    cancelLateSubtitleSession(plannedId);
     failoverTargets.add(key);
     lastProgressAt = Date.now();
     const fromIndex = Number.isFinite(Number(from)) ? Number(from) : currentRung;
@@ -2708,12 +2841,6 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     child.stderr?.on("data", stderrSink);
   }
 
-  // The player exists the moment mpv is spawned: report it now. Gating
-  // "started" on the HLS duration poll and the subtitle attach made a rejected
-  // manifest emit "failover" first and "started" 3.9 s later, while the
-  // extension kept the launch in "starting".
-  if (!childExited || firstFrameMs !== null) send("started", { pid: child.pid || null, thin: false });
-
   // One persistent IPC socket for every attach command. The old one-shot
   // sendIpc stays the fallback when a test injects deps.sendIpc, the session is
   // explicitly disabled, or the pipe cannot be opened.
@@ -2768,6 +2895,38 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   };
   let primaryLoad;
   const getFileLoadedPromise = () => primaryLoad ||= waitForRungLoad(0, PLAN_FILE_LOADED_TIMEOUT_MS);
+
+  if (validated.intent.allowLateSubtitles && plannedFrameId !== null &&
+      validated.intent.subs.length === 0 && currentRung === 0 && !rungs[0]?.failed) {
+    registerLateSubtitleSession({
+      launchId: plannedId,
+      tabId: validated.intent.tabId,
+      frameId: plannedFrameId,
+      seenUrls: (plan.subs || []).map((sub) => sub && sub.url),
+      isCurrent: () => !childExited && currentRung === 0 && !rungs[0]?.failed,
+      attach: async (subs, canContinue) => {
+        const loaded = await getFileLoadedPromise();
+        if (!loaded || !canContinue()) return [];
+        const ownsLoad = loaded.canAttach || (() => true);
+        const checkedSend = async (command, target, timeout) => {
+          if (!canContinue() || !await ownsLoad()) return { error: "cancelled" };
+          return loaded.sendIpc
+            ? loaded.sendIpc(command, target, timeout)
+            : (deps.sendIpc || sendIpc)(command, ipcPipe, timeout);
+        };
+        return attachPlannedSubtitles(msg, subs, ipcPipe, {
+          ...loaded,
+          sendIpc: checkedSend,
+          preparedSubsPromise: null,
+          canAttach: async () => canContinue() && await ownsLoad(),
+        });
+      },
+    });
+  }
+  if (!childExited || firstFrameMs !== null) {
+    send("started", { pid: child.pid || null, thin: false,
+      ...(plannedFrameId === null ? {} : { frameId: plannedFrameId }) });
+  }
 
   // Split audio for a failover rung. Rung 0's attach gives up when the primary
   // fails over, so the rung mpv actually landed on must announce and add its own

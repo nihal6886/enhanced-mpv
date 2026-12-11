@@ -22,7 +22,9 @@ function createFakeNativePort(eventsFor) {
     onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
     postMessage: (msg) => {
       posted.push(msg);
-      const sequence = typeof eventsFor === "function" ? eventsFor(msg) : (eventsFor || []);
+      const sequence = ["attachLateSubtitles", "cancelLateSubtitles"].includes(msg && msg.action)
+        ? []
+        : (typeof eventsFor === "function" ? eventsFor(msg) : (eventsFor || []));
       setTimeout(() => {
         for (const event of sequence) for (const fn of messageListeners) fn(event);
       }, 0);
@@ -41,7 +43,7 @@ function defaultLaunchEvents(msg) {
   const primary = candidates[0] || null;
   return [
     { event: "planned", primary: primary ? { url: primary.url, kind: primary.kind } : null, fallbackCount: Math.max(0, candidates.length - 1), reasons: [] },
-    { event: "started", pid: 4242 },
+    { event: "started", pid: 4242, launchId: "planned-test-1", frameId: primary?.frameId },
   ];
 }
 
@@ -110,10 +112,14 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
       onUpdated: { addListener: (fn) => onUpdatedListeners.push(fn) },
       query: async () => [],
       get: async () => null,
-      sendMessage: async (tabId, msg) => {
-        tabMessages.push({ tabId, msg });
+      sendMessage: async (tabId, msg, target) => {
+        tabMessages.push({ tabId, msg, target });
         if (msg && msg.type === "getVideoState") {
           return videoState;
+        }
+        if (msg && (msg.type === "startLateSubtitleCapture" ||
+            msg.type === "extendLateSubtitleCapture" || msg.type === "stopLateSubtitleCapture")) {
+          return { ok: true };
         }
         return null;
       },
@@ -267,6 +273,7 @@ function createPopupHarness({
     ["count", makeElement("count")],
     ["videos", makeElement("videos")],
     ["subs", makeElement("subs")],
+    ["disableSubtitles", makeElement("disableSubtitles")],
     ["launchStatus", makeElement("launchStatus")],
     ["launchStatusText", makeElement("launchStatusText")],
     ["launchAnnouncement", makeElement("launchAnnouncement")],
@@ -278,6 +285,7 @@ function createPopupHarness({
   ]);
   elements.get("errorBox").hidden = true;
   elements.get("launchStatus").hidden = true;
+  elements.get("disableSubtitles").checked = false;
   Object.defineProperty(elements.get("launchAnnouncement"), "textContent", {
     get: () => announcementChanges.at(-1) || "",
     set: (value) => { announcementChanges.push(value); },
@@ -2077,6 +2085,92 @@ it("a popup subtitle choice survives the launch handoff", async () => {
   const payload = await h.bg.buildPayload(tab, tab.url, { action: "play", selectedSubtitleUrl: choice });
   assert.equal(payload.subtitles[0].url, choice);
   assert.equal(h.bg.buildLaunchPlanMessage(payload).intent.tracks[0].selected, true);
+});
+
+it("attaches a late frame subtitle over the owning launch port and deduplicates it", async () => {
+  const launchId = "planned-late-sub-1";
+  const frameId = 7;
+  const h = createBackgroundHarness({ launchEvents: [
+    { event: "planned", launchId, primary: { url: "https://media.test/episode.m3u8", kind: "hls-media" }, fallbackCount: 0, reasons: [] },
+    { event: "started", launchId, pid: 4242, frameId },
+  ] });
+  const tab = { id: 47, url: "https://watch.example.test/episode" };
+  const frameUrl = "https://player.example.test/embed";
+  const videoUrl = "https://media.test/episode.m3u8";
+  h.bg.getState(tab.id).videos.push({
+    url: videoUrl, kind: "hls-media", type: "m3u8", score: 1200,
+    frameId, time: Date.now(), capturedAt: Date.now(), headers: {},
+  });
+  const payload = await h.bg.buildPayload(tab, videoUrl, { action: "play" });
+  assert.equal(payload.subtitles.length, 0);
+  const result = await h.bg.launchPlanDispatch(payload);
+  assert.equal(result.ok, true);
+  assert.equal(h.ports[0].posted[0].intent.allowLateSubtitles, true);
+  const start = h.tabMessages.find((entry) => entry.msg.type === "startLateSubtitleCapture");
+  assert.equal(start.target.frameId, frameId, "the observer is armed only in the selected media frame");
+
+  const subtitleUrls = Array.from({ length: 9 }, (_, index) =>
+    "https://subs.example.test/en-" + index + ".vtt?token=late");
+  const sendLateCapture = (sequence) => messageBackground(h, {
+    type: "lateSubtitleCapture",
+    watchId: start.msg.watchId,
+    capture: { url: frameUrl, documentStartedAt: 100, route: 0, sequence, startedAt: Date.now() },
+    tracks: subtitleUrls.map((src, index) => ({
+      src, srclang: "en", label: "English " + index, kind: "subtitles",
+    })),
+    playerGraphs: [],
+  }, { tab, frameId, url: frameUrl });
+  await sendLateCapture(1);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const attach = h.ports[0].posted.filter((entry) => entry.action === "attachLateSubtitles");
+  assert.equal(attach.length, 2, "the host batch limit is respected without dropping later captions");
+  assert.equal(attach.every((entry) => entry.subtitles.length <= 8), true);
+  assert.equal(attach[0].launchId, launchId);
+  assert.equal(attach[0].tabId, tab.id);
+  assert.equal(attach[0].frameId, frameId);
+  assert.equal(attach[0].subtitles[0].url, subtitleUrls[0]);
+  assert.equal(attach[0].subtitles[0].language, "en");
+  assert.ok(Object.keys(attach[0].subtitles[0].headers).some((name) => name.toLowerCase() === "referer"));
+  assert.ok(Object.keys(attach[0].subtitles[0].headers).some((name) => name.toLowerCase() === "origin"));
+
+  await sendLateCapture(2);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const attached = h.ports[0].posted.filter((entry) => entry.action === "attachLateSubtitles")
+    .flatMap((entry) => entry.subtitles);
+  assert.equal(attached.length, 9, "each late track is sent once even when DOM and player APIs repeat it");
+  assert.equal(h.ports[0].posted.filter((entry) => entry.action === "attachLateSubtitles").length, 2,
+    "duplicate DOM and player API observations attach only once");
+
+  await messageBackground(h, {
+    type: "spaNavigate", url: "https://player.example.test/next",
+    capture: { url: "https://player.example.test/next", documentStartedAt: 100, route: 1, sequence: 3, startedAt: Date.now() },
+  }, { tab, frameId, url: frameUrl });
+  assert.equal(h.bg.cancelLateSubtitleWatch(), false, "navigation already cancelled the active watch");
+  assert.ok(h.tabMessages.some((entry) => entry.msg.type === "stopLateSubtitleCapture"));
+  assert.ok(h.ports[0].posted.some((entry) => entry.action === "cancelLateSubtitles"),
+    "navigation closes the host-side attachment capability on the same launch port");
+  h.bg.cancelLateSubtitleWatch();
+});
+
+it("does not arm late capture for YouTube, existing captions, queues or an explicit no-subtitles choice", () => {
+  const h = createBackgroundHarness();
+  const planMessage = { intent: { candidates: [{ url: "https://media.test/v.mp4", frameId: 0 }], subs: [] } };
+  const base = { action: "play", pageUrl: "https://watch.example.test/episode", url: "https://media.test/v.mp4",
+    tabId: 48, subtitles: [] };
+  assert.equal(h.bg.canWatchLateSubtitles(base, planMessage), true);
+  assert.equal(h.bg.canWatchLateSubtitles({ ...base, subtitles: [{ url: "https://subs.test/en.vtt" }] }, planMessage), false);
+  assert.equal(h.bg.canWatchLateSubtitles({ ...base, pageUrl: "https://www.youtube.com/watch?v=abc" }, planMessage), false);
+  assert.equal(h.bg.canWatchLateSubtitles({ ...base, url: "https://r1.googlevideo.com/videoplayback" }, planMessage), false);
+  assert.equal(h.bg.canWatchLateSubtitles({ ...base, action: "queue" }, planMessage), false);
+  assert.equal(h.bg.canWatchLateSubtitles({ ...base, subtitlesDisabled: true }, planMessage), false);
+});
+
+it("passes the popup's explicit no-subtitles choice through the launch message", async () => {
+  const p = createPopupHarness();
+  p.elements.get("disableSubtitles").checked = true;
+  await p.popup.go("play");
+  const launch = p.runtimeMessages.find((message) => message.type === "launch");
+  assert.equal(launch.subtitlesDisabled, true);
 });
 
 it("large caption tracks fit the native message and keep the selected track", () => {

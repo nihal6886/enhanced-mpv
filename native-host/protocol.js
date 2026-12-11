@@ -8,6 +8,35 @@ const { PLAYER_ARCHETYPES } = require("../browser-extension/shared/player-taxono
 const MAX_MESSAGE = 1024 * 1024;
 const SYNTHESIZED_MASTER_RE = /^enhanced-mpv-[A-Za-z0-9_-]+\.m3u8$/;
 
+function cleanPlanSubtitle(raw, options = {}) {
+  const { isSafePlanUrl, sanitizeHeaderValue } = require("./sanitizer");
+  if (!raw || typeof raw !== "object") return null;
+  const rawUrl = raw.url || raw.src;
+  const inline = hasBrowserCues(raw);
+  const urlPolicy = { allowLoopback: options.allowLoopback === true };
+  if (!inline && (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, urlPolicy))) return null;
+  const kind = String(raw.kind || "subtitles").toLowerCase();
+  if (!/^(subtitles|captions|vtt|srt|ass|ssa|dfxp|ttml)$/.test(kind)) return null;
+  return {
+    url: String(rawUrl),
+    kind,
+    ...(inline ? { inlineVtt: raw.inlineVtt } : {}),
+    ...(raw.selected === true ? { selected: true } : {}),
+    language: cleanText(raw.language || raw.srclang, 20),
+    label: cleanText(raw.label || raw.name, 80),
+    headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
+  };
+}
+
+function isYoutubePageUrl(value) {
+  try {
+    const host = new URL(String(value || "")).hostname.toLowerCase();
+    return host === "youtu.be" || /(^|\.)youtube(?:-nocookie)?\.com$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
 function encodeMessage(obj) {
   const json = Buffer.from(JSON.stringify(obj), "utf8");
   if (json.length > MAX_MESSAGE) {
@@ -170,6 +199,7 @@ function sanitizeEvent(event, options = {}) {
     out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => cleanText(r, 200));
   } else if (name === "started") {
     out.pid = finite(event.pid);
+    if (Number.isInteger(event.frameId) && event.frameId >= 0) out.frameId = event.frameId;
     // Only a host-internal retry says so; a planned player keeps the old shape.
     if (event.thin === true) out.thin = true;
     // A launch served by a pre-warmed standby player, so the extension can
@@ -239,26 +269,8 @@ function validateLaunchPlan(msg, options = {}) {
   // that flag must never let a page point subtitle or page URLs at this machine.
   const strictUrlPolicy = { allowLoopback: options.allowLoopback === true };
 
-  // Subtitles arrive from page <track> elements and from HLS renditions found
-  // by stream-plan.js. Validate the URL with the same policy as candidates and
-  // keep language/label/headers so a protected CDN can still serve the file.
-  const subEntry = (raw) => {
-    if (!raw || typeof raw !== "object") return null;
-    const rawUrl = raw.url || raw.src;
-    const inline = hasBrowserCues(raw);
-    if (!inline && (typeof rawUrl !== "string" || !isSafePlanUrl(rawUrl, strictUrlPolicy))) return null;
-    const kind = String(raw.kind || "subtitles").toLowerCase();
-    if (!/^(subtitles|captions|vtt|srt|ass|ssa|dfxp|ttml)$/.test(kind)) return null;
-    return {
-      url: String(rawUrl),
-      kind,
-      ...(inline ? { inlineVtt: raw.inlineVtt } : {}),
-      ...(raw.selected === true ? { selected: true } : {}),
-      language: cleanText(raw.language || raw.srclang, 20),
-      label: cleanText(raw.label || raw.name, 80),
-      headers: cleanHeaders(raw.headers, sanitizeHeaderValue),
-    };
-  };
+  // Page tracks and late tracks share this URL, cue and header sanitizer.
+  const subEntry = (raw) => cleanPlanSubtitle(raw, strictUrlPolicy);
   const audioEntry = (raw) => {
     if (!raw || typeof raw !== "object" || !isSafePlanUrl(raw.url, urlPolicy)) return null;
     return {
@@ -358,6 +370,11 @@ function validateLaunchPlan(msg, options = {}) {
   const intent = {
     pageUrl: isSafePlanUrl(rawIntent.pageUrl, strictUrlPolicy) ? String(rawIntent.pageUrl) : "",
     tabId: finite(rawIntent.tabId),
+    allowLateSubtitles: rawIntent.allowLateSubtitles === true && subs.length === 0 &&
+      !isYoutubePageUrl(rawIntent.pageUrl) &&
+      !candidates.some((candidate) => /(^|\.)googlevideo\.com$/i.test((() => {
+        try { return new URL(candidate.url).hostname; } catch { return ""; }
+      })())),
     playerArchetype: PLAYER_ARCHETYPES.includes(rawIntent.playerArchetype) ? rawIntent.playerArchetype : "unknown",
     // The planned launch names its window after this, not after the temp master.
     title: cleanText(rawIntent.title, 300),
@@ -392,6 +409,8 @@ module.exports = {
   MAX_LADDER,
   cleanText,
   cleanHeaders,
+  cleanPlanSubtitle,
+  isYoutubePageUrl,
   sanitizeEvent,
   synthesizedMasterPath,
   validateLaunchPlan,

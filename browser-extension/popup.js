@@ -718,6 +718,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   const subList = $("subs");
   const checkedSub = subList.querySelector('input[type="radio"]:checked');
   const selectedSubtitleUrl = renderedItems.get(subList)?.[checkedSub?.value]?.url || "";
+  const subtitlesDisabled = Boolean($("disableSubtitles")?.checked);
   const pauseForPlay = action === "play";
   const progressEl = $("launchProgress");
   const primaryActions = document.querySelector(".primary-actions");
@@ -815,6 +816,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
       startTimeSource: playback.startTimeSource,
       forcePageUrl,
       selectedSubtitleUrl,
+      subtitlesDisabled,
       selectedAudioTrack,
     });
 
