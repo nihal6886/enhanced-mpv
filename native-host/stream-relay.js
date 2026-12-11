@@ -5,7 +5,8 @@ const https = require("https");
 const { URL } = require("url");
 const crypto = require("crypto");
 const os = require("os");
-const { isSafeUrl, redirectTarget, redirectHeaders } = require("./sanitizer");
+const { pipeline } = require("node:stream/promises");
+const { isSafeUrl, isSafePlanUrl, redirectTarget, redirectHeaders } = require("./sanitizer");
 
 const RELAY_TIMEOUT_MS = 3000;
 const MAX_RELAYS = 10;
@@ -185,7 +186,8 @@ async function prefetchStreamSegments(videoUrl, videoHeaders, audioUrl, audioHea
 // Serve prefetched data from cache if available
 function serveFromPrefetchCache(key, res) {
   const data = getFromPrefetchCache(key);
-  if (!data) return false;
+  // Rebase raw prefetched playlists against their effective URL on the live read.
+  if (!data || /^#EXTM3U(?:\s|$)/.test(hlsPrefix(data))) return false;
 
   const url = key.startsWith("resource:") ? key.slice("resource:".length) : "";
   const contentType = /\.m3u8(?:$|[?#])/i.test(url) ? "application/vnd.apple.mpegurl"
@@ -470,10 +472,6 @@ const PLAYLIST_CT_RE = /mpegurl|x-mpegurl|vnd\.apple\.mpegurl/i;
 const RELAY_IDLE_MS = 10 * 60 * 1000;
 const MAX_REDIRECTS = 5;
 
-function isRelayedUri(uri) {
-  return /^https?:\/\/127\.0\.0\.1:\d+\//.test(uri);
-}
-
 // Server-side ad insertion splices its own segments into the live playlist and
 // brackets them with SCTE-35 cue tags or an ad DATERANGE. Handing those to mpv
 // means the ad plays and the live edge drifts by the pod whole duration, so the
@@ -581,7 +579,7 @@ function rewriteManifestUrls(text, base, manifestBaseUrl) {
   // URI lines (segments, variant playlists): absolute or relative, resolved
   // against the playlist URL and routed through the relay.
   text = text.replace(/^([^#\s][^\s]*)$/gm, (match) => {
-    if (isRelayedUri(match)) return match;
+    if (match.startsWith(base)) return match;
     if (!/^https?:\/\//i.test(match) && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(match)) return match; // data:, skd:, etc.
     try {
       const absoluteUrl = new URL(match, manifestBaseUrl).toString();
@@ -599,7 +597,7 @@ function rewriteManifestUrls(text, base, manifestBaseUrl) {
   // headers. Non-HTTP key schemes (skd:, data:) and already-relayed URIs are
   // left untouched.
   text = text.replace(/(URI=")([^"]+)(")/g, (match, prefix, uri, suffix) => {
-    if (isRelayedUri(uri)) return match;
+    if (uri.startsWith(base)) return match;
     if (!/^https?:\/\//i.test(uri) && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(uri)) return match;
     try {
       const absoluteUrl = new URL(uri, manifestBaseUrl).toString();
@@ -646,24 +644,6 @@ function openUpstream(url, headers, redirects = 0) {
   });
 }
 
-function readBody(res) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    res.on("data", (c) => chunks.push(c));
-    res.on("end", () => resolve(Buffer.concat(chunks)));
-    res.on("error", reject);
-  });
-}
-
-function looksLikePlaylist(url, contentType) {
-  if (PLAYLIST_CT_RE.test(contentType || "")) return true;
-  try {
-    return /\.m3u8?$/i.test(new URL(url).pathname);
-  } catch {
-    return false;
-  }
-}
-
 function detectDisguisedMediaOffset(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
   const isPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
@@ -688,60 +668,66 @@ function detectDisguisedMediaOffset(buffer) {
   return null;
 }
 
-function pipeWithHeaderStrip(upstream, res, statusCode, upstreamHeaders, fallbackContentType) {
-  const headers = upstreamHeaders || {};
-  // A JPEG/PNG signature needs at least 12 bytes before detectDisguisedMediaOffset
-  // can rule it out. TCP can deliver the first frame in smaller pieces, so the
-  // verdict waits (bounded) instead of deciding on a stub and streaming the fake
-  // header through as media.
-  const MIN_PROBE_BYTES = 12;
-  const MAX_PROBE_BYTES = 2048;
-  let pending = Buffer.alloc(0);
-  let settled = false;
-  const writeUnstrippedHeaders = () => {
-    res.setHeader("Content-Type", headers["content-type"] || fallbackContentType);
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    for (const h of ["content-length", "content-range", "accept-ranges"]) {
-      if (headers[h]) res.setHeader(h, headers[h]);
+// Only a complete HLS header line selects playlist rewriting. CDNs may use
+// the same URL suffix and Content-Type for both playlists and media.
+const RELAY_HEADER_BYTES = 256;
+const MAX_RELAY_PLAYLIST_BYTES = 8 * 1024 * 1024;
+
+function hlsPrefix(bytes) {
+  return bytes.subarray(0, RELAY_HEADER_BYTES).toString("utf8").trimStart();
+}
+
+async function sendRelayBody(upstream, res, base, finalUrl, fallbackType) {
+  const { headers, statusCode } = upstream;
+  res.once("close", () => upstream.destroy());
+  if (res.destroyed) { upstream.destroy(); return; }
+  const chunks = upstream[Symbol.asyncIterator]();
+  let prefix = Buffer.alloc(0);
+  let end = false;
+  while (prefix.length < RELAY_HEADER_BYTES) {
+    const next = await chunks.next();
+    if (next.done) { end = true; break; }
+    prefix = prefix.length ? Buffer.concat([prefix, next.value]) : next.value;
+    // Preserve the existing 12-byte image-wrapper probe and wait across
+    // fragmented HLS markers, including the optional UTF-8 BOM.
+    const head = hlsPrefix(prefix);
+    if (prefix.length >= 12 && head && !"#EXTM3U".startsWith(head) && !/^#EXTM3U[ \t]*$/.test(head)) break;
+  }
+
+  // A partial HTTP response must keep its byte coordinates.
+  const range = /^bytes 0-(\d+)\/(\d+)$/i.exec(headers["content-range"] || "");
+  const whole = statusCode === 200 || (range && Number(range[1]) + 1 === Number(range[2]));
+  if (whole && /^#EXTM3U[ \t]*(?:\r|\n)/.test(hlsPrefix(prefix))) {
+    const parts = [prefix];
+    let size = prefix.length;
+    while (!end && size <= MAX_RELAY_PLAYLIST_BYTES) {
+      const next = await chunks.next();
+      if (next.done) break;
+      size += next.value.length;
+      parts.push(next.value);
     }
-  };
-  const writeBody = () => {
-    const disguised = detectDisguisedMediaOffset(pending);
-    if (disguised) {
-      res.setHeader("Content-Type", disguised.contentType);
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.writeHead(statusCode);
-      const stripped = pending.subarray(disguised.offset);
-      if (stripped.length) res.write(stripped);
-    } else {
-      writeUnstrippedHeaders();
-      res.writeHead(statusCode);
-      if (pending.length) res.write(pending);
+    if (size > MAX_RELAY_PLAYLIST_BYTES) {
+      upstream.destroy();
+      throw new Error("playlist exceeds relay limit");
     }
-  };
-  const settle = (final) => {
-    if (settled) return;
-    settled = true;
-    upstream.removeListener("data", onData);
-    upstream.removeListener("end", onEnd);
-    writeBody();
-    pending = Buffer.alloc(0);
-    if (final) {
-      res.end();
-      return;
+    sendPlaylist(res, rewriteManifestUrls(Buffer.concat(parts).toString("utf8"), base, finalUrl));
+    return;
+  }
+
+  const disguised = whole && detectDisguisedMediaOffset(prefix);
+  const type = headers["content-type"];
+  res.setHeader("Content-Type", disguised?.contentType || (PLAYLIST_CT_RE.test(type) ? fallbackType : type) || fallbackType);
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  if (!disguised) {
+    for (const name of ["content-length", "content-range", "accept-ranges"]) {
+      if (headers[name]) res.setHeader(name, headers[name]);
     }
-    upstream.pipe(res);
-  };
-  const onData = (chunk) => {
-    pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-    if (pending.length < MIN_PROBE_BYTES && pending.length < MAX_PROBE_BYTES) return;
-    settle(false);
-  };
-  const onEnd = () => settle(true);
-  upstream.on("data", onData);
-  upstream.once("end", onEnd);
-  upstream.on("error", () => { if (!res.destroyed) res.destroy(); });
-  res.on("close", () => upstream.destroy());
+  }
+  res.writeHead(disguised ? 200 : statusCode);
+  await pipeline(async function* () {
+    yield prefix.subarray(disguised?.offset || 0);
+    if (!end) yield* chunks;
+  }, res);
 }
 
 function sendPlaylist(res, text) {
@@ -761,7 +747,7 @@ async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
   if (masterUrl) {
     const cacheKey = resourceCacheKey(resourceUrl);
     const cachedEntry = prefetchCache.get(cacheKey);
-    if (serveFromPrefetchCache(cacheKey, res)) {
+    if (!req.headers.range && serveFromPrefetchCache(cacheKey, res)) {
       recordRelayFirstByte(true, Date.now() - relayStartedAt, cachedEntry ? cachedEntry.data.length : 0);
       return;
     }
@@ -786,55 +772,7 @@ async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
     res.end("Segment fetch failed");
     return;
   }
-  const contentType = upstream.headers["content-type"] || "";
-  if (looksLikePlaylist(finalUrl, contentType)) {
-    const body = await readBody(upstream);
-    const text = body.toString("utf8");
-    if (text.trimStart().startsWith("#EXTM3U")) {
-      sendPlaylist(res, rewriteManifestUrls(text, base, finalUrl));
-      return;
-    }
-    res.setHeader("Content-Type", contentType || "application/octet-stream");
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.writeHead(upstream.statusCode);
-    res.end(body);
-    return;
-  }
-  pipeWithHeaderStrip(upstream, res, upstream.statusCode, upstream.headers, "video/mp2t");
-}
-
-// Proxy a direct media resource (split .mp4/.m4a/.webm/.mpd, or an
-// extensionless audio URL classified only by Content-Type) through the
-// authenticated relay. The body is never parsed as a playlist unless it really
-// is one, so binary media keeps its own status, Content-Type, Content-Length,
-// Content-Range and Accept-Ranges and the client's Range request is forwarded.
-async function relayDirect(req, res, url, headers, base) {
-  const upstreamHeaders = { ...headers };
-  if (req.headers.range) upstreamHeaders.Range = req.headers.range;
-  const { res: upstream, finalUrl } = await openUpstream(url, upstreamHeaders);
-  if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
-    upstream.resume();
-    res.writeHead(502);
-    res.end("Media fetch failed");
-    return;
-  }
-  const contentType = upstream.headers["content-type"] || "";
-  // An extensionless URL may still resolve to a variant playlist; rewrite it
-  // so its nested segments keep through the same authenticated relay.
-  if (looksLikePlaylist(finalUrl, contentType)) {
-    const body = await readBody(upstream);
-    const text = body.toString("utf8");
-    if (text.trimStart().startsWith("#EXTM3U")) {
-      sendPlaylist(res, rewriteManifestUrls(text, base, finalUrl));
-      return;
-    }
-    res.setHeader("Content-Type", contentType || "application/octet-stream");
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.writeHead(upstream.statusCode);
-    res.end(body);
-    return;
-  }
-  pipeWithHeaderStrip(upstream, res, upstream.statusCode, upstream.headers, "application/octet-stream");
+  await sendRelayBody(upstream, res, base, finalUrl, masterUrl ? "video/mp2t" : "application/octet-stream");
 }
 
 // True when a per-request header set cannot be reproduced by the global CLI
@@ -885,16 +823,18 @@ function createPlaylistRelay(manifestUrl, headers, token, prefix, key) {
       const base = `http://127.0.0.1:${server.address().port}/${token}/${prefix ? prefix + "/" : ""}`;
       try {
         if (resource === "index.m3u8" || resource === "") {
-          await relayDirect(req, res, manifestUrl, headers, base);
+          await relayResource(req, res, manifestUrl, headers, base);
           return;
         }
         const resourceUrl = decodeURIComponent(resource);
-        if (!isSafeUrl(resourceUrl)) {
+        const sameOrigin = isSafeUrl(resourceUrl) && new URL(resourceUrl).origin === new URL(manifestUrl).origin;
+        if (!isSafePlanUrl(resourceUrl, { allowLoopback: sameOrigin })) {
           res.writeHead(400);
           res.end("Invalid segment URL");
           return;
         }
-await relayResource(req, res, resourceUrl, headers, base, manifestUrl);
+        const childHeaders = redirectHeaders(headers, manifestUrl, resourceUrl);
+        await relayResource(req, res, resourceUrl, childHeaders, base, manifestUrl);
       } catch (err) {
         if (!res.headersSent) {
           res.writeHead(502);
@@ -1289,6 +1229,7 @@ function startMseStreamRelay(options = {}) {
 
 module.exports = {
   startRelay,
+  sendRelayBody,
   startAudioRelay,
   detectDisguisedMediaOffset,
   needsHeaderRelay,
