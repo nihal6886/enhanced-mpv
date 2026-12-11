@@ -140,7 +140,7 @@ end
 
 -- Real load milestones the loader reports. The counter may creep between them
 -- so it never looks frozen, but it can never reach the next one on its own.
-local MILESTONES = { 0, 32, 55, 78, 99 }
+local MILESTONES = { 0, 32, 55, 95, 99 }
 
 function M.next_milestone(value)
     for _, m in ipairs(MILESTONES) do
@@ -152,11 +152,47 @@ end
 -- Asymptotic creep: after `waited` seconds at `target` the displayed goal
 -- drifts toward, but stays 3+ points short of, the next real milestone.
 -- At most 18 points of headroom, so a long stall reads as "slow", not "done".
-function M.creep(target, waited)
+function M.creep(target, waited, max_points)
     target = clamp(target or 0, 0, 99)
     local room = clamp(M.next_milestone(target) - target - 3, 0, 18)
+    if max_points then room = math.min(room, math.max(0, max_points)) end
     local t = math.max(0, waited or 0)
     return target + room * 0.9 * (1 - math.exp(-t / 5))
+end
+
+-- A short network buffer is safe once playback has restarted and the VO shows
+-- frame output. Keep the deeper fallback for slow starts and the live floor.
+function M.frame_advancing(restarted, vf_fps, rendered_passes)
+    local fps = tonumber(vf_fps) or 0
+    if fps ~= fps then fps = 0 end
+    return restarted == true and (fps > 0 or rendered_passes == true)
+end
+
+function M.network_buffer_ready(cache_seconds, duration, remaining, eof, advancing, target)
+    local cache = tonumber(cache_seconds) or 0
+    if cache ~= cache then cache = 0 end
+    if eof == true then return true end
+    local media_duration = tonumber(duration) or 0
+    local time_remaining = tonumber(remaining) or 0
+    if media_duration <= 0 then return cache >= 0.5 end
+    if time_remaining <= 1.5 then return true end
+    local minimum = advancing and (tonumber(target) or 0.30) or 1.5
+    return cache >= minimum
+end
+
+-- Maps measured demuxer cache and renderer state onto the 55..95% interval.
+-- The odometer eases toward this target; only a ready frame can advance to 99.
+function M.buffer_progress(cache_seconds, target_seconds, video_configured, restarted, rendered_passes)
+    local cache = tonumber(cache_seconds) or 0
+    if cache ~= cache or cache < 0 then cache = 0 end
+    local target = tonumber(target_seconds) or 0.30
+    if target <= 0 then target = 0.30 end
+    local fraction = clamp(cache / target, 0, 1)
+    local progress = 55 + fraction * 30
+    if video_configured == true then progress = progress + 3 end
+    if restarted == true then progress = progress + 4 end
+    if rendered_passes == true then progress = progress + 3 end
+    return clamp(progress, 55, 95)
 end
 
 -- Counter chase: speed grows with the gap (big jumps catch up fast) but never

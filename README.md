@@ -4,7 +4,7 @@
 
 [![Version](https://img.shields.io/badge/version-1.7.3-B6E548?style=flat-square&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/nihal6886/enhanced-mpv/ci.yml?branch=main&style=flat-square&label=CI&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/actions/workflows/ci.yml)
-![Tests](https://img.shields.io/badge/tests-767%20passing-B6E548?style=flat-square&labelColor=141514)
+![Tests](https://img.shields.io/badge/tests-773%20passing-B6E548?style=flat-square&labelColor=141514)
 ![Runtime deps](https://img.shields.io/badge/runtime%20deps-0-56CBEF?style=flat-square&labelColor=141514)
 [![License: MIT](https://img.shields.io/badge/license-MIT-EFF3F3?style=flat-square&labelColor=141514)](LICENSE)
 ![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-EFF3F3?style=flat-square&labelColor=141514)
@@ -121,7 +121,7 @@ Good to know:
 
 <img src="docs/images/playback-flow.svg" alt="Play requests browser takeover. A planned launch selects streams and loads the titled playlist in mpv. Queue leaves the tab playing." width="100%" />
 
-| **767** | **0** | **3 + 2** | **400 ms** | **5** |
+| **773** | **0** | **3 + 2** | **400 ms** | **5** |
 |:---:|:---:|:---:|:---:|:---:|
 | automated tests | runtime npm dependencies | max video and audio probe slots | default split-audio probe grace | browsers (Firefox is experimental) |
 
@@ -129,7 +129,7 @@ Good to know:
 |---|---|
 | **Thompson sampling** | Ranks four playback strategies per host (synthesized master, IPC audio add, direct primary, yt-dlp page rung) with discounted Gaussian Thompson sampling. Each attempted rung is credited on its own outcome, and a CDN and player archetype prior covers cold starts. Only hostnames and two numbers per strategy are stored |
 | **Universal Title** | Carries the title of the media you picked, per frame and route, into mpv. It comes from the player element, Media Session, page metadata or the document title. The loader scopes it to the playlist entry and restores the window title afterward |
-| **Split-HLS, MSE and HLS failover** | Pairs video-only and audio-only tracks, relays protected or disguised streams through an authenticated `127.0.0.1` relay, and streams custom non-DRM MSE through a forward-only relay (no seeking). The winner is rung one, and the page itself stays as the last rung so a fresh signature can be minted |
+| **Split-HLS, MSE and HLS failover** | Pairs video-only and audio-only tracks, relays protected or disguised streams through an authenticated `127.0.0.1` relay, and streams custom non-DRM MSE through a forward-only relay (no seeking). The local relay classifies in-flight HLS and binary responses byte by byte. The winner is rung one, and the page itself stays as the last rung so a fresh signature can be minted |
 | **Blob and WebVTT subtitle recovery** | Reads timed cues from the selected `blob:` subtitle track and sends them as validated inline WebVTT (up to 256 KiB). The host converts them locally and never opens the `blob:` URL. Local scan, OpenSubtitles hash lookup and a candidate scorer cover everything else |
 | **ModernZ and 144 Hz loader** | ModernZ controls, thumbfast previews, and a loader that follows your display refresh rate (60 to 144 Hz) until the first real frame. Real-hardware 144 Hz pacing is not measured, see below |
 

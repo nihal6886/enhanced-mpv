@@ -3,7 +3,7 @@
 local mp = require("mp")
 local msg = require("mp.msg")
 local options = require("mp.options")
-local opts = { max_visible = 20, end_file_grace = 1.5, reveal = 0.45, creep = true, max_fps = 144 }
+local opts = { max_visible = 20, end_file_grace = 1.5, reveal = 0.25, creep = true, max_fps = 144 }
 options.read_options(opts, "loading_screen")
 
 local function add_module_path(pattern)
@@ -82,6 +82,7 @@ local mouse_vx, mouse_vy = 0, 0
 local mouse_blend = 0
 -- Property observers keep the hot tick free of synchronous get_property calls.
 local cached_demuxer_duration = 0
+local cached_video_configured, cached_rendered_passes = false, false
 local cached_mouse = nil
 -- Playback flags mirrored from observers so the readiness poll reads no get_property.
 local cached_pause, cached_core_idle = false, nil
@@ -109,6 +110,7 @@ local tick_interval = 1 / REFERENCE_FPS
 -- (core-idle, paused-for-cache, seeking, demuxer cache), so 12 Hz is enough.
 local READY_POLL = 1 / 12
 local last_ready_poll = 0
+local PRE_REVEAL_BUFFER = 0.30
 -- Sub-pixel deadband: a settled badge or digit is pinned, and an emitted pixel
 -- only changes once the value is more than SETTLE_PX past the rounding edge.
 local SETTLE_PX = 0.35
@@ -185,11 +187,10 @@ end
 -- a cold remote start on slow links and short enough not to look hung.
 local MAX_VISIBLE_SECONDS = clamp(tonumber(opts.max_visible) or 20, 2, 300)
 local END_FILE_GRACE = clamp(tonumber(opts.end_file_grace) or 1.5, 0.1, 10)
--- Reveal: 260 ms curtain lift and a 280 ms cubic alpha dissolve let the canvas,
--- odometer and sticker exit glide together instead of snapping away in 110 ms.
-local REVEAL_TOTAL = clamp(tonumber(opts.reveal) or 0.45, 0.15, 2)
-local CURTAIN_LIFT = 0.26
-local REVEAL_FADE = math.min(REVEAL_TOTAL * 0.66, 0.28)
+-- The shorter reveal keeps the first frame responsive while the stickers exit.
+local REVEAL_TOTAL = clamp(tonumber(opts.reveal) or 0.25, 0.15, 2)
+local CURTAIN_LIFT = 0.22
+local REVEAL_FADE = math.min(REVEAL_TOTAL, 0.25)
 local CREEP = opts.creep ~= false and opts.creep ~= "no"
 local fallback_traced = false
 local end_file_timer
@@ -249,8 +250,7 @@ local function render_sticker_overlays(badges, count)
     end
 end
 
-local function vo_passes_count()
-    local passes = mp.get_property_native("vo-passes")
+local function vo_passes_count(passes)
     if type(passes) ~= "table" then return nil end
     local count = 0
     for _, list in pairs(passes) do
@@ -260,8 +260,8 @@ local function vo_passes_count()
     if count == 0 and next(passes) == nil then return nil end
     return count
 end
-local function has_rendered_passes()
-    local count = vo_passes_count()
+local function has_rendered_passes(passes)
+    local count = vo_passes_count(passes)
     return count ~= nil and count >= 2
 end
 local function is_frame_truly_ready()
@@ -275,15 +275,19 @@ local function is_frame_truly_ready()
     end
     if cached_paused_for_cache == true and not (paused and restarted) then return false end
     if cached_seeking == true then return false end
+    local vf_fps = mp.get_property_number("estimated-vf-fps", 0) or 0
+    local passes = mp.get_property_native("vo-passes")
+    local pass_count = vo_passes_count(passes)
+    cached_rendered_passes = pass_count ~= nil and pass_count >= 2
+    local frame_advancing = CORE.frame_advancing(restarted, vf_fps, cached_rendered_passes)
     if mp.get_property_native("demuxer-via-network") == true then
         local eof = mp.get_property_native("eof-reached") == true
         local duration = mp.get_property_number("duration", 0) or 0
         local time_pos = mp.get_property_number("time-pos", 0) or 0
         local cache_dur = mp.get_property_number("demuxer-cache-duration", 0) or 0
-        -- A live stream (no duration) never fills the VOD buffer: requiring 1.5 s
-        -- there held the curtain to the ceiling on a slow edge.
-        local min_cache = duration > 0 and 1.5 or 0.5
-        if not eof and (duration <= 0 or (duration - time_pos) > 1.5) and cache_dur < min_cache then
+        if not CORE.network_buffer_ready(
+            cache_dur, duration, duration - time_pos, eof, frame_advancing, PRE_REVEAL_BUFFER
+        ) then
             return false
         end
     end
@@ -294,12 +298,12 @@ local function is_frame_truly_ready()
     local h = mp.get_property_number("height", 0) or 0
     if w <= 0 or h <= 0 then return false end
     local params = mp.get_property_native("video-out-params")
-    if type(params) ~= "table" then return false end
-    local vf_fps = mp.get_property_number("estimated-vf-fps", 0) or 0
+    cached_video_configured = type(params) == "table"
+        and (tonumber(params.w) or 0) > 0 and (tonumber(params.h) or 0) > 0
+    if not cached_video_configured then return false end
     if vf_fps > 0 then return true end
-    local passes = vo_passes_count()
-    if passes ~= nil then
-        return restarted and has_rendered_passes()
+    if pass_count ~= nil then
+        return restarted and cached_rendered_passes
     end
     -- VO does not expose vo-passes and estimated-vf-fps is 0. A settled
     -- playback-restart plus configured video-out-params is the strongest
@@ -402,6 +406,7 @@ local function cleanup()
     img_position, z_index, intro_spawned = 0, 1, 0
     mouse_vx, mouse_vy, mouse_blend = 0, 0, 0
     cached_demuxer_duration = 0
+    cached_video_configured, cached_rendered_passes = false, false
     reveal_pinned = false
     raw_stage_status = ""
 end
@@ -620,18 +625,26 @@ end
 
 -- Counter milestones, creep, chase and the odometer springs for one frame.
 local function update_counter(now, dt, scale)
-    -- Real milestones only. Between them the goal creeps asymptotically toward
-    -- (never reaching) the next one so a slow link reads as slow, not frozen.
+    -- File and track discovery establish 32% and 55%; cache and VO state fill
+    -- the remaining real progress toward 95% before the first frame reaches 99.
     if file_loaded then set_progress(32) end
     if tracks_ready then set_progress(55) end
     local cache = cached_demuxer_duration
-    if file_loaded and cache >= 2 then set_progress(78) end
+    local real_progress = target_progress
+    if file_loaded and tracks_ready then
+        real_progress = CORE.buffer_progress(
+            cache, PRE_REVEAL_BUFFER, cached_video_configured,
+            playback_restarted, cached_rendered_passes)
+        set_progress(real_progress)
+    end
     if current_frame_ready then
         -- First frame: sprint the counter to 99 while the reveal plays.
         shown_progress = CORE.progress_ease(shown_progress, 99, dt, PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX)
     else
         local goal = target_progress
-        if CREEP then goal = CORE.creep(target_progress, now - target_changed_at) end
+        if CREEP and tracks_ready and real_progress <= 55 then
+            goal = CORE.creep(target_progress, now - target_changed_at, 2)
+        end
         shown_progress = CORE.progress_ease(shown_progress, goal, dt)
     end
     shown_progress = clamp(shown_progress, 0, 99)
@@ -858,6 +871,7 @@ mp.register_event("start-file", function(event)
     playback_restarted, has_video_track = false, true
     playback_restart_at, fallback_traced = nil, false
     cached_demuxer_duration = 0
+    cached_video_configured, cached_rendered_passes = false, false
     -- start-file fires before mpv waits for network data or a --start seek.
     -- Arm here so a fresh CLI launch and an IPC replacement both draw while
     -- the window is visible but no video frame exists yet.
@@ -909,9 +923,17 @@ mp.observe_property("core-idle", "bool", function(_, value)
 end)
 mp.observe_property("demuxer-cache-duration", "number", function(_, value)
     cached_demuxer_duration = tonumber(value) or 0
-    -- is_frame_truly_ready() owns the real floor (1.5 s VOD / 0.5 s live), so a
-    -- low threshold here only decides when to re-check, never when to reveal.
-    if cached_demuxer_duration >= 0.5 then frame_arrived() end
+    -- This only triggers a check; network_buffer_ready owns the VOD/live floor.
+    if cached_demuxer_duration >= PRE_REVEAL_BUFFER then frame_arrived() end
+end)
+mp.observe_property("video-out-params", "native", function(_, value)
+    cached_video_configured = type(value) == "table"
+        and (tonumber(value.w) or 0) > 0 and (tonumber(value.h) or 0) > 0
+    if cached_video_configured then frame_arrived() end
+end)
+mp.observe_property("vo-passes", "native", function(_, value)
+    cached_rendered_passes = has_rendered_passes(value)
+    if cached_rendered_passes then frame_arrived() end
 end)
 mp.observe_property("mouse-pos", "native", function(_, value) cached_mouse = value end)
 -- The window can resize or move to another monitor mid-load. Neither touches

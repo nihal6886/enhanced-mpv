@@ -117,7 +117,7 @@ test("loading-screen has bounded liveness and a portable frame fallback", () => 
   assert.match(source, /paused and restarted/, "paused starts must bypass core-idle/paused-for-cache");
   assert.match(source, /reason == "eof"[\s\S]*END_FILE_GRACE/, "terminal end-file must dismiss with a failover grace");
   assert.match(source, /terminal end-file .* without failover/, "terminal dismissal must be traced");
-  assert.match(source, /if passes ~= nil then/, "vo-passes gate must distinguish unsupported VOs");
+  assert.match(source, /if pass_count ~= nil then/, "vo-passes gate must distinguish unsupported VOs");
   assert.match(source, /no vo-passes/, "unsupported vo-passes must use the playback-restart fallback");
   assert.match(source, /playback_restart_at = mp\.get_time\(\)/, "restart time gates the fallback");
 });
@@ -313,10 +313,11 @@ test("expired badges retire into the head; reveal flings them off-screen", () =>
   assert.match(source, /if fade_started and now - fade_started >= REVEAL_TOTAL then cleanup\(\); return end/);
   assert.match(source, /if not fade_started then\s*\n\s*if intro_spawned < count/,
     "no new badges may pop in while the reveal is running");
-  assert.match(source, /local REVEAL_TOTAL = clamp\(tonumber\(opts\.reveal\) or 0\.45, 0\.15, 2\)/);
-  assert.match(source, /local CURTAIN_LIFT = 0\.26/, "the curtain lift no longer snaps off in 110 ms");
-  assert.match(source, /local REVEAL_FADE = math\.min\(REVEAL_TOTAL \* 0\.66, 0\.28\)/,
-    "canvas dissolve eases over 280 ms alongside the sticker exit");
+  assert.match(source, /reveal = 0\.25/);
+  assert.match(source, /local REVEAL_TOTAL = clamp\(tonumber\(opts\.reveal\) or 0\.25, 0\.15, 2\)/);
+  assert.match(source, /local CURTAIN_LIFT = 0\.22/, "the curtain lift is brief but eased");
+  assert.match(source, /local REVEAL_FADE = math\.min\(REVEAL_TOTAL, 0\.25\)/,
+    "the canvas dissolve completes with the 250 ms sticker exit");
   assert.match(source, /local EXIT_OMEGA, EXIT_STAGGER = 14, 0\.008/, "peel clears every badge inside REVEAL_TOTAL");
 });
 
@@ -330,26 +331,35 @@ test("a fully transparent reveal stops rebuilding ASS canvas bytes", () => {
   assert.match(skip, /return/, "the ASS canvas/odometer build and overlay:update are skipped");
 });
 
-test("counter creeps between real milestones and sprints on the first frame", () => {
+test("counter tracks cache and renderer state before the first-frame sprint", () => {
   const core = fs.readFileSync(
     path.join(ROOT, "mpv-config", "scripts", "script-modules", "loading-screen-core.lua"), "utf8");
   assert.match(source, /local PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX = 24, 600/,
-    "the odometer reaches 99 during the longer reveal");
+    "the odometer reaches 99 during the shorter reveal");
   assert.match(source, /mp\.observe_property\("demuxer-cache-duration", "number", function\(_, value\)\s*\n\s*cached_demuxer_duration = tonumber\(value\) or 0/,
     "cache duration arrives through an observer");
+  assert.match(source, /mp\.observe_property\("video-out-params", "native"/);
+  assert.match(source, /mp\.observe_property\("vo-passes", "native"/);
   const counterBody = source.slice(source.indexOf("local function update_counter"),
     source.indexOf("local function tick"));
   assert.match(counterBody, /local cache = cached_demuxer_duration/);
   assert.doesNotMatch(counterBody, /get_property_number/, "the hot counter tick never polls a property");
-  assert.match(source, /CORE\.creep\(target_progress, now - target_changed_at\)/);
+  assert.match(counterBody, /CORE\.buffer_progress\(/);
+  assert.match(counterBody, /CORE\.creep\(target_progress, now - target_changed_at, 2\)/,
+    "creep is capped at two points and only used before real buffer progress");
+  assert.match(source, /CORE\.frame_advancing\(restarted, vf_fps, cached_rendered_passes\)/);
+  assert.match(source, /CORE\.network_buffer_ready\(/);
   assert.match(source, /CORE\.progress_ease\(shown_progress, goal, dt\)/);
   assert.match(source, /CORE\.progress_ease\(shown_progress, 99, dt, PROGRESS_SPRINT_GAIN, PROGRESS_SPRINT_MAX\)/);
   assert.doesNotMatch(source, /if current_frame_ready then shown_progress = 99 end/, "no instant snap to 99");
   assert.match(source, /if file_loaded then set_progress\(32\) end/);
   assert.match(source, /if tracks_ready then set_progress\(55\) end/);
-  assert.match(source, /if file_loaded and cache >= 2 then set_progress\(78\) end/);
-  assert.match(core, /function M\.creep\(target, waited\)/);
-  assert.match(core, /M\.next_milestone\(target\) - target - 3/, "creep stays 3+ points short of the next real milestone");
+  assert.doesNotMatch(counterBody, /cache >= 2|set_progress\(78\)/,
+    "there is no unreachable two-second cache milestone");
+  assert.match(core, /function M\.creep\(target, waited, max_points\)/);
+  assert.match(core, /function M\.buffer_progress\(cache_seconds, target_seconds/);
+  assert.match(core, /function M\.frame_advancing\(restarted, vf_fps, rendered_passes\)/);
+  assert.match(core, /function M\.network_buffer_ready\(cache_seconds/);
   assert.match(core, /function M\.tens_position\(ones_pos\)/);
   assert.match(core, /function M\.progress\(shown, target, dt\)/, "legacy progress API is kept");
 });
@@ -358,10 +368,12 @@ test("cache and reveal state reset on cleanup and start-file", () => {
   const cleanupBody = source.slice(source.indexOf("local function cleanup()"),
     source.indexOf("local function on_end_file"));
   assert.match(cleanupBody, /cached_demuxer_duration = 0/);
+  assert.match(cleanupBody, /cached_video_configured, cached_rendered_passes = false, false/);
   assert.match(cleanupBody, /reveal_pinned = false/);
   const startBody = source.slice(source.indexOf('mp.register_event("start-file"'),
     source.indexOf('mp.register_event("file-loaded"'));
   assert.match(startBody, /cached_demuxer_duration = 0/);
+  assert.match(startBody, /cached_video_configured, cached_rendered_passes = false, false/);
 });
 
 test("a failover during the reveal restores the whole scene", () => {
@@ -463,6 +475,22 @@ for i = 1, 600 * 60 do
   px, py = x, y
 end
 assert(worst < 6, "idle path moves under 6 px per 60 Hz frame, got " .. worst)
+    assert(core.frame_advancing(false, 24, true) == false, "restart is required to confirm advancing frames")
+    assert(core.frame_advancing(true, 0, true), "rendered VO passes confirm advancing frames")
+    assert(core.frame_advancing(true, 24, false), "estimated VF FPS confirms advancing frames")
+    assert(core.buffer_progress(0, 0.30, false, false, false) == 55, "buffer progress starts at 55")
+    assert(core.buffer_progress(0.15, 0.30, false, false, false) == 70, "half buffer maps to 70")
+    assert(core.buffer_progress(0.30, 0.30, true, true, true) == 95, "buffer and renderer readiness cap at 95")
+    assert(core.buffer_progress(2, 0.30, true, true, true) == 95, "buffer progress is capped at 95")
+    assert(core.progress_ease(55, 70, 1 / 60) > 55, "display progress moves smoothly")
+    assert(core.progress_ease(55, 70, 1 / 60) < 70, "display progress does not jump to its goal")
+    assert(not core.network_buffer_ready(0.29, 120, 100, false, true, 0.30), "VOD waits for the shallow target")
+    assert(core.network_buffer_ready(0.30, 120, 100, false, true, 0.30), "advancing VOD reveals at the shallow target")
+    assert(not core.network_buffer_ready(1.49, 120, 100, false, false, 0.30), "slow VOD keeps its deeper fallback")
+    assert(core.network_buffer_ready(1.5, 120, 100, false, false, 0.30), "slow VOD can pass the fallback")
+    assert(not core.network_buffer_ready(0.49, 0, 0, false, true, 0.30), "live streams keep the 0.5 s floor")
+    assert(core.network_buffer_ready(0.5, 0, 0, false, true, 0.30), "live streams pass at the existing floor")
+    assert(core.creep(55, 100, 2) <= 57, "fallback creep stays gentle")
 print("LOADER_LUA_OK")
 `;
 
