@@ -868,6 +868,11 @@
       border-top: 1px solid var(--empv-border);
     }
 
+    .subtitle-toggle-row {
+      margin: 0 -12px -8px;
+      border-top: 1px solid var(--empv-border);
+    }
+
     .intercept-row:hover {
       background: var(--empv-surface-row);
     }
@@ -1117,8 +1122,9 @@
       <div class="card">
         <strong id="subtitleTracksLabel">Subtitle tracks</strong>
         <div id="subs" class="list muted" role="group" aria-labelledby="subtitleTracksLabel">None captured.</div>
-        <label class="muted" style="display:flex;align-items:center;gap:8px;margin-top:8px;">
-          <input id="disableSubtitles" type="checkbox" /> Don't add subtitles for this launch
+        <label class="intercept-row subtitle-toggle-row">
+          <span>Don't add subtitles for this launch</span>
+          <input id="disableSubtitles" type="checkbox" />
         </label>
       </div>
 
