@@ -4,9 +4,23 @@ local M = {}
 function M.start(mp, emit)
   local entry, loaded, active = nil, false, true
   local returning, was_paused, requested = false, false, false
-  local function same_entry()
+  local permitted, offered = nil, false
+  local function playing_item()
     local playlist = mp.get_property_native("playlist") or {}
-    return loaded and playlist[1] and playlist[1].playing and playlist[1].id == entry
+    if not permitted and #playlist > 0 then
+      permitted = {}
+      for index in (os.getenv("ENHANCED_MPV_HANDOFF_RUNGS") or "0"):gmatch("%d+") do
+        local item = playlist[tonumber(index) + 1]
+        if item and item.id then permitted[item.id] = true end
+      end
+    end
+    for _, item in ipairs(playlist) do
+      if item.playing then return item end
+    end
+  end
+  local function same_entry()
+    local item = playing_item()
+    return loaded and item and item.id == entry
   end
   local feeder = os.getenv("ENHANCED_MPV_HANDOFF_FEEDER") == "1"
   local generation, pacing = 0, false
@@ -18,18 +32,28 @@ function M.start(mp, emit)
       and not mp.get_property_native("seeking") and not mp.get_property_native("core-idle")
       and not mp.get_property_native("pause") and frames > 0
     if ready and pts and previous and pts > previous then
+      offered = true
       emit("handoff", { stage = "position", position = pts, advancing = true })
     elseif remaining > 0 then
       mp.add_timeout(0.04, function() sample(epoch, ready and pts or nil, remaining - 1) end)
     end
   end
+  mp.register_event("start-file", function()
+    if active then playing_item() end
+  end)
   mp.register_event("file-loaded", function()
-    local item = (mp.get_property_native("playlist") or {})[1]
-    if not entry and item and item.playing then entry, loaded = item.id, true end
+    if not active then return end
+    local item = playing_item()
+    if item and permitted[item.id] and not offered then
+      entry, loaded = item.id, true
+    else
+      emit("handoff", { stage = "cancelled" })
+    end
   end)
   mp.register_event("end-file", function()
+    generation = generation + 1
     loaded = false
-    if active then emit("handoff", { stage = "cancelled" }) end
+    if active and offered then emit("handoff", { stage = "cancelled" }) end
   end)
   mp.register_event("playback-restart", function()
     generation = generation + 1

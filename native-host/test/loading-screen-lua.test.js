@@ -16,10 +16,10 @@ const assetsLua = fs.readFileSync(
   path.join(ROOT, "mpv-config", "scripts", "script-modules", "sticker-assets.lua"), "utf8");
 const lines = source.split(/\r?\n/);
 
-test("browser-owned startup bypasses the curtain only through the first entry", () => {
+test("browser-owned startup bypasses the curtain through the acknowledged reveal", () => {
   const arm = source.slice(source.indexOf("arm_cold = function(restart)"), source.indexOf('mp.register_event("start-file"'));
   assert.match(arm, /if browser_startup then[\s\S]*?return\s+end\s+cold_armed = true/);
-  assert.match(source, /local function on_end_file\(event\)\s+browser_startup = false/);
+  assert.match(source, /register_script_message\("handoff-reveal", function\(\) browser_startup = false end\)/);
 });
 
 test("loading-screen paints the warm off-white canvas with non-FF alpha while armed", () => {

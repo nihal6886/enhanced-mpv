@@ -98,7 +98,7 @@ async function main() {
     : process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "chromium");
   const fixture = await start();
   const route = process.argv[2] || "mp4";
-  assert.ok(["page", "mp4", "mse"].includes(route), "Choose mp4, page or mse");
+  assert.ok(["page", "mp4", "mse", "failover"].includes(route), "Choose mp4, page, mse or failover");
   const pageUrl = fixture.appOrigin + "/roundtrip.html";
   const child = spawn(browser, ["--headless", "--remote-debugging-pipe", "--no-first-run", "--disable-background-networking",
     "--autoplay-policy=no-user-gesture-required", "--user-data-dir=" + path.join(temp, "profile")],
@@ -158,6 +158,10 @@ async function main() {
     let corrections = 0;
     const watchdog = setTimeout(() => { void sendIpc(["quit"], pipe); }, 15000);
     async function receive(event) {
+      if (route === "failover" && event.event === "failover") {
+        assert.equal(event.handoffEligible, true);
+        measured.sameSourceFailover = true;
+      }
       if (event.event === "caption-request") {
         const cues = await evaluate(`(async () => {
           const track = v.addTextTrack("captions", "Live captions", "en");
@@ -216,7 +220,8 @@ async function main() {
       }
     }
     try {
-      await launchPlanned({ action: "launchHandoff", handoffSource: src, handoffFeeder: Boolean(relay), handoffRate: armed.rate, ...(route === "page" ? { ladder: [entry] } : {}), intent: {
+      await launchPlanned({ action: "launchHandoff", handoffSource: src, handoffFeeder: Boolean(relay), handoffRate: armed.rate, ...(route === "page" ? { ladder: [entry] } : {}),
+        ...(route === "failover" ? { ladder: [{ ...entry, url: fixture.appOrigin + "/missing.mp4", sourceUrl: src }, entry] } : {}), intent: {
         pageUrl, candidates: [entry], currentTime: relay ? 0 : armed.position,
         ...(route === "mp4" ? { requestSelectedCues: true,
           tracks: [{ url: captionUrl, label: "Live captions", language: "en", selected: true }] } : {}),
@@ -228,6 +233,7 @@ async function main() {
       await Promise.all(operations);
       if (failure) throw failure;
       assert.ok(Number.isFinite(measured.returnFrameMs));
+      if (route === "failover") assert.equal(measured.sameSourceFailover, true);
       console.log(JSON.stringify({ route, ...measured }));
     } finally { clearTimeout(watchdog); }
   } finally {

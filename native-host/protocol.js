@@ -219,6 +219,7 @@ function sanitizeEvent(event, options = {}) {
   } else if (name === "failover") {
     out.from = finite(event.from);
     out.to = finite(event.to);
+    if (event.handoffEligible === true) out.handoffEligible = true;
     out.reason = cleanText(event.reason || "error", 120);
     out.position = Math.max(0, finite(event.position) || 0);
     out.stderrTail = cleanStderrTail(event.stderrTail);

@@ -208,6 +208,9 @@ it("keeps the frame playing until a matching native launch aligns and acknowledg
   const launchId = "planned-1";
   port.emit({ event: "planned", launchId });
   port.emit({ event: "started", launchId, pid: 1 });
+  port.emit({ event: "failover", launchId, handoffEligible: true, from: 0, to: 1, reason: "error" });
+  assert.equal(owner.current(), true);
+  assert.deepEqual(frameOps, []);
   port.emit({ event: "first-frame", launchId, ms: 10 });
   port.emit({ event: "handoff", launchId: "old", stage: "position", position: 15 });
   assert.equal(h.sessionStore.launchStatus.state, "aligning");
@@ -266,6 +269,20 @@ it("uses a supervised page rung for a frame-owned extractor launch", async () =>
   assert.equal(message.handoffSource, pageUrl);
   owner.release("cancel");
   assert.equal((await out).code, "HANDOFF_CANCELLED");
+});
+
+it("restores browser ownership if the sampled rendition fails before commit", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const owner = h.bg.beginHandoff(42, 0, "https://media.test/movie.mp4");
+  const result = h.bg.openLaunchPort({ intent: { tabId: 42 } }, null, null, null, owner);
+  const port = h.ports[0];
+  const launchId = "sampled-rendition";
+  port.emit({ event: "planned", launchId });
+  port.emit({ event: "handoff", launchId, stage: "position", position: 8, advancing: true });
+  port.emit({ event: "failover", launchId, handoffEligible: true });
+  assert.equal((await result).result.code, "HANDOFF_CANCELLED");
+  assert.deepEqual(h.tabMessages.map((m) => m.msg.op), ["sample", "cancel"]);
+  assert.equal(port.posted.some((m) => m.op === "commit"), false);
 });
 
 it("cancels a pending handoff on failover without pausing the page", async () => {

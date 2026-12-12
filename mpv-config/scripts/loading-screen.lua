@@ -412,7 +412,6 @@ local function cleanup()
     raw_stage_status = ""
 end
 local function on_end_file(event)
-    browser_startup = false
     -- Replacing a paused prewarm item or a fast 403/404 emits end-file during a
     -- launch. Keep the launch overlay armed across those failures; it clears on
     -- the first real frame, so a rapid error never leaves a black window.
@@ -969,6 +968,7 @@ mp.register_script_message("loading-screen-status", function(status)
     raw_stage_status = tostring(status or "")
     update_titlebar_stage()
 end)
+mp.register_script_message("handoff-reveal", function() browser_startup = false end)
 mp.register_script_message("enhanced-mpv-focus", function() end)
 
 -- A thin-host cold launch passes --force-window=immediate, so the window exists

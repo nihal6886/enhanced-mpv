@@ -2247,6 +2247,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // One ladder list: mpv gets one per-file group per rung, and the rung summary
   // and the failover audio attach both index into this same array.
   const ladderEntries = [plan.primary, ...plan.fallbacks].filter((rung) => rung && rung.url);
+  const handoffRungs = new Set([0]);
+  if (handoff) ladderEntries.forEach((rung, index) => {
+    if ([rung.url, rung.sourceUrl, rung.effectiveUrl].includes(msg.handoffSource)) handoffRungs.add(index);
+  });
   const rungs = ladderEntries
     .map((rung, index) => ({
       index,
@@ -2474,7 +2478,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       windowsHide: false,
       shell: false,
       env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0",
-        ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0" },
+        ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0", ENHANCED_MPV_HANDOFF_RUNGS: [...handoffRungs].join(",") },
     });
   } catch {
     stopAudioRelays();
@@ -2705,6 +2709,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     else pendingFailoverAudio = currentRung;
     send("failover", {
       from, to, reason: reason || "error", position: position || 0,
+      ...(handoff && handoffRungs.has(toIndex) ? { handoffEligible: true } : {}),
       ...(firstFrameMs === null ? { stderrTail: stderrTail() } : {}),
     });
   };

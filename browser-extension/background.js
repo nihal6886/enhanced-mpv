@@ -4971,6 +4971,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           else if (message.stage === "position" && !handoff.busy && !handoff.committing) {
             if (message.advancing !== true) { handoff.release("cancel"); return; }
             handoff.busy = true;
+            handoff.sampled = true;
             void handoff.frame(handoff.feeder ? "sampleFeeder" : "sample", message.position + (handoff.offset || 0)).then((state) => {
               if (!handoff.current()) return;
               if (!state?.ok || !Number.isFinite(state.position)) { handoff.release("cancel"); return; }
@@ -4995,7 +4996,11 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
               }
               return;
             }
-            if (["failed", "failover", "ended"].includes(message.event)) { handoff.release("cancel"); return; }
+            const unsafeFailover = message.event === "failover" && (!message.handoffEligible || handoff.sampled);
+            if (unsafeFailover || message.event === "failed" || message.event === "ended") {
+              handoff.release("cancel");
+              return;
+            }
           }
           if (message.event === "failover" && handoff && returnOwners.get(plannedTabId) === handoff) {
             forgetBrowserReturn(plannedTabId);
