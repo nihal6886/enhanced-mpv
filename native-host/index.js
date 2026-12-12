@@ -1953,7 +1953,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Strategy memory is keyed by the origin that actually serves the stream and
   // by the arm that leads the ladder. The planner already wrote both fields;
   // a ladder supplied by the extension falls back to classifying its primary.
-  if (handoff && (plan.primary.url !== msg.handoffSource ||
+  if (handoff && (!primarySourceUrls.has(msg.handoffSource) ||
       !validated.intent.candidates.some((item) => item.url === msg.handoffSource))) {
     for (const file of synthesizedMasterPathsForPlan(plan)) unlinkSynthesizedMaster(file);
     send("failed", { code: "HANDOFF_CANCELLED", reason: "The selected source changed. Playback continues in the browser." });

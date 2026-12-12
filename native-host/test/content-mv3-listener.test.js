@@ -36,25 +36,14 @@ test("every async branch keeps the channel open with a synchronous return true",
   assert.match(body, /getVideoState[\s\S]{0,200}return true;/);
 });
 
-test("repeated takeover and MSE relay handoff preserve the source player's playback state", async () => {
-  const video = { currentSrc: "blob:https://page.test/video", paused: false, muted: false,
-    play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; } };
-  let listener;
-  const context = { chrome: { runtime: { onMessage: { addListener(fn) { listener = fn; } } } },
-    deepVideos: () => [video], hookRequest: async () => ({ ok: true }) };
-  require("node:vm").runInNewContext("let takeoverRestore = [];\n" + listenerBody(), context);
-  const send = (type) => new Promise((resolve) => listener({ type }, {}, resolve));
-  await send("TAKEOVER_PAUSE");
-  await send("TAKEOVER_PAUSE");
-  await send("mseStart");
-  await send("mseFeed");
-  assert.equal(video.paused, false, "the browser must keep producing relay chunks");
-  assert.equal(video.muted, true);
-  await send("mseStop");
-  assert.equal(video.paused, true);
-  await send("TAKEOVER_RESUME");
-  assert.equal(video.paused, false);
-  assert.equal(video.muted, false);
+test("starting and stopping an MSE reader leaves the live producer running", async () => {
+  const context = { chrome: { runtime: { onMessage: { addListener(fn) { context.listener = fn; } } } },
+    hookRequest: async () => ({ ok: true }) };
+  require("node:vm").runInNewContext("let relayFeeder = null;\n" + listenerBody(), context);
+  for (const type of ["mseStart", "mseStop"]) {
+    assert.equal((await new Promise((res) => context.listener({ type }, {}, res))).ok, true);
+  }
+  assert.doesNotMatch(listenerBody(), /TAKEOVER_PAUSE|TAKEOVER_RESUME|mseFeed/);
 });
 
 test("handoff samples and pauses only the original advancing element, then restores it on cancellation", () => {

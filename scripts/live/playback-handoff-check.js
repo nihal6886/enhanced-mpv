@@ -16,38 +16,47 @@ async function main() {
   process.env.ENHANCED_MPV_CACHE_DIR = temp;
   const fixture = await start();
   try {
-    const source = fixture.urls.mp4;
-    const pipe = require("../../native-host/resolve-cache").uniqueIpcPipe(process.pid, 1);
-    const stages = [];
-    const commands = [];
-    let mutedBefore, mutedAfter;
-    const receive = async (event) => {
-      if (event.event !== "handoff") return;
-      stages.push(event.stage);
-      console.log("mpv handoff " + event.stage);
-      const control = (op, position) => handle({ action: "handoffControl", launchId: event.launchId, op, position });
-      if (event.stage === "position" && stages.length === 1) {
-        mutedBefore = (await sendIpc(["get_property", "mute"], pipe)).data;
-        await control("align", 1);
-      } else if (event.stage === "position") {
-        await control("commit", event.position);
-      } else if (event.stage === "committed") {
-        mutedAfter = (await sendIpc(["get_property", "mute"], pipe)).data;
-        await control("finish");
-        await sendIpc(["quit"], pipe);
-      }
-    };
-    await launchPlanned({ action: "launchHandoff", handoffSource: source,
-      intent: { candidates: [{ url: source, kind: "mp4" }] } },
-    (event) => commands.push(receive(event)), {
-      ipcPipe: pipe, allowLoopback: true, originStrategy: false, idleQuitGraceMs: 300,
-      extraMpvArgs: ["--config-dir=" + path.resolve(__dirname, "../../mpv-config"), "--vo=null", "--ao=null"],
-    });
-    await Promise.all(commands);
-    assert.deepEqual(stages, ["position", "position", "committed"]);
-    assert.equal(mutedBefore, true);
-    assert.equal(mutedAfter, false);
-    console.log("Confirmed rendered position, seek, matched commit and mute transition.");
+    for (const [label, candidates] of [
+      ["MP4", [{ url: fixture.urls.mp4, kind: "mp4" }]],
+      ["HLS", [{ url: fixture.urls.master, kind: "hls-master" }]],
+      ["split HLS", [{ url: fixture.urls.splitVideo, kind: "hls-video-only" },
+        { url: fixture.urls.splitAudio, kind: "hls-audio-only" }]],
+    ]) {
+      const source = candidates[0].url;
+      const pipe = require("../../native-host/resolve-cache").uniqueIpcPipe(process.pid, 1);
+      const stages = [];
+      const commands = [];
+      let mutedBefore, mutedAfter;
+      const receive = async (event) => {
+        if (event.event !== "handoff") return;
+        if (event.stage === "position") assert.equal(event.advancing, true);
+        stages.push(event.stage);
+        console.log("mpv handoff " + event.stage);
+        const control = (op, position) => handle({ action: "handoffControl", launchId: event.launchId, op, position });
+        if (event.stage === "position" && stages.length === 1) {
+          mutedBefore = (await sendIpc(["get_property", "mute"], pipe)).data;
+          await control("align", 1);
+        } else if (event.stage === "position") {
+          await control("commit", event.position);
+        } else if (event.stage === "committed") {
+          mutedAfter = (await sendIpc(["get_property", "mute"], pipe)).data;
+          await control("finish");
+          await sendIpc(["quit"], pipe);
+        }
+      };
+      await launchPlanned({ action: "launchHandoff", handoffSource: source,
+        intent: { candidates: candidates.map((item) => ({ ...item,
+          headers: { Referer: fixture.appOrigin + "/watch", Origin: fixture.appOrigin } })) } },
+      (event) => commands.push(receive(event)), {
+        ipcPipe: pipe, allowLoopback: true, originStrategy: false, idleQuitGraceMs: 300,
+        extraMpvArgs: ["--config-dir=" + path.resolve(__dirname, "../../mpv-config"), "--vo=null", "--ao=null"],
+      });
+      await Promise.all(commands);
+      assert.deepEqual(stages, ["position", "position", "committed"]);
+      assert.equal(mutedBefore, true);
+      assert.equal(mutedAfter, false);
+      console.log(label + " confirmed motion, seek, matched commit and mute transition.");
+    }
   } finally {
     await stop(fixture);
     fs.rmSync(temp, { recursive: true, force: true });

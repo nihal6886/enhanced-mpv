@@ -213,7 +213,7 @@ it("keeps the frame playing until a matching native launch aligns and acknowledg
   assert.equal(h.sessionStore.launchStatus.state, "aligning");
   assert.equal(h.sessionStore.launchStatus.firstFrameMs, 10);
   assert.deepEqual(frameOps, []);
-  port.emit({ event: "handoff", launchId, stage: "position", position: 15 });
+  port.emit({ event: "handoff", launchId, stage: "position", position: 15, advancing: true });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(port.posted.at(-1).op, "commit");
   assert.equal(port.posted.at(-1).muted, true);
@@ -222,6 +222,33 @@ it("keeps the frame playing until a matching native launch aligns and acknowledg
   assert.equal(h.sessionStore.launchStatus.state, "playing");
   assert.deepEqual(frameOps, ["sample", "finish"]);
   assert.equal(port.posted.at(-1).op, "finish");
+});
+
+it("rejects a stationary or legacy position report without touching browser playback", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const owner = h.bg.beginHandoff(42, 3, "https://media.test/movie.mp4");
+  const out = h.bg.openLaunchPort({ intent: { tabId: 42 } }, null, null, null, owner);
+  const port = h.ports[0];
+  port.emit({ event: "planned", launchId: "entry-1" });
+  port.emit({ event: "handoff", launchId: "entry-1", stage: "position", position: 12 });
+  assert.equal((await out).result.code, "HANDOFF_CANCELLED");
+  assert.deepEqual(h.tabMessages.map((item) => item.msg.op), ["cancel"]);
+});
+
+it("uses a supervised page rung for a frame-owned extractor launch", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const pageUrl = "https://player.test/watch";
+  const owner = h.bg.beginHandoff(42, 3, "blob:https://player.test/movie");
+  const out = h.bg.launchPlanDispatch({ tabId: 42, url: pageUrl, pageUrl, forcePageUrl: true, startTime: 12 }, owner);
+  await new Promise((resolve) => setImmediate(resolve));
+  const message = h.ports[0].posted[0];
+  assert.equal(message.action, "launchHandoff");
+  const plan = validateLaunchPlan(message);
+  assert.equal(plan.ladder[0].kind, "page");
+  assert.equal(plan.ladder[0].start, 12);
+  assert.equal(message.handoffSource, pageUrl);
+  owner.release("cancel");
+  assert.equal((await out).code, "HANDOFF_CANCELLED");
 });
 
 it("cancels a pending handoff on failover without pausing the page", async () => {

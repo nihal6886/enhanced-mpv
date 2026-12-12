@@ -211,6 +211,7 @@ function sanitizeEvent(event, options = {}) {
     if (event.stage === "position") {
       if (!Number.isFinite(event.position) || event.position < 0) return null;
       out.position = event.position;
+      if (event.advancing === true) out.advancing = true;
     }
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);

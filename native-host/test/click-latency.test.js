@@ -155,7 +155,7 @@ describe("click-path latency regression locks", () => {
     const out = await launched;
 
     const types = h.tabMessages.map((entry) => entry.msg && entry.msg.type);
-    assert.ok(types.includes("TAKEOVER_PAUSE"), "takeover must fire once restore has resolved");
+    assert.ok(!types.includes("TAKEOVER_PAUSE"), "an unverified launch must leave the browser playing");
     assert.ok(types.includes("getVideoState"), "content-script probe must run after restore resolves");
     assert.equal(out.result.ok, true, `launch should succeed, got ${out.result && out.result.error}`);
   });

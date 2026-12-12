@@ -7,13 +7,18 @@ function M.start(mp, emit)
     local playlist = mp.get_property_native("playlist") or {}
     return active and loaded and playlist[1] and playlist[1].playing and playlist[1].id == entry
   end
-  local function sample(remaining)
-    if not current() or mp.get_property_native("seeking") or not mp.get_property_native("vo-configured") then return end
+  local generation = 0
+  local function sample(epoch, previous, remaining)
+    if epoch ~= generation or not current() then return end
     local pts = mp.get_property_number("time-pos")
-    if pts and pts >= 0 and mp.get_property_native("video-frame-info") then
-      emit("handoff", { stage = "position", position = pts })
+    local frames = mp.get_property_number("estimated-vf-fps", 0)
+    local ready = mp.get_property_native("vo-configured") and mp.get_property_native("video-frame-info")
+      and not mp.get_property_native("seeking") and not mp.get_property_native("core-idle")
+      and not mp.get_property_native("pause") and frames > 0
+    if ready and pts and previous and pts > previous then
+      emit("handoff", { stage = "position", position = pts, advancing = true })
     elseif remaining > 0 then
-      mp.add_timeout(0.03, function() sample(remaining - 1) end)
+      mp.add_timeout(0.04, function() sample(epoch, ready and pts or nil, remaining - 1) end)
     end
   end
   mp.register_event("file-loaded", function()
@@ -24,11 +29,15 @@ function M.start(mp, emit)
     loaded = false
     if active then emit("handoff", { stage = "cancelled" }) end
   end)
-  mp.register_event("playback-restart", function() sample(12) end)
+  mp.register_event("playback-restart", function()
+    generation = generation + 1
+    sample(generation, nil, 200)
+  end)
   mp.register_script_message("enhanced-mpv-handoff", function(op, value, mute, volume)
     local target = tonumber(value)
     if not current() or not target or target < 0 then return end
     if op == "align" then
+      generation = generation + 1
       mp.commandv("seek", tostring(target), "absolute+exact")
     elseif op == "commit" then
       local pts = mp.get_property_number("time-pos")

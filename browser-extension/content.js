@@ -7,15 +7,15 @@ globalThis.__empvContentInstalled = true;
 const RESOURCE_RE = /\.(m3u8|mpd|vtt|srt)(?:$|[?#])/i;
 const MANIFEST_RE = /\.(m3u8|mpd)(?:$|[?#])/i;
 let speculativeTimer = null;
-let takeoverRestore = [];
+let relayFeeder = null;
 let handoffOwner = null;
 
 function handoffMessage(msg) {
   if (msg.op === "arm") {
-    const elements = deepVideos().filter((v) => !v.paused && !v.ended);
+    const elements = deepVideos().filter((v) => !v.paused && !v.ended && v.currentSrc === msg.src);
     const v = elements[0];
     if (elements.length !== 1 || v.currentSrc !== msg.src || !v.isConnected || v.mediaKeys ||
-        !Number.isFinite(v.duration) || v.seeking || v.playbackRate !== 1 || v.readyState < 2) return { ok: false };
+        v.seeking || v.playbackRate !== 1 || v.readyState < 2) return { ok: false };
     handoffOwner?.events.abort();
     const events = new AbortController();
     handoffOwner = { events, id: msg.id, v, src: v.currentSrc, href: location.href, muted: v.muted,
@@ -23,6 +23,7 @@ function handoffMessage(msg) {
     const owner = handoffOwner;
     for (const event of ["seeking", "ratechange", "volumechange", "emptied", "pause", "play"]) {
       v.addEventListener(event, () => {
+        if (event === "volumechange" && owner.feeding && v.muted && v.volume === owner.volume) return;
         if ((event !== "pause" || !owner.paused) && !owner.interrupted) {
           owner.interrupted = true;
           safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id });
@@ -38,20 +39,31 @@ function handoffMessage(msg) {
   if (msg.op === "cancel" || msg.op === "finish") {
     handoffOwner = null;
     owner.events.abort();
+    if (msg.op === "cancel" && owner.feeding && same && relayFeeder === owner) {
+      if (!owner.interrupted && v.muted) v.muted = owner.muted;
+      relayFeeder = null;
+    }
     if (!owner.interrupted && msg.op === "cancel" && same && owner.paused && v.paused && v.muted === owner.muted &&
         v.volume === owner.volume && v.currentTime === owner.stop) void v.play().catch(() => {});
     return { ok: true };
   }
+  if (!["sample", "sampleFeeder"].includes(msg.op) || !Number.isFinite(msg.position)) return { ok: false };
   const predicted = owner.start + (performance.now() - owner.at) / 1000;
   if (owner.interrupted || !same || v.paused || v.seeking || v.ended || v.muted !== owner.muted || v.volume !== owner.volume ||
       v.playbackRate !== 1 || Math.abs(predicted - v.currentTime) > 0.65) return { ok: false };
   if (Math.abs(msg.position - v.currentTime) <= 0.24) {
-    v.pause();
-    if (!v.paused) return { ok: false };
-    owner.paused = true;
+    if (msg.op === "sampleFeeder") {
+      owner.feeding = true;
+      relayFeeder = owner;
+      v.muted = true;
+    } else {
+      v.pause();
+      if (!v.paused) return { ok: false };
+      owner.paused = true;
+    }
     owner.stop = v.currentTime;
   }
-  return { ok: true, paused: owner.paused, position: v.currentTime, muted: v.muted || v.volume === 0, volume: v.volume };
+  return { ok: true, paused: owner.paused || owner.feeding === true, position: v.currentTime, muted: owner.muted || v.volume === 0, volume: v.volume };
 }
 const titleDocumentStartedAt = performance.timeOrigin || Date.now();
 let titleRouteUrl = location.href;
@@ -834,7 +846,7 @@ function refreshMediaRoute() {
   routeStartTime = performance.now();
   previousRouteTitles = lastRouteTitles;
   lastRouteTitles = new Set();
-  takeoverRestore = [];
+  relayFeeder = null;
   clearTimeout(speculativeTimer);
   speculativeTimer = null;
   safeRuntimeSendMessage({ type: "spaNavigate", url, capture: mediaCapture() });
@@ -920,57 +932,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     sendResponse({ ok: stopLateSubtitleCapture(msg.watchId) });
     return false;
   }
-  if (msg.type === "TAKEOVER_PAUSE") {
-    const videos = deepVideos();
-    const active = videos.find((v) => v.currentSrc === msg.src) || videos.find((v) => !v.paused) || videos[0];
-    const position = active?.currentTime;
-    takeoverRestore = videos.map((element) =>
-      (element.paused && element.muted && takeoverRestore.find((item) => item.element === element)) ||
-      { element, paused: element.paused, muted: element.muted });
-    for (const v of videos) try { v.pause(); v.muted = true; } catch { /* ignore */ }
-    Promise.resolve(hookRequest("pause")).catch(() => {}).then(() => {
-      sendResponse({ ok: true, position, duration: active?.duration });
-    });
-    return true;
-  }
-  if (msg.type === "TAKEOVER_RESUME") {
-    for (const item of takeoverRestore) {
-      try {
-        item.element.muted = item.muted;
-        if (item.paused) item.element.pause();
-        else void item.element.play().catch(() => {});
-      } catch { /* the page may have navigated */ }
-    }
-    takeoverRestore = [];
-    sendResponse({ ok: true });
-    return false;
-  }
   if (msg.type === "pauseVideos") {
     pauseAllMedia().then(() => sendResponse({ ok: true }));
     return true;
   }
-  if (msg.type === "mseFeed") {
-    for (const item of takeoverRestore) {
-      if (!item.relayArmed || !item.element.currentSrc?.startsWith("blob:") || item.element.mediaKeys) continue;
-      item.feeding = true;
-      item.element.muted = true;
-      void item.element.play().catch(() => {});
-    }
-    sendResponse({ ok: true });
-    return false;
-  }
   if (msg.type === "mseStart" || msg.type === "mseStop") {
-    if (msg.type === "mseStop") {
-      for (const item of takeoverRestore) {
-        if (item.feeding) item.element.pause();
-        item.feeding = false;
-        item.relayArmed = false;
-      }
+    if (msg.type === "mseStop" && relayFeeder) {
+      const { v, src, href, muted, interrupted } = relayFeeder;
+      if (!interrupted && v.isConnected && v.currentSrc === src && location.href === href && v.muted) v.muted = muted;
+      relayFeeder = null;
     }
     void hookRequest(msg.type).then((res) => {
-      if (msg.type === "mseStart" && res?.ok) {
-        for (const item of takeoverRestore) item.relayArmed = true;
-      }
       try { sendResponse(res || { ok: false }); } catch { /* channel closed */ }
     });
     return true;
@@ -1025,8 +997,7 @@ window.addEventListener("message", async (event) => {
     const data = await collect();
     const url = (data.videos[0] && data.videos[0].src) || location.href;
     const best = bestVideo(await videoState());
-    await pauseAllMedia();
-    const handoff = { type: "pauseAndHandoff", url };
+    const handoff = { type: "autoLaunch", url, player: best && { src: best.src, paused: best.paused } };
     if (best && isResumable(best)) {
       handoff.startTime = best.currentTime;
       handoff.duration = best.duration;
