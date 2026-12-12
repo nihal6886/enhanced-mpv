@@ -244,10 +244,14 @@ function totalPulls(node) {
 
 // Box-Muller with 1 - U keeps the logarithm finite even when random() is zero.
 function sampleArm(hostStats, archetypeStats, random) {
-  const priorPulls = archetypeStats?.pulls > 0 ? ARCHETYPE_PRIOR_STRENGTH : 1;
-  const priorMean = archetypeStats?.pulls > 0 ? archetypeStats.reward / archetypeStats.pulls : 0;
-  const precision = priorPulls + (hostStats?.pulls || 0);
-  const mean = (priorPulls * priorMean + (hostStats?.reward || 0)) / precision;
+  // Discounted evidence weaker than one observation must not carry two
+  // full pulls. Fade the shared prior as this host supplies its own samples.
+  const pulls = hostStats?.pulls || 0;
+  const weight = Math.min(ARCHETYPE_PRIOR_STRENGTH, archetypeStats?.pulls || 0) *
+    Math.max(0, 1 - pulls / COLD_START_PULLS);
+  const priorMean = weight ? archetypeStats.reward / archetypeStats.pulls : 0;
+  const precision = Math.max(1, weight) + pulls;
+  const mean = (weight * priorMean + (hostStats?.reward || 0)) / precision;
   const normal = Math.sqrt(-2 * Math.log(1 - random())) * Math.cos(2 * Math.PI * random());
   return mean + PRIOR_SIGMA * normal / Math.sqrt(precision);
 }

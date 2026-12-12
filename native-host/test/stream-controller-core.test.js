@@ -239,6 +239,29 @@ check("pre-load: a loaded rung uses the 2.5 s stall rule",
 check("pre-load: 30 s open on a loaded rung is not pre-load-stall",
   pre_loaded.on_health_tick({ video_expected = true, width = 0, decoded_vf = 0, playlist_count = 2 }, 9.0).reason == "health")
 
+-- The last decoded frame can remain present throughout a network outage.
+for i = 1, 24 do
+  local stream = core.create()
+  stream.on_file_loaded(1)
+  stream.on_playback_restart(1280)
+  local input = { video_expected = true, width = 1280, decoded_vf = 1, playlist_count = 2 }
+  local pts = i / 8
+  stream.on_position(pts)
+  stream.on_health_tick(input, 0)
+  input.cache_idle, input.starved = i % 2 == 0, i % 2 ~= 0
+  stream.on_health_tick(input, 1)
+  input.seeking, input.paused = i % 3 == 0, i % 3 ~= 0
+  check("steady pause or seek resets stall", stream.on_health_tick(input, 10) == nil)
+  input.seeking, input.paused = false, false
+  check("fresh stall", stream.on_health_tick(input, 11) == nil)
+  check("no early advance", stream.on_health_tick(input, 13.49) == nil)
+  local failure = stream.on_health_tick(input, 13.5)
+  check("one failover after starvation", failure and failure.position == pts)
+  check("no duplicate end", stream.on_end_file({ reason = "error", playlist_entry_id = 1 }, 2) == nil)
+  stream.on_start_file(14, 2)
+  check("preserves subsecond timestamps", stream.on_file_loaded(2) == pts)
+end
+
 if failed > 0 then os.exit(1) end
 print("all core checks passed")
 `;

@@ -151,6 +151,24 @@ describe("cold-start archetype prior", () => {
     });
   });
 
+  it("tapers the archetype prior as independent host evidence arrives", () => {
+    withTempProfile(() => {
+      const arms = ["direct-primary", "ipc-audio-add"];
+      const host = "fresh.example.test";
+      for (let i = 0; i < 4; i++) {
+        strategy.recordOutcome("other.example.test", arms[0], { ...CONTEXT, firstFrame: true });
+      }
+      for (let i = 0; i < 2; i++) {
+        strategy.recordOutcome(host, arms[0], { firstFrame: false, audioOk: false });
+      }
+      assert.equal(strategy.rankArms(host, arms, CONTEXT, { random: () => 0 })[0], arms[1]);
+      for (const seed of [0, 0.01, 0.5, 0.99999]) {
+        const ranked = strategy.rankArms(host, [...arms, ...arms], CONTEXT, { random: () => seed });
+        assert.deepEqual(ranked.sort(), arms);
+      }
+    });
+  });
+
   it("inherits the cdn/player prior and converges within three host pulls", () => {
     withTempProfile(() => {
       const good = { firstFrame: true, firstFrameMs: 500, audioOk: true, ...CONTEXT };

@@ -1,5 +1,7 @@
 "use strict";
 
+const { Readable } = require("node:stream");
+const { createRelayWindow } = require("./relay-window");
 const http = require("http");
 const https = require("https");
 const { URL } = require("url");
@@ -35,12 +37,10 @@ function recordRelayFirstByte(hit, elapsedMs, bytes = 0) {
   prefetchMetrics.firstByteTotalMs += elapsedMs;
 }
 
-function prefetchCacheKey(videoUrl, audioUrl) {
-  return videoUrl + "|" + (audioUrl || "");
-}
-
-function resourceCacheKey(url) {
-  return "resource:" + url;
+function resourceCacheKey(url, headers) {
+  const pairs = Object.entries(headers || {}).sort(([a], [b]) => a.localeCompare(b));
+  const scope = pairs.length ? crypto.createHash("sha256").update(JSON.stringify(pairs)).digest("hex") + ":" : "";
+  return "resource:" + scope + url;
 }
 
 function evictPrefetchCache(targetBytes) {
@@ -66,6 +66,10 @@ function addToPrefetchCache(key, data) {
   }
   prefetchCache.set(key, { data, timestamp: Date.now(), size });
   prefetchCacheSize += size;
+  if (!prefetchCleanupTimer) {
+    prefetchCleanupTimer = setInterval(cleanupPrefetchCache, 30000);
+    prefetchCleanupTimer.unref();
+  }
 }
 
 function getFromPrefetchCache(key) {
@@ -88,86 +92,39 @@ function cleanupPrefetchCache() {
       prefetchCache.delete(key);
     }
   }
+  if (!prefetchCache.size) {
+    clearInterval(prefetchCleanupTimer);
+    prefetchCleanupTimer = null;
+  }
 }
 
-// Periodic cache cleanup
-const prefetchCleanupTimer = setInterval(cleanupPrefetchCache, 30000);
-if (typeof prefetchCleanupTimer.unref === "function") prefetchCleanupTimer.unref();
+let prefetchCleanupTimer;
 
 // Fetch and cache master playlist, variant playlist, init segment, and first 2 segments
 async function prefetchSingleStreamSegments(masterUrl, headers) {
-  const cacheKey = prefetchCacheKey(masterUrl, null);
+  const cacheKey = resourceCacheKey(masterUrl, headers);
   if (prefetchInFlight.has(cacheKey)) return;
-  if (getFromPrefetchCache(cacheKey)) return; // Already cached
-
   prefetchInFlight.add(cacheKey);
   try {
-    // 1. Fetch master playlist
-    const masterRes = await fetchWithHeaders(masterUrl, headers, 5000);
-    if (masterRes.statusCode !== 200 && masterRes.statusCode !== 206) return;
-    const masterText = masterRes.body.toString("utf8");
-    const masterParsed = parseM3U8(masterText, masterUrl);
-
-    addToPrefetchCache(resourceCacheKey(masterUrl), masterRes.body);
-
-    // Pick the highest ranked variant, or use the supplied playlist directly.
-    const variantUrl = masterParsed.isMaster && masterParsed.variants.length
-      ? masterParsed.variants[0].url
-      : masterUrl;
-
-    // 2. Fetch variant playlist and keep each resource independently addressable.
-    const variantRes = variantUrl === masterUrl
-      ? masterRes
-      : await fetchWithHeaders(variantUrl, headers, 5000);
-    if (variantRes.statusCode !== 200 && variantRes.statusCode !== 206) return;
-    addToPrefetchCache(resourceCacheKey(variantUrl), variantRes.body);
-    const variantText = variantRes.body.toString("utf8");
-    parseM3U8(variantText, variantUrl); // Parse to validate structure
-
-    // 3. Find EXT-X-MAP (init segment) and first 2 media segments
-    const lines = variantText.split("\n");
-    let initSegmentUrl = null;
-    const segmentUrls = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line.startsWith("#EXT-X-MAP:")) {
-        const attrs = parseAttributes(line.slice("#EXT-X-MAP:".length));
-        if (attrs.URI) {
-          try {
-            initSegmentUrl = new URL(attrs.URI, variantUrl).toString();
-          } catch { /* ignore */ }
-        }
-      } else if (line.startsWith("#EXTINF:")) {
-        const nextLine = lines[i + 1]?.trim();
-        if (nextLine && !nextLine.startsWith("#") && segmentUrls.length < PREFETCH_MAX_SEGMENTS) {
-          try {
-            segmentUrls.push(new URL(nextLine, variantUrl).toString());
-          } catch { /* ignore */ }
-        }
-      }
+    const media = await resolvePlaylist(masterUrl, headers);
+    if (!media.body) return;
+    const text = media.body.toString("utf8");
+    if (/#EXT-X-BYTERANGE:/.test(text)) return;
+    const urls = media.parsed.segments.slice(0, PREFETCH_MAX_SEGMENTS);
+    const map = text.split("\n").find((line) => line.startsWith("#EXT-X-MAP:"));
+    if (map) {
+      const attrs = parseAttributes(map.slice("#EXT-X-MAP:".length));
+      if (attrs.URI && !attrs.BYTERANGE) urls.unshift(new URL(attrs.URI, media.url).href);
     }
-
-    // 4. Fetch init segment + first 2 segments in parallel
-    const urlsToFetch = [];
-    if (initSegmentUrl) urlsToFetch.push(initSegmentUrl);
-    urlsToFetch.push(...segmentUrls);
-
-    if (urlsToFetch.length === 0) return;
-
-    // 5. Publish each completed chunk as soon as it arrives. mpv can consume
-    //    the init segment / first media chunk while later prefetches continue.
-    await fetchSegmentsConcurrently(urlsToFetch, headers, {
-      concurrency: 3,
-      onResult: (result, index) => {
-        if (result.ok) {
-          let segBody = result.res.body;
-          const disguised = detectDisguisedMediaOffset(segBody);
-          if (disguised) segBody = segBody.subarray(disguised.offset);
-          addToPrefetchCache(resourceCacheKey(urlsToFetch[index]), segBody);
-        }
-      },
-    });
+    await Promise.all([...new Set(urls)].filter((url) => safeChild(media.url, url)).map(async (url) => {
+      const sent = redirectHeaders(media.sent, media.url, url);
+      const key = resourceCacheKey(url, sent);
+      if (getFromPrefetchCache(key)) return;
+      const result = await fetchWithHeaders(url, sent, RELAY_TIMEOUT_MS, 0, { limit: PREFETCH_CACHE_MAX_BYTES });
+      if (result.statusCode !== 200) return;
+      const disguised = detectDisguisedMediaOffset(result.body);
+      addToPrefetchCache(key, result.body.subarray(disguised?.offset || 0));
+    }));
   } catch {
     // Silently ignore prefetch failures
   } finally {
@@ -307,7 +264,7 @@ function parseM3U8(content, baseUrl) {
   return { isMaster, bandwidth, variantUrl, variants, renditions, segments, baseUrl };
 }
 
-async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS, redirects = 0) {
+async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS, redirects = 0, options = {}) {
   return new Promise((resolve, reject) => {
     if (!isSafeUrl(url)) {
       reject(new Error("unsafe URL"));
@@ -320,7 +277,7 @@ async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS, redi
       settled = true;
       reject(err);
     };
-    const req = lib.get(url, { headers: upstreamHeaders(headers), timeout: timeoutMs, agent: relayAgent(url) }, (res) => {
+    const req = lib.get(url, { headers: upstreamHeaders(headers), timeout: timeoutMs, signal: options.signal, agent: relayAgent(url) }, (res) => {
       res.setTimeout(timeoutMs, () => {
         res.destroy();
         fail(new Error("upstream response timeout"));
@@ -334,16 +291,21 @@ async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS, redi
           fail(new Error("unsafe redirect"));
           return;
         }
-        fetchWithHeaders(next, redirectHeaders(headers, url, next), timeoutMs, redirects + 1).then(resolve, fail);
+        fetchWithHeaders(next, redirectHeaders(headers, url, next), timeoutMs, redirects + 1, options).then(resolve, fail);
         return;
       }
       const chunks = [];
-      res.on("data", (c) => chunks.push(c));
+      let bytes = 0;
+      res.on("data", (c) => {
+        bytes += c.length;
+        if (bytes > options.limit) res.destroy(new Error("prefetch limit"));
+        else chunks.push(c);
+      });
       res.on("end", () => {
         if (settled) return;
         settled = true;
         resolve({
-          statusCode: res.statusCode,
+          url, statusCode: res.statusCode,
           headers: res.headers,
           body: Buffer.concat(chunks),
         });
@@ -358,56 +320,33 @@ async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS, redi
   });
 }
 
-// Resolve a possibly nested master playlist down to the highest-bandwidth media
-// variant. Without this a synthesized master can point at another master and
-// mpv may start audio while never opening a video media playlist (black screen).
-async function resolveMediaVariant(url, headers, depth = 0) {
-  if (depth > 3) return { url, parsed: null };
-  const response = await fetchWithHeaders(url, headers);
-  if (response.statusCode !== 200 && response.statusCode !== 206) {
-    throw new Error(`Manifest fetch failed: ${response.statusCode}`);
-  }
-  const parsed = parseM3U8(response.body.toString("utf8"), url);
-  if (parsed.isMaster && parsed.variantUrl) {
-    return resolveMediaVariant(parsed.variantUrl, headers, depth + 1);
-  }
-  return { url, parsed, headers: response.headers };
+// Follow only a bounded chain of validated HLS children. Each hop inherits
+// the headers of its immediate parent, including drops at origin changes.
+function safeChild(parent, child) {
+  return isSafeUrl(child) && isSafePlanUrl(child, { allowLoopback: new URL(parent).origin === new URL(child).origin });
 }
 
-async function resolveAudioMedia(url, headers, depth = 0) {
-  if (depth > 3) return { url, parsed: null };
-  const response = await fetchWithHeaders(url, headers);
-  if (response.statusCode !== 200 && response.statusCode !== 206) {
-    throw new Error(`Manifest fetch failed: ${response.statusCode}`);
-  }
-  const parsed = parseM3U8(response.body.toString("utf8"), url);
+async function resolvePlaylist(url, headers, audio = false, depth = 0) {
+  if (depth > 3) throw new Error("playlist nesting limit");
+  const response = await fetchWithHeaders(url, headers, RELAY_TIMEOUT_MS, 0, { limit: MAX_RELAY_PLAYLIST_BYTES });
+  if (![200, 206].includes(response.statusCode)) throw new Error("Manifest fetch failed: " + response.statusCode);
+  const base = response.url;
+  const sent = redirectHeaders(headers, url, base);
+  const parsed = parseM3U8(response.body.toString("utf8"), base);
   if (parsed.isMaster) {
-    const rendition = parsed.renditions.find((r) => String(r.TYPE).toUpperCase() === "AUDIO" && r.URI);
-    if (rendition) return resolveAudioMedia(rendition.url, headers, depth + 1);
-    const audioVariant = parsed.variants.find((v) => /mp4a|aac|ac-3|ec-3/i.test(v.codecs)) || parsed.variants[0];
-    if (audioVariant) return resolveAudioMedia(audioVariant.url, headers, depth + 1);
+    const rendition = audio && parsed.renditions.find((r) => String(r.TYPE).toUpperCase() === "AUDIO");
+    const variant = audio && parsed.variants.find((v) => /mp4a|aac|ac-3|ec-3/i.test(v.codecs));
+    const child = rendition?.url || variant?.url || parsed.variants[0]?.url;
+    if (!safeChild(base, child)) throw new Error("invalid playlist child");
+    return resolvePlaylist(child, redirectHeaders(sent, base, child), audio, depth + 1);
   }
-  return { url, parsed, headers: response.headers };
+  return { url: base, parsed, headers: response.headers, sent,
+    body: response.statusCode === 200 ? response.body : null };
 }
 
 async function resolveManifest(url, headers) {
-  const response = await fetchWithHeaders(url, headers);
-  if (response.statusCode !== 200 && response.statusCode !== 206) {
-    throw new Error(`Manifest fetch failed: ${response.statusCode}`);
-  }
-  const text = response.body.toString("utf8");
-  const parsed = parseM3U8(text, url);
-
-  if (parsed.isMaster && parsed.variantUrl) {
-    // Recursively resolve the variant
-    return resolveManifest(parsed.variantUrl, headers);
-  }
-
-  return {
-    url: parsed.baseUrl,
-    segments: parsed.segments,
-    headers: response.headers,
-  };
+  const media = await resolvePlaylist(url, headers);
+  return { url: media.url, headers: media.headers, segments: media.parsed.segments.filter((u) => safeChild(media.url, u)) };
 }
 
 async function verifySegment(url, headers) {
@@ -437,7 +376,8 @@ async function verifyFirstSegment(segments, headers) {
 // Fetch many segments with a bounded concurrency cap so parallel video and
 // audio .ts chunks arrive without head-of-line blocking on shared relays.
 async function fetchSegmentsConcurrently(urls, headers, options = {}) {
-  const concurrency = Math.max(1, Number(options.concurrency || 8));
+  if (!urls.length) return [];
+  const concurrency = Math.max(1, Number(options.concurrency) || 8);
   const results = new Array(urls.length);
   let idx = 0;
   let running = 0;
@@ -570,12 +510,12 @@ function stripSsaiAdPods(text) {
   return out.join("\n");
 }
 
-function rewriteManifestUrls(text, base, manifestBaseUrl) {
+function rewriteManifestUrls(text, base, manifestBaseUrl, preserveTimeline = false) {
   // CRLF playlists would otherwise never match the line-anchored patterns.
   text = String(text).replace(/\r\n?/g, "\n");
   // Drop SSAI ad-pod segments before any URI is rewritten: a rewritten ad
   // segment would otherwise survive as a playable relay URL.
-  text = stripSsaiAdPods(text);
+  if (!preserveTimeline) text = stripSsaiAdPods(text);
   // URI lines (segments, variant playlists): absolute or relative, resolved
   // against the playlist URL and routed through the relay.
   text = text.replace(/^([^#\s][^\s]*)$/gm, (match) => {
@@ -677,7 +617,7 @@ function hlsPrefix(bytes) {
   return bytes.subarray(0, RELAY_HEADER_BYTES).toString("utf8").trimStart();
 }
 
-async function sendRelayBody(upstream, res, base, finalUrl, fallbackType) {
+async function sendRelayBody(upstream, res, base, finalUrl, fallbackType, entry) {
   const { headers, statusCode } = upstream;
   res.once("close", () => upstream.destroy());
   if (res.destroyed) { upstream.destroy(); return; }
@@ -710,7 +650,9 @@ async function sendRelayBody(upstream, res, base, finalUrl, fallbackType) {
       upstream.destroy();
       throw new Error("playlist exceeds relay limit");
     }
-    sendPlaylist(res, rewriteManifestUrls(Buffer.concat(parts).toString("utf8"), base, finalUrl));
+    const text = Buffer.concat(parts).toString("utf8");
+    if (entry?.manifestUrl === finalUrl) entry.window?.observe(text);
+    sendPlaylist(res, rewriteManifestUrls(text, base, finalUrl, entry?.preserveTimeline));
     return;
   }
 
@@ -741,11 +683,11 @@ function sendPlaylist(res, text) {
 // Proxy one resource. Nested playlists (variant / rendition playlists reached
 // from a master) are rewritten too, so their segments, keys, and init
 // segments also go through the authenticated relay.
-async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
+async function relayResource(req, res, resourceUrl, headers, base, entry, masterUrl) {
   const relayStartedAt = Date.now();
-  // Check prefetch cache first for instant serving of init segment + first 2 segments
+  // Check only a prefetch made with this same request identity.
   if (masterUrl) {
-    const cacheKey = resourceCacheKey(resourceUrl);
+    const cacheKey = resourceCacheKey(resourceUrl, headers);
     const cachedEntry = prefetchCache.get(cacheKey);
     if (!req.headers.range && serveFromPrefetchCache(cacheKey, res)) {
       recordRelayFirstByte(true, Date.now() - relayStartedAt, cachedEntry ? cachedEntry.data.length : 0);
@@ -755,7 +697,31 @@ async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
 
   const upstreamHeaders = { ...headers };
   if (req.headers.range) upstreamHeaders.Range = req.headers.range;
-  const { res: upstream, finalUrl } = await openUpstream(resourceUrl, upstreamHeaders);
+  const fullRead = !req.headers.range || req.headers.range === "bytes=0-";
+  const requestUrl = entry.window.replacement(resourceUrl);
+  const prefetched = fullRead && requestUrl === resourceUrl && await entry.window.take(resourceUrl);
+  let opened;
+  if (prefetched) {
+    const stream = Readable.from([prefetched]);
+    stream.statusCode = 200;
+    stream.headers = { "content-length": prefetched.length,
+      "content-type": /\.(?:mp4|m4s)(?:$|[?#])/i.test(resourceUrl) ? "video/mp4" : "video/mp2t" };
+    opened = { res: stream, finalUrl: resourceUrl };
+  } else {
+    try {
+      opened = await openUpstream(requestUrl, upstreamHeaders);
+    } catch (error) {
+      // Only replay an interrupted GET before forwarding any bytes.
+      if (!masterUrl || res.destroyed || !["ECONNRESET", "ETIMEDOUT"].includes(error.code)) throw error;
+      opened = await openUpstream(requestUrl, upstreamHeaders);
+    }
+    if (masterUrl && [401, 403, 410].includes(opened.res.statusCode)) {
+      opened.res.resume();
+      const renewed = await entry.window?.renew(resourceUrl);
+      if (renewed && renewed !== requestUrl && !res.destroyed) opened = await openUpstream(renewed, upstreamHeaders);
+    }
+  }
+  const { res: upstream, finalUrl } = opened;
   if (masterUrl) {
     let recorded = false;
     const record = () => {
@@ -772,7 +738,7 @@ async function relayResource(req, res, resourceUrl, headers, base, masterUrl) {
     res.end("Segment fetch failed");
     return;
   }
-  await sendRelayBody(upstream, res, base, finalUrl, masterUrl ? "video/mp2t" : "application/octet-stream");
+  await sendRelayBody(upstream, res, base, finalUrl, masterUrl ? "video/mp2t" : "application/octet-stream", entry);
 }
 
 // True when a per-request header set cannot be reproduced by the global CLI
@@ -804,9 +770,14 @@ function needsHeaderRelay(headers, promotedValues = {}) {
 
 // One localhost relay server per playlist. `key` is the activeRelays entry,
 // `prefix` the URL path below the token (e.g. "video" for sub-relays).
-function createPlaylistRelay(manifestUrl, headers, token, prefix, key) {
+function createPlaylistRelay(manifestUrl, headers, token, prefix, key, options = {}) {
   return new Promise((resolve, reject) => {
-    const entry = { manifestUrl, headers, createdAt: Date.now(), lastAccess: Date.now() };
+    const entry = { manifestUrl, headers, createdAt: Date.now(), lastAccess: Date.now(),
+      preserveTimeline: options.preserveTimeline === true };
+    let initial = options.initial;
+    if (!initial?.startsWith("#EXTM3U") || initial.length > 65536) initial = null;
+    entry.window = createRelayWindow(manifestUrl, initial || "", (url, limit, signal) =>
+      fetchWithHeaders(url, headers, RELAY_TIMEOUT_MS, 0, { limit, signal }), Date.now, options.allowLoopback === true);
     const server = http.createServer(async (req, res) => {
       entry.lastAccess = Date.now();
       if (entry.owner) entry.owner.lastAccess = entry.lastAccess;
@@ -823,7 +794,13 @@ function createPlaylistRelay(manifestUrl, headers, token, prefix, key) {
       const base = `http://127.0.0.1:${server.address().port}/${token}/${prefix ? prefix + "/" : ""}`;
       try {
         if (resource === "index.m3u8" || resource === "") {
-          await relayResource(req, res, manifestUrl, headers, base);
+          if (initial && Date.now() - entry.createdAt < 3000 && req.method === "GET") {
+            sendPlaylist(res, rewriteManifestUrls(initial, base, manifestUrl, entry.preserveTimeline));
+            initial = null;
+            return;
+          }
+          initial = null;
+          await relayResource(req, res, manifestUrl, headers, base, entry);
           return;
         }
         const resourceUrl = decodeURIComponent(resource);
@@ -834,18 +811,18 @@ function createPlaylistRelay(manifestUrl, headers, token, prefix, key) {
           return;
         }
         const childHeaders = redirectHeaders(headers, manifestUrl, resourceUrl);
-        await relayResource(req, res, resourceUrl, childHeaders, base, manifestUrl);
-      } catch (err) {
+        await relayResource(req, res, resourceUrl, childHeaders, base, entry, manifestUrl);
+      } catch {
         if (!res.headersSent) {
           res.writeHead(502);
-          res.end("Relay fetch error: " + err.message);
+          res.end("Relay fetch error");
         } else {
           res.destroy();
         }
       }
     });
 
-    server.on("error", reject);
+    server.on("error", (error) => { entry.window.close(); reject(error); });
     server.listen(0, "127.0.0.1", () => {
       const port = server.address().port;
       const relayUrl = `http://127.0.0.1:${port}/${token}/${prefix ? prefix + "/" : ""}index.m3u8`;
@@ -858,12 +835,12 @@ function createPlaylistRelay(manifestUrl, headers, token, prefix, key) {
   });
 }
 
-function createRelayServer(manifestUrl, headers, token) {
-  return createPlaylistRelay(manifestUrl, headers, token, "", token);
+function createRelayServer(manifestUrl, headers, token, options) {
+  return createPlaylistRelay(manifestUrl, headers, token, "", token, options);
 }
 
-function createSubRelay(manifestUrl, headers, token, subPath) {
-  return createPlaylistRelay(manifestUrl, headers, token, subPath, token + "-" + subPath);
+function createSubRelay(manifestUrl, headers, token, subPath, body) {
+  return createPlaylistRelay(manifestUrl, headers, token, subPath, token + "-" + subPath, { initial: body?.toString("utf8") });
 }
 
 let cleanupTimer = null;
@@ -895,39 +872,24 @@ async function startMasterRelay(videoUrl, videoHeaders, audioUrl, audioHeaders, 
   const videoToken = generateToken();
   const audioToken = generateToken();
 
-  // A proxy may expose a master playlist under a media-playlist-looking URL.
-  // Resolve it to a real video variant before relaying so mpv cannot end up
-  // with audio-only playback from a nested master.
-  let videoMediaUrl = videoUrl;
-  let videoMeta = {};
-  try {
-    const resolved = await resolveMediaVariant(videoUrl, videoHeaders);
-    if (resolved.url && resolved.url !== videoUrl) videoMediaUrl = resolved.url;
-    if (resolved.parsed && resolved.parsed.variants && resolved.parsed.variants.length) {
-      videoMeta = { ...resolved.parsed.variants[0] };
-    }
-  } catch {
-    // Fall back to the supplied URL; the sub-relay will report a clear 502 if
-    // the upstream is truly unavailable.
-    videoMeta = {};
+  // Resolve both renditions concurrently before opening the two listeners.
+  const [video, audio] = await Promise.all([
+    resolvePlaylist(videoUrl, videoHeaders).catch(() => null),
+    resolvePlaylist(audioUrl, audioHeaders, true).catch(() => null),
+  ]);
+  const videoMediaUrl = video?.url || videoUrl;
+  const videoMeta = video?.parsed?.variants?.[0] || {};
+  const audioMediaUrl = audio?.url || audioUrl;
+  const sockets = await Promise.allSettled([
+    createSubRelay(videoMediaUrl, video?.sent || videoHeaders, videoToken, "video", video?.body),
+    createSubRelay(audioMediaUrl, audio?.sent || audioHeaders, audioToken, "audio", audio?.body),
+  ]);
+  const failed = sockets.find((item) => item.status === "rejected");
+  if (failed) {
+    for (const item of sockets) if (item.status === "fulfilled") stopRelay(item.value.token);
+    throw failed.reason;
   }
-
-  let audioMediaUrl = audioUrl;
-  try {
-    const resolvedAudio = await resolveAudioMedia(audioUrl, audioHeaders);
-    if (resolvedAudio.url) audioMediaUrl = resolvedAudio.url;
-  } catch {
-    // Keep the original audio URL; keep-alive/streaming errors surface later.
-  }
-
-  const videoSub = await createSubRelay(videoMediaUrl, videoHeaders, videoToken, "video");
-  let audioSub;
-  try {
-    audioSub = await createSubRelay(audioMediaUrl, audioHeaders, audioToken, "audio");
-  } catch (err) {
-    stopRelay(videoSub.token);
-    throw err;
-  }
+  const [videoSub, audioSub] = sockets.map((item) => item.value);
   const { relayUrl: videoRelayUrl, port: videoPort } = videoSub;
   const { relayUrl: audioRelayUrl, port: audioPort } = audioSub;
 
@@ -1008,9 +970,9 @@ async function startMasterRelay(videoUrl, videoHeaders, audioUrl, audioHeaders, 
   });
 }
 
-async function startRelay(manifestUrl, headers) {
+async function startRelay(manifestUrl, headers, options) {
   const token = generateToken();
-  const { relayUrl } = await createRelayServer(manifestUrl, headers, token);
+  const { relayUrl } = await createRelayServer(manifestUrl, headers, token, options);
   return relayUrl;
 }
 
@@ -1023,30 +985,17 @@ async function startAudioRelay(audioUrl, headers) {
 }
 
 function stopRelay(token) {
-  const relay = activeRelays.get(token);
-  if (relay) {
-    // If this is a master relay, also close sub-relays
-    if (relay.videoToken) {
-      const videoSubKey = relay.videoToken + "-video";
-      const videoSubRelay = activeRelays.get(videoSubKey);
-      if (videoSubRelay) {
-        try { if (typeof videoSubRelay.server.closeAllConnections === "function") videoSubRelay.server.closeAllConnections(); } catch { /* unsupported */ }
-        videoSubRelay.server.close();
-        activeRelays.delete(videoSubKey);
-      }
-    }
-    if (relay.audioToken) {
-      const audioSubKey = relay.audioToken + "-audio";
-      const audioSubRelay = activeRelays.get(audioSubKey);
-      if (audioSubRelay) {
-        try { if (typeof audioSubRelay.server.closeAllConnections === "function") audioSubRelay.server.closeAllConnections(); } catch { /* unsupported */ }
-        audioSubRelay.server.close();
-        activeRelays.delete(audioSubKey);
-      }
-    }
-    try { if (typeof relay.server.closeAllConnections === "function") relay.server.closeAllConnections(); } catch { /* unsupported */ }
-    relay.server.close();
-    activeRelays.delete(token);
+  const entry = activeRelays.get(token);
+  if (!entry) return;
+  activeRelays.delete(token);
+  if (entry.videoToken) stopRelay(entry.videoToken + "-video");
+  if (entry.audioToken) stopRelay(entry.audioToken + "-audio");
+  entry.window?.close();
+  entry.server.close();
+  entry.server.closeAllConnections?.();
+  if (!activeRelays.size) {
+    clearInterval(cleanupTimer);
+    cleanupTimer = null;
   }
 }
 
@@ -1080,152 +1029,7 @@ function getPrefetchCacheStats() {
   };
 }
 
-const MSE_MAX_QUEUED_BYTES = 16 * 1024 * 1024;
-const MSE_IDLE_TIMEOUT_MS = 30000;
-
-// Last-resort relay for a DRM-free MediaSource player whose segments never
-// appear as sniffable manifests. The extension pushes coded chunks here and mpv
-// opens the loopback URL as a progressive stream. Nothing is buffered until a
-// player connects, so an unused relay costs one idle-timeout window.
-function startMseStreamRelay(options = {}) {
-  const token = crypto.randomBytes(12).toString("hex");
-  const tracks = Array.isArray(options.tracks) ? options.tracks : [];
-  const videoTrack = tracks.find((t) => t && t.kind === "video") || null;
-  const audioTrack = tracks.find((t) => t && t.kind === "audio") || null;
-  const channels = {
-    video: {
-      mime: (videoTrack && videoTrack.mime) || "video/mp4",
-      initBuffer: Buffer.alloc(0),
-      queue: [],
-      queuedBytes: 0,
-      res: null,
-      ended: false,
-    },
-    audio: {
-      mime: (audioTrack && audioTrack.mime) || "audio/mp4",
-      initBuffer: Buffer.alloc(0),
-      queue: [],
-      queuedBytes: 0,
-      res: null,
-      ended: false,
-    },
-  };
-
-  if (videoTrack && typeof videoTrack.initBase64 === "string" && videoTrack.initBase64) {
-    const buf = Buffer.from(videoTrack.initBase64, "base64");
-    if (buf.length) channels.video.initBuffer = buf;
-  }
-  if (audioTrack && typeof audioTrack.initBase64 === "string" && audioTrack.initBase64) {
-    const buf = Buffer.from(audioTrack.initBase64, "base64");
-    if (buf.length) channels.audio.initBuffer = buf;
-  }
-
-  let closed = false;
-  let lastActivity = Date.now();
-  const server = http.createServer((req, res) => {
-    lastActivity = Date.now();
-    const parts = String(req.url || "").split("?")[0].split("/").filter(Boolean);
-    if (parts[0] !== token || (parts[1] !== "video" && parts[1] !== "audio")) {
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
-    const ch = channels[parts[1]];
-    if (ch.res && !ch.res.writableEnded) {
-      try { ch.res.end(); } catch { /* ignore */ }
-    }
-    res.writeHead(200, {
-      "Content-Type": ch.mime,
-      "Cache-Control": "no-store",
-    });
-    ch.res = res;
-    if (ch.initBuffer.length && !res.writableEnded) {
-      res.write(ch.initBuffer);
-    }
-    while (ch.queue.length) {
-      const chunk = ch.queue.shift();
-      ch.queuedBytes = Math.max(0, ch.queuedBytes - chunk.length);
-      if (!res.writableEnded) res.write(chunk);
-    }
-    if (ch.ended && !res.writableEnded) res.end();
-    req.on("close", () => {
-      if (ch.res === res) ch.res = null;
-    });
-  });
-
-  const idleTimer = setInterval(() => {
-    if (Date.now() - lastActivity > MSE_IDLE_TIMEOUT_MS) close();
-  }, 5000);
-  if (typeof idleTimer.unref === "function") idleTimer.unref();
-
-  function pushChunk(kind, buf) {
-    if (closed || !buf || !buf.length) return false;
-    const ch = kind === "audio" ? channels.audio : channels.video;
-    lastActivity = Date.now();
-    if (ch.res && !ch.res.writableEnded) {
-      if ((Number(ch.res.writableLength) || 0) >= MSE_MAX_QUEUED_BYTES) {
-        // Backpressure is not a closed relay: drop this excess chunk so a
-        // paused player cannot grow memory without bound, and keep the socket
-        // open for the chunks that arrive after playback resumes.
-        return true;
-      }
-      ch.res.write(buf);
-      return true;
-    }
-    while (ch.queuedBytes + buf.length > MSE_MAX_QUEUED_BYTES && ch.queue.length > 0) {
-      const dropped = ch.queue.shift();
-      ch.queuedBytes = Math.max(0, ch.queuedBytes - dropped.length);
-    }
-    ch.queue.push(buf);
-    ch.queuedBytes += buf.length;
-    return true;
-  }
-
-  function endStream() {
-    for (const ch of [channels.video, channels.audio]) {
-      ch.ended = true;
-      if (ch.res && !ch.res.writableEnded) {
-        try { ch.res.end(); } catch { /* ignore */ }
-      }
-    }
-  }
-
-  function close() {
-    if (closed) return;
-    closed = true;
-    clearInterval(idleTimer);
-    if (typeof options.onClose === "function") {
-      try { options.onClose(token); } catch { /* ignore */ }
-    }
-    endStream();
-    try {
-      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
-      server.close();
-    } catch { /* ignore */ }
-  }
-
-  return new Promise((resolve, reject) => {
-    server.once("error", (err) => {
-      clearInterval(idleTimer);
-      reject(err);
-    });
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      const port = addr && addr.port;
-      const base = `http://127.0.0.1:${port}/${token}`;
-      resolve({
-        token,
-        port,
-        videoRelayUrl: videoTrack ? `${base}/video` : "",
-        audioRelayUrl: audioTrack ? `${base}/audio` : "",
-        pushChunk,
-        endStream,
-        close,
-        isClosed: () => closed,
-      });
-    });
-  });
-}
+const { startMseStreamRelay } = require("./mse-relay");
 
 module.exports = {
   startRelay,

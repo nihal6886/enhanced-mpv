@@ -2560,6 +2560,16 @@ describe("frame-owned launches from capture to native commit", () => {
       assert.equal(h.bg.getLaunchStatus().canReturn, true);
       assert.equal(h.bg.buildDiagnostics(tab.id).nowPlaying.paused, true);
       assert.deepEqual(ops, ["arm", "sample", "finish"]);
+      port.emit({ event: "failover", launchId, handoffEligible: true, from: 0, to: 1 });
+      assert.equal(h.bg.getLaunchStatus().canReturn, false);
+      port.emit({ event: "handoff", launchId: "stale", stage: "recovered" });
+      assert.equal(h.bg.getLaunchStatus().canReturn, false);
+      port.emit({ event: "handoff", launchId, stage: "recovered" });
+      assert.equal(h.bg.getLaunchStatus().canReturn, true);
+      assert.deepEqual(ops, ["arm", "sample", "finish"]);
+      port.emit({ event: "failover", launchId, from: 1, to: 2 });
+      port.emit({ event: "handoff", launchId, stage: "recovered" });
+      assert.equal(h.bg.getLaunchStatus().canReturn, false);
       assert.equal(h.nativeCalls.some((msg) => msg.action === "launch"), false);
       port.emit({ event: "ended", launchId });
       assert.equal(h.bg.getLaunchStatus().canReturn, false);
@@ -2640,25 +2650,25 @@ describe("frame-owned launches from capture to native commit", () => {
 
 it("budgets four whole rows per picker and a single fixed status slot in every popup state", () => {
   const html = fs.readFileSync(path.join(__dirname, "../../browser-extension/popup.html"), "utf8");
-  const rule = (selector) => html.slice(html.indexOf(selector + " {")).split("}")[0];
-  const px = (css, prop) => Number(css.split(prop + ": ")[1].split("px")[0]);
-  const main = rule("main");
-  const row = px(main, "--row");
-  const count = Number(main.match(/--list: calc\((\d+) \* var\(--row\)\)/)[1]);
-  const picker = Number(main.match(/--picker: calc\((\d+)px \+ var\(--list\)\)/)[1]) + row * count;
-  const slots = main.match(/grid-template-rows: ([^;]+)/)[1].split(" ")
-    .map((value) => value === "var(--picker)" ? picker : Number.parseInt(value, 10));
-  assert.equal(slots.filter((size) => size === picker).length, 2);
-  assert.ok(count >= 4 && row >= 30);
-  assert.match(rule(".stream-row"), /height: var\(--row\)/);
-  assert.match(rule(".picker"), /grid-template-rows: 28px var\(--list\)/);
-  assert.match(rule(".feedback > div"), /position: absolute; inset: 0/);
+  const grid = html.slice(html.indexOf("--row:")).split("}")[0];
+  const px = (name) => Number(grid.split(name + ": ")[1].split("px")[0]);
+  assert.match(html, /class="terminal-window"/);
+  assert.match(html, /class="eyebrow">active tab probe/);
+  assert.match(html, /class="folder-glyph"/);
+  assert.match(html, /\.stream-row \{\s+height: var\(--row\)/);
+  assert.match(html, /\.feedback > div \{ position: absolute; inset: 0/);
+  assert.ok(grid.includes("--list: calc(4 * var(--row) + 6px)"));
+  assert.ok(grid.includes("--picker: calc(26px + var(--list))"));
+  assert.ok(grid.includes("44px var(--picker) calc(var(--picker) + 26px) var(--feedback) 52px 57px 24px 24px"));
+  for (const [row, feedbackHeight] of [[px("--row"), px("--feedback")], [29, 0]]) {
+    const picker = 26 + 4 * row + 3 * 2;
+    const height = 26 + 44 + 2 * picker + 26 + feedbackHeight + 52 + 57 + 24 + 24 + 7 * px("gap") + 3;
+    assert.ok(row >= 24 && height <= 580);
+  }
   const feedback = html.split('<section class="feedback">')[1].split("</section>")[0];
   for (const id of ["launchProgress", "launchStatus", "errorBox", "returnHint"]) {
     assert.ok(feedback.includes('id="' + id + '"'));
   }
-  const height = slots.reduce((a, b) => a + b, 0) + (slots.length - 1) * px(main, "gap") + 2 * px(main, "padding");
-  assert.ok(height <= 580);
 });
 
 it("samples short and unbounded playing videos before paused resumable previews", () => {

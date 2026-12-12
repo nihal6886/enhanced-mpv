@@ -78,6 +78,20 @@ const COPY_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="
   + '<rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/>'
   + '<path d="M3.5 10.5V3.5a1 1 0 0 1 1-1h7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
 
+const LAZY_STICKERS = {
+  videos: { variable: "--empv-sticker-05-url", cls: "lazy-sticker-05", src: "icons/stickers/sticker-05.png" },
+  subs: { variable: "--empv-sticker-09-url", cls: "lazy-sticker-09", src: "icons/stickers/sticker-09.png" },
+};
+
+function hydrateLazySticker(el) {
+  const spec = LAZY_STICKERS[el.id];
+  if (!spec || !el.classList || el.classList.contains(spec.cls)) return;
+  if (el.style && typeof el.style.setProperty === "function") {
+    el.style.setProperty(spec.variable, 'url("' + spec.src + '")');
+  }
+  el.classList.add(spec.cls);
+}
+
 const manualSelection = new WeakSet();
 const renderedItems = new WeakMap();
 const renderedMarkup = new WeakMap();
@@ -96,6 +110,7 @@ function renderList(el, items, empty, radioName) {
     if (el.textContent !== empty) el.textContent = empty;
     renderedMarkup.delete(el);
     el.classList.add("muted");
+    hydrateLazySticker(el);
     manualSelection.delete(el);
     return;
   }
@@ -116,7 +131,11 @@ function renderList(el, items, empty, radioName) {
         ? `${it.label} (${it.language})`
         : it.label)
       : (it.language && it.language !== "und" ? it.language : shortUrl(it.url));
-    const text = isSubList ? subLabel : (it.type === "ytdlp" ? "Page stream" : shortUrl(it.url));
+    const text = isSubList ? subLabel : (it.primary && it.label ? it.label : it.type === "ytdlp" ? "Page stream" : shortUrl(it.url));
+    const bitrateInfo = it.bitrate ? ` · ${Math.round(it.bitrate / 1000)}k` : "";
+    const codecInfo = it.codecs ? ` · ${it.codecs}` : "";
+    const fpsInfo = it.fps ? ` · ${it.fps}fps` : "";
+    const extraInfo = bitrateInfo + codecInfo + fpsInfo;
     const badges = isSubList && (it.active || it.automatic || it.preferred >= 0)
       ? '<span class="quality-tag' + (it.active ? ' audio-video' : '') + '">' +
         (it.active ? "SHOWING" : it.automatic ? "AUTO" : "PREFERRED") + "</span>" : "";
@@ -124,6 +143,7 @@ function renderList(el, items, empty, radioName) {
       + '<input type="radio" name="' + radioName + '" value="' + i + '" aria-label="' + escapeHtml(text) + '"'
       + " />"
       + '<span class="stream-text" title="' + escapeHtml(it.url) + '">' + escapeHtml(text) + "</span>"
+      + (extraInfo ? '<span class="muted small" style="margin-left:8px;">' + escapeHtml(extraInfo) + "</span>" : "")
       + '<span class="quality">' + badges + qualityBadges(it) + "</span>"
       + '<button type="button" class="copy-url"' + (it.playerSrc ? " hidden" : "") + ' data-url="' + escapeHtml(it.url) + '"'
       + ' title="Copy stream URL" aria-label="Copy stream URL">' + COPY_ICON + "</button>"
@@ -248,6 +268,12 @@ function renderLaunchStatus(status) {
   box.classList.toggle("live", live);
   box.classList.toggle("playing", status.state === "playing");
   box.classList.toggle("failed", status.state === "failed");
+  const stamp = $("perfectStamp");
+  if (stamp) {
+    const show = status.state === "playing";
+    if (show && !stamp.src && stamp.dataset && stamp.dataset.src) stamp.src = stamp.dataset.src;
+    stamp.hidden = !show;
+  }
   if ($("returnHint")) $("returnHint").hidden = !(status.state === "playing" && status.canReturn === true);
   if ($("launchStatusText")) $("launchStatusText").textContent = launchStatusLabel(status);
   const planned = status.planned || null;

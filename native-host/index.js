@@ -26,6 +26,8 @@ const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const LATE_SUBTITLE_SESSION_MS = 18000;
 const lateSubtitleSessions = new Map();
+const { createAudioRelays } = require("./audio-relays");
+const { createHandoffSession } = require("./handoff-session");
 const handoffSessions = new Map();
 const captionReads = new Map();
 
@@ -2080,7 +2082,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   let snapshot = null;
   let primaryRelayToken = null;
-  const primaryNeedsManifestRelay =
+  // A native verified playlist can feed the first demuxer request directly.
+  // Keep stitched time for browser ownership, including its caption clock.
+  const mediaUrl = isSynthesizedEntry(plan.primary) ? plan.primary.sourceUrl : plan.primary.url;
+  const proof = plan.probes?.find((item) => item.mediaVerified && item.segmentVerified &&
+    (item.fetchedVariant?.url || item.candidate?.url) === mediaUrl);
+  const relayOptions = { initial: proof?.mediaManifestText, preserveTimeline: handoff };
+  const primaryNeedsManifestRelay = Boolean(proof) ||
     plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true;
   if (primaryNeedsManifestRelay && isSynthesizedEntry(plan.primary) &&
       isSafeUrl(plan.primary.sourceUrl || "")) {
@@ -2090,7 +2098,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     // stripped playlist instead of the stitched one.
     try {
       const relayedUrl = await (deps.startRelay || relay.startRelay)(
-        plan.primary.sourceUrl, plan.primary.headers);
+        plan.primary.sourceUrl, plan.primary.headers, relayOptions);
       const match = relayedUrl && /^https?:\/\/[^/]+\/([a-f0-9]+)\//i.exec(String(relayedUrl));
       const rewritten = match && plan.primary.localPath
         ? rewriteSynthesizedMasterUri(plan.primary.localPath, String(plan.primary.sourceUrl), String(relayedUrl))
@@ -2108,7 +2116,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   } else if (primaryNeedsManifestRelay && plan.primary.kind !== "hls-synthesized" &&
       isSafeUrl(plan.primary.url)) {
     try {
-      const relayedUrl = await (deps.startRelay || relay.startRelay)(plan.primary.url, plan.primary.headers);
+      const relayedUrl = await (deps.startRelay || relay.startRelay)(plan.primary.url, plan.primary.headers, relayOptions);
       if (relayedUrl) {
         const match = /^https?:\/\/[^/]+\/([a-f0-9]+)\//i.exec(String(relayedUrl));
         if (match) primaryRelayToken = match[1];
@@ -2151,7 +2159,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   if (handoff && Number.isFinite(msg.handoffRate) && msg.handoffRate > 0 && msg.handoffRate <= 16) {
     extraArgs.push("--speed=" + msg.handoffRate);
   }
-  if (handoff) extraArgs.push("--mute=yes", "--window-minimized=yes", "--focus-on=never");
+  // The browser supplies audio until commit. Queuing device silence here
+  // can hold time-pos still for a full audio buffer after every alignment.
+  if (handoff) extraArgs.push("--mute=yes", "--window-minimized=yes", "--focus-on=never", "--audio-stream-silence=no");
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
   // Promotable headers become global CLI flags so every nested request the
@@ -2168,75 +2178,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const promoteValues = promotedHeaderValues(plan.primary, promotion);
   const planDeps = { ...deps, promote: promotion, promoteValues };
 
-  // Per-launch header-relayed audio files. An audio URL whose headers mpv's
-  // global flags cannot reproduce (Cookie/Authorization, a rung-specific
-  // Referer/Origin, or a custom header) is served from one local relay for the
-  // lifetime of this player, then closed on exit. The bookkeeping lives above
-  // the standby branch because a reused standby was spawned without this
-  // launch's global header flags and must relay its audio against an empty
-  // promotion map.
-  const audioRelayTokens = [];
-  const relayedAudioByUrl = new Map();
   let childExited = false;
-  const stopAudioRelay = deps.stopAudioRelay || relay.stopRelay;
-  let relaysClosed = false;
+  const audioRelays = createAudioRelays(deps.startAudioRelay || relay.startAudioRelay, deps.stopAudioRelay || relay.stopRelay);
   const stopAudioRelays = () => {
-    relaysClosed = true;
     stopPrimaryRelay();
-    while (audioRelayTokens.length) {
-      const token = audioRelayTokens.pop();
-      try { stopAudioRelay(token); } catch { /* already closed */ }
-    }
-    relayedAudioByUrl.clear();
+    audioRelays.close();
   };
-
-  // Replace any audio URL that needs per-request headers with a local relay
-  // URL. mpv's `audio-add` (and stream-controller.lua's AUDIO_REPAIR) only
-  // inherit the global CLI header flags, so a Cookie/Authorization or a
-  // differing Referer/Origin would otherwise 401/403 on the audio request.
-  const relayAudioFiles = async (files, effectivePromoteValues = promoteValues) => {
-    if (!Array.isArray(files) || !files.length) return [];
-    const startAudioRelay = deps.startAudioRelay || relay.startAudioRelay;
-    const out = [];
-    for (const audio of files) {
-      if (!audio || !audio.url) continue;
-      if (typeof startAudioRelay !== "function" || isLoopbackUrl(audio.url) ||
-          !relay.needsHeaderRelay(audio.headers, effectivePromoteValues)) {
-        out.push(audio);
-        continue;
-      }
-      const cached = relayedAudioByUrl.get(audio.url);
-      if (cached) {
-        out.push({ ...audio, url: cached });
-        continue;
-      }
-      try {
-        const relayed = await startAudioRelay(audio.url, audio.headers);
-        const relayUrl = relayed && typeof relayed === "object" ? relayed.relayUrl : relayed;
-        const token = relayed && typeof relayed === "object" ? relayed.token : null;
-        if (relaysClosed) {
-          if (token) {
-            try { stopAudioRelay(token); } catch { /* already closed */ }
-          }
-          out.push(audio);
-          continue;
-        }
-        if (!relayUrl) {
-          out.push(audio);
-          continue;
-        }
-        if (token) audioRelayTokens.push(token);
-        relayedAudioByUrl.set(audio.url, relayUrl);
-        appendLaunchLog("[" + new Date().toISOString() + "] audio relay active for header-gated split audio");
-        out.push({ ...audio, url: relayUrl });
-      } catch {
-        // A relay failure must not drop the audio: try the direct URL so the
-        // player can still report a real HTTP status instead of silence.
-        out.push(audio);
-      }
-    }
-    return out;
-  };
+  const relayAudioFiles = (files, promoted = promoteValues) => mapPool(
+    (files || []).filter((audio) => audio?.url), 4, (audio) => audioRelays.prepare(audio, promoted),
+  );
 
   const args = planLaunchArgs(ipcPipe, extraArgs, plan.primary, cfg, planDeps);
   // The whole ladder is on the command line, each rung in its own per-file
@@ -2507,9 +2457,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       players.writeRegistry(registryFile, registry);
     }, deps).catch(() => {});
   };
-  let handoffTimer;
   const releaseOwned = () => {
-    clearTimeout(handoffTimer);
+    handoffSessions.get(plannedId)?.close();
     handoffSessions.delete(plannedId);
     if (childExited) return;
     childExited = true;
@@ -2529,42 +2478,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     releaseOwned();
   };
   if (handoff) {
-    const cancel = () => {
-      if (!childExited) child.kill();
-    };
-    let committed = false;
-    let finished = false;
-    let returning = false;
-    handoffTimer = setTimeout(cancel, 12000);
-    handoffSessions.set(plannedId, {
-      cancel() { if (!finished) cancel(); },
-      requestReturn() {
-        if (!finished || returning) return false;
-        returning = true;
-        return true;
-      },
-      markCommitted() { committed = true; },
-      async control(message) {
-        if (message.op === "cancel" && !finished) { cancel(); return true; }
-        if (message.op === "finish" && committed) {
-          clearTimeout(handoffTimer);
-          finished = true;
-          return true;
-        }
-        if ((message.op === "beginReturn" && finished && !returning) ||
-            (returning && ["returned", "returnFailed"].includes(message.op))) {
-          returning = false;
-          const reply = await (deps.sendIpc || sendIpc)(["script-message", "enhanced-mpv-handoff", message.op], ipcPipe, 650);
-          return reply?.error === "success";
-        }
-        if (!["align", "commit"].includes(message.op) || !Number.isFinite(message.position) ||
-            message.position < 0 || committed || childExited) return false;
-        const reply = await (deps.sendIpc || sendIpc)(["script-message", "enhanced-mpv-handoff",
-          message.op, String(message.position), message.muted === true ? "yes" : "no",
-          String(Number.isFinite(message.volume) ? Math.max(0, Math.min(1, message.volume)) : 1)], ipcPipe, 650);
-        return reply?.error === "success";
-      },
-    });
+    handoffSessions.set(plannedId, createHandoffSession(
+      (command) => (deps.sendIpc || sendIpc)(command, ipcPipe, 650),
+      () => { if (!childExited) child.kill(); },
+    ));
   }
   child.once("exit", (code) => {
     observedExit = true;
@@ -2680,7 +2597,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     rung.played = true;
     rung.frameMs = frameMs;
     lastProgressAt = Date.now();
-    if (firstFrameMs !== null) return;
+    if (firstFrameMs !== null) {
+      if (handoff && handoffRungs.has(currentRung)) send("handoff", { stage: "recovered" });
+      return;
+    }
     firstFrameMs = frameMs;
     firstFrameWinner = rung || null;
     send("first-frame", { ms: firstFrameMs });
@@ -2895,10 +2815,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       try {
         const loaded = await waitForRungLoad(index, PLAN_AUDIO_WAIT_MS);
         if (!loaded) return;
-        const subsForRung = Array.isArray(rungEntry.subs) && rungEntry.subs.length
+        const useOwnSubs = !selected && rungEntry.subs?.length;
+        const subsForRung = useOwnSubs
           ? rungEntry.subs
           : (Array.isArray(plan.subs) ? plan.subs : []);
-        const subDeps = rungEntry.subs?.length ? { ...loaded, preparedSubsPromise: null } : loaded;
+        const subDeps = useOwnSubs ? { ...loaded, preparedSubsPromise: null } : loaded;
         await Promise.all([
           attachRungAudio(index, loaded),
           subsForRung.length

@@ -18,11 +18,7 @@ const PROBE_TIMEOUT_MS = 1500;
 // this. Early abort usually settles the losers far sooner.
 const VERIFY_TIMEOUT_MS = 1000;
 const RACE_BUDGET_MS = 400;
-const SCORE_GRACE_MS = 300;
-// A split-audio probe is verified for pairing only, so it gets its own
-// cancellation window after the race winner is known: the audio result must
-// still reach splitAudioFor, but a slow audio CDN may not block the launch.
-const AUDIO_PAIR_GRACE_MS = 400;
+const { raceProbes, isAudioOnlyResult, SCORE_GRACE_MS } = require("./probe-race");
 const MAX_CANDIDATES = 3;
 const MAX_LADDER_RUNGS = 3;
 const PROBE_RANGE_BYTES = 1024;      // first attempt: Range bytes=0-1023
@@ -34,15 +30,7 @@ const RETRY_STATUSES = new Set([400, 403, 405, 416, 501]); // Range/HEAD blocked
 const VERIFY_SEGMENT_RANGE = "bytes=0-2047";
 const SYNTHESIZED_MASTER_TTL_MS = 30000;
 
-// A race-budget deadline is not in-flight work: abortLosers() cancels the
-// probes when it fires, so the deadline must not keep the host alive on its own.
-function sleepUnref(ms) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, Math.max(0, ms));
-    if (timer.unref) timer.unref();
-  });
-}
-function compareStrings(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+const compareStrings = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 // One request's own 1000 ms ceiling, linked to the race's shared controller so
 // the first verified candidate can cancel every slower loser still in flight.
@@ -430,6 +418,16 @@ async function probeCandidate(candidate, options = {}) {
 // per-request ceiling. The body is returned so synthesis can reuse it instead
 // of asking the CDN for the same playlist a second time.
 async function fetchPlaylistText(url, headers, options = {}) {
+  if (!options.reads) return readPlaylistText(url, headers, options);
+  const key = JSON.stringify([url, Object.entries(headers).sort(([a], [b]) => compareStrings(a, b))]);
+  const pending = options.reads.get(key);
+  if (pending) return pending;
+  const read = readPlaylistText(url, headers, options);
+  options.reads.set(key, read);
+  try { return await read; } finally { options.reads.delete(key); }
+}
+
+async function readPlaylistText(url, headers, options) {
   const fetchImpl = options.fetchImpl || options.fetch || globalThis.fetch;
   const allowLoopback = options.allowLoopback === true;
   if (!isSafePlanUrl(url, { allowLoopback })) return { ok: false, status: 403 };
@@ -494,6 +492,7 @@ async function verifySignedCandidate(candidate, options = {}) {
     let mediaHeaders = manifest.headers;
     let mediaText = manifestText;
     let mediaParsed = parsed;
+    let complete = manifest.status === 200 && !manifest.truncated;
     let fetchedVariant = null;
     if (parsed.kind === "hls-master") {
       // Verify the variant planEntry will launch (same pickVariant inputs), so the
@@ -508,6 +507,7 @@ async function verifySignedCandidate(candidate, options = {}) {
       if (!variantBody.ok) {
         return fail("not playable", { status: variantBody.status || undefined, kind: parsed.kind, parsed, manifestText, effectiveUrl });
       }
+      complete = variantBody.status === 200 && !variantBody.truncated;
       mediaUrl = variantBody.effectiveUrl;
       mediaHeaders = variantBody.headers;
       mediaText = variantBody.buffer.toString("utf8");
@@ -557,6 +557,7 @@ async function verifySignedCandidate(candidate, options = {}) {
       effectiveUrl,
       signed: true,
       segmentVerified: true,
+      mediaVerified: complete && mediaUrl === (fetchedVariant?.url || url) && !mediaParsed.truncated,
       ...(disguisedSegment ? { disguisedSegment: true } : {}),
       ...(hasSsaiAdMarkers(manifestText + "\n" + mediaText) ? { ssaiAds: true } : {}),
       elapsedMs: Date.now() - startedAt,
@@ -686,148 +687,8 @@ function selectVerifyCandidates(candidates) {
   }
   return selected;
 }
-
-// Split audio is not always an HLS rendition: a DASH capture can carry a plain
-// "audio" track (.m4a / audio-only .mp4) that needs the same pairing treatment.
-function isAudioOnlyResult(result) {
-  const kind = String((result && ((result.candidate && result.candidate.kind) || result.kind)) || "").toLowerCase();
-  return kind === "hls-audio-only" || kind === "audio";
-}
-
-// Runs the top three distinct candidates at once. The first success starts the
-// score-grace window; when it closes the shared AbortController cancels every
-// slower loser. A rejecting probe can never reject the race.
-async function verifyCandidates(candidates, options = {}) {
-  const selected = selectVerifyCandidates(candidates);
-  const startedAt = Date.now();
-  const controller = new AbortController();
-  // Split-audio candidates get a second controller: the winner's abort must not
-  // cancel the pairing probe, or the aborted result looks like a failed probe
-  // and splitAudioFor drops the audio track of a perfectly good video rung.
-  const audioController = new AbortController();
-  const audioGraceMs = Number.isFinite(Number(options.audioGraceMs))
-    ? Math.max(0, Number(options.audioGraceMs)) : AUDIO_PAIR_GRACE_MS;
-  const results = [];
-  let aborted = false;
-  let loserTimer = null;
-  let audioTimer = null;
-  const pending = new Set(selected.map((_, idx) => idx));
-  const pendingAudio = () => {
-    for (const idx of pending) {
-      if (isAudioOnlyResult(selected[idx])) return true;
-    }
-    return false;
-  };
-  const abortAudio = () => {
-    try { audioController.abort(); } catch { /* already aborted */ }
-  };
-  const abortLosers = () => {
-    if (aborted) return;
-    aborted = true;
-    try { controller.abort(); } catch { /* already aborted */ }
-    if (!pendingAudio()) return;
-    if (audioGraceMs === 0 || (bestVerified && bestVerified.candidate && bestVerified.candidate.audioUrl && !options.preferredAudioLang)) {
-      abortAudio();
-      return;
-    }
-    audioTimer = setTimeout(abortAudio, audioGraceMs);
-  };
-  let bestVerified = null;
-  const pickBetter = (a, b) => {
-    if (!a) return b;
-    const scoreA = Number(a.candidate && a.candidate.staticScore) || 0;
-    const scoreB = Number(b.candidate && b.candidate.staticScore) || 0;
-    return scoreB > scoreA + 15 ? b : a;
-  };
-  const hasHigherPendingCandidate = (winnerResult) => {
-    const winnerScore = Number(winnerResult && winnerResult.candidate && winnerResult.candidate.staticScore) || 0;
-    for (const idx of pending) {
-      const candidate = selected[idx];
-      if (!candidate || isAudioOnlyResult(candidate)) continue;
-      if ((Number(candidate.staticScore) || 0) > winnerScore) return true;
-    }
-    return false;
-  };
-  const noteResult = (idx, result) => {
-    pending.delete(idx);
-    // Split audio probes are verified for pairing only and must never abort
-    // a slower video candidate or steal the race winner slot.
-    if (result && result.ok && !isAudioOnlyResult(result)) {
-      bestVerified = pickBetter(bestVerified, result);
-    }
-    if (!bestVerified || aborted) return;
-    const grace = Number.isFinite(Number(options.scoreGraceMs))
-      ? Math.max(0, Number(options.scoreGraceMs)) : SCORE_GRACE_MS;
-    // Independent split playlists can be the entire ladder. Give a second
-    // video its existing score grace to finish verifying before cancelling.
-    const waitingForMirror = bestVerified.candidate?.kind === "hls-video-only" &&
-      !results.some((other) => other !== bestVerified && other.ok && !isAudioOnlyResult(other)) &&
-      [...pending].some((index) => selected[index].kind === "hls-video-only");
-    if (grace === 0 || (!waitingForMirror && !hasHigherPendingCandidate(bestVerified))) {
-      if (loserTimer) {
-        clearTimeout(loserTimer);
-        loserTimer = null;
-      }
-      abortLosers();
-      return;
-    }
-    if (!loserTimer) {
-      // The grace window is still pending work; it is always cleared below.
-      loserTimer = setTimeout(abortLosers, grace);
-    }
-  };
-  const tasks = selected.map((candidate, idx) => {
-    const signal = isAudioOnlyResult(candidate) ? audioController.signal : controller.signal;
-    return Promise.resolve()
-      .then(() => verifyCandidate(candidate, { ...options, signal }))
-      .then((result) => {
-        const normalized = {
-          ...result,
-          candidate: (result && result.candidate) || candidate,
-          completedAt: (result && result.completedAt) || Date.now(),
-        };
-        results.push(normalized);
-        noteResult(idx, normalized);
-        return normalized;
-      })
-      .catch(() => {
-        // A rejecting probe must never reject the race (unhandled rejection).
-        const failed = { candidate, ok: false, reason: "probe failed", elapsedMs: Date.now() - startedAt, completedAt: Date.now() };
-        results.push(failed);
-        noteResult(idx, failed);
-        return failed;
-      });
-  });
-  const allDone = Promise.allSettled(tasks);
-  const budget = Number(options.raceBudgetMs);
-  if (Number.isFinite(budget) && budget > 0) {
-    // Legacy prepare-path ceiling. Production waits for allSettled because the
-    // aborted losers settle immediately after the grace window.
-    await Promise.race([allDone, sleepUnref(Math.max(1, budget)).then(() => abortLosers())]);
-  } else {
-    await allDone;
-  }
-  if (loserTimer) clearTimeout(loserTimer);
-  if (audioTimer) clearTimeout(audioTimer);
-  // Release any audio probe that outlived the race so no timer keeps it live.
-  abortAudio();
-  const valid = results.filter((result) => result.ok && !isAudioOnlyResult(result)).sort((a, b) =>
-    a.completedAt - b.completedAt ||
-    (Number(b.candidate.staticScore) || 0) - (Number(a.candidate.staticScore) || 0) ||
-    compareStrings(String(a.candidate.url), String(b.candidate.url))
-  );
-  if (valid.length === 0) return { winner: null, results, elapsedMs: Date.now() - startedAt };
-  const first = valid[0];
-  const grace = Number.isFinite(Number(options.scoreGraceMs))
-    ? Math.max(0, Number(options.scoreGraceMs)) : SCORE_GRACE_MS;
-  const graceEnd = first.completedAt + grace;
-  const contenders = valid.filter((result) => result.completedAt <= graceEnd);
-  const winner = contenders.reduce((best, result) => {
-    const score = Number(result.candidate.staticScore) || 0;
-    const bestScore = Number(best.candidate.staticScore) || 0;
-    return score > bestScore + 15 ? result : best;
-  }, first);
-  return { winner, results, elapsedMs: Date.now() - startedAt };
+function verifyCandidates(candidates, options = {}) {
+  return raceProbes(selectVerifyCandidates(candidates), options, verifyCandidate);
 }
 
 // Backwards-compatible name used by prepare-cache and the existing tests.

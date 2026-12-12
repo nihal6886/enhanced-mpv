@@ -10,6 +10,12 @@ local current_tier = 0
 local last_counters
 local loaded = false
 local hwdec_reinitialized = false
+-- Set the ladder default before snapshotting settings. Restoring "auto"
+-- on file-loaded would initialize a second, copy-back decoder on Windows.
+if os.getenv("ENHANCED_MPV_LADDER") == "1" and mp.get_property("platform") == "windows"
+    and mp.get_property("hwdec") == "auto" then
+  mp.set_property("hwdec", "d3d11va,nvdec,dxva2")
+end
 local base = {}
 local setting_names = {
   "scale", "cscale", "dscale", "deband", "interpolation", "tscale", "video-sync",

@@ -745,6 +745,7 @@ if ladder_mode then
         width = width,
         decoded_vf = decoded,
         cache_idle = mp.get_property_bool("paused-for-cache") or false,
+        starved = mp.get_property_bool("core-idle") and not mp.get_property_bool("eof-reached"),
         paused = mp.get_property_bool("pause") or false,
         seeking = mp.get_property_bool("seeking") or false,
         playlist_count = mp.get_property_number("playlist-count") or 0,
@@ -771,10 +772,10 @@ if ladder_mode then
         live_edge_timer:kill()
         live_edge_timer = nil
       end
-      if live_catching_up then
-        live_catching_up = false
+      if live_catching_up and mp.get_property_number("speed") == 1.025 then
         pcall(mp.set_property_number, "speed", 1.0)
       end
+      live_catching_up = false
     end
 
     local function live_edge_tick()
@@ -782,6 +783,11 @@ if ladder_mode then
       local duration = mp.get_property_number("duration") or 0
       if duration > 0 or not mp.get_property_bool("demuxer-via-network") then
         stop_live_edge_timer()
+        return
+      end
+      local speed = mp.get_property_number("speed", 1)
+      if speed ~= (live_catching_up and 1.025 or 1) then
+        live_catching_up = false
         return
       end
       local cache_dur = mp.get_property_number("demuxer-cache-duration") or 0
@@ -797,6 +803,7 @@ if ladder_mode then
     local function start_live_edge_timer()
       stop_live_edge_timer()
       local duration = mp.get_property_number("duration") or 0
+      if os.getenv("ENHANCED_MPV_HANDOFF") == "1" then return end
       if duration <= 0 and mp.get_property_bool("demuxer-via-network") then
         live_edge_timer = mp.add_periodic_timer(1.0, live_edge_tick)
       end
@@ -860,9 +867,9 @@ if ladder_mode then
           end)
         end
       end
-      -- A displayed frame settles the video side; the tick keeps running only
-      -- while this rung's audio is still being verified.
-      if core.first_frame and input.decoded_vf > 0 and core.watch_done then
+      -- Keep monitoring a playing rung while there is a backup to try.
+      if core.first_frame and input.decoded_vf > 0 and core.watch_done
+          and (core.entry_id or 1) >= input.playlist_count then
         stop_health_timer()
         return
       end
@@ -939,7 +946,7 @@ if ladder_mode then
       if not entry_id and position and position >= 0 then entry_id = position + 1 end
       local seek_to = core.on_file_loaded(entry_id)
       if seek_to then
-        mp.commandv("seek", string.format("%.3f", seek_to), "absolute")
+        mp.commandv("seek", string.format("%.3f", seek_to), "absolute+exact")
       end
       reset_telemetry()
       start_health_timer()

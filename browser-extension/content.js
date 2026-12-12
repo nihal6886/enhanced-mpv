@@ -76,12 +76,19 @@ function handoffMessage(msg) {
     if (handoffOwner) handoffMessage({ op: "cancel", id: handoffOwner.id });
     const events = new AbortController();
     handoffOwner = { events, id: msg.id, v, src: v.currentSrc, href: location.href, muted: v.muted,
-      volume: v.volume, rate: v.playbackRate, start: v.currentTime, at: performance.now(), paused: false };
+      volume: v.volume, rate: v.playbackRate, start: v.currentTime, at: performance.now(), paused: false, samples: 0 };
     const owner = handoffOwner;
     for (const event of ["seeking", "ratechange", "volumechange", "emptied", "pause", "play"]) {
       v.addEventListener(event, () => {
         if (event === "volumechange" && owner.feeding && !v.muted) owner.muteOwned = false;
         if (owner.returning) return;
+        // A real browser seek while the frame still owns playback moves
+        // the target. Never rebase an already paused or muted transfer.
+        if (event === "seeking" && v.seeking && handoffOwner === owner &&
+            !owner.paused && !owner.feeding && !owner.interrupted) {
+          owner.rebasing = true;
+          return;
+        }
         if (event === "volumechange" && owner.feeding && v.muted && v.volume === owner.volume) return;
         if ((event !== "pause" || !owner.paused) && !owner.interrupted) {
           owner.interrupted = true;
@@ -89,6 +96,12 @@ function handoffMessage(msg) {
         }
       }, { signal: events.signal });
     }
+    v.addEventListener("seeked", () => {
+      if (!owner.rebasing || handoffOwner !== owner || v.seeking) return;
+      owner.rebasing = false;
+      owner.at = performance.now();
+      owner.start = v.currentTime;
+    }, { signal: events.signal });
     return { ok: true, position: v.currentTime, duration: v.duration, rate: owner.rate,
       caption: showingCaption(v), frameUrl: location.href };
   }
@@ -110,10 +123,17 @@ function handoffMessage(msg) {
     return { ok: true };
   }
   if (!["sample", "sampleFeeder"].includes(msg.op) || !Number.isFinite(msg.position)) return { ok: false };
+  if (owner.rebasing && !owner.interrupted && same && !v.paused && !v.ended) {
+    return { ok: true, paused: false, position: v.currentTime };
+  }
   const predicted = owner.start + (performance.now() - owner.at) * owner.rate / 1000;
   if (owner.interrupted || !same || v.paused || v.seeking || v.ended || v.muted !== owner.muted || v.volume !== owner.volume ||
       v.playbackRate !== owner.rate || Math.abs(predicted - v.currentTime) > 0.65) return { ok: false };
-  if (Math.abs(msg.position - v.currentTime) <= 0.24) {
+  // Spend the first correction on a perceptible gap, but keep the original
+  // bound for slow seeks and sources which cannot accurately seek.
+  const correctable = msg.op === "sampleFeeder" || (v.seekable?.length > 0 && Number.isFinite(v.duration));
+  const tolerance = correctable && owner.samples++ === 0 ? 0.06 : 0.24;
+  if (Math.abs(msg.position - v.currentTime) <= tolerance) {
     if (msg.op === "sampleFeeder") {
       owner.feeding = true;
       owner.muteOwned = !v.muted;

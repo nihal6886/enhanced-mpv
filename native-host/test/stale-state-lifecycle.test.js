@@ -201,6 +201,40 @@ describe("stale tab state lifecycle", () => {
     h.bg.stopMseRelay(tabId);
   });
 
+  it("buffers early MSE appends only for the armed frame and drains in source order", async () => {
+    for (const frameId of [0, 7]) {
+      const h = createBackgroundHarness();
+      const tabId = 51;
+      const owner = h.bg.beginHandoff(tabId, frameId, "blob:https://media.test/source");
+      h.bg.getState(tabId).mse = true;
+      h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, tracks: [{ mime: "video/mp4" }] });
+      h.bg.openLaunchPort = async () => ({ result: { ok: true } });
+      const result = h.bg.tryMseFallbackLaunch(tabId, { tabId, action: "play" }, owner);
+      const port = h.ports[0];
+      const writes = [];
+      port.postMessage = (message) => writes.push(message.action === "mseStart" ? "start" : message.kind);
+      const append = (id, kind) => {
+        let accepted;
+        for (const listener of h.onMessageListeners) {
+          listener({ type: "mseChunk", kind, dataBase64: "YQ==" }, { tab: { id: tabId }, frameId: id },
+            (reply) => { accepted = reply.ok; });
+        }
+        return accepted;
+      };
+      assert.equal(append(frameId + 1, "video"), false);
+      assert.equal(append(frameId, "video"), true);
+      await flush();
+      assert.equal(append(frameId, "audio"), true);
+      assert.deepEqual(writes, ["start"]);
+      port.receive({ ok: true, token: require("node:crypto").randomUUID(), videoRelayUrl: "http://127.0.0.1:11000/video" });
+      assert.ok((await result).ok);
+      assert.equal(append(frameId, "video"), true);
+      h.bg.stopMseRelay(tabId);
+      assert.equal(append(frameId, "audio"), false);
+      assert.deepEqual(writes, ["start", "video", "audio", "video"]);
+    }
+  });
+
   for (const invalidate of ["removed", "reset", "superseded", "disconnected"]) {
     it("cancels a pending MSE startup when " + invalidate, async () => {
       const h = createBackgroundHarness();

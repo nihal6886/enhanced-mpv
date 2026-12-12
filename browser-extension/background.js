@@ -3077,18 +3077,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "mseChunk") {
     const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
     const entry = tabId != null ? activeMseTabs.get(tabId) : null;
-    const active = entry?.port && entry.token && (entry.frameId == null || sender.frameId === entry.frameId);
-    if (active) {
-      try {
-        entry.port.postMessage({
-          action: "mseChunk",
-          token: entry.token,
-          kind: msg.kind === "audio" ? "audio" : "video",
-          dataBase64: msg.dataBase64,
-        });
-      } catch { /* the relay port closed mid-stream */ }
-    }
-    sendResponse({ ok: Boolean(active) });
+    const active = entry && typeof msg.dataBase64 === "string" && (entry.frameId == null || sender.frameId === entry.frameId);
+    const chunk = { kind: msg.kind === "audio" ? "audio" : "video", dataBase64: msg.dataBase64 };
+    sendResponse({ ok: Boolean(active && forwardMseChunk(entry, chunk)) });
     return false;
   }
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
@@ -4972,6 +4963,27 @@ function bindHandoffSource(message, handoff, source) {
   }
 }
 
+// Only one frame sample can be in flight. Align in mpv time, but retain
+// browser time for persistence and return. The browser owns the pause.
+function sampleHandoff(handoff, message, control) {
+  handoff.busy = true;
+  handoff.sampled = true;
+  void handoff.frame(handoff.feeder ? "sampleFeeder" : "sample", message.position + (handoff.offset || 0)).then((state) => {
+    if (!handoff.current()) return;
+    if (!state?.ok || !Number.isFinite(state.position)) { handoff.release("cancel"); return; }
+    if (state.paused === true) {
+      handoff.position = state.position;
+      handoff.committing = true;
+      control("commit", { position: state.position - (handoff.offset || 0), muted: state.muted === true, volume: state.volume });
+    } else if (handoff.corrections++ < 2) {
+      // The append-only feeder paces against a moving clock without an
+      // exact seek. Only the seekable path needs demuxer headroom.
+      const lead = handoff.feeder ? 0 : 0.06 * (handoff.rate || 1);
+      control("align", { position: Math.max(0, state.position - (handoff.offset || 0) + lead) });
+    } else handoff.release("cancel");
+  }).catch(() => handoff.release("cancel")).finally(() => { handoff.busy = false; });
+}
+
 function beginHandoff(tabId, frameId, src) {
   const id = generateId();
   const frame = (op, position, rate) => chrome.tabs.sendMessage(tabId,
@@ -5071,6 +5083,12 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         }
         if (handoff && message.event === "handoff") {
           if (!message.launchId || message.launchId !== handoff.launchId) return;
+          if (message.stage === "recovered") {
+            if (activeLaunchPort === port && returnOwners.get(plannedTabId) === handoff) {
+              emitLaunchStatus({ ...launchStatus, state: "playing", canReturn: true, updatedAt: Date.now() });
+            }
+            return;
+          }
           if (message.stage === "return-request") {
             if (returnOwners.get(plannedTabId) === handoff) {
               port.postMessage({ action: "handoffControl", op: "beginReturn", launchId: handoff.launchId });
@@ -5108,18 +5126,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           } else if (message.stage === "cancelled") handoff.release("cancel");
           else if (message.stage === "position" && !handoff.busy && !handoff.committing) {
             if (message.advancing !== true) { handoff.release("cancel"); return; }
-            handoff.busy = true;
-            handoff.sampled = true;
-            void handoff.frame(handoff.feeder ? "sampleFeeder" : "sample", message.position + (handoff.offset || 0)).then((state) => {
-              if (!handoff.current()) return;
-              if (!state?.ok || !Number.isFinite(state.position)) { handoff.release("cancel"); return; }
-              if (state.paused === true) {
-                handoff.position = state.position;
-                handoff.committing = true;
-                control("commit", { position: state.position - (handoff.offset || 0), muted: state.muted === true, volume: state.volume });
-              } else if (handoff.corrections++ < 2) control("align", { position: Math.max(0, state.position - (handoff.offset || 0) + 0.08) });
-              else handoff.release("cancel");
-            }).catch(() => handoff.release("cancel")).finally(() => { handoff.busy = false; });
+            sampleHandoff(handoff, message, control);
           }
           return;
         }
@@ -5141,7 +5148,8 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
               return;
             }
           }
-          if (message.event === "failover" && handoff && returnOwners.get(plannedTabId) === handoff) {
+          if (message.event === "failover" && handoff && !message.handoffEligible &&
+              message.launchId === handoff.launchId && returnOwners.get(plannedTabId) === handoff) {
             forgetBrowserReturn(plannedTabId);
           }
           sawEvent = true;
@@ -5236,6 +5244,22 @@ function hasRelayableCandidate(payload) {
     String(c.kind || "").toLowerCase() !== "page");
 }
 
+// The hook can append the first keyframe while the native pipe is still
+// starting. Queue only a bounded prefix from the selected frame, in order.
+function forwardMseChunk(entry, chunk) {
+  if (!entry.token) {
+    if (!Number.isInteger(entry.frameId) || !chunk.dataBase64 || entry.prefix.length >= 32 ||
+        entry.prefixSize + chunk.dataBase64.length > 4 * 1024 * 1024) return false;
+    entry.prefix.push(chunk);
+    entry.prefixSize += chunk.dataBase64.length;
+    return true;
+  }
+  try {
+    entry.port.postMessage({ action: "mseChunk", token: entry.token, ...chunk });
+    return true;
+  } catch { return false; }
+}
+
 function sendMseStop(tabId, frameId) {
   try {
     // A frame-targeted stop keeps a hook armed in a sibling frame untouched.
@@ -5254,6 +5278,7 @@ function stopMseRelay(tabId, expected = null) {
   if (expected && entry !== expected) return;
   if (!entry) return;
   activeMseTabs.delete(tabId);
+  entry.prefix.length = 0;
   entry.cancelled = !expected;
   entry.abort();
   sendMseStop(tabId, entry.frameId);
@@ -5278,11 +5303,15 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
       : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : null));
   let abort;
   const aborted = new Promise((resolve) => { abort = () => resolve(null); });
-  const attempt = { frameId: activeFrameId, port: null, token: null, cancelled: false, abort };
+  const attempt = { frameId: activeFrameId, port: null, token: null, cancelled: false, abort, prefix: [], prefixSize: 0 };
   activeMseTabs.set(tabId, attempt);
   const ownsRelay = () => activeMseTabs.get(tabId) === attempt;
   const cleanup = () => stopMseRelay(tabId, attempt);
   let hook = null;
+  if (handoff) {
+    // Start the host process while the frame collects its init buffers.
+    try { attempt.port = chrome.runtime.connectNative(HOST); } catch { cleanup(); return null; }
+  }
   if (Number.isInteger(activeFrameId)) {
     hook = await Promise.race([
       aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart", ...(handoff ? { src: handoff.src } : {}) }, { frameId: activeFrameId }).catch(() => null),
@@ -5292,6 +5321,7 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
   // the old behaviour and stays the fallback.
   if (!handoff && !hook && ownsRelay()) {
     attempt.frameId = null;
+    attempt.prefix.length = 0;
     hook = await Promise.race([aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null)]);
   }
   if (!ownsRelay()) return MSE_LAUNCH_CANCELLED;
@@ -5301,7 +5331,7 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     return null;
   }
   try {
-    attempt.port = chrome.runtime.connectNative(HOST);
+    attempt.port ||= chrome.runtime.connectNative(HOST);
   } catch {
     cleanup();
     return null;
@@ -5355,6 +5385,9 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     return null;
   }
   attempt.token = ready.token;
+  for (const chunk of attempt.prefix.splice(0)) {
+    if (!forwardMseChunk(attempt, chunk)) { cleanup(); return null; }
+  }
   const relayPayload = {
     ...payload,
     url: ready.videoRelayUrl,

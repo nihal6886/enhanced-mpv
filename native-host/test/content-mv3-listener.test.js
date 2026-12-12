@@ -121,3 +121,35 @@ test("handoff samples and pauses only the original advancing element, then resto
   assert.equal(send("sample", 12).ok, false);
   assert.equal(video.paused, false);
 });
+
+test("seeks rebase only during browser ownership at each supported rate and mute state", () => {
+  for (const rate of [0.25, 0.5, 1, 1.25, 2, 4, 16]) for (const muted of [false, true]) {
+    let time = 0;
+    const video = Object.assign(new EventTarget(), { currentSrc: "https://media.test/movie.mp4",
+      isConnected: true, currentTime: 1, duration: 120, playbackRate: rate, readyState: 4,
+      paused: false, volume: 0.5, muted, pause() { this.paused = true; },
+      async play() { this.paused = false; } });
+    const context = { deepVideos: () => [video], location: { href: "https://page.test/watch" },
+      performance: { now: () => time }, AbortController, safeRuntimeSendMessage() {} };
+    const block = source.slice(source.indexOf("let relayFeeder"), source.indexOf("const titleDocumentStartedAt"));
+    require("node:vm").runInNewContext(block, context);
+    const send = (op, position) => context.handoffMessage({ id: "owner", src: video.currentSrc, op, position });
+    assert.ok(send("arm").ok);
+    video.currentTime = 30;
+    video.seeking = true;
+    video.dispatchEvent(new Event("seeking"));
+    assert.equal(send("sample", 30).paused, false);
+    assert.equal(video.paused, false);
+    video.seeking = false;
+    video.dispatchEvent(new Event("seeked"));
+    time += 1000;
+    video.currentTime += rate;
+    video.seekable = { length: 1 };
+    assert.equal(send("sample", video.currentTime - 0.12).paused, false);
+    assert.equal(send("sample", video.currentTime).paused, true);
+    send("cancel");
+    assert.equal(video.paused, false);
+    assert.equal(video.muted, muted);
+    assert.equal(video.playbackRate, rate);
+  }
+});

@@ -33,13 +33,13 @@ function measureLayout() {
   const reordered = top();
   const focusRestored = document.activeElement.value === String(videos.length - 1);
   const el = (id) => document.getElementById(id);
-  const states = ["idle", "probing", "planning", "aligning", "playing", "opened", "failover", "ended", "failed"];
+  const states = ["idle", "probing", "planning", "planned", "starting", "aligning", "playing", "opened", "failover", "ended", "failed"];
   const issues = [];
   const sizes = new Set();
   const rowCounts = new Set();
   for (const state of states) {
     const long = "A".repeat(400);
-    applyPopupState({ videos: videos.map((video) => ({ ...video, title: long, height: 1080 })),
+    applyPopupState({ videos: videos.map((video) => ({ ...video, title: long, height: 1080, bitrate: 1000000, codecs: long, fps: 60 })),
       subs: videos.map((video) => ({ url: video.url + ".vtt", label: long, language: "en", active: true })) });
     el("launchProgress").hidden = state !== "probing";
     setStep(el("launchProgress"), 1, "active");
@@ -47,17 +47,30 @@ function measureLayout() {
       { state, canReturn: state === "playing", planned: { fallbackCount: 12 }, firstFrameMs: 1234 });
     showError(state === "failed" ? { ok: false, error: long } : null);
     el("linkText").textContent = "Connected";
+    el("linkDot").className = "dot connected";
+    el("linkExtension").hidden = true;
+    el("pageTitle").setAttribute("aria-expanded", String(state === "opened"));
     const rect = (item) => item.getBoundingClientRect();
+    // DOMRect endpoints accumulate fractional zoom error. Compare the
+    // physical pixels occupied by the row and its scroll viewport.
+    const pixel = (value) => Math.round(value * devicePixelRatio);
     const main = document.querySelector("main");
     sizes.add(main.scrollHeight);
     const shown = [...document.querySelectorAll(".feedback > div")].filter((node) => rect(node).height);
-    if (shown.length !== 1 || main.scrollHeight > 580 || main.scrollWidth > main.clientWidth ||
-        rect(document.querySelector("header")).top < 0 || rect(el("linkStatus")).bottom > 580 ||
+    if (shown.length !== (state === "idle" ? 0 : 1) || main.scrollHeight > 580 || main.scrollWidth > main.clientWidth ||
+        rect(document.querySelector(".titlebar")).top < 0 || rect(el("linkStatus")).bottom > 580 ||
         top() !== populated || el("returnHint").hidden === (state === "playing")) issues.push({ state, shown: shown.map((node) => node.id),
       width: main.scrollWidth, client: main.clientWidth, top: top(), footer: rect(el("linkStatus")).bottom });
+    for (const box of [...document.querySelectorAll(".card, .term-header, .toggles-group"), ...shown]) {
+      if (box.scrollHeight > box.clientHeight || box.scrollWidth > box.clientWidth) issues.push([box.className, box.scrollHeight, box.clientHeight]);
+    }
     for (const id of ["videos", "subs"]) {
       const picker = el(id);
-      const count = picker.clientHeight / rect(picker.firstElementChild).height;
+      const rows = [...picker.children];
+      const count = rows.filter((row) => pixel(rect(row).top) >= pixel(rect(picker).top) &&
+        pixel(rect(row).bottom) <= pixel(rect(picker).bottom)).length;
+      if (pixel(rect(rows[3]).bottom) !== pixel(rect(picker).bottom) ||
+          rows.some((row) => row.scrollWidth > row.clientWidth || row.scrollHeight > row.clientHeight)) issues.push([id, rect(rows[3]).bottom, rect(picker).bottom, rect(rows[0]).top, rect(picker).top]);
       rowCounts.add(count);
       if (count < 4 || !Number.isInteger(count) || picker.scrollWidth > picker.clientWidth) issues.push(state + id);
     }
@@ -75,7 +88,7 @@ try {
       '<script src="popup.js"></script><script>(' + measureLayout.toString() + ')();</script>');
   const fixture = path.join(temp, "popup.html");
   fs.writeFileSync(fixture, html);
-  for (const scale of [1, 2]) {
+  for (const scale of [1, 1.25, 1.5, 2]) {
     const run = spawnSync(browser, ["--headless", "--disable-extensions", "--disable-background-networking",
       "--no-first-run", "--no-default-browser-check", "--window-size=600,900", "--dump-dom",
       "--user-data-dir=" + path.join(temp, "profile"), "--force-device-scale-factor=" + scale,

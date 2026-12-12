@@ -24,26 +24,35 @@ function M.start(mp, emit)
   end
   local feeder = os.getenv("ENHANCED_MPV_HANDOFF_FEEDER") == "1"
   local generation, pacing = 0, false
+  local sample_timer, request_timer, pace_timer
+  local function cancel_timers()
+    for _, timer in pairs({ sample_timer, request_timer, pace_timer }) do timer:kill() end
+    sample_timer, request_timer, pace_timer = nil, nil, nil
+  end
+  mp.register_event("shutdown", cancel_timers)
   local function sample(epoch, previous, remaining)
     if not active or pacing or epoch ~= generation or not same_entry() then return end
     local pts = mp.get_property_number("time-pos")
-    local frames = mp.get_property_number("estimated-vf-fps", 0)
     local ready = mp.get_property_native("vo-configured") and mp.get_property_native("video-frame-info")
       and not mp.get_property_native("seeking") and not mp.get_property_native("core-idle")
-      and not mp.get_property_native("pause") and frames > 0
+      and not mp.get_property_native("pause")
     if ready and pts and previous and pts > previous then
       offered = true
       emit("handoff", { stage = "position", position = pts, advancing = true })
     elseif remaining > 0 then
-      mp.add_timeout(0.04, function() sample(epoch, ready and pts or nil, remaining - 1) end)
+      sample_timer = mp.add_timeout(0.02, function() sample(epoch, ready and pts or nil, remaining - 1) end)
     end
   end
   mp.register_event("start-file", function()
     if active then playing_item() end
   end)
   mp.register_event("file-loaded", function()
-    if not active then return end
     local item = playing_item()
+    -- After commit only an originally permitted rendition inherits return.
+    if not active then
+      if item and permitted and permitted[item.id] then entry, loaded = item.id, true end
+      return
+    end
     if item and permitted[item.id] and not offered then
       entry, loaded = item.id, true
     else
@@ -52,24 +61,27 @@ function M.start(mp, emit)
   end)
   mp.register_event("end-file", function()
     generation = generation + 1
-    loaded = false
+    cancel_timers()
+    loaded, requested, returning = false, false, false
     if active and offered then emit("handoff", { stage = "cancelled" }) end
   end)
   mp.register_event("playback-restart", function()
     generation = generation + 1
-    sample(generation, nil, 200)
+    if sample_timer then sample_timer:kill() end
+    sample(generation, nil, 400)
   end)
   mp.register_script_message("enhanced-mpv-browser-return", function()
     if active or requested or returning or not same_entry() then return end
     requested = true
     emit("handoff", { stage = "return-request" })
-    mp.add_timeout(2, function()
+    request_timer = mp.add_timeout(2, function()
       if requested then requested = false; mp.osd_message("Browser playback unavailable", 2) end
     end)
   end)
   mp.register_script_message("enhanced-mpv-handoff", function(op, value, mute, volume)
     if requested and op == "beginReturn" and same_entry() then
       requested = false
+      request_timer:kill()
       local pts = mp.get_property_number("time-pos")
       if not pts or pts < 0 or mp.get_property_native("seeking") then return end
       returning, was_paused = true, mp.get_property_native("pause")
@@ -103,7 +115,7 @@ function M.start(mp, emit)
       if math.abs(delta) > 8 then emit("handoff", { stage = "cancelled" }); return end
       pacing = true
       if delta > 0 then mp.set_property_native("pause", true) else mp.set_property_number("speed", 2 * rate) end
-      mp.add_timeout(math.abs(delta), function()
+      pace_timer = mp.add_timeout(math.abs(delta), function()
         if not active or not same_entry() then return end
         pacing = false
         mp.set_property_number("speed", rate)
@@ -118,6 +130,7 @@ function M.start(mp, emit)
         emit("handoff", { stage = "cancelled" })
         return
       end
+      cancel_timers()
       active = false
       mp.set_property_number("volume", (mp.get_property_number("volume") or 100) * (tonumber(volume) or 1))
       mp.set_property_native("mute", mute == "yes")

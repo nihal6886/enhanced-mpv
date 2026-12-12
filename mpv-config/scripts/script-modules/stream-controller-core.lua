@@ -86,6 +86,7 @@ function M.create()
     if id and id > 0 then
       self.entry_id = id
     end
+    self._last_position = nil
     self.file_loaded = false
     self.first_frame = false
     self._stall_since = nil
@@ -122,7 +123,7 @@ function M.create()
     self._silent_since = nil
     local resume = self.resume_at
     self.resume_at = 0
-    if resume and resume > 1 then
+    if resume and resume > 0 then
       return resume
     end
     return nil
@@ -254,11 +255,15 @@ function M.create()
     -- must neither start nor accumulate a stall. An active seek has no decoded
     -- frame until the target segment arrives, so it must pause the clock too.
     local video_settled = self.first_frame and (t.decoded_vf or 0) > 0
-    if video_settled or t.paused or t.seeking then
+    -- A frozen last decoded picture still has width. Require an actual
+    -- underrun or idle decoder and no progress before abandoning the rung.
+    local frozen = (t.cache_idle or t.starved) and self._last_position == self.position
+    self._last_position = self.position
+    if (video_settled and not frozen) or t.paused or t.seeking then
       self._stall_since = nil
     else
       local bad = (t.video_expected and ((t.width or 0) <= 0 or (t.decoded_vf or 0) == 0))
-        or t.cache_idle
+        or t.cache_idle or frozen
       if bad then
         self._stall_since = self._stall_since or at
         if at - self._stall_since >= 2.5 then
@@ -272,6 +277,7 @@ function M.create()
         self._stall_since = nil
       end
     end
+    if self.watch_done then return nil end
     local event, done = audio_watch(self, t, at)
     self.watch_done = done and true or false
     return event

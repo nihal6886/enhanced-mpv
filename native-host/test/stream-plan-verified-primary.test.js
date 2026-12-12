@@ -639,3 +639,24 @@ test("signed master: verifies the picked variant and plans it from the same fetc
   assert.equal(unknown.plan.primary.kind, "hls-master");
   assert.deepEqual(unknown.calls, ["master.m3u8?sign=a", "low.m3u8?sign=a", "seg-L.ts?sign=a [Range]"]);
 });
+
+test("simultaneous signed masters share only matching variant and range reads", async () => {
+  for (const separate of [false, true]) {
+    const first = signedVideo({ kind: "hls-master" });
+    const second = { ...first, url: first.url.replace("video.m3u8", "mirror.m3u8") };
+    if (separate) second.headers = { ...first.headers, "X-Rendition": "other" };
+    let variants = 0;
+    let segments = 0;
+    const result = await verifyCandidates([first, second], {
+      fetch: async (url) => {
+        let body = MASTER;
+        if (url.endsWith("video_720.m3u8")) { variants++; body = MEDIA; }
+        if (url.endsWith("seg-0.ts")) { segments++; body = Buffer.alloc(188, 0x47); }
+        return fakeResponse({ url, body, headers: HLS_TYPE });
+      },
+    });
+    assert.ok(result.winner.mediaVerified);
+    assert.equal(variants, separate ? 2 : 1);
+    assert.equal(segments, separate ? 2 : 1);
+  }
+});
