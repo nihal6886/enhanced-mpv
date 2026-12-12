@@ -114,7 +114,13 @@ async function main() {
     : process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "chromium");
   const fixture = await start();
   const route = process.argv[2] || "mp4";
-  assert.ok(["page", "mp4", "mse", "failover", "recovery", "seek"].includes(route), "Choose mp4, page, mse, failover, seek or recovery");
+  assert.ok(["page", "mp4", "mse", "failover", "recovery", "seek", "loader", "drift"].includes(route));
+  // Drive the production worker's decision instead of copying its timing
+  // thresholds into this benchmark. Only the transport is substituted.
+  const worker = fs.readFileSync(path.join(root, "browser-extension/background.js"), "utf8");
+  const sampleHandoff = require("node:vm").runInNewContext(
+    worker.slice(worker.indexOf("async function sampleHandoff("), worker.indexOf("function beginHandoff(")) + "\nsampleHandoff");
+  const liveCaption = route === "page" || route === "loader" || route === "drift" || route === "recovery";
   const pageUrl = fixture.appOrigin + "/roundtrip.html";
   const child = spawn(browser, ["--headless", "--remote-debugging-pipe", "--no-first-run", "--disable-background-networking",
     "--autoplay-policy=no-user-gesture-required", "--user-data-dir=" + path.join(temp, "profile")],
@@ -158,11 +164,11 @@ async function main() {
     if (route === "mse") relay = await startMseFixture(evaluate, fixture, root);
     await evaluate("v.playbackRate = 1.25");
     const captionUrl = fixture.appOrigin + "/unavailable.vtt";
-    if (route === "mp4" || route === "page" || stalled) {
+    if (route === "mp4" || liveCaption) {
       const helper = fs.readFileSync(path.join(root, "browser-extension/shared/browser-subtitles.js"), "utf8");
       await evaluate(helper + "\nwindow.fixtureCues = readBrowserSubtitle;");
     }
-    if (route === "page" || stalled) {
+    if (liveCaption) {
       await evaluate(`(() => {
         const track = v.addTextTrack("captions", "Live captions", "en");
         track.addCue(new VTTCue(0, 9, "Showing dialogue"));
@@ -170,10 +176,10 @@ async function main() {
       })()`);
     }
     const armedAt = performance.now();
-    const armed = await evaluate('request("arm")');
+    const armed = await evaluate(route === "loader" ? 'request("reserve")' : 'request("arm")');
     assert.equal(armed.ok, true);
     const pageTracks = [];
-    if (route === "page" || stalled) {
+    if (liveCaption) {
       assert.equal(armed.caption.language, "en");
       const url = "blob:empv-text/0";
       const inlineVtt = await evaluate(`fixtureCues("blob:empv-text/0", {
@@ -191,7 +197,11 @@ async function main() {
     const elapsed = () => Math.round(performance.now() - armedAt);
     let failure;
     const operations = [];
-    let corrections = 0;
+    const owner = {
+      corrections: 0, rate: armed.rate, offset, feeder: Boolean(relay), loader: armed.loader,
+      current: () => true, release: () => assert.fail("Browser refused the cutover"),
+      frame: (op, target) => evaluate("request(" + JSON.stringify(op) + "," + JSON.stringify(target) + ")"),
+    };
     const watchdog = setTimeout(() => { void sendIpc(["quit"], pipe); }, 15000);
     async function checkCaption() {
       const deadline = performance.now() + 3000;
@@ -229,25 +239,24 @@ async function main() {
       }
       if (event.event !== "handoff") return;
       const control = (op, extra) => handle({ action: "handoffControl", op, launchId: event.launchId, ...extra });
-      if (event.stage === "position") {
+      if (event.stage === "position" || event.stage === "unlocked") {
         measured.motionMs ??= elapsed();
-        assert.equal(event.advancing, true);
-        assert.equal(await evaluate("!v.paused && !v.muted"), true);
-        const state = await evaluate("request(" + JSON.stringify(relay ? "sampleFeeder" : "sample") + "," + (event.position + offset) + ")");
-        assert.equal(state.ok, true);
-        if (state.paused) {
-          measured.cutErrorMs = Math.round(Math.abs(event.position + offset - state.position) * 1000);
-          await control("commit", { ...state, position: state.position - offset });
-        } else {
-          assert.ok(++corrections <= 2, "alignment exceeded the worker correction budget");
-          await control("align", { position: Math.max(0, state.position - offset + (relay ? 0 : 0.06 * armed.rate)) });
-        }
+        if (event.stage === "position") assert.equal(event.advancing, true);
+        if (!owner.committing) assert.equal(await evaluate("!v.paused && !v.muted"), true);
+        let sent;
+        const report = route === "drift" ? { ...event, advancing: false } : event;
+        await sampleHandoff(owner, report, (op, data) => {
+          if (op === "commit") measured.cutErrorMs = Math.round(Math.abs(event.position - data.position) * 1000);
+          if (op === "loader") measured.loader = true;
+          sent = control(op, data);
+        });
+        assert.equal((await sent).ok, true);
       } else if (event.stage === "committed") {
         measured.commitMs = elapsed();
         assert.equal(await evaluate(relay ? "!v.paused && v.muted" : "v.paused"), true);
         await evaluate('request("finish")');
         await control("finish");
-        if (route === "mp4" || route === "page" || stalled) {
+        if (route === "mp4" || liveCaption) {
           await checkCaption();
           measured.selectedCaption = true;
         }
@@ -278,7 +287,8 @@ async function main() {
     }
     try {
       if (route === "seek") await evaluate("v.currentTime = 3");
-      await launchPlanned({ action: "launchHandoff", handoffSource: src, handoffFeeder: Boolean(relay), handoffRate: armed.rate, ...(route === "page" ? { ladder: [entry] } : {}),
+      await launchPlanned({ action: "launchHandoff", handoffSource: src, handoffLoader: armed.loader,
+        handoffFeeder: Boolean(relay), handoffRate: armed.rate, ...(route === "page" ? { ladder: [entry] } : {}),
         ...(stalled ? { ladder: [{ ...entry, url: stalled.url, sourceUrl: src }, entry] } : {}),
         ...(route === "failover" ? { ladder: [{ ...entry, url: fixture.appOrigin + "/missing.mp4", sourceUrl: src }, entry] } : {}), intent: {
         pageUrl, candidates: [entry], currentTime: relay ? 0 : armed.position, tracks: pageTracks,
@@ -293,6 +303,7 @@ async function main() {
       if (failure) throw failure;
       assert.ok(Number.isFinite(measured.returnFrameMs));
       if (route === "failover") assert.equal(measured.sameSourceFailover, true);
+      if (route === "loader" || route === "drift") assert.ok(measured.loader && measured.selectedCaption);
       console.log(JSON.stringify({ route, ...measured }));
     } finally { clearTimeout(watchdog); }
   } finally {

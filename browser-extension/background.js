@@ -1418,7 +1418,8 @@ function isVideoOnlyVideo(v) {
 
 function isAudioCandidateItem(item) {
   if (!item || typeof item.url !== "string" || !item.url) return false;
-  return !isProbeNoise(item.url) && (item.kind === "hls-audio-only" ||
+  return !isProbeNoise(item.url) && (item.kind === "hls-audio-only" || AUDIO_RE.test(item.url) ||
+    /^audio\//i.test(item.contentType || item.mimeType || "") ||
     item.kind === "audio" ||
     item.classification === "audio" ||
     isAudioPlaylistUrl(item.url) ||
@@ -3396,8 +3397,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse(out.result);
           return;
         }
+        sendResponse(await launchPlanDispatch({ ...payload, pageUrl: payload.pageUrl || payload.url }));
+        return;
       }
-      if (payload.action === "play" || payload.action === "queue") {
+      if (payload.action === "queue") {
         if (sender.tab && Number.isInteger(sender.tab.id)) flushPersist(sender.tab.id);
         sendResponse(await nativeSend(buildThinLaunchMessage(payload)));
         return;
@@ -3776,7 +3779,7 @@ function rankedCandidates(state, selectedVideo, selectedAudioTrack, player) {
     if (!audio || typeof audio.url !== "string" || !audio.url || seenUrls.has(audio.url)) continue;
     seenUrls.add(audio.url);
     const mapped = candidateFromVideo(state, audio, "", selectedAudioTrack);
-    if (mapped) audioCandidates.push(mapped);
+    if (mapped) audioCandidates.push({ ...mapped, kind: mapped.kind === "hls-audio-only" ? mapped.kind : "audio" });
   }
 
   const ordered = topNeedsAudio
@@ -3860,7 +3863,8 @@ async function buildPayload(tab, url, extra) {
   const hasExtraStart = rawExtraStart != null && Number.isFinite(Number(rawExtraStart));
   const rawStart = hasExtraStart ? Number(rawExtraStart) : Number(selectedVideo?.currentTime);
   const rawDuration = hasExtraStart ? Number(extra.duration) : Number(selectedVideo?.duration);
-  const startTime = hasExtraStart ? Math.floor(rawStart) : resumeStartTime(rawStart, rawDuration);
+  const startTime = hasExtraStart ? (player?.paused === false ? rawStart : Math.floor(rawStart))
+    : resumeStartTime(rawStart, rawDuration);
   const duration = Number.isFinite(rawDuration) ? rawDuration : 0;
 
   const manifestInfo = selectedVideo?.manifestInfo || null;
@@ -3915,7 +3919,7 @@ async function buildPayload(tab, url, extra) {
         duration: Number(state.nowPlaying.duration) || 0,
         width: Number(state.nowPlaying.videoWidth || state.nowPlaying.width) || 0,
         height: Number(state.nowPlaying.videoHeight || state.nowPlaying.height) || 0,
-        paused: state.nowPlaying.paused === true,
+        paused: state.nowPlaying.paused !== false,
         playbackRate: Number(state.nowPlaying.playbackRate) || 0,
         isLive: state.nowPlaying.isLive === true,
         audioLang: String(state.nowPlaying.audioLang || "").slice(0, 20),
@@ -4939,20 +4943,9 @@ function handleLateSubtitleLaunchEvent(watch, port, message) {
   }
 }
 
-async function openThinPlayer(payload) {
-  const result = await nativeSend(buildThinLaunchMessage(payload));
-  emitLaunchStatus({
-    ...launchStatusBase({ intent: payload }),
-    state: result?.ok ? "opened" : "failed",
-    thinFallback: true,
-    error: result?.ok ? null : result?.error || "launch failed",
-    code: result?.ok ? "OK" : result?.code || "LAUNCH_FAILED",
-  });
-  return result;
-}
-
 function bindHandoffSource(message, handoff, source) {
   message.action = "launchHandoff";
+  if (handoff.loader) message.handoffLoader = true;
   message.handoffRate = handoff.rate;
   message.handoffSource = source;
   delete message.url;
@@ -4965,29 +4958,46 @@ function bindHandoffSource(message, handoff, source) {
 
 // Only one frame sample can be in flight. Align in mpv time, but retain
 // browser time for persistence and return. The browser owns the pause.
-function sampleHandoff(handoff, message, control) {
+async function sampleHandoff(handoff, message, control) {
   handoff.busy = true;
   handoff.sampled = true;
-  void handoff.frame(handoff.feeder ? "sampleFeeder" : "sample", message.position + (handoff.offset || 0)).then((state) => {
-    if (!handoff.current()) return;
-    if (!state?.ok || !Number.isFinite(state.position)) { handoff.release("cancel"); return; }
-    if (state.paused === true) {
-      handoff.position = state.position;
-      handoff.committing = true;
-      control("commit", { position: state.position - (handoff.offset || 0), muted: state.muted === true, volume: state.volume });
-    } else if (handoff.corrections++ < 2) {
-      // The append-only feeder paces against a moving clock without an
-      // exact seek. Only the seekable path needs demuxer headroom.
-      const lead = handoff.feeder ? 0 : 0.06 * (handoff.rate || 1);
-      control("align", { position: Math.max(0, state.position - (handoff.offset || 0) + lead) });
-    } else handoff.release("cancel");
-  }).catch(() => handoff.release("cancel")).finally(() => { handoff.busy = false; });
+  try {
+    const offset = handoff.offset || 0;
+    const target = message.position + offset;
+    let loader = handoff.loader || message.stage === "unlocked" || message.advancing !== true || !Number.isFinite(target);
+    let state;
+    if (!loader) {
+      state = await handoff.frame(handoff.feeder ? "sampleFeeder" : "sample", target);
+      if (!handoff.current()) return;
+      if (state?.ok && state.paused !== true && Number.isFinite(state.position) && handoff.corrections++ < 2) {
+        const lead = handoff.feeder ? 0 : 0.06 * (handoff.rate || 1);
+        control("align", { position: Math.max(0, state.position - offset + lead) });
+        return;
+      }
+      loader = !state?.ok || state.paused !== true;
+    }
+    if (loader) {
+      // The same element must positively acknowledge the pause (or feeder
+      // mute) even when the clocks cannot be aligned. Never launch twice.
+      state = await handoff.frame(handoff.feeder ? "holdFeeder" : "hold");
+      if (!handoff.current()) return;
+    }
+    if (!state?.ok || state.paused !== true || !Number.isFinite(state.position)) {
+      handoff.release("cancel");
+      return;
+    }
+    handoff.position = state.position;
+    handoff.committing = true;
+    control(loader ? "loader" : "commit", { position: Math.max(0, state.position - offset),
+      muted: state.muted === true, volume: state.volume });
+  } catch { handoff.release("cancel"); }
+  finally { handoff.busy = false; }
 }
 
 function beginHandoff(tabId, frameId, src) {
   const id = generateId();
   const frame = (op, position, rate) => chrome.tabs.sendMessage(tabId,
-    { type: "playbackHandoff", op, id, src, position, rate }, { frameId }).catch(() => null);
+    { type: "playbackHandoff", op, id, src: owner.src, position, rate }, { frameId }).catch(() => null);
   const owner = {
     id, src, frameId, frame, corrections: 0, busy: false, committing: false,
     current: () => pendingHandoffs.get(tabId) === owner,
@@ -5001,6 +5011,21 @@ function beginHandoff(tabId, frameId, src) {
   };
   pendingHandoffs.set(tabId, owner);
   return owner;
+}
+
+// tabs.sendMessage without frameId reaches every content frame in this tab.
+async function quietOtherMedia(tabId) {
+  try {
+    if ((await chrome.tabs.sendMessage(tabId, { type: "quietOtherMedia" }))?.ok) return;
+  } catch { /* A tab can predate the current content script. */ }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        for (const media of document.querySelectorAll("video, audio")) if (!media.paused && !media.muted) media.pause();
+      },
+    });
+  } catch { /* Restricted frames cannot be controlled. */ }
 }
 
 // Opens the connectNative launch port and resolves as soon as playback has
@@ -5122,11 +5147,12 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             }
             if (activeLaunchPort === port) emitLaunchStatus({ ...launchStatus, state: "playing", canReturn: true, updatedAt: Date.now() });
             handoff.release("finish");
+            void quietOtherMedia(plannedTabId);
             settle({ result: { ok: true, planned: true, code: "OK", command: [] } });
           } else if (message.stage === "cancelled") handoff.release("cancel");
-          else if (message.stage === "position" && !handoff.busy && !handoff.committing) {
-            if (message.advancing !== true) { handoff.release("cancel"); return; }
-            sampleHandoff(handoff, message, control);
+          else if (!handoff.busy && (message.stage === "unlocked" ||
+              (message.stage === "position" && !handoff.committing))) {
+            void sampleHandoff(handoff, message, control);
           }
           return;
         }
@@ -5143,7 +5169,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
               return;
             }
             const unsafeFailover = message.event === "failover" && (!message.handoffEligible || handoff.sampled);
-            if (unsafeFailover || message.event === "failed" || message.event === "ended") {
+            if (unsafeFailover) {
               handoff.release("cancel");
               return;
             }
@@ -5156,6 +5182,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           handleLateSubtitleLaunchEvent(lateWatch, port, message);
           const status = recordLaunchEvent(message);
           if (message.event === "started") {
+            if (retryPayload?.loaderOnly && activeLaunchPort === port) void quietOtherMedia(plannedTabId);
             if (!mseAttempt && !handoff) settle({ result: { ok: true, error: null, code: "OK", pid: Number(message.pid) || null, planned: true, command: [] } });
           } else if (message.event === "first-frame") {
             settle({ result: { ok: true, error: null, code: "OK", planned: true, firstFrameMs: status.firstFrameMs, command: [] } });
@@ -5179,8 +5206,8 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             if (mseAttempt) stopMseRelay(plannedTabId, mseAttempt);
             pruneTabAfterLaunch(plannedTabId, "ended",
               Number.isFinite(Number(message.code)) ? Number(message.code) : null);
-            if (mseAttempt && !settled) {
-              settle({ result: { ok: false, error: "MSE relay ended before playback", code: "PLAN_NO_FRAME", command: [] } });
+            if ((mseAttempt || handoff) && !settled) {
+              settle({ result: { ok: false, error: "Player ended before transfer", code: "PLAN_NO_FRAME", command: [] } });
             } else {
               settle({ result: { ok: status.state !== "failed", error: null, code: status.code || "OK", planned: true, command: [] } });
             }
@@ -5204,7 +5231,6 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           cancelLateSubtitleWatch(lateWatch);
         }
         if (mseAttempt?.stopLaunch === stopOwnedLaunch) mseAttempt.stopLaunch = null;
-        handoff?.release("cancel");
         if (handoff && returnOwners.get(plannedTabId) === handoff) forgetBrowserReturn(plannedTabId);
         const lastError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
         if (activeLaunchPort === port) activeLaunchPort = null;
@@ -5220,13 +5246,14 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           recordLaunchEvent({ event: "ended", code: null, cause: "host-lost" });
           pruneTabAfterLaunch(plannedTabId, "host-lost");
         }
+        handoff?.release("cancel");
       });
     }
     timer = setTimeout(() => {
-      handoff?.release("cancel");
       if (lateWatch) cancelLateSubtitleWatch(lateWatch);
       closePort();
       settle({ result: { ok: false, error: "native host did not respond", code: "HOST_TIMEOUT", command: [] } });
+      handoff?.release("cancel");
     }, handoff ? 16000 : LAUNCH_PORT_TIMEOUT_MS);
     if (timer && timer.unref) timer.unref();
     try {
@@ -5410,7 +5437,7 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     }],
   };
   // The relay lives on loopback, which plans reject unless they opt in.
-  const planMessage = { ...buildLaunchPlanMessage(relayPayload), allowLoopback: true };
+  const planMessage = { ...buildLaunchPlanMessage(relayPayload), requirePlan: true, allowLoopback: true };
   if (!planMessage.intent || !planMessage.intent.candidates.length) {
     cleanup();
     return null;
@@ -5439,7 +5466,7 @@ async function recoverCapturedLadder(payload) {
   const refreshed = await buildPayload(tab, tab.url, { ...payload, player,
     selectedSubtitleUrl: payload.subtitles?.find((sub) => sub.selected)?.url });
   if (payload.subtitles?.length) refreshed.subtitles = payload.subtitles;
-  return refreshed;
+  return { ...payload, ...refreshed };
 }
 
 async function launchPlanDispatch(payload, handoff = null) {
@@ -5449,16 +5476,12 @@ async function launchPlanDispatch(payload, handoff = null) {
   // message so a selected candidate cannot bypass it.
   const pageRoute = payload && (payload.forcePageUrl || isYoutubeVideoPage(payload.pageUrl));
   const live = payload?.nowPlaying?.paused === false;
-  const supervised = Boolean(handoff || payload?.forcePageUrl || Number.isInteger(payload?.frameId) || payload?.subtitles?.length);
-  if (live && !handoff) return ownershipFailure();
+  if (live && !handoff && !payload.loaderOnly) return ownershipFailure();
   if (pageRoute) stopMseRelay(payload.tabId);
-  if (!supervised && payload && isYoutubeVideoPage(payload.pageUrl)) {
-    return openThinPlayer({ ...payload, url: payload.pageUrl });
-  }
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
   if (!pageRoute) payload = await recoverCapturedLadder(payload);
-  const mseResult = pageRoute ? null : await tryMseFallbackLaunch(payload && payload.tabId, payload, handoff);
+  const mseResult = pageRoute || payload.loaderOnly ? null : await tryMseFallbackLaunch(payload && payload.tabId, payload, handoff);
   if (mseResult === MSE_LAUNCH_CANCELLED) {
     return { ok: false, error: "Launch superseded", code: "LAUNCH_SUPERSEDED", command: [] };
   }
@@ -5467,21 +5490,17 @@ async function launchPlanDispatch(payload, handoff = null) {
     payload = await recoverCapturedLadder(payload);
     if (!hasRelayableCandidate(payload) && !isYtdlPage(payload.pageUrl)) return mseResult;
   }
-  const freshness = handoff || pageRoute ? {} : await refreshStaleCandidate(payload);
+  const freshness = handoff || pageRoute || payload.loaderOnly ? {} : await refreshStaleCandidate(payload);
   if (freshness.player) return launchRefreshedPlayer(payload, freshness.player);
-  if (!supervised && freshness.pageLaunch) return openThinPlayer({ ...payload, url: payload.pageUrl });
   const planMessage = buildLaunchPlanMessage(payload);
-  if (supervised && (pageRoute || freshness.pageLaunch || !planMessage.intent.candidates.length)) {
+  planMessage.requirePlan = true;
+  if (pageRoute || freshness.pageLaunch || !planMessage.intent.candidates.length) {
     const page = { url: payload.pageUrl, kind: "page", start: payload.startTime };
     planMessage.ladder = [page];
     planMessage.intent.candidates = [{ ...page, frameId: handoff?.frameId ?? payload.frameId ?? null }];
   }
-  const hasCandidate = planMessage && planMessage.intent && planMessage.intent.candidates.length > 0;
-  if (!hasCandidate || typeof chrome.runtime.connectNative !== "function") {
-    if (supervised) return ownershipFailure();
-    // No sniffed stream (page-URL fallback) or an old browser: keep the thin
-    // launch so the user still gets a player window.
-    return openThinPlayer(payload);
+  if (typeof chrome.runtime.connectNative !== "function") {
+    return { ok: false, code: "HOST_DISCONNECTED", error: "Connect the native host and try again." };
   }
   let lateWatch = null;
   if (canWatchLateSubtitles(payload, planMessage)) {
@@ -5502,9 +5521,7 @@ async function launchPlanDispatch(payload, handoff = null) {
   }
   if (outcome && outcome.portFailed) {
     if (lateWatch) cancelLateSubtitleWatch(lateWatch);
-    if (supervised) return { ok: false, code: "HOST_DISCONNECTED", error: "Reconnect the native host and try again." };
-    bgLog("launchPlan port unavailable: " + String(outcome.error || "unknown") + "; falling back to thin launch");
-    return openThinPlayer(payload);
+    return { ok: false, code: "HOST_DISCONNECTED", error: "Reconnect the native host and try again." };
   }
   if (outcome && isStaleLaunchFailure(outcome.result)) {
     if (lateWatch) cancelLateSubtitleWatch(lateWatch);
@@ -5620,12 +5637,12 @@ function redactPayload(payload) {
 }
 
 function ownershipFailure() {
-  return { ok: false, code: "HANDOFF_CANCELLED",
-    error: "Could not confirm the playing video. Pause it or retry when playback is steady." };
+  return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected browser player changed." };
 }
 
 function selectPlayer(videos, selected, now) {
-  const pool = videos.filter((v) => !v.ended && typeof v.paused === "boolean");
+  const pool = videos.filter((v) => !v.ended && typeof v.paused === "boolean" &&
+    !isProbeNoise(v.src) && !isAudioCandidateItem({ ...v, url: v.src }));
   const score = (v) => [!v.paused, v.src === selected?.url, v.frameId === selected?.frameId,
     v.frameId === now?.frameId, !v.muted, Number(v.area) || 0, Number(v.readyState) || 0];
   return pool.sort((a, b) => {
@@ -5656,7 +5673,10 @@ async function launch(tab, url, action, extra) {
   const sampled = sample?.frameId === 0 && sample.frameUrl && sample.frameUrl !== tab.url ? null : sample;
   const state = tab ? getState(tab.id) : null;
   let candidate = extra?.candidate;
-  const confirmedSample = sampled?.paused === false && sampled.src && captureFrameId(sampled) !== null;
+  if (candidate && (isProbeNoise(candidate.url) || isAudioCandidateItem(candidate))) candidate = null;
+  let loaderOnly = false;
+  const confirmedSample = sampled?.paused === false && sampled.src && captureFrameId(sampled) !== null &&
+    !isProbeNoise(sampled.src) && !isAudioCandidateItem({ ...sampled, url: sampled.src });
   const discovery = playing && !confirmedSample ? getTabVideoState(tab.id, candidate?.frameId).catch(() => null) : null;
   let player;
   let independentLink = false;
@@ -5664,7 +5684,7 @@ async function launch(tab, url, action, extra) {
     if (!playing) return null;
     const videos = (await discovery)?.videos || [];
     const now = state.nowPlaying;
-    player = confirmedSample ? sampled : selectPlayer(videos, candidate, now) || sampled;
+    player = confirmedSample ? sampled : selectPlayer(videos, candidate, now) || selectPlayer(sampled ? [sampled] : [], candidate, now);
     // Context-menu links can target unrelated media. Only transfer a page or a
     // stream selected for this player, never an arbitrary link in its tab.
     if (!candidate && !sampled && url && url !== tab.url && url !== player?.src && url !== now?.playerSrc) {
@@ -5672,41 +5692,48 @@ async function launch(tab, url, action, extra) {
       independentLink = true;
       return null;
     }
-    if (!player && now?.paused === false) {
+    if ((!player || player.paused && now?.frameId !== player.frameId) && now?.paused === false) {
       const src = now.playerSrc || frameGraphFor(state, now.frameId)?.activeVideo?.url;
-      player = { src, paused: false, frameId: now.frameId };
+      player = { ...now, src, caption: now.caption, frameId: captureFrameId(now) ?? captureFrameId(candidate) ?? 0 };
     }
     if (request !== playRequest) return null;
     if (!player) return null;
-    if (captureFrameId(player) === null) return ownershipFailure();
+    if (captureFrameId(player) === null) player = { ...player, frameId: captureFrameId(now) ?? 0 };
     if (player.paused !== false) {
-      if (now?.paused === false && now.frameId !== player.frameId) return ownershipFailure();
       observePlayback(state, { currentTime: player.currentTime, duration: player.duration, paused: true,
         caption: player.caption, playerSrc: player.src, subLang: player.subLang, audioLang: player.audioLang }, player);
       return null;
     }
-    if (!player.src || typeof chrome.runtime.connectNative !== "function" ||
-        (await settings).extension?.seamlessHandoff === false) return ownershipFailure();
+    const reserve = !player.src || (await settings).extension?.seamlessHandoff === false;
     if (request !== playRequest) return null;
     const page = candidate?.type === "ytdlp" || candidate?.url === tab.url;
-    if (!page && candidate && (isProbeNoise(candidate.url) || isAudioCandidateItem(candidate))) return ownershipFailure();
     if (candidate && !page && candidate.url !== player.src && captureFrameId(candidate) !== null &&
         candidate.frameId !== player.frameId) return ownershipFailure();
     owner = beginHandoff(tab.id, player.frameId, player.src);
-    let reply = await owner.frame("arm");
+    let reply = await owner.frame(reserve ? "reserve" : "arm");
     if (reply == null && owner.current()) {
-      // An open tab may predate the content-script registration.
       await injectTabContentScripts(tab.id);
-      if (owner.current()) reply = await owner.frame("arm");
+      if (owner.current()) reply = await owner.frame("reserve");
+    } else if (!reply?.ok && !reply?.protected && !reserve && owner.current()) {
+      // A player can replace its blob between the popup sample and the click.
+      owner.src = "";
+      reply = await owner.frame("reserve");
     }
     if (!owner.current()) return null;
     if (!reply?.ok) {
       owner.release("cancel");
       owner = null;
-      return ownershipFailure();
+      if (reply?.protected) return { ok: false, code: "DRM", error: "The selected video is protected." };
+      // A stale telemetry snapshot can outlive the DOM element. Keep the
+      // supervised page/stream plan and never advertise an unowned return.
+      loaderOnly = true;
+      return { position: player.currentTime, duration: player.duration };
     }
+    owner.loader = reserve || reply.loader === true || !owner.src;
+    owner.src = reply.src || player.src;
     owner.rate = reply.rate;
-    player = { ...player, frameUrl: reply.frameUrl || player.frameUrl, caption: reply.caption || player.caption };
+    player = { ...player, src: owner.src, frameUrl: reply.frameUrl || player.frameUrl,
+      caption: reply.caption || player.caption || (now?.frameId === player.frameId && now.caption) };
     observePlayback(state, { ...(now?.frameId === player.frameId ? now : {}), paused: false,
       playerSrc: player.src, currentTime: reply.position, duration: reply.duration,
       caption: player.caption, frameUrl: player.frameUrl }, player);
@@ -5735,7 +5762,7 @@ async function launch(tab, url, action, extra) {
         error: ack.error, code: ack.code });
       return { result: ack };
     }
-    if ((owner || !startTimeSource) && Number.isFinite(ack?.position)) {
+    if ((owner || loaderOnly || !startTimeSource) && Number.isFinite(ack?.position)) {
       startTime = ack.position;
       duration = ack.duration;
       startTimeSource = "frame acknowledgment";
@@ -5764,6 +5791,14 @@ async function launch(tab, url, action, extra) {
       startTimeSource,
       userAgent: extra && extra.userAgent,
     });
+    // A muted preview may start between discovery and payload construction.
+    if (playing && !owner && !independentLink && (loaderOnly || payload.nowPlaying?.paused === false)) {
+      payload.loaderOnly = true;
+    }
+    if (independentLink && !payload.candidates.some((item) => item.url === url)) {
+      payload.pageUrl = url;
+      payload.forcePageUrl = true;
+    }
     if (independentLink && payload.nowPlaying) {
       // The unrelated tab can supply a resolution preference only.
       const { width, height } = payload.nowPlaying;

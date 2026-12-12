@@ -64,6 +64,7 @@ local last_overlay_data, last_res_x, last_res_y
 local timer, started, minimum_visible_until, max_visible_deadline
 local arm_cold
 local browser_startup = os.getenv("ENHANCED_MPV_HANDOFF") == "1"
+    and os.getenv("ENHANCED_MPV_HANDOFF_LOADER") ~= "1"
 -- Forward-declared: frame_arrived() runs before the helpers are defined below.
 local restore_titlebar
 local start_file_seen = false
@@ -969,6 +970,14 @@ mp.register_script_message("loading-screen-status", function(status)
     update_titlebar_stage()
 end)
 mp.register_script_message("handoff-reveal", function() browser_startup = false end)
+mp.register_script_message("handoff-loader", function()
+    if not browser_startup then return end
+    browser_startup = false
+    -- This transition follows playback-restart. The cold reset clears the
+    -- ready flags, so restore them without waiting for another file-loaded.
+    arm_cold(false)
+    file_loaded, playback_restarted, playback_restart_at = true, true, mp.get_time()
+end)
 mp.register_script_message("enhanced-mpv-focus", function() end)
 
 -- A thin-host cold launch passes --force-window=immediate, so the window exists

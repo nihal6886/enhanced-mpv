@@ -443,13 +443,21 @@
       flex-direction: column;
       gap: 2px;
       box-sizing: border-box;
-      height: var(--list);
+      max-height: var(--list);
       flex: none;
       scrollbar-gutter: stable;
       overflow-y: auto;
       overscroll-behavior: contain;
       scrollbar-width: thin;
       scrollbar-color: var(--empv-dim) transparent;
+    }
+    /* Animate the scroll limit, keeping shorter lists at their intrinsic height. */
+    .list:not(:has(> :nth-child(4))) { --list: calc(3 * var(--row) + 4px); }
+    .list:not(:has(> :nth-child(3))) { --list: calc(2 * var(--row) + 2px); }
+    .list:not(:has(> :nth-child(2))) { --list: var(--row); }
+    .list.muted { --list: 44px; }
+    @media (prefers-reduced-motion: no-preference) {
+      .list { transition: max-height 150ms ease-out; }
     }
 
     #videos.list.muted,
@@ -460,20 +468,25 @@
       align-items: center;
       justify-content: space-between;
       gap: 6px;
-      padding: 3px 8px;
-      background: var(--empv-canvas);
+      min-height: 44px;
+      overflow: clip;
+      scrollbar-gutter: auto;
+      padding: 1px 8px 1px 12px;
+      background: var(--empv-sticker-cream);
       border: 1px dashed var(--empv-muted);
       border-radius: 4px;
-      color: var(--empv-text-secondary);
-      font-size: 11px;
+      color: var(--empv-ink-primary);
+      font-size: 11.5px;
+      font-weight: 600;
     }
 
     #videos.list.muted::after,
     #subs.list.muted::after {
       content: "";
       flex: 0 0 auto;
-      width: 18px;
-      height: 18px;
+      width: 38px;
+      height: 38px;
+      filter: contrast(1.12) drop-shadow(1px 1px 0 var(--empv-ink-primary));
       background-image: var(--empv-sticker-05-url, none);
       background-position: center;
       background-size: contain;
@@ -1088,22 +1101,28 @@
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
-    /* Reserve the action and footer rows even while the launch state changes.
-       Idle pickers share the 40px otherwise occupied by feedback. */
+    /* Each picker grows to four rows. Trade row padding for feedback. */
     .titlebar { height: 26px; }
     .terminal-body {
       --row: 24px;
       --list: calc(4 * var(--row) + 6px);
-      --picker: calc(26px + var(--list));
-      --feedback: 40px;
+      --feedback: 38px;
       display: grid;
       grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: 44px var(--picker) calc(var(--picker) + 26px) var(--feedback) 52px 57px 24px 24px;
-      padding: 0 10px 3px;
+      grid-template-rows: 44px auto auto var(--feedback) 52px 57px 24px 24px;
+      padding: 1px 10px 2px;
       gap: 4px;
     }
-    .terminal-body:not(:has(.feedback > div:not([hidden]))) { --row: 29px; --feedback: 0px; }
+    .terminal-body:not(:has(.feedback > div:not([hidden]))) { --row: 28px; --feedback: 0px; }
     .term-header, .card { gap: 2px; padding: 2px 12px; min-width: 0; }
+    .card:not(:has(.stream-row:nth-child(3))) { gap: 5px; padding-block: 6px; }
+    .terminal-body:not(:has(.stream-row:nth-child(3))) {
+      grid-template-rows: 52px auto auto var(--feedback) 58px 57px 26px 26px;
+      padding-block: 7px;
+      gap: 7px;
+    }
+    .terminal-body:not(:has(.stream-row:nth-child(3))) .term-header { padding-block: 6px; }
+    .terminal-body:not(:has(.stream-row:nth-child(3))) .toggles-group .intercept-row { min-height: 27px; }
     .header-top { align-items: center; }
     .title-row { position: absolute; margin: 4px 0 0 100px; }
     #pageTitle { min-height: 16px; }
@@ -1126,7 +1145,7 @@
     .intercept-row { min-height: 24px; padding: 0 12px; }
     .subtitle-toggle-row { margin-bottom: -2px; }
     .feedback { position: relative; }
-    .feedback > div { position: absolute; inset: 0; padding: 2px 8px; gap: 0; }
+    .feedback > div { position: absolute; inset: 0; padding: 1px 8px; gap: 0; }
     .feedback:has(#launchStatus:not([hidden])) #launchProgress,
     .feedback:has(#errorBox:not([hidden])) > :not(#errorBox) { display: none; }
     .progress-step { line-height: 1.15; }
@@ -1134,7 +1153,7 @@
     #returnHint { flex: none; font-size: 10px; }
     .telemetry-strip { flex-wrap: nowrap; }
     #errorBox.error:not([hidden]) { display: flex; align-items: center; padding: 2px 8px; gap: 6px; }
-    #errorText { max-height: 32px; overflow: auto; flex: 1; }
+    #errorText { max-height: 28px; overflow: auto; flex: 1; }
   </style>
 </head>
 <body>

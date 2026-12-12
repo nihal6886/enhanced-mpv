@@ -18,10 +18,19 @@ const temp = fs.mkdtempSync(path.join(dist, "popup-check-"));
 
 function measureLayout() {
   const top = () => document.querySelector(".primary-actions").getBoundingClientRect().top;
+  // Check the resting layout without waiting for paint animations.
+  const style = document.createElement("style");
+  style.textContent = ".list { transition: none !important }";
+  document.head.appendChild(style);
   const videos = Array.from({ length: 20 }, (_, i) => ({ url: "https://media.invalid/" + i + ".mp4", title: "Movie" }));
   const subs = [{ url: "https://media.invalid/captions.vtt", language: "en" }];
   applyPopupState({ videos: [], subs: [] });
   const empty = top();
+  const picker = document.getElementById("videos");
+  const emptyHeight = picker.getBoundingClientRect().height;
+  const stickerWidth = parseFloat(getComputedStyle(picker, "::after").width);
+  applyPopupState({ videos: videos.slice(0, 1), subs });
+  const singleHeight = picker.getBoundingClientRect().height;
   applyPopupState({ videos, subs });
   const populated = top();
   const list = document.getElementById("videos");
@@ -37,10 +46,11 @@ function measureLayout() {
   const issues = [];
   const sizes = new Set();
   const rowCounts = new Set();
-  for (const state of states) {
+  const counts = [0, 1, 2, 3, 4, 7];
+  for (const state of states) for (const nv of counts) for (const ns of counts) {
     const long = "A".repeat(400);
-    applyPopupState({ videos: videos.map((video) => ({ ...video, title: long, height: 1080, bitrate: 1000000, codecs: long, fps: 60 })),
-      subs: videos.map((video) => ({ url: video.url + ".vtt", label: long, language: "en", active: true })) });
+    applyPopupState({ videos: videos.slice(0, nv).map((video) => ({ ...video, title: long, height: 1080, bitrate: 1000000, codecs: long, fps: 60 })),
+      subs: videos.slice(0, ns).map((video) => ({ url: video.url + ".vtt", label: long, language: "en", active: true })) });
     el("launchProgress").hidden = state !== "probing";
     setStep(el("launchProgress"), 1, "active");
     renderLaunchStatus(["idle", "probing"].includes(state) ? null :
@@ -51,15 +61,15 @@ function measureLayout() {
     el("linkExtension").hidden = true;
     el("pageTitle").setAttribute("aria-expanded", String(state === "opened"));
     const rect = (item) => item.getBoundingClientRect();
-    // DOMRect endpoints accumulate fractional zoom error. Compare the
-    // physical pixels occupied by the row and its scroll viewport.
-    const pixel = (value) => Math.round(value * devicePixelRatio);
+    // Compare differences, since independently rounded DOMRect edges
+    // can straddle the same half pixel at fractional display scales.
+    const epsilon = 0.01;
     const main = document.querySelector("main");
     sizes.add(main.scrollHeight);
     const shown = [...document.querySelectorAll(".feedback > div")].filter((node) => rect(node).height);
     if (shown.length !== (state === "idle" ? 0 : 1) || main.scrollHeight > 580 || main.scrollWidth > main.clientWidth ||
         rect(document.querySelector(".titlebar")).top < 0 || rect(el("linkStatus")).bottom > 580 ||
-        top() !== populated || el("returnHint").hidden === (state === "playing")) issues.push({ state, shown: shown.map((node) => node.id),
+        el("returnHint").hidden === (state === "playing")) issues.push({ state, nv, ns, shown: shown.map((node) => node.id),
       width: main.scrollWidth, client: main.clientWidth, top: top(), footer: rect(el("linkStatus")).bottom });
     for (const box of [...document.querySelectorAll(".card, .term-header, .toggles-group"), ...shown]) {
       if (box.scrollHeight > box.clientHeight || box.scrollWidth > box.clientWidth) issues.push([box.className, box.scrollHeight, box.clientHeight]);
@@ -67,16 +77,26 @@ function measureLayout() {
     for (const id of ["videos", "subs"]) {
       const picker = el(id);
       const rows = [...picker.children];
-      const count = rows.filter((row) => pixel(rect(row).top) >= pixel(rect(picker).top) &&
-        pixel(rect(row).bottom) <= pixel(rect(picker).bottom)).length;
-      if (pixel(rect(rows[3]).bottom) !== pixel(rect(picker).bottom) ||
-          rows.some((row) => row.scrollWidth > row.clientWidth || row.scrollHeight > row.clientHeight)) issues.push([id, rect(rows[3]).bottom, rect(picker).bottom, rect(rows[0]).top, rect(picker).top]);
-      rowCounts.add(count);
-      if (count < 4 || !Number.isInteger(count) || picker.scrollWidth > picker.clientWidth) issues.push(state + id);
+      const n = id === "videos" ? nv : ns;
+      if (rows.length !== n) issues.push([id, n, rows.length]);
+      if (!n) {
+        if (rect(picker).height > 48 || picker.scrollHeight > picker.clientHeight) issues.push([id, "empty"]);
+        continue;
+      }
+      const viewport = rect(picker);
+      const complete = rows.filter((row) => rect(row).top >= viewport.top - epsilon &&
+        rect(row).bottom <= viewport.bottom + epsilon);
+      rowCounts.add(complete.length);
+      if (complete.length !== Math.min(n, 4) || Math.abs(rect(complete.at(-1)).bottom - viewport.bottom) > epsilon ||
+          picker.scrollWidth > picker.clientWidth || (picker.scrollHeight > picker.clientHeight) !== (n > 4) ||
+          rows.some((row) => row.scrollWidth > row.clientWidth || row.scrollHeight > row.clientHeight)) {
+        issues.push([state, id, n, complete.length, viewport.height]);
+      }
     }
   }
   const result = { scale: devicePixelRatio, empty, populated, reordered, retained, focusRestored,
-    states: states.length, heights: [...sizes], rows: [...rowCounts], issues };
+    states: states.length * counts.length ** 2, emptyHeight, singleHeight, stickerWidth,
+    maxHeight: Math.max(...sizes), rows: [...rowCounts], issues: issues.slice(0, 5) };
   document.body.dataset.measurements = JSON.stringify(result);
 }
 
@@ -101,11 +121,12 @@ try {
     console.log(JSON.stringify(data));
     assert.equal(data.scale, scale);
     assert.ok(data.empty > 0);
-    assert.equal(data.empty, data.populated);
-    assert.equal(data.empty, data.reordered);
+    assert.ok(data.empty < data.populated);
+    assert.equal(data.populated, data.reordered);
+    assert.ok(data.emptyHeight <= 48 && data.singleHeight <= 32 && data.stickerWidth >= 36);
     assert.ok(data.retained && data.focusRestored);
     assert.deepEqual(data.issues, []);
-    assert.equal(data.heights.length, 1);
+    assert.ok(data.maxHeight <= 580);
   }
 } finally {
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });

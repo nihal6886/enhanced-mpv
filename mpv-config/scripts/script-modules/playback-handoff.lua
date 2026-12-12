@@ -23,6 +23,7 @@ function M.start(mp, emit)
     return loaded and item and item.id == entry
   end
   local feeder = os.getenv("ENHANCED_MPV_HANDOFF_FEEDER") == "1"
+  local loader = os.getenv("ENHANCED_MPV_HANDOFF_LOADER") == "1"
   local generation, pacing = 0, false
   local sample_timer, request_timer, pace_timer
   local function cancel_timers()
@@ -30,17 +31,22 @@ function M.start(mp, emit)
     sample_timer, request_timer, pace_timer = nil, nil, nil
   end
   mp.register_event("shutdown", cancel_timers)
-  local function sample(epoch, previous, remaining)
+  -- Check inside one 60 Hz refresh interval. Use a time budget so a
+  -- throttled player never spends seconds counting delayed timer ticks.
+  local function sample(epoch, previous, deadline)
     if not active or pacing or epoch ~= generation or not same_entry() then return end
     local pts = mp.get_property_number("time-pos")
     local ready = mp.get_property_native("vo-configured") and mp.get_property_native("video-frame-info")
       and not mp.get_property_native("seeking") and not mp.get_property_native("core-idle")
       and not mp.get_property_native("pause")
-    if ready and pts and previous and pts > previous then
+    if loader or mp.get_time() >= deadline then
+      offered = true
+      emit("handoff", { stage = "unlocked" })
+    elseif ready and pts and previous and pts > previous then
       offered = true
       emit("handoff", { stage = "position", position = pts, advancing = true })
-    elseif remaining > 0 then
-      sample_timer = mp.add_timeout(0.02, function() sample(epoch, ready and pts or nil, remaining - 1) end)
+    else
+      sample_timer = mp.add_timeout(0.008, function() sample(epoch, ready and pts or nil, deadline) end)
     end
   end
   mp.register_event("start-file", function()
@@ -68,7 +74,7 @@ function M.start(mp, emit)
   mp.register_event("playback-restart", function()
     generation = generation + 1
     if sample_timer then sample_timer:kill() end
-    sample(generation, nil, 400)
+    sample(generation, nil, mp.get_time() + 0.5)
   end)
   mp.register_script_message("enhanced-mpv-browser-return", function()
     if active or requested or returning or not same_entry() then return end
@@ -112,7 +118,7 @@ function M.start(mp, emit)
       -- buffered keyframe, or consume buffered native video at double speed.
       local rate = mp.get_property_number("speed", 1)
       local delta = ((mp.get_property_number("time-pos") or target) - target) / rate
-      if math.abs(delta) > 8 then emit("handoff", { stage = "cancelled" }); return end
+      if math.abs(delta) > 8 then emit("handoff", { stage = "unlocked" }); return end
       pacing = true
       if delta > 0 then mp.set_property_native("pause", true) else mp.set_property_number("speed", 2 * rate) end
       pace_timer = mp.add_timeout(math.abs(delta), function()
@@ -121,15 +127,16 @@ function M.start(mp, emit)
         mp.set_property_number("speed", rate)
         mp.set_property_native("pause", false)
         generation = generation + 1
-        sample(generation, nil, 200)
+        sample(generation, nil, mp.get_time() + 0.5)
       end)
-    elseif op == "commit" then
+    elseif op == "commit" or op == "loader" then
       local pts = mp.get_property_number("time-pos")
-      if mp.get_property_native("seeking") or mp.get_property_native("core-idle") or mp.get_property_native("pause")
-        or not pts or math.abs(pts - target) > 0.45 then
-        emit("handoff", { stage = "cancelled" })
+      if op == "commit" and (mp.get_property_native("seeking") or mp.get_property_native("core-idle")
+        or mp.get_property_native("pause") or not pts or math.abs(pts - target) > 0.45) then
+        emit("handoff", { stage = "unlocked" })
         return
       end
+      if op == "loader" and not loader then mp.commandv("script-message", "handoff-loader") end
       cancel_timers()
       active = false
       mp.set_property_number("volume", (mp.get_property_number("volume") or 100) * (tonumber(volume) or 1))

@@ -14,7 +14,7 @@ let returnOwner = null;
 function releaseFeeder(owner) {
   if (!owner || relayFeeder !== owner) return;
   relayFeeder = null;
-  if (owner.muteOwned && owner.v.currentSrc === owner.src && owner.v.muted) owner.v.muted = owner.muted;
+  if (owner.muteOwned && (owner.v.currentSrc || owner.v.src) === owner.src && owner.v.muted) owner.v.muted = owner.muted;
 }
 
 function forgetReturn() {
@@ -26,7 +26,8 @@ async function returnPlayback(msg) {
   const owner = returnOwner;
   if (!owner || owner.id !== msg.id || owner.returning || owner.interrupted || !Number.isFinite(msg.position)) return { ok: false };
   const v = owner.v;
-  const current = () => returnOwner === owner && v.isConnected && v.currentSrc === owner.src && location.href === owner.href;
+  const current = () => returnOwner === owner && v.isConnected &&
+    (v.currentSrc || v.src) === owner.src && location.href === owner.href;
   if (!current() || v.mediaKeys || v.ended || v.seeking || v.volume !== owner.volume ||
       (owner.feeding ? !v.muted : !v.paused || v.muted !== owner.muted || v.currentTime !== owner.stop)) return { ok: false };
   const target = msg.position;
@@ -67,16 +68,20 @@ function showingCaption(video) {
 }
 
 function handoffMessage(msg) {
-  if (msg.op === "arm") {
-    const elements = deepVideos(undefined, [], true).filter((v) => !v.paused && !v.ended && v.currentSrc === msg.src);
-    const v = elements[0];
-    if (elements.length !== 1 || v.currentSrc !== msg.src || !v.isConnected || v.mediaKeys ||
-        v.seeking || !Number.isFinite(v.playbackRate) || v.playbackRate <= 0 || v.playbackRate > 16 || v.readyState < 2) return { ok: false };
+  if (msg.op === "arm" || msg.op === "reserve") {
+    const matches = deepVideos(undefined, [], true).filter((v) => v.isConnected && !v.ended &&
+      !v.paused && (!msg.src || (v.currentSrc || v.src) === msg.src));
+    // A buffering player, duplicate element or a seek prevents a precise cut,
+    // but the visible element can still own a reversible loader launch.
+    const v = matches.length > 1 ? matches.sort((a, b) => elementArea(b) - elementArea(a))[0] : matches[0];
+    if (!v || v.mediaKeys) return { ok: false, protected: Boolean(v?.mediaKeys) };
+    const loader = msg.op === "reserve" || matches.length !== 1 || !v.currentSrc ||
+      v.seeking || !(v.playbackRate > 0 && v.playbackRate <= 16) || v.readyState < 2;
     forgetReturn();
     if (handoffOwner) handoffMessage({ op: "cancel", id: handoffOwner.id });
     const events = new AbortController();
-    handoffOwner = { events, id: msg.id, v, src: v.currentSrc, href: location.href, muted: v.muted,
-      volume: v.volume, rate: v.playbackRate, start: v.currentTime, at: performance.now(), paused: false, samples: 0 };
+    handoffOwner = { events, id: msg.id, v, src: v.currentSrc || v.src, href: location.href, muted: v.muted,
+      volume: v.volume, rate: v.playbackRate, paused: false, samples: 0 };
     const owner = handoffOwner;
     for (const event of ["seeking", "ratechange", "volumechange", "emptied", "pause", "play"]) {
       v.addEventListener(event, () => {
@@ -96,13 +101,8 @@ function handoffMessage(msg) {
         }
       }, { signal: events.signal });
     }
-    v.addEventListener("seeked", () => {
-      if (!owner.rebasing || handoffOwner !== owner || v.seeking) return;
-      owner.rebasing = false;
-      owner.at = performance.now();
-      owner.start = v.currentTime;
-    }, { signal: events.signal });
-    return { ok: true, position: v.currentTime, duration: v.duration, rate: owner.rate,
+    v.addEventListener("seeked", () => { owner.rebasing = false; }, { signal: events.signal });
+    return { ok: true, loader, src: v.currentSrc || v.src, position: v.currentTime, duration: v.duration, rate: owner.rate,
       caption: showingCaption(v), frameUrl: location.href };
   }
   if (msg.op === "forget") {
@@ -112,7 +112,7 @@ function handoffMessage(msg) {
   const owner = handoffOwner;
   if (!owner || owner.id !== msg.id) return { ok: false };
   const v = owner.v;
-  const same = v.isConnected && v.currentSrc === owner.src && location.href === owner.href;
+  const same = v.isConnected && (v.currentSrc || v.src) === owner.src && location.href === owner.href;
   if (msg.op === "cancel" || msg.op === "finish") {
     handoffOwner = null;
     if (msg.op === "finish") returnOwner = owner;
@@ -122,23 +122,28 @@ function handoffMessage(msg) {
         v.volume === owner.volume && v.currentTime === owner.stop) void v.play().catch(() => {});
     return { ok: true };
   }
-  if (!["sample", "sampleFeeder"].includes(msg.op) || !Number.isFinite(msg.position)) return { ok: false };
-  if (owner.rebasing && !owner.interrupted && same && !v.paused && !v.ended) {
+  const hold = msg.op === "hold" || msg.op === "holdFeeder";
+  const feeder = msg.op === "sampleFeeder" || msg.op === "holdFeeder";
+  if (!hold && (msg.op !== "sample" && !feeder || !Number.isFinite(msg.position))) return { ok: false };
+  if (!hold && owner.rebasing && !owner.interrupted && same && !v.paused && !v.ended) {
     return { ok: true, paused: false, position: v.currentTime };
   }
-  const predicted = owner.start + (performance.now() - owner.at) * owner.rate / 1000;
-  if (owner.interrupted || !same || v.paused || v.seeking || v.ended || v.muted !== owner.muted || v.volume !== owner.volume ||
-      v.playbackRate !== owner.rate || Math.abs(predicted - v.currentTime) > 0.65) return { ok: false };
+  // Browser clocks can freeze during buffering or be rounded for privacy.
+  // Identity and explicit media events determine ownership, never elapsed time.
+  if (owner.interrupted || !same || v.ended || v.mediaKeys || v.volume !== owner.volume ||
+      v.playbackRate !== owner.rate || v.paused !== owner.paused ||
+      v.muted !== (owner.feeding || owner.muted)) return { ok: false };
   // Spend the first correction on a perceptible gap, but keep the original
   // bound for slow seeks and sources which cannot accurately seek.
-  const correctable = msg.op === "sampleFeeder" || (v.seekable?.length > 0 && Number.isFinite(v.duration));
+  const correctable = feeder || (v.seekable?.length > 0 && Number.isFinite(v.duration));
   const tolerance = correctable && owner.samples++ === 0 ? 0.06 : 0.24;
-  if (Math.abs(msg.position - v.currentTime) <= tolerance) {
-    if (msg.op === "sampleFeeder") {
+  if (!owner.paused && !owner.feeding && (hold || (!v.seeking && Math.abs(msg.position - v.currentTime) <= tolerance))) {
+    if (feeder) {
       owner.feeding = true;
       owner.muteOwned = !v.muted;
       relayFeeder = owner;
       v.muted = true;
+      if (!v.muted) { releaseFeeder(owner); owner.feeding = false; return { ok: false }; }
     } else {
       v.pause();
       if (!v.paused) return { ok: false };
@@ -1025,6 +1030,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "stopLateSubtitleCapture") {
     sendResponse({ ok: stopLateSubtitleCapture(msg.watchId) });
+    return false;
+  }
+  if (msg.type === "quietOtherMedia") {
+    // Broadcast only in the launching tab. A live MSE relay needs its muted feeder.
+    for (const v of deepVideos(undefined, [], true)) {
+      if (!v.paused && v !== relayFeeder?.v) v.pause();
+    }
+    for (const audio of document.querySelectorAll("audio")) if (!audio.paused) audio.pause();
+    sendResponse({ ok: true });
     return false;
   }
   if (msg.type === "pauseVideos") {

@@ -206,7 +206,7 @@ function sanitizeEvent(event, options = {}) {
     // tell a warm reveal from a cold start.
     if (event.standbyReused === true) out.standbyReused = true;
   } else if (name === "handoff") {
-    if (!["recovered", "committed", "position", "cancelled", "return-request", "return"].includes(event.stage)) return null;
+    if (!["recovered", "committed", "position", "unlocked", "cancelled", "return-request", "return"].includes(event.stage)) return null;
     out.stage = event.stage;
     if (event.stage === "position" || event.stage === "return") {
       if (!Number.isFinite(event.position) || event.position < 0) return null;

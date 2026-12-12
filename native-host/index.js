@@ -1874,9 +1874,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Every plan fallback is a fresh player: no player.json attach/handoff, and
   // the port stays open for as long as that player runs.
   const handoff = msg.action === "launchHandoff";
-  const startThinFallback = (fallbackMsg) => handoff
-    ? { ok: false, code: "HANDOFF_CANCELLED", error: "The browser kept playback." } :
-    (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
+  const requirePlan = handoff || msg.requirePlan === true;
+  const loader = handoff && msg.handoffLoader === true;
+  const startThinFallback = (fallbackMsg) => (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
   const finishThinFallback = async (fallback) => {
     await holdFallbackPlayer(fallback, deps);
     // No exit code is observable for a detached fallback player; the host
@@ -1887,7 +1887,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   if (!validated.ok) {
     // Safety: even a rejected plan must not leave the user without a window.
     const fallbackMsg = thinFallbackMessage(msg, validated, null);
-    if (fallbackMsg) {
+    if (fallbackMsg && !requirePlan) {
       const fallback = await startThinFallback(fallbackMsg);
       if (fallback.ok) {
         send("started", { pid: fallback.pid, thin: true });
@@ -1960,6 +1960,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     });
     // Safety: a failed plan must never leave the user without a window.
     const fallbackMsg = thinFallbackMessage(msg, validated, plan);
+    if (requirePlan) {
+      send("failed", { reason: "No playable stream in the selected plan.", code: "NO_PLAYABLE_STREAM" });
+      return { ok: false, code: "NO_PLAYABLE_STREAM", events, command: [] };
+    }
     if (!fallbackMsg) {
       send("failed", { reason: "no playable stream and no page URL to fall back to", code: "BAD_URL" });
       return { ok: false, error: "no playable stream and no page URL to fall back to", code: "BAD_URL", events, command: [] };
@@ -2161,7 +2165,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }
   // The browser supplies audio until commit. Queuing device silence here
   // can hold time-pos still for a full audio buffer after every alignment.
-  if (handoff) extraArgs.push("--mute=yes", "--window-minimized=yes", "--focus-on=never", "--audio-stream-silence=no");
+  if (handoff) extraArgs.push("--mute=yes", "--window-minimized=" + (loader ? "no" : "yes"),
+    "--focus-on=never", "--audio-stream-silence=no");
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
   // Promotable headers become global CLI flags so every nested request the
@@ -2428,6 +2433,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       windowsHide: false,
       shell: false,
       env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0",
+        ENHANCED_MPV_HANDOFF_LOADER: loader ? "1" : "0",
         ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0", ENHANCED_MPV_HANDOFF_RUNGS: [...handoffRungs].join(",") },
     });
   } catch {

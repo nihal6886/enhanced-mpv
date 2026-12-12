@@ -43,7 +43,7 @@ function createHandoffSession(send, kill) {
         phase = "playing";
         return command(op);
       }
-      if (phase !== "aligning" || !["align", "commit"].includes(op) ||
+      if (phase !== "aligning" || !["align", "commit", "loader"].includes(op) ||
           !Number.isFinite(position) || position < 0) return false;
       return command(op, String(position), muted === true ? "yes" : "no",
         String(Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 1));

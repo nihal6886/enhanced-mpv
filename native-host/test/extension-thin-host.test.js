@@ -173,7 +173,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
     { filename: "token-horizon.js" }
   );
   vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/browser-subtitles.js"), "utf8"), sandbox);
-  vm.runInContext(code, sandbox, { filename: "background.js" });
+  vm.runInContext(code, sandbox, { filename: file });
 
   return {
     bg: sandbox,
@@ -236,7 +236,7 @@ it("keeps the frame playing until a matching native launch aligns and acknowledg
   assert.equal(port.posted.at(-1).op, "returnFailed");
 });
 
-it("rejects a stationary or legacy position report without touching browser playback", async () => {
+it("requires a confirmed hold before accepting a stationary or legacy report", async () => {
   const h = createBackgroundHarness({ launchEvents: () => [] });
   const owner = h.bg.beginHandoff(42, 3, "https://media.test/movie.mp4");
   const out = h.bg.openLaunchPort({ intent: { tabId: 42 } }, null, null, null, owner);
@@ -244,13 +244,17 @@ it("rejects a stationary or legacy position report without touching browser play
   port.emit({ event: "planned", launchId: "entry-1" });
   port.emit({ event: "handoff", launchId: "entry-1", stage: "position", position: 12 });
   assert.equal((await out).result.code, "HANDOFF_CANCELLED");
-  assert.deepEqual(h.tabMessages.map((item) => item.msg.op), ["cancel"]);
+  assert.deepEqual(h.tabMessages.map((item) => item.msg.op), ["hold", "cancel"]);
 });
 
-it("reports an unobserved thin launch as opened for the initiating tab", async () => {
+it("plans an independent link without taking over unrelated playback in its tab", async () => {
   const h = createBackgroundHarness();
-  await h.bg.openThinPlayer({ url: "https://page.test/watch", tabId: 42 });
-  assert.equal(h.sessionStore.launchStatus.state, "opened");
+  const url = "https://other.test/watch";
+  const out = await h.bg.launch({ id: 42, url: "https://page.test/watch" }, url, "play");
+  assert.ok(out.result.planned);
+  assert.equal(h.ports[0].posted[0].ladder[0].url, url);
+  assert.ok(!h.tabMessages.some(({ msg }) => msg.type === "quietOtherMedia"));
+  assert.equal(h.sessionStore.launchStatus.state, "starting");
   assert.equal(h.sessionStore.launchStatus.tabId, 42);
   assert.equal(h.sessionStore.launchStatus.firstFrameMs, null);
 });
@@ -747,9 +751,9 @@ describe("Card S4b: launchPlan message and host event status", () => {
       pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
       candidates: [{ url: "https://cdn.example.test/stale.m3u8", kind: "hls-media" }],
     });
-    assert.equal(h.nativeCalls.some((message) => message.action === "launch" &&
-      message.url === "https://www.bilibili.com/video/BV1xx411c7mD"), true);
-    assert.equal(h.ports.length, 0, "a dead stream must not open a planned port");
+    assert.ok(!h.nativeCalls.some((message) => message.action === "launch"));
+    assert.equal(h.ports[0].posted[0].ladder[0].kind, "page");
+    assert.equal(h.ports[0].posted[0].ladder[0].url, "https://www.bilibili.com/video/BV1xx411c7mD");
     assert.equal(result.ok, true);
   });
 
@@ -904,7 +908,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(h.fetchCalls.length, 0);
   });
 
-  it("routes a YouTube watch page straight to the thin ytdl launch", async () => {
+  it("plans a YouTube page rung even without a frame sample", async () => {
     const h = createBackgroundHarness();
     const result = await h.bg.launchPlanDispatch({
       action: "play",
@@ -917,12 +921,12 @@ describe("Card S4b: launchPlan message and host event status", () => {
       }],
     });
     assert.equal(result.ok, true);
-    assert.equal(h.ports.length, 0, "a YouTube page must not open a launchPlan port");
-    assert.equal(h.fetchCalls.length, 0, "no stream probe before the ytdl page launch");
-    const launch = h.nativeCalls.find((message) => message.action === "launch");
-    assert.ok(launch, "the thin launch message must be sent");
-    assert.equal(launch.url, "https://www.youtube.com/watch?v=O8yWDJDyu70");
-    assert.equal(launch.mode, "play");
+    assert.equal(h.fetchCalls.length, 0);
+    const launch = h.ports[0].posted[0];
+    assert.equal(launch.requirePlan, true);
+    assert.equal(launch.ladder[0].url, launch.intent.pageUrl);
+    assert.equal(launch.ladder[0].kind, "page");
+    assert.equal(h.nativeCalls.length, 0);
   });
 
   it("retries once with the tab's live URL when the planned manifest 403s", async () => {
@@ -1138,7 +1142,7 @@ describe("Card S4b: launchPlan message and host event status", () => {
     assert.equal(h.bg.getLaunchStatus().state, "ended");
   });
 
-  it("falls back to the thin launch when the port cannot be opened, and reports failed events", async () => {
+  it("reports port and plan failures without silently launching a second player", async () => {
     const h = createBackgroundHarness({ launchEvents: [{ event: "failed", reason: "HTTP 403", code: "PLAN_LOAD_FAILED" }] });
     const pageUrl = "https://page.example.test/watch";
     const streamUrl = "https://cdn.example.test/a/master.m3u8";
@@ -1155,9 +1159,9 @@ describe("Card S4b: launchPlan message and host event status", () => {
     const broken = createBackgroundHarness();
     broken.bg.chrome.runtime.connectNative = undefined;
     broken.bg.getState(13).videos = [{ id: "v3", url: streamUrl, kind: "hls-master", score: 5000, headers: { referer: pageUrl } }];
-    const thin = await broken.bg.launch(tab, streamUrl, "play", { startTime: 0 });
-    assert.equal(thin.result.ok, true);
-    assert.ok(broken.nativeCalls.some((c) => c.action === "launch"));
+    const disconnected = await broken.bg.launch(tab, streamUrl, "play", { startTime: 0 });
+    assert.equal(disconnected.result.code, "HOST_DISCONNECTED");
+    assert.ok(!broken.nativeCalls.some((c) => c.action === "launch"));
   });
 });
 
@@ -1265,7 +1269,7 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     assert.deepEqual([...payload.subtitles.map((sub) => sub.language)], ["en", "es"]);
   });
 
-  it("launches via sendNativeMessage without HTTP calls", { timeout: 60000 }, async () => {
+  it("plans playback and queues via sendNativeMessage without HTTP calls", { timeout: 60000 }, async () => {
     const h = createBackgroundHarness();
     const tab = { id: 12, url: "https://www.youtube.com/watch?v=O8yWDJDyu70", title: "Dubbed Video" };
 
@@ -1273,15 +1277,15 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     assert.equal(out.result.ok, true);
     assert.equal(h.fetchCalls.length, 0);
 
-    const launchCall = h.nativeCalls.find((c) => c.action === "launch");
-    assert.ok(launchCall, "expected action: launch via sendNativeMessage");
-    assert.equal(launchCall.url, tab.url);
-    assert.equal(launchCall.start, 42);
-    assert.equal(launchCall.mode, "play");
+    const launchCall = h.ports[0].posted[0];
+    assert.equal(launchCall.action, "launchPlan");
+    assert.equal(launchCall.ladder[0].url, tab.url);
+    assert.equal(launchCall.ladder[0].start, 42);
+    assert.equal(launchCall.requirePlan, true);
 
     const qOut = await h.bg.launch(tab, tab.url, "queue", { startTime: 0, duration: 300, startTimeSource: "executeScript" });
     assert.equal(qOut.result.ok, true);
-    const queueLaunch = h.nativeCalls.filter((c) => c.action === "launch")[1];
+    const queueLaunch = h.nativeCalls.find((c) => c.action === "launch");
     assert.equal(queueLaunch.mode, "queue");
     assert.equal(queueLaunch.start, 0);
 
@@ -1300,8 +1304,8 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
       });
     }
     assert.equal(h.fetchCalls.length, 0);
-    const nativePlayLaunch = h.nativeCalls.filter((c) => c.action === "launch")[2];
-    assert.equal(nativePlayLaunch.start, 19);
+    assert.equal(h.ports[1].posted[0].ladder[0].start, 19);
+    assert.equal(h.nativeCalls.filter((c) => c.action === "launch").length, 1);
   });
 
   it("reads tab currentTime via getVideoState when launch is called without startTime", { timeout: 60000 }, async () => {
@@ -1312,8 +1316,7 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
 
     const out = await h.bg.launch(tab, tab.url, "play");
     assert.equal(out.result.ok, true);
-    const launchCall = h.nativeCalls.find((c) => c.action === "launch");
-    assert.equal(launchCall.start, 95);
+    assert.equal(h.ports[0].posted[0].intent.currentTime, 95);
     assert.equal(h.fetchCalls.length, 0);
   });
 
@@ -2576,14 +2579,259 @@ describe("frame-owned launches from capture to native commit", () => {
     });
   }
 
-  it("never retries a rejected owner or an incompatible host as detached playback", async () => {
-    for (const failure of ["missing", "refused", "disconnected", "unsupported", "disabled"]) {
+  it("keeps one reversible plan across frame, motion, buffering and source changes", async () => {
+    const file = path.join(__dirname, "../../browser-extension/content.js");
+    const script = new vm.Script(fs.readFileSync(file, "utf8"), { filename: file });
+    for (const frameId of [0, 7]) for (const decodedByteGrowth of [0, undefined, 4096]) {
+      for (const mode of ["direct", "stationary", "drift", "missing", "rotated", "buffering", "disabled", "unlocked", "injected"]) {
+        const h = createBackgroundHarness({ launchEvents: () => [] });
+        const page = frameId ? tab : { ...tab, url: "https://youtu.be/example" };
+        const src = frameId ? movie : "blob:https://youtu.be/player";
+        const time = 1676.007;
+        const state = h.bg.getState(tab.id);
+        state.nowPlaying = { frameId, currentTime: time, duration: 2558.841, decodedByteGrowth, paused: false };
+        const player = { ...state.nowPlaying, src: mode === "rotated" ? "blob:previous" : src };
+        class Video extends EventTarget {
+          pause() { this.paused = true; }
+          async play() {
+            if (this.refused) throw new Error("Playback refused");
+            this.paused = false;
+          }
+          getBoundingClientRect() { return { width: 640, height: 360 }; }
+        }
+        const v = Object.assign(new Video(), player, { currentSrc: src, isConnected: true, muted: false, volume: 0.5,
+          playbackRate: 1.25, readyState: mode === "buffering" ? 1 : 4, seekable: { length: 1, start: () => 0, end: () => 2558 },
+          textTracks: [{ mode: "showing", kind: "captions", label: "Showing", language: "en" }] });
+        const peer = Object.assign(new Video(), { paused: false, currentSrc: "blob:peer", isConnected: true });
+        const audio = Object.assign(new Video(), { paused: false });
+        let receive;
+        script.runInNewContext({
+          performance, location: { href: page.url }, window: new EventTarget(), AbortController, HTMLVideoElement: Video,
+          MutationObserver: class { observe() {} }, setInterval() {}, setTimeout, clearTimeout,
+          document: Object.assign(new EventTarget(), { querySelectorAll: (sel) => sel === "audio" ? [audio] : [v, peer] }),
+          chrome: { runtime: { onMessage: { addListener: (fn) => { receive = fn; } } } },
+        });
+        if (mode === "disabled") h.bg.chrome.storage.sync.get = async () => ({ extension: { seamlessHandoff: false } });
+        h.bg.chrome.tabs.sendMessage = async (id, msg, target) => {
+          assert.equal(id, tab.id);
+          if (msg.type === "getVideoState") return null;
+          if (mode === "injected" && msg.op === "arm") throw new Error("Script not registered");
+          if (msg.type !== "quietOtherMedia") assert.equal(target.frameId, frameId);
+          return new Promise((resolve) => receive(msg, {}, resolve));
+        };
+        h.bg.chrome.scripting.executeScript = async () => [{ result: cues }];
+        const run = h.bg.launch(page, page.url, "play", { sampledTabId: page.id, player: mode === "missing" ? null : player });
+        await settle();
+        const port = h.ports[0];
+        const wire = port.posted[0];
+        assert.equal(wire.action, "launchHandoff", mode);
+        assert.equal(Boolean(wire.handoffLoader), ["missing", "rotated", "buffering", "disabled", "injected"].includes(mode));
+        const plan = validateLaunchPlan(wire);
+        assert.equal(plan.intent.candidates[0].frameId, frameId);
+        assert.equal(plan.intent.currentTime, time);
+        assert.equal(plan.intent.subs[0].selected, true);
+        assert.equal(plan.intent.subs[0].inlineVtt, cues);
+        const launchId = "owned";
+        for (const event of ["planned", "started", "first-frame"]) port.emit({ event, launchId });
+        assert.equal(v.paused, false);
+        const offer = (stage) => port.emit({ event: "handoff", launchId, stage, advancing: mode !== "stationary",
+          position: mode === "drift" ? time - 10 : time });
+        for (let i = 0; i < (mode === "drift" ? 3 : 1); i++) {
+          if (mode === "drift" && i < 2) {
+            v.seeking = i === 0;
+            v.dispatchEvent(new Event(v.seeking ? "seeking" : "seeked"));
+          }
+          offer("position");
+          await settle();
+        }
+        if (mode === "unlocked") { offer("unlocked"); await settle(); }
+        assert.equal(port.posted.at(-1).op, mode === "direct" ? "commit" : "loader", mode);
+        assert.equal(v.paused, true);
+        v.dispatchEvent(new Event("pause"));
+        port.emit({ handoffReply: true, ok: true });
+        offer("committed");
+        assert.equal((await run).result.planned, true);
+        assert.ok(peer.paused && audio.paused);
+        assert.equal(h.ports.length, 1);
+        assert.ok(!h.bg.getLaunchStatus().thinFallback && h.bg.getLaunchStatus().canReturn);
+        assert.ok(!h.nativeCalls.some((msg) => msg.action === "launch"));
+        offer("return-request");
+        assert.equal(port.posted.at(-1).op, "beginReturn");
+        v.refused = true;
+        offer("return");
+        await settle();
+        assert.equal(port.posted.at(-1).op, "returnFailed");
+        assert.ok(v.paused);
+        v.refused = false;
+        offer("return-request");
+        offer("return");
+        await settle();
+        assert.equal(port.posted.at(-1).op, "returned");
+        assert.equal(v.paused, false);
+        h.bg.forgetBrowserReturn(page.id);
+        // A feeder keeps playing silently, including when the rest of
+        // the tab is paused. Cancellation restores its original mute state.
+        const send = (op) => new Promise((resolve) =>
+          receive({ type: "playbackHandoff", id: "relay", src, op }, {}, resolve));
+        assert.ok((await send("arm")).ok);
+        assert.ok((await send("holdFeeder")).paused);
+        v.dispatchEvent(new Event("volumechange"));
+        receive({ type: "quietOtherMedia" }, {}, () => {});
+        assert.ok(v.muted && !v.paused);
+        assert.ok((await send("cancel")).ok);
+        assert.ok(!v.muted && !v.paused);
+        assert.ok((await send("arm")).ok);
+        v.dispatchEvent(new Event("ratechange"));
+        assert.equal((await send("hold")).ok, false);
+        await send("cancel");
+      }
+    }
+  });
+
+  it("reserves cancellation for a changed player and refuses protected media before launching", async () => {
+    const h = createBackgroundHarness();
+    const player = { frameId: 0, src: movie, paused: false };
+    const options = { sampledTabId: tab.id, player };
+    const changed = await h.bg.launch(tab, movie, "play", { ...options, candidate: { url: movie + ".other", frameId: 8 } });
+    assert.equal(changed.result.code, "HANDOFF_CANCELLED");
+    h.bg.chrome.tabs.sendMessage = async () => ({ ok: false, protected: true });
+    assert.equal((await h.bg.launch(tab, movie, "play", options)).result.code, "DRM");
+    assert.equal(h.ports.length, 0);
+    const peer = { ...player, frameId: 3, area: 9000 };
+    const sound = { ...peer, src: "https://media.test/sound.aac" };
+    for (const list of [[sound, peer, player], [player, peer, sound]]) {
+      assert.equal(h.bg.selectPlayer(list, { frameId: 0 }, peer), player);
+      assert.equal(h.bg.selectPlayer(list, null, null), peer);
+      assert.equal(h.bg.selectPlayer([peer, { ...peer, frameId: 0 }], null, null).frameId, 0);
+    }
+  });
+
+  it("never silently spawns a thin player for a supervised plan or a changed handoff source", async () => {
+    const { launchPlanned } = require("../index");
+    const { sanitizeEvent } = require("../protocol");
+    const unlocked = sanitizeEvent({ event: "handoff", stage: "unlocked", position: 100 });
+    assert.equal(unlocked.stage, "unlocked");
+    assert.equal(unlocked.position, undefined);
+    for (const action of ["launchPlan", "launchHandoff"]) {
+      for (const invalid of [true, false]) {
+        const events = [];
+        const out = await launchPlanned({ action, requirePlan: true, url: movie, handoffSource: movie,
+          intent: { pageUrl: tab.url, candidates: invalid ? [] : [{ url: movie, kind: "mp4" }] } },
+        (event) => events.push(event), { config: {}, buildPlan: async () => null,
+          launchThin: () => assert.fail("detached launch"), spawn: () => assert.fail("empty plan") });
+        assert.equal(out.ok, false);
+        assert.equal(events.at(-1).event, "failed");
+        assert.ok(events.every((event) => !event.thin));
+      }
+    }
+    const changed = await launchPlanned({ action: "launchHandoff", handoffSource: movie,
+      intent: { candidates: [{ url: movie, kind: "mp4" }] } }, () => {}, { config: {},
+      buildPlan: async () => ({ primary: { url: movie + ".other" } }), spawn: () => assert.fail("changed source") });
+    assert.equal(changed.code, "HANDOFF_CANCELLED");
+  });
+
+  it("distinguishes a lost host or port from motion failure without a detached retry", async () => {
+    for (const mode of ["throw", "absent", "write", "timeout", "ended", "failed", "disconnect"]) {
+      const h = createBackgroundHarness({ launchEvents: () => [] });
+      const payload = { tabId: tab.id, pageUrl: tab.url, forcePageUrl: true };
+      const connect = h.bg.chrome.runtime.connectNative;
+      let expire;
+      h.bg.chrome.runtime.connectNative = () => {
+        if (mode === "throw") throw new Error("No host");
+        if (mode === "absent") return null;
+        const port = connect();
+        if (mode === "write") port.postMessage = () => { throw new Error("Closed"); };
+        return port;
+      };
+      if (mode === "timeout") h.bg.setTimeout = (fn) => { expire = fn; };
+      const owner = mode === "ended" || mode === "failed" ? h.bg.beginHandoff(tab.id, 0, movie) : null;
+      const launch = h.bg.launchPlanDispatch(payload, owner);
+      if (owner || mode === "disconnect") {
+        const port = h.ports[0];
+        port.emit({ event: "planned", launchId: "id" });
+        if (owner) port.emit({ event: mode, code: "PLAN_NO_FRAME", launchId: "id" });
+        else port.emitDisconnect();
+      }
+      if (mode === "timeout") expire();
+      const out = await launch;
+      assert.equal(out.code, owner ? "PLAN_NO_FRAME" : mode === "timeout" ? "HOST_TIMEOUT" : "HOST_DISCONNECTED", mode);
+      assert.ok(!h.nativeCalls.some((m) => m.action === "launch"));
+    }
+  });
+
+  it("cancels relay work on supersession and keeps its time offset out of the native start", async () => {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const owner = h.bg.beginHandoff(tab.id, 0, "blob:movie");
+    owner.feeder = true;
+    const plan = { intent: { tabId: tab.id, currentTime: 45 }, start: 45 };
+    h.bg.bindHandoffSource(plan, owner, movie);
+    assert.ok(plan.handoffFeeder && plan.intent.currentTime === 0 && plan.start === 0);
+    const attempt = {};
+    const opening = h.bg.openLaunchPort(plan, null, attempt, null, owner);
+    attempt.stopLaunch();
+    assert.equal((await opening).result.code, "MSE_RELAY_CLOSED");
+    owner.release("cancel");
+    const payload = { action: "play", pageUrl: tab.url, tabId: tab.id };
+    h.bg.tryMseFallbackLaunch = async () => vm.runInContext("MSE_LAUNCH_CANCELLED", h.bg);
+    assert.equal((await h.bg.launchPlanDispatch(payload)).code, "LAUNCH_SUPERSEDED");
+    h.bg.tryMseFallbackLaunch = async () => ({ ok: false, code: "MSE_RELAY_CLOSED" });
+    assert.equal((await h.bg.launchPlanDispatch(payload)).code, "MSE_RELAY_CLOSED");
+  });
+
+  it("ends an unrendered start on disconnect and closes its late caption watch", async () => {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const watch = { tabId: tab.id, frameId: 0, id: "watch" };
+    const opening = h.bg.openLaunchPort({ intent: { tabId: tab.id } }, null, null, watch);
+    const port = h.ports[0];
+    watch.port = port;
+    port.emit({ event: "started", launchId: "test" });
+    assert.ok((await opening).result.ok);
+    port.emit({ lateSubtitleReply: true, ok: false });
+    port.emitDisconnect();
+    assert.equal(h.bg.getLaunchStatus().state, "failed");
+  });
+
+  it("releases an armed frame on payload failure and keeps other native actions separate", async () => {
+    const h = createBackgroundHarness();
+    const ops = [];
+    h.bg.chrome.tabs.sendMessage = async (_, msg) => { ops.push(msg.op); return { ok: true, position: 3 }; };
+    assert.ok((await h.bg.launch(tab, tab.url, "getConfig", { startTime: 0 })).result.ok);
+    h.bg.buildPayload = async () => { throw new Error("Capture lost"); };
+    await assert.rejects(h.bg.launch(tab, tab.url, "play", { sampledTabId: tab.id,
+      player: { frameId: 0, src: movie, paused: false } }), /Capture lost/);
+    assert.deepEqual(ops, ["arm", "cancel"]);
+    assert.equal(h.ports.length, 0);
+  });
+
+  it("uses the loader if playback begins during discovery and quiets legacy frames", async () => {
+    const h = createBackgroundHarness();
+    const state = h.bg.getState(tab.id);
+    const media = [{ paused: false, muted: false }, { paused: false, muted: true }];
+    for (const el of media) el.pause = () => { el.paused = true; };
+    const build = h.bg.buildPayload;
+    h.bg.buildPayload = async (...args) => {
+      state.nowPlaying = { paused: false, frameId: 0, decodedByteGrowth: 0 };
+      return build(...args);
+    };
+    h.bg.document = { querySelectorAll: () => media };
+    h.bg.chrome.scripting.executeScript = async ({ func }) => func();
+    const out = await h.bg.launch(tab, tab.url, "play");
+    await settle();
+    assert.ok(out.result.planned);
+    assert.equal(h.ports[0].posted[0].requirePlan, true);
+    assert.equal(media[0].paused, true);
+    assert.equal(media[1].paused, false);
+    assert.ok(!h.bg.getLaunchStatus().canReturn);
+  });
+
+  it("never retries an incompatible host as detached playback", async () => {
+    for (const failure of ["disconnected", "unsupported"]) {
       const h = createBackgroundHarness({ launchEvents: () => [] });
       const state = h.bg.getState(tab.id);
       state.nowPlaying = { paused: false, frameId: 0, currentTime: 16 };
-      if (failure !== "missing") state.nowPlaying.playerSrc = movie;
-      if (failure === "disabled") h.bg.chrome.storage.sync.get = async () => ({ extension: { seamlessHandoff: false } });
-      h.bg.chrome.tabs.sendMessage = async (_, msg) => msg.op ? { ok: failure !== "refused", position: 16 } : null;
+      state.nowPlaying.playerSrc = movie;
+      h.bg.chrome.tabs.sendMessage = async (_, msg) => msg.op ? { ok: true, position: 16 } : null;
+      h.bg.chrome.notifications.create = async () => { throw new Error("Notifications disabled"); };
       const launch = h.bg.launch(tab, tab.url, "play");
       await settle();
       if (failure === "disconnected") h.ports[0].emitDisconnect();
@@ -2599,7 +2847,7 @@ describe("frame-owned launches from capture to native commit", () => {
     const h = createBackgroundHarness();
     const state = h.bg.getState(tab.id);
     for (const score of [1, 10800, Number.MAX_SAFE_INTEGER]) {
-      for (const path of ["probe.mp3", "preview.mp4", "previews/clip.m3u8", "storyboard.mp4"]) {
+      for (const path of ["probe.mp3", "probe.aac", "probe.m4a", "preview.mp4", "previews/clip.m3u8", "storyboard.mp4"]) {
         const probe = { url: "https://media.test/" + path, score, kind: "progressive", liveBoosted: true };
         const video = { url: movie, score: 50, kind: "progressive", frameId: 0 };
         const sound = { url: "https://media.test/audio.m3u8", kind: "hls-audio-only", score };
@@ -2608,7 +2856,11 @@ describe("frame-owned launches from capture to native commit", () => {
           assert.deepEqual([...h.bg.viewState(tab.id, tab.url).videos].map((item) => item.url), [movie]);
           const payload = await h.bg.buildPayload(tab, tab.url, {});
           assert.equal(payload.candidates[0].url, movie);
-          assert.ok(!payload.candidates.some((item) => item.url === probe.url));
+          // A split audio file is valid as a sibling only. Previews and
+          // unrelated audio probes must not enter the video race at all.
+          const sibling = payload.candidates.find((item) => item.url === probe.url);
+          if (/\.(?:aac|m4a)$/.test(path)) assert.equal(sibling?.kind, "audio");
+          else assert.ok(!sibling);
         }
       }
     }
@@ -2658,10 +2910,10 @@ it("budgets four whole rows per picker and a single fixed status slot in every p
   assert.match(html, /\.stream-row \{\s+height: var\(--row\)/);
   assert.match(html, /\.feedback > div \{ position: absolute; inset: 0/);
   assert.ok(grid.includes("--list: calc(4 * var(--row) + 6px)"));
-  assert.ok(grid.includes("--picker: calc(26px + var(--list))"));
-  assert.ok(grid.includes("44px var(--picker) calc(var(--picker) + 26px) var(--feedback) 52px 57px 24px 24px"));
-  for (const [row, feedbackHeight] of [[px("--row"), px("--feedback")], [29, 0]]) {
-    const picker = 26 + 4 * row + 3 * 2;
+  assert.ok(grid.includes("44px auto auto var(--feedback) 52px 57px 24px 24px"));
+  assert.match(html, /max-height: var\(--list\)/);
+  for (const [row, feedbackHeight] of [[px("--row"), px("--feedback")], [28, 0]]) {
+    const picker = 27 + 4 * row + 3 * 2;
     const height = 26 + 44 + 2 * picker + 26 + feedbackHeight + 52 + 57 + 24 + 24 + 7 * px("gap") + 3;
     assert.ok(row >= 24 && height <= 580);
   }
@@ -2742,15 +2994,16 @@ it("re-arms a player that starts during a cold manifest refresh using the conten
   h.bg.chrome.tabs.get = async () => tab;
   const calls = [];
   h.bg.chrome.tabs.sendMessage = async (_, msg, target) => {
-    calls.push([msg.type, msg.op, target.frameId]);
+    calls.push([msg.type, msg.op, target?.frameId]);
     if (msg.type === "getVideoState") return { videos: [{ src, paused: false, currentTime: 10 }] };
     return { ok: false };
   };
   const result = await h.bg.launchPlanDispatch({ action: "play", tabId: tab.id, pageUrl: tab.url,
     candidates: [{ url: "https://old-media.test/expired.mp4", kind: "mp4", frameId: 0 }] });
-  assert.equal(result.code, "HANDOFF_CANCELLED");
+  assert.equal(result.planned, true);
   assert.deepEqual(calls[1], ["playbackHandoff", "arm", 0]);
-  assert.equal(h.ports.length, 0);
+  assert.equal(h.ports.length, 1);
+  assert.equal(h.ports[0].posted[0].intent.candidates[0].url, src);
   assert.ok(!h.nativeCalls.some((msg) => msg.action === "launch"));
 });
 
