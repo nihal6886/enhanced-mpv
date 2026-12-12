@@ -2493,16 +2493,29 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       if (!childExited) child.kill();
     };
     let committed = false;
+    let finished = false;
+    let returning = false;
     handoffTimer = setTimeout(cancel, 12000);
     handoffSessions.set(plannedId, {
-      cancel,
+      cancel() { if (!finished) cancel(); },
+      requestReturn() {
+        if (!finished || returning) return false;
+        returning = true;
+        return true;
+      },
       markCommitted() { committed = true; },
       async control(message) {
-        if (message.op === "cancel") { cancel(); return true; }
+        if (message.op === "cancel" && !finished) { cancel(); return true; }
         if (message.op === "finish" && committed) {
           clearTimeout(handoffTimer);
-          handoffSessions.delete(plannedId);
+          finished = true;
           return true;
+        }
+        if ((message.op === "beginReturn" && finished && !returning) ||
+            (returning && ["returned", "returnFailed"].includes(message.op))) {
+          returning = false;
+          const reply = await (deps.sendIpc || sendIpc)(["script-message", "enhanced-mpv-handoff", message.op], ipcPipe, 650);
+          return reply?.error === "success";
         }
         if (!["align", "commit"].includes(message.op) || !Number.isFinite(message.position) ||
             message.position < 0 || committed || childExited) return false;
@@ -2665,6 +2678,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const handleMarker = (marker) => {
     if (!marker || typeof marker !== "object") return;
     if (handoff && marker.event === "handoff") {
+      if (marker.stage === "return" && !handoffSessions.get(plannedId)?.requestReturn()) return;
       if (marker.stage === "committed") handoffSessions.get(plannedId)?.markCommitted();
       send("handoff", marker);
     } else if (marker.event === "first-frame") emitFirstFrame(marker.ms);

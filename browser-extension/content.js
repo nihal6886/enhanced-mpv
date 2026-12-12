@@ -9,6 +9,46 @@ const MANIFEST_RE = /\.(m3u8|mpd)(?:$|[?#])/i;
 let speculativeTimer = null;
 let relayFeeder = null;
 let handoffOwner = null;
+let returnOwner = null;
+
+function forgetReturn() {
+  returnOwner?.events.abort();
+  returnOwner = null;
+}
+
+async function returnPlayback(msg) {
+  const owner = returnOwner;
+  if (!owner || owner.id !== msg.id || owner.returning || owner.interrupted || !Number.isFinite(msg.position)) return { ok: false };
+  const v = owner.v;
+  const current = () => returnOwner === owner && v.isConnected && v.currentSrc === owner.src && location.href === owner.href;
+  if (!current() || v.mediaKeys || v.ended || v.seeking || v.volume !== owner.volume ||
+      (owner.feeding ? !v.muted : !v.paused || v.muted !== owner.muted || v.currentTime !== owner.stop)) return { ok: false };
+  const target = msg.position;
+  if (target < 0 || !Array.from({ length: v.seekable.length }, (_, i) =>
+    target >= v.seekable.start(i) && target <= v.seekable.end(i)).some(Boolean)) return { ok: false };
+  owner.returning = true;
+  const before = v.currentTime;
+  let timer;
+  try {
+    v.currentTime = target;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Browser playback timed out")), 4000);
+    });
+    await Promise.race([v.play(), deadline]);
+    if (!current()) return { ok: false };
+    if (v.paused || v.ended || Math.abs(v.currentTime - target) > 0.45) throw new Error("Browser position changed");
+    if (owner.feeding) { v.muted = owner.muted; relayFeeder = null; }
+    forgetReturn();
+    return { ok: true };
+  } catch {
+    if (current() && !owner.feeding) {
+      v.pause();
+      v.currentTime = before;
+      owner.stop = before;
+    }
+    return { ok: false };
+  } finally { clearTimeout(timer); owner.returning = false; }
+}
 
 function handoffMessage(msg) {
   if (msg.op === "arm") {
@@ -16,6 +56,7 @@ function handoffMessage(msg) {
     const v = elements[0];
     if (elements.length !== 1 || v.currentSrc !== msg.src || !v.isConnected || v.mediaKeys ||
         v.seeking || v.playbackRate !== 1 || v.readyState < 2) return { ok: false };
+    forgetReturn();
     handoffOwner?.events.abort();
     const events = new AbortController();
     handoffOwner = { events, id: msg.id, v, src: v.currentSrc, href: location.href, muted: v.muted,
@@ -23,6 +64,7 @@ function handoffMessage(msg) {
     const owner = handoffOwner;
     for (const event of ["seeking", "ratechange", "volumechange", "emptied", "pause", "play"]) {
       v.addEventListener(event, () => {
+        if (owner.returning) return;
         if (event === "volumechange" && owner.feeding && v.muted && v.volume === owner.volume) return;
         if ((event !== "pause" || !owner.paused) && !owner.interrupted) {
           owner.interrupted = true;
@@ -32,13 +74,18 @@ function handoffMessage(msg) {
     }
     return { ok: true, position: v.currentTime, duration: v.duration };
   }
+  if (msg.op === "forget") {
+    if (returnOwner?.id === msg.id) forgetReturn();
+    return { ok: true };
+  }
   const owner = handoffOwner;
   if (!owner || owner.id !== msg.id) return { ok: false };
   const v = owner.v;
   const same = v.isConnected && v.currentSrc === owner.src && location.href === owner.href;
   if (msg.op === "cancel" || msg.op === "finish") {
     handoffOwner = null;
-    owner.events.abort();
+    if (msg.op === "finish") returnOwner = owner;
+    else owner.events.abort();
     if (msg.op === "cancel" && owner.feeding && same && relayFeeder === owner) {
       if (!owner.interrupted && v.muted) v.muted = owner.muted;
       relayFeeder = null;
@@ -846,6 +893,7 @@ function refreshMediaRoute() {
   routeStartTime = performance.now();
   previousRouteTitles = lastRouteTitles;
   lastRouteTitles = new Set();
+  forgetReturn();
   relayFeeder = null;
   clearTimeout(speculativeTimer);
   speculativeTimer = null;
@@ -908,6 +956,10 @@ document.addEventListener("visibilitychange", observeVideos);
 // keeps the port open until sendResponse is called.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "playbackHandoff") {
+    if (msg.op === "return") {
+      void returnPlayback(msg).then(sendResponse, () => sendResponse({ ok: false }));
+      return true;
+    }
     sendResponse(handoffMessage(msg));
     return false;
   }

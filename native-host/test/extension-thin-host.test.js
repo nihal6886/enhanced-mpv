@@ -222,6 +222,15 @@ it("keeps the frame playing until a matching native launch aligns and acknowledg
   assert.equal(h.sessionStore.launchStatus.state, "playing");
   assert.deepEqual(frameOps, ["sample", "finish"]);
   assert.equal(port.posted.at(-1).op, "finish");
+  port.emit({ event: "handoff", launchId, stage: "return", position: 20 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(frameOps.at(-1), "return");
+  assert.equal(port.posted.at(-1).op, "returned");
+  h.bg.forgetBrowserReturn(tab.id);
+  port.emit({ event: "handoff", launchId, stage: "return", position: 21 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(frameOps.at(-1), "forget");
+  assert.equal(port.posted.at(-1).op, "returnFailed");
 });
 
 it("rejects a stationary or legacy position report without touching browser playback", async () => {

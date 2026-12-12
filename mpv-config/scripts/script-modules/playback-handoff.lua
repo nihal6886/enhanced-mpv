@@ -3,13 +3,14 @@ local M = {}
 
 function M.start(mp, emit)
   local entry, loaded, active = nil, false, true
-  local function current()
+  local returning, was_paused, requested = false, false, false
+  local function same_entry()
     local playlist = mp.get_property_native("playlist") or {}
-    return active and loaded and playlist[1] and playlist[1].playing and playlist[1].id == entry
+    return loaded and playlist[1] and playlist[1].playing and playlist[1].id == entry
   end
   local generation = 0
   local function sample(epoch, previous, remaining)
-    if epoch ~= generation or not current() then return end
+    if not active or epoch ~= generation or not same_entry() then return end
     local pts = mp.get_property_number("time-pos")
     local frames = mp.get_property_number("estimated-vf-fps", 0)
     local ready = mp.get_property_native("vo-configured") and mp.get_property_native("video-frame-info")
@@ -33,9 +34,37 @@ function M.start(mp, emit)
     generation = generation + 1
     sample(generation, nil, 200)
   end)
+  mp.register_script_message("enhanced-mpv-browser-return", function()
+    if active or requested or returning or not same_entry() then return end
+    requested = true
+    emit("handoff", { stage = "return-request" })
+    mp.add_timeout(2, function()
+      if requested then requested = false; mp.osd_message("Browser playback unavailable", 2) end
+    end)
+  end)
   mp.register_script_message("enhanced-mpv-handoff", function(op, value, mute, volume)
+    if requested and op == "beginReturn" and same_entry() then
+      requested = false
+      local pts = mp.get_property_number("time-pos")
+      if not pts or pts < 0 or mp.get_property_native("seeking") then return end
+      returning, was_paused = true, mp.get_property_native("pause")
+      mp.set_property_native("pause", true)
+      emit("handoff", { stage = "return", position = pts })
+      return
+    end
+    if returning and same_entry() then
+      if op == "returned" then
+        returning = false
+        mp.commandv("quit")
+      elseif op == "returnFailed" then
+        returning = false
+        mp.set_property_native("pause", was_paused)
+        mp.osd_message("Browser playback unavailable", 2)
+      end
+      return
+    end
     local target = tonumber(value)
-    if not current() or not target or target < 0 then return end
+    if not active or not same_entry() or not target or target < 0 then return end
     if op == "align" then
       generation = generation + 1
       mp.commandv("seek", tostring(target), "absolute+exact")

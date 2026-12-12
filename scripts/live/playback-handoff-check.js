@@ -26,7 +26,8 @@ async function main() {
       const pipe = require("../../native-host/resolve-cache").uniqueIpcPipe(process.pid, 1);
       const stages = [];
       const commands = [];
-      let mutedBefore, mutedAfter;
+      let mutedBefore, mutedAfter, returnRequestedAt, returnMs;
+      let returnAttempts = 0;
       const receive = async (event) => {
         if (event.event !== "handoff") return;
         if (event.stage === "position") assert.equal(event.advancing, true);
@@ -41,21 +42,36 @@ async function main() {
         } else if (event.stage === "committed") {
           mutedAfter = (await sendIpc(["get_property", "mute"], pipe)).data;
           await control("finish");
-          await sendIpc(["quit"], pipe);
+          returnRequestedAt = performance.now();
+          await sendIpc(["script-message", "enhanced-mpv-browser-return"], pipe);
+        } else if (event.stage === "return-request") {
+          await control("beginReturn");
+        } else if (event.stage === "return") {
+          assert.equal((await sendIpc(["get_property", "pause"], pipe)).data, true);
+          if (++returnAttempts === 1) {
+            await control("returnFailed");
+            assert.equal((await sendIpc(["get_property", "pause"], pipe)).data, false);
+            returnRequestedAt = performance.now();
+            await sendIpc(["script-message", "enhanced-mpv-browser-return"], pipe);
+          } else {
+            returnMs = Math.round(performance.now() - returnRequestedAt);
+            await control("returned");
+          }
         }
       };
+      const watchdog = setTimeout(() => { void sendIpc(["quit"], pipe); }, 15000);
       await launchPlanned({ action: "launchHandoff", handoffSource: source,
         intent: { candidates: candidates.map((item) => ({ ...item,
           headers: { Referer: fixture.appOrigin + "/watch", Origin: fixture.appOrigin } })) } },
       (event) => commands.push(receive(event)), {
         ipcPipe: pipe, allowLoopback: true, originStrategy: false, idleQuitGraceMs: 300,
         extraMpvArgs: ["--config-dir=" + path.resolve(__dirname, "../../mpv-config"), "--vo=null", "--ao=null"],
-      });
+      }).finally(() => clearTimeout(watchdog));
       await Promise.all(commands);
-      assert.deepEqual(stages, ["position", "position", "committed"]);
+      assert.deepEqual(stages, ["position", "position", "committed", "return-request", "return", "return-request", "return"]);
       assert.equal(mutedBefore, true);
       assert.equal(mutedAfter, false);
-      console.log(label + " confirmed motion, seek, matched commit and mute transition.");
+      console.log(label + " confirmed motion, seek, commit, return refusal and return acknowledgment (" + returnMs + " ms).");
     }
   } finally {
     await stop(fixture);

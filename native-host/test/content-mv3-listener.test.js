@@ -46,6 +46,34 @@ test("starting and stopping an MSE reader leaves the live producer running", asy
   assert.doesNotMatch(listenerBody(), /TAKEOVER_PAUSE|TAKEOVER_RESUME|mseFeed/);
 });
 
+test("return playback requires the original element and a seekable timestamp, and survives play rejection", async () => {
+  const video = Object.assign(new EventTarget(), { currentSrc: "https://media.test/movie.mp4",
+    isConnected: true, currentTime: 12, duration: 60, playbackRate: 1, readyState: 4,
+    paused: false, volume: 0.4, muted: false, pause() { this.paused = true; },
+    seekable: { length: 1, start: () => 4, end: () => 60 },
+    async play() { if (this.denied) throw Error("blocked"); this.paused = false; } });
+  const context = { deepVideos: () => [video], location: { href: "https://page.test/watch" },
+    performance: { now: () => 0 }, AbortController, setTimeout, clearTimeout, safeRuntimeSendMessage() {} };
+  const block = source.slice(source.indexOf("let relayFeeder"), source.indexOf("const titleDocumentStartedAt"));
+  require("node:vm").runInNewContext(block, context);
+  const send = (op, position = 12) => context.handoffMessage({ id: "a", src: video.currentSrc, op, position });
+  send("arm"); send("sample"); send("finish");
+  const back = (position) => context.returnPlayback({ id: "a", position });
+  assert.equal((await back(0)).ok, false);
+  context.location.href += "/next";
+  assert.equal((await back(30)).ok, false);
+  context.location.href = "https://page.test/watch";
+  video.denied = true;
+  assert.equal((await back(30)).ok, false);
+  assert.equal(video.currentTime, 12);
+  assert.equal(video.paused, true);
+  video.denied = false;
+  assert.equal((await back(31)).ok, true);
+  assert.equal(video.currentTime, 31);
+  assert.equal(video.paused, false);
+  assert.equal((await back(32)).ok, false);
+});
+
 test("handoff samples and pauses only the original advancing element, then restores it on cancellation", () => {
   const video = Object.assign(new EventTarget(), { currentSrc: "https://media.test/movie.mp4",
     isConnected: true, currentTime: 12, duration: 60, playbackRate: 1, readyState: 4,

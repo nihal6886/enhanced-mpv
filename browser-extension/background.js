@@ -195,6 +195,14 @@ const activeMseTabs = new Map();
 const MSE_START_TIMEOUT_MS = 5000;
 let activeLaunchPort = null;
 const pendingHandoffs = new Map();
+const returnOwners = new Map();
+
+function forgetBrowserReturn(tabId) {
+  const owner = returnOwners.get(tabId);
+  if (!owner) return;
+  returnOwners.delete(tabId);
+  void owner.frame("forget");
+}
 let playRequest = 0;
 const LATE_SUBTITLE_WATCH_MS = 9000;
 let lateSubtitleWatchSeq = 0;
@@ -754,6 +762,7 @@ function updateFrameGraphFromTracks(state, msg, sender) {
 const LAUNCH_TELEMETRY_TTL_MS = 90_000;
 function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   pendingHandoffs.get(tabId)?.release("cancel");
+  forgetBrowserReturn(tabId);
   const prev = tabState.get(tabId);
   const fresh = emptyState();
   fresh.generation = (Number(prev && prev.generation) || 0) + 1;
@@ -4827,6 +4836,7 @@ function beginHandoff(tabId, frameId, src) {
     release(op) {
       if (!owner.current()) return;
       pendingHandoffs.delete(tabId);
+      if (op === "finish") returnOwners.set(tabId, owner);
       void frame(op);
       if (op === "cancel") owner.stop?.();
     },
@@ -4856,6 +4866,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     const closePort = () => {
       if (lateWatch && activeLateSubtitleWatch === lateWatch) cancelLateSubtitleWatch(lateWatch);
       if (activeLaunchPort === port) activeLaunchPort = null;
+      if (handoff && returnOwners.get(plannedTabId) === handoff) forgetBrowserReturn(plannedTabId);
       try { if (port) port.disconnect(); } catch { /* already closed */ }
     };
     try {
@@ -4896,7 +4907,23 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           return;
         }
         if (handoff && message.event === "handoff") {
-          if (!handoff.current() || !message.launchId || message.launchId !== handoff.launchId) return;
+          if (!message.launchId || message.launchId !== handoff.launchId) return;
+          if (message.stage === "return-request") {
+            if (returnOwners.get(plannedTabId) === handoff) {
+              port.postMessage({ action: "handoffControl", op: "beginReturn", launchId: handoff.launchId });
+            }
+            return;
+          }
+          if (message.stage === "return") {
+            const resume = returnOwners.get(plannedTabId) === handoff && Number.isFinite(message.position)
+              ? handoff.frame("return", message.position) : Promise.resolve(null);
+            void resume.then((state) => {
+              try { port.postMessage({ action: "handoffControl", op: state?.ok ? "returned" : "returnFailed",
+                launchId: handoff.launchId }); } catch { /* player exited */ }
+            });
+            return;
+          }
+          if (!handoff.current()) return;
           const control = (op, data = {}) => port.postMessage({
             action: "handoffControl", op, launchId: handoff.launchId, ...data,
           });
@@ -4934,6 +4961,9 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
               return;
             }
             if (["failed", "failover", "ended"].includes(message.event)) { handoff.release("cancel"); return; }
+          }
+          if (message.event === "failover" && handoff && returnOwners.get(plannedTabId) === handoff) {
+            forgetBrowserReturn(plannedTabId);
           }
           sawEvent = true;
           handleLateSubtitleLaunchEvent(lateWatch, port, message);
@@ -4988,6 +5018,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         }
         if (mseAttempt?.stopLaunch === stopOwnedLaunch) mseAttempt.stopLaunch = null;
         handoff?.release("cancel");
+        if (handoff && returnOwners.get(plannedTabId) === handoff) forgetBrowserReturn(plannedTabId);
         const lastError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
         if (activeLaunchPort === port) activeLaunchPort = null;
         if (mseAttempt) stopMseRelay(plannedTabId, mseAttempt);
@@ -5390,6 +5421,7 @@ async function launch(tab, url, action, extra) {
   if (extra?.candidate?.url) void cookiesForUrl(extra.candidate.url).catch(() => {});
   const playing = action === "play" && Number.isInteger(tab?.id);
   const request = playing ? ++playRequest : playRequest;
+  if (playing) forgetBrowserReturn(tab.id);
   if (playing) for (const pending of pendingHandoffs.values()) pending.release("cancel");
   let owner = null;
   const sampled = extra?.sampledTabId === tab?.id ? extra?.player : null;
@@ -5516,6 +5548,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  forgetBrowserReturn(tabId);
   pendingHandoffs.get(tabId)?.release("cancel");
   cancelLateSubtitleWatch(tabId);
   const closing = tabState.get(tabId);
