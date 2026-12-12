@@ -5,7 +5,7 @@ const os = require("os");
 const path = require("path");
 const net = require("net");
 const { spawnSync } = require("child_process");
-const { findMpv, isNativeMpv } = require("./mpv-launcher");
+const { findMpv, isNativeMpv, processLooksLikeMpv } = require("./mpv-launcher");
 const players = require("./players");
 const installed = require("./installed");
 const { configDir, configPath, readConfig } = require("./config");
@@ -23,14 +23,7 @@ function mpvConfigDir() {
   if (isWindows()) {
     return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "mpv");
   }
-  if (isMacOS()) {
-    const xdg = path.join(os.homedir(), ".config", "mpv");
-    const mac = path.join(os.homedir(), ".mpv");
-    if (fs.existsSync(path.join(xdg, "mpv.conf"))) return xdg;
-    if (fs.existsSync(mac)) return xdg;
-    return xdg;
-  }
-  return path.join(os.homedir(), ".config", "mpv");
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "mpv");
 }
 
 function hostName() {
@@ -49,22 +42,8 @@ function nativeManifestCandidates() {
       "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\" + hostName(),
     ];
   }
-  if (isMacOS()) {
-    return [
-      path.join(home, "Library/Application Support/Google/Chrome/NativeMessagingHosts", name),
-      path.join(home, "Library/Application Support/Chromium/NativeMessagingHosts", name),
-      path.join(home, "Library/Application Support/Microsoft Edge/NativeMessagingHosts", name),
-      path.join(home, "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts", name),
-      path.join(home, "Library/Application Support/Mozilla/NativeMessagingHosts", name),
-    ];
-  }
-  return [
-    path.join(home, ".config/google-chrome/NativeMessagingHosts", name),
-    path.join(home, ".config/chromium/NativeMessagingHosts", name),
-    path.join(home, ".config/microsoft-edge/NativeMessagingHosts", name),
-    path.join(home, ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts", name),
-    path.join(home, ".mozilla/native-messaging-hosts", name),
-  ];
+  const firefox = isMacOS() ? "Library/Application Support/Mozilla/NativeMessagingHosts" : ".mozilla/native-messaging-hosts";
+  return [...require("./registration").manifestCandidates(), path.join(home, firefox, name)];
 }
 
 // The doctor report is meant to be copy-pasted into a bug report, so strip
@@ -157,7 +136,7 @@ function queryMpvDiagnostics(socketPath, timeoutMs = 500) {
     timer = setTimeout(finish, timeoutMs);
     timer.unref?.();
     socket.on("connect", () => {
-      for (const [property, key] of [["hwdec-current", "hwdecCurrent"], ["user-data/enhanced-mpv/tier", "governorTier"]]) {
+      for (const [property, key] of [["pid", "pid"], ["hwdec-current", "hwdecCurrent"], ["user-data/enhanced-mpv/tier", "governorTier"]]) {
         const request_id = nextId++;
         pending.set(request_id, key);
         socket.write(JSON.stringify({ command: ["get_property", property], request_id }) + "\n");
@@ -248,11 +227,12 @@ function collectReport(deps = {}) {
   // is the closest thing to an "IPC path" the doctor can report.
   const registryFile = players.registryPath();
   const recordedPlayers = players.readRegistry(registryFile);
-  const livePlayers = recordedPlayers.launches.filter((entry) => players.isLive(entry));
+  const livePlayers = recordedPlayers.launches.filter((entry) => players.isLive(entry, { processLooksLikeMpv }));
   const ipc = livePlayers.length ? livePlayers[livePlayers.length - 1].pipe : registryFile;
   let ipcWritable = true;
   try {
     fs.mkdirSync(path.dirname(registryFile), { recursive: true });
+    fs.accessSync(path.dirname(registryFile), fs.constants.W_OK);
   } catch {
     ipcWritable = false;
   }
@@ -262,9 +242,11 @@ function collectReport(deps = {}) {
     }
     return { path: entry, ok: fs.existsSync(entry) };
   });
+  if (!manifests.some((manifest) => manifest.ok)) warnings.push("No registered browser host found. Re-run the installer for this user.");
+  if (!ipcWritable) warnings.push("The player registry directory needs write access for this user.");
   const report = {
     ok: Boolean(mpv && isNativeMpv(mpv) && node && modernz && install.ok),
-    error: !mpv ? "Native mpv.exe/mpv.com was not found"
+    error: !mpv ? "mpv was not found. Set MPV_PATH to the installed player executable."
       : (!isNativeMpv(mpv) ? "Resolved player is not native mpv"
         : (!modernz ? "ModernZ Lua/config/icon font are not installed"
           : (!install.ok ? "Installed scripts differ from this checkout (re-run the installer)" : null))),
@@ -320,10 +302,11 @@ async function main() {
   const report = collectReport();
   const livePlayers = Array.isArray(report.livePlayers) ? report.livePlayers : [];
   const ipc = livePlayers.length > 0;
-  report.ipcAlive = ipc;
   report.mpvRuntime = ipc
     ? await queryMpvDiagnostics(livePlayers[livePlayers.length - 1].pipe)
     : { hwdecCurrent: null, governorTier: null };
+  report.ipcAlive = ipc && report.mpvRuntime.pid === livePlayers[livePlayers.length - 1].pid;
+  if (ipc && !report.ipcAlive) report.warnings.push("Recorded player did not confirm its PID over IPC. Launch a new player.");
   const lines = [
     "Enhanced MPV doctor",
     "===================",

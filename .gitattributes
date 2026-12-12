@@ -7,3 +7,4 @@
 # mpv config files are line-oriented and read by tests that anchor on "$";
 # windows-latest checks out with core.autocrlf=true, so force LF here too.
 *.conf text eol=lf
+*.sh text eol=lf

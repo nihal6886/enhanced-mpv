@@ -209,7 +209,7 @@ async function livePlayerState(state, deps = {}) {
   if (!players.isLive(state, check)) return false;
   try {
     const reply = await ipcSend(["get_property", "pid"], state.pipe, 500);
-    return Boolean(reply && reply.error === "success");
+    return Boolean(reply && reply.error === "success" && Number(reply.data) === state.pid);
   } catch {
     return false;
   }
@@ -1472,7 +1472,6 @@ async function holdFallbackPlayer(fallback, deps = {}) {
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
 // three candidates; the click path then reads only non-secret cache data.
 // Bounded standby sequence: one pipe per pre-warmed player, unique per host run.
-let standbySeq = 0;
 
 // Lazy prewarm: while the user is actively watching, the extension asks the
 // host to have one hidden, idling mpv ready so the next click only needs a
@@ -1485,7 +1484,7 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
   const registryFile = players.registryPath(deps);
   const mpvBin = (deps.findMpv || findMpv)();
   if (!mpvBin) return { ok: false, error: null, skipped: "no_mpv", command: [] };
-  const standbyPipe = deps.standbyPipe || resolveCache.uniqueIpcPipe(process.pid, ++standbySeq);
+  const standbyPipe = deps.standbyPipe || resolveCache.uniqueIpcPipe(process.pid, ++launchSeq);
   // A reused standby must be option-identical to a cold spawn: the same subtitle
   // auto-selection and the same lavf fast-start appends, or a warm click would
   // play without subtitles and without the bounded probesize/analyzeduration
@@ -3071,6 +3070,7 @@ function scheduleStartupSweep(deps = {}) {
       sweep({ synthesizedMasterTtlMs: config().synthesizedMasterTtlMs });
     } catch { /* best effort */ }
     cleanStaleTempSubs(deps.subtitleDir);
+    void (deps.sweepSockets || require("./posix-sockets").sweepStaleSockets)().catch(() => {});
   }, STARTUP_SWEEP_DELAY_MS);
   if (timer && typeof timer.unref === "function") timer.unref();
   return timer;

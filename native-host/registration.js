@@ -50,7 +50,15 @@ const CHROME_REG_KEYS = buildRegistryKeys().chromium;
 // Where a Native Messaging manifest for Chromium may live: next to the compiled
 // host, in the legacy install.ps1 folder, or inside the source checkout.
 function manifestCandidates() {
-  return buildManifestPaths().chromium;
+  if (isWindows()) return buildManifestPaths().chromium;
+  const home = require("os").homedir();
+  const base = isMacOS() ? path.join(home, "Library/Application Support")
+    : process.env.XDG_CONFIG_HOME || path.join(home, ".config");
+  const browsers = isMacOS()
+    ? ["Google/Chrome", "Chromium", "Google/Chrome Canary", "Microsoft Edge", "BraveSoftware/Brave-Browser", "Vivaldi"]
+    : ["google-chrome", "chromium", "google-chrome-unstable", "microsoft-edge", "microsoft-edge-dev",
+      "BraveSoftware/Brave-Browser", "vivaldi"];
+  return browsers.map((browser) => path.join(base, browser, "NativeMessagingHosts", HOST_NAME + ".json"));
 }
 
 function registryManifestPaths() {
@@ -185,4 +193,4 @@ function registerId(extensionId) {
   };
 }
 
-module.exports = { HOST_NAME, buildRegistryKeys, buildManifestPaths, registerId };
+module.exports = { HOST_NAME, buildRegistryKeys, buildManifestPaths, manifestCandidates, registerId };

@@ -18,7 +18,7 @@ const {
   normalizeHeaderMap,
 } = require("./sanitizer");
 const { FAST_START_OPTIONS } = require("./mpv-options");
-const { isWindows, isLinux } = require("./platform");
+const { isWindows } = require("./platform");
 
 
 const TEMP_SUB_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -112,7 +112,9 @@ function resolveMpvBin() {
     }
   }
   
-  const guesses = ["/usr/bin/mpv", "/usr/local/bin/mpv", "/opt/homebrew/bin/mpv"];
+  const guesses = ["/usr/bin/mpv", "/usr/local/bin/mpv", "/opt/homebrew/bin/mpv",
+    "/Applications/mpv.app/Contents/MacOS/mpv", "/var/lib/flatpak/exports/bin/io.mpv.Mpv",
+    path.join(require("os").homedir(), ".local/share/flatpak/exports/bin/io.mpv.Mpv")];
   const foundUnix = guesses.find((p) => fs.existsSync(p));
   if (foundUnix) {
     cachedMpvBin = foundUnix;
@@ -275,7 +277,7 @@ function isNativeMpv(bin) {
   const value = String(bin || "");
   // Split on both separators so Windows paths are recognised on every host OS.
   const base = value.split(/[\\/]/).pop();
-  return /^(?:enhanced-)?mpv(?:\.exe|\.com)?$/i.test(base)
+  return /^(?:(?:enhanced-)?mpv(?:\.exe|\.com)?|io\.mpv\.Mpv|mpv(?:[-.][a-z0-9._-]+)?\.AppImage)$/i.test(base)
     && !/(^|[\\/])mpv\.net([\\/]|$)/i.test(value);
 }
 
@@ -348,18 +350,21 @@ function isProcessAlive(pid) {
 
 // Guard against PID reuse: only treat a recorded PID as ours when the process
 // image is still an mpv binary.
-function processLooksLikeMpv(pid) {
+function processLooksLikeMpv(pid, deps = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const platform = deps.platform || process.platform;
+  const run = deps.spawnSync || spawnSync;
   try {
-    if (isLinux()) {
-      const cmd = fs.readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0")[0] || "";
-      return isNativeMpv(cmd);
+    if (platform === "linux") {
+      const exe = (deps.readlinkSync || fs.readlinkSync)("/proc/" + pid + "/exe");
+      return isNativeMpv(exe.replace(/ \(deleted\)$/, ""));
     }
-    if (isWindows()) {
-      const r = spawnSync("tasklist", ["/FI", "PID eq " + pid, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 2000 });
+    if (platform === "win32") {
+      const r = run("tasklist", ["/FI", "PID eq " + pid, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 2000 });
       const name = ((r.stdout || "").match(/^"([^"]+)"/m) || [])[1] || "";
       return isNativeMpv(name);
     }
-    const r = spawnSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8", timeout: 2000 });
+    const r = run("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8", timeout: 2000 });
     return isNativeMpv((r.stdout || "").trim());
   } catch {
     return false;
