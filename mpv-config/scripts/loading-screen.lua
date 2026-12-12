@@ -63,6 +63,7 @@ pcall(function() overlay.z = 2000 end)
 local last_overlay_data, last_res_x, last_res_y
 local timer, started, minimum_visible_until, max_visible_deadline
 local arm_cold
+local browser_startup = os.getenv("ENHANCED_MPV_HANDOFF") == "1"
 -- Forward-declared: frame_arrived() runs before the helpers are defined below.
 local restore_titlebar
 local start_file_seen = false
@@ -411,6 +412,7 @@ local function cleanup()
     raw_stage_status = ""
 end
 local function on_end_file(event)
+    browser_startup = false
     -- Replacing a paused prewarm item or a fast 403/404 emits end-file during a
     -- launch. Keep the launch overlay armed across those failures; it clears on
     -- the first real frame, so a rapid error never leaves a black window.
@@ -810,6 +812,10 @@ local function reset_trail(cx, cy)
 end
 
 arm_cold = function(restart)
+    if browser_startup then
+        if restart then trace("browser owns startup") end
+        return
+    end
     cold_armed = true
     if visible and timer and not restart then return end
     reveal_pinned = false

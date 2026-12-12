@@ -28,6 +28,10 @@ async function main() {
       const commands = [];
       let mutedBefore, mutedAfter, returnRequestedAt, returnMs;
       let returnAttempts = 0;
+      let loaderPaints = 0;
+      let loaderBypasses = 0;
+      const launchAt = performance.now();
+      let commitMs;
       const receive = async (event) => {
         if (event.event !== "handoff") return;
         if (event.stage === "position") assert.equal(event.advancing, true);
@@ -40,6 +44,7 @@ async function main() {
         } else if (event.stage === "position") {
           await control("commit", event.position);
         } else if (event.stage === "committed") {
+          commitMs = Math.round(performance.now() - launchAt);
           mutedAfter = (await sendIpc(["get_property", "mute"], pipe)).data;
           await control("finish");
           returnRequestedAt = performance.now();
@@ -65,12 +70,26 @@ async function main() {
           headers: { Referer: fixture.appOrigin + "/watch", Origin: fixture.appOrigin } })) } },
       (event) => commands.push(receive(event)), {
         ipcPipe: pipe, allowLoopback: true, originStrategy: false, idleQuitGraceMs: 300,
-        extraMpvArgs: ["--config-dir=" + path.resolve(__dirname, "../../mpv-config"), "--vo=null", "--ao=null"],
+        extraMpvArgs: ["--config-dir=" + path.resolve(__dirname, "../../mpv-config"),
+          "--vo=null", "--ao=null", "--msg-level=loading_screen=info"],
+        spawn(bin, args, options) {
+          const child = require("node:child_process").spawn(bin, args, options);
+          for (const input of [child.stdout, child.stderr].filter(Boolean)) {
+            require("node:readline").createInterface({ input }).on("line", (line) => {
+              if (line.includes("enhanced-mpv-loading:") && line.endsWith("overlay visible")) loaderPaints++;
+              if (line.includes("enhanced-mpv-loading:") && line.endsWith("browser owns startup")) loaderBypasses++;
+            });
+          }
+          return child;
+        },
       }).finally(() => clearTimeout(watchdog));
       await Promise.all(commands);
       assert.deepEqual(stages, ["position", "position", "committed", "return-request", "return", "return-request", "return"]);
       assert.equal(mutedBefore, true);
       assert.equal(mutedAfter, false);
+      assert.equal(loaderPaints, 0, "the aligned entry must reveal directly");
+      assert.equal(loaderBypasses, 1, "the loader must observe exactly one browser-owned entry");
+      console.log(JSON.stringify({ label, commitMs, loaderPaints, loaderBypasses }));
       console.log(label + " confirmed motion, seek, commit, return refusal and return acknowledgment (" + returnMs + " ms).");
     }
   } finally {

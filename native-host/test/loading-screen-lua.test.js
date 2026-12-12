@@ -16,6 +16,12 @@ const assetsLua = fs.readFileSync(
   path.join(ROOT, "mpv-config", "scripts", "script-modules", "sticker-assets.lua"), "utf8");
 const lines = source.split(/\r?\n/);
 
+test("browser-owned startup bypasses the curtain only through the first entry", () => {
+  const arm = source.slice(source.indexOf("arm_cold = function(restart)"), source.indexOf('mp.register_event("start-file"'));
+  assert.match(arm, /if browser_startup then[\s\S]*?return\s+end\s+cold_armed = true/);
+  assert.match(source, /local function on_end_file\(event\)\s+browser_startup = false/);
+});
+
 test("loading-screen paints the warm off-white canvas with non-FF alpha while armed", () => {
   const index = lines.findIndex((line) => line.includes("\\p1}m 0 0"));
   assert.ok(index > 0, "full-screen canvas event not found");
