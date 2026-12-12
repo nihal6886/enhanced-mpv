@@ -55,7 +55,7 @@ async function recordLaunch({ drive, early, rungs = 1 }) {
       intent: { candidates: [], nowPlaying: { height: 1080 } },
       prefs: {},
     }, (event) => {
-      if (drive && event.event === "started") setImmediate(() => drive(io));
+      if (drive && event.event === "started") queueMicrotask(() => drive(io));
     }, {
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => {
@@ -72,6 +72,7 @@ async function recordLaunch({ drive, early, rungs = 1 }) {
       pollMs: 60,
       noFrameTimeoutMs: 100,
       retireTimeoutMs: 10,
+      registryFile: path.join(dir, "players.json"),
       telemetryPath,
     });
     const text = fs.readFileSync(telemetryPath, "utf8");

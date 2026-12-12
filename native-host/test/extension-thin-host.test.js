@@ -172,6 +172,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
     sandbox,
     { filename: "token-horizon.js" }
   );
+  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/browser-subtitles.js"), "utf8"), sandbox);
   vm.runInContext(code, sandbox, { filename: "background.js" });
 
   return {
@@ -188,6 +189,53 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
     runtimeBroadcasts,
   };
 }
+
+it("keeps the frame playing until a matching native launch aligns and acknowledges its commit", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://page.test/watch" };
+  const src = "https://media.test/movie.mp4";
+  const frameOps = [];
+  h.bg.chrome.tabs.sendMessage = async (_id, msg, target) => {
+    if (msg.type !== "playbackHandoff") return null;
+    assert.equal(target.frameId, 3);
+    frameOps.push(msg.op);
+    return { ok: true, paused: msg.op === "sample", position: 15, duration: 60, muted: true };
+  };
+  const owner = h.bg.beginHandoff(tab.id, 3, src);
+  const result = h.bg.openLaunchPort({ action: "launchHandoff", intent: { tabId: tab.id, candidates: [] } },
+    null, null, null, owner);
+  const port = h.ports[0];
+  const launchId = "planned-1";
+  port.emit({ event: "planned", launchId });
+  port.emit({ event: "started", launchId, pid: 1 });
+  port.emit({ event: "first-frame", launchId, ms: 10 });
+  port.emit({ event: "handoff", launchId: "old", stage: "position", position: 15 });
+  assert.equal(h.sessionStore.launchStatus.state, "aligning");
+  assert.equal(h.sessionStore.launchStatus.firstFrameMs, 10);
+  assert.deepEqual(frameOps, []);
+  port.emit({ event: "handoff", launchId, stage: "position", position: 15 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(port.posted.at(-1).op, "commit");
+  assert.equal(port.posted.at(-1).muted, true);
+  port.emit({ event: "handoff", launchId, stage: "committed" });
+  assert.equal((await result).result.ok, true);
+  assert.equal(h.sessionStore.launchStatus.state, "playing");
+  assert.deepEqual(frameOps, ["sample", "finish"]);
+  assert.equal(port.posted.at(-1).op, "finish");
+});
+
+it("cancels a pending handoff on failover without pausing the page", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const owner = h.bg.beginHandoff(42, 0, "https://media.test/movie.mp4");
+  const result = h.bg.openLaunchPort({ action: "launchHandoff", intent: { tabId: 42 } }, null, null, null, owner);
+  const port = h.ports[0];
+  port.emit({ event: "planned", launchId: "planned-2" });
+  port.emit({ event: "failover", launchId: "planned-2" });
+  assert.equal((await result).result.code, "HANDOFF_CANCELLED");
+  assert.equal(h.sessionStore.launchStatus.code, "HANDOFF_CANCELLED");
+  assert.deepEqual(h.tabMessages.map((m) => m.msg.op), ["cancel"]);
+  assert.equal(port.disconnected, true);
+});
 
 function createPopupHarness({
   launchResponse = { result: { ok: true } },
@@ -232,8 +280,8 @@ function createPopupHarness({
       style: {},
       classList: makeClassList(),
       addEventListener: (event, listener) => listeners.set(event, listener),
-      dispatch: (event, target) => listeners.get(event)?.({
-        target, preventDefault() {}, stopPropagation() {},
+      dispatch: (event, target, key) => listeners.get(event)?.({
+        target, key, preventDefault() {}, stopPropagation() {},
       }),
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -1348,8 +1396,8 @@ describe("Card 5: popup go() pending state and parallel awaits", () => {
 
     assert.equal(pendingVisibleAtFirstAwait, true);
     assert.equal(tabsQueryCount, 1);
-    assert.ok(events.indexOf("audioTrack") < events.indexOf("pauseFrame"), "audioTrack probe should start before pauseFrame finishes");
-    assert.ok(events.indexOf("getState") < events.indexOf("pauseFrame"), "getState should start before pauseFrame finishes");
+    assert.ok(events.includes("audioTrack") && events.includes("getState") && events.includes("collectFrames"));
+    assert.equal(events.includes("pauseFrame"), false, "the worker owns the pause");
     assert.equal(events[events.length - 1], "launch");
   });
 });
@@ -1399,12 +1447,12 @@ describe("Popup UI polish", () => {
   const subB = { url: "https://media.example/fr.vtt", label: 'French "CC"', language: "fr" };
   const subC = { url: "https://media.example/es.vtt", language: "es" };
 
-  for (const [path, video, playPause] of [
-    ["targeted script", { src: videoB.url }, "pausePlaybackFrame"],
-    ["targeted message", {}, "pauseVideos:5"],
-    ["tab-wide message", null, "pauseVideos:tab"],
+  for (const [path, video] of [
+    ["identified player", { src: videoB.url }],
+    ["unidentified player", {}],
+    ["empty frame", null],
   ]) {
-    it(`collects resume data without pausing on Queue and preserves Play's ${path}`, async () => {
+    it(`samples ${path} once and delegates ownership to the worker`, async () => {
       for (const action of ["queue", "play"]) {
         const p = createPopupHarness({ getStateResponse: { videos: [videoA, videoB], subs: [] } });
         await p.popup.load();
@@ -1435,10 +1483,11 @@ describe("Popup UI polish", () => {
         assert.equal(launch.start, video ? 40 : undefined);
         assert.equal(launch.duration, video ? 120 : undefined);
         assert.equal(collected, 1);
-        assert.deepEqual(pauses, action === "play" ? ["TAKEOVER_PAUSE", playPause] : []);
+        assert.deepEqual(pauses, []);
+        assert.equal(launch.player?.frameId, video ? 5 : undefined);
         assert.equal(
           p.elements.get("firstLaunchStep").textContent,
-          action === "play" ? "Pausing browser player" : "Reading playback position",
+          "Reading playback position",
         );
       }
     });
@@ -1454,6 +1503,13 @@ describe("Popup UI polish", () => {
     const videos = p.elements.get("videos");
     const subs = p.elements.get("subs");
     const radios = (list) => list.querySelectorAll('input[type="radio"]');
+    const first = radios(videos)[0];
+    p.popup.renderList(videos, [videoA, videoB, videoC], "", "video-stream");
+    assert.equal(radios(videos)[0], first);
+    videos.dispatch("keydown", first, "End");
+    assert.equal(radios(videos)[2].checked, true);
+    videos.dispatch("keydown", radios(videos)[2], "Home");
+    assert.equal(first.checked, true);
     radios(videos)[1].checked = true;
     radios(subs)[1].checked = true;
     radios(subs)[1].focus();
@@ -1568,7 +1624,7 @@ describe("Popup UI polish", () => {
     });
     await p.popup.load();
     await p.popup.go("play");
-    assert.deepEqual(p.announcementChanges, ["Pausing browser player", error.error]);
+    assert.deepEqual(p.announcementChanges, ["Reading playback position", error.error]);
     assert.equal(p.elements.get("errorBox").hidden, false);
   });
 });

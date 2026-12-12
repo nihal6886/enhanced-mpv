@@ -26,6 +26,7 @@ const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const LATE_SUBTITLE_SESSION_MS = 18000;
 const lateSubtitleSessions = new Map();
+const handoffSessions = new Map();
 
 // Bounded, anonymized launch telemetry: feature vectors and outcomes only. No
 // URL, header, cookie or token is ever written; the offline calibrator reads it.
@@ -56,188 +57,11 @@ function appendLaunchTelemetry(record, deps = {}) {
   return target;
 }
 
-const HOST_NAME = "com.enhanced.mpv.host";
-
-function buildRegistryKeys(hostName = HOST_NAME) {
-  const chromium = [
-    "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + hostName,
-    "HKCU\\Software\\Chromium\\NativeMessagingHosts\\" + hostName,
-    "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\" + hostName,
-    "HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\" + hostName,
-  ];
-  const firefox = "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\" + hostName;
-  return {
-    chromium,
-    firefox,
-    all: [...chromium, firefox],
-  };
-}
-
-function buildManifestPaths({
-  hostName = HOST_NAME,
-  execDir = path.dirname(process.execPath),
-  userConfigDir = configDir(),
-  moduleDir = __dirname,
-} = {}) {
-  const dirs = [
-    path.join(execDir, "manifests"),
-    path.join(userConfigDir, "native-messaging"),
-    path.join(moduleDir, "manifests"),
-  ];
-  const chromium = [];
-  const firefox = [];
-  for (const dir of dirs) {
-    chromium.push(path.join(dir, hostName + ".chrome.json"));
-    chromium.push(path.join(dir, "chrome.json"));
-    firefox.push(path.join(dir, hostName + ".firefox.json"));
-    firefox.push(path.join(dir, "firefox.json"));
-  }
-  return { chromium, firefox };
-}
-
-const CHROME_REG_KEYS = buildRegistryKeys().chromium;
+const { HOST_NAME, buildRegistryKeys, buildManifestPaths, registerId } = require("./registration");
 
 function writeOut(obj) {
   const buf = encodeMessage(obj);
   fs.writeSync(1, buf);
-}
-
-// Where a Native Messaging manifest for Chromium may live: next to the compiled
-// host, in the legacy install.ps1 folder, or inside the source checkout.
-function manifestCandidates() {
-  return buildManifestPaths().chromium;
-}
-
-function registryManifestPaths() {
-  if (!isWindows()) return [];
-  const out = [];
-  for (const key of CHROME_REG_KEYS) {
-    const r = spawnSync("reg", ["query", key, "/ve"], { encoding: "utf8", windowsHide: true });
-    if (r.status !== 0 || !r.stdout) continue;
-    const m = /REG_SZ\s+(\S.*?)\s*$/m.exec(r.stdout);
-    if (m && m[1]) out.push(m[1].trim());
-  }
-  return out;
-}
-
-function readManifest(file) {
-  if (!fs.existsSync(file)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function manifestHasOrigin(file, origin) {
-  const data = readManifest(file);
-  return Boolean(data && Array.isArray(data.allowed_origins) && data.allowed_origins.includes(origin));
-}
-
-function linkOneManifest(file, origin) {
-  const data = readManifest(file);
-  if (!data) return false;
-  if (!Array.isArray(data.allowed_origins)) data.allowed_origins = [];
-  if (data.allowed_origins.includes(origin)) return true;
-  data.allowed_origins.push(origin);
-  try {
-    fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function psQuote(value) {
-  return "'" + String(value).replace(/'/g, "''") + "'";
-}
-
-// Native OS Yes/No dialog. Fails closed: if the platform helper is missing, the
-// session is non-interactive, or anything errors, we return false and leave the
-// Native Messaging manifest untouched.
-function confirmWithOS(message, title) {
-  try {
-    if (isWindows()) {
-      const script = [
-        "Add-Type -AssemblyName System.Windows.Forms;",
-        "$r=[System.Windows.Forms.MessageBox]::Show(" + psQuote(message) + "," + psQuote(title) +
-          ",[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning);",
-        "if($r -eq [System.Windows.Forms.DialogResult]::Yes){exit 0}else{exit 1}",
-      ].join(" ");
-      const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script], { windowsHide: true, timeout: 120000 });
-      return r.status === 0;
-    }
-    if (isMacOS()) {
-      const script = "display dialog " + JSON.stringify(message) + " with title " + JSON.stringify(title) +
-        ' buttons {"Cancel", "Link"} default button "Link" cancel button "Cancel"';
-      const r = spawnSync("osascript", ["-e", script], { timeout: 120000 });
-      return r.status === 0;
-    }
-    const zenity = spawnSync("zenity", ["--title", title, "--question", "--text", message, "--ok-label=Link", "--cancel-label=Cancel"], { timeout: 120000 });
-    if (zenity.error || zenity.status === null) {
-      const kdialog = spawnSync("kdialog", ["--title", title, "--warningyesno", message, "--yes-label", "Link", "--no-label", "Cancel"], { timeout: 120000 });
-      return kdialog.status === 0;
-    }
-    return zenity.status === 0;
-  } catch {
-    return false;
-  }
-}
-
-// Idempotently write "chrome-extension://<id>/" into every discovered Chromium
-// Native Messaging manifest so the user never has to paste their extension id.
-// The id is validated strictly and the user must confirm through a native OS
-// prompt before any manifest is modified.
-function registerId(extensionId) {
-  const id = String(extensionId || "")
-    .trim()
-    .replace(/^chrome-extension:\/\//, "")
-    .replace(/\/$/, "");
-  if (!/^[a-p]{32}$/.test(id)) {
-    return { ok: false, error: "invalid extension id", code: "BAD_ID", command: [] };
-  }
-  const origin = "chrome-extension://" + id + "/";
-  const targets = [...new Set([...registryManifestPaths(), ...manifestCandidates()])];
-  const existing = targets.filter((file) => fs.existsSync(file));
-
-  // Already linked everywhere: nothing to modify, so skip the prompt entirely.
-  if (existing.length > 0 && existing.every((file) => manifestHasOrigin(file, origin))) {
-    try {
-      writeConfig({ extensionId: id });
-    } catch {
-      // non-fatal
-    }
-    return { ok: true, error: null, code: "OK", extensionId: id, updated: existing, command: [] };
-  }
-
-  const ok = confirmWithOS(
-    "Link this browser extension to Enhanced MPV?\n\n" +
-      "Extension ID: " + id + "\n\n" +
-      "This adds \"" + origin + "\" to the Native Messaging manifest so the " +
-      "extension can launch mpv. Only continue if you started this yourself.",
-    "Enhanced MPV — Register browser extension"
-  );
-  if (!ok) {
-    return { ok: false, error: "registration declined", code: "DECLINED", extensionId: id, updated: [], command: [] };
-  }
-
-  const updated = [];
-  for (const file of targets) {
-    if (linkOneManifest(file, origin)) updated.push(file);
-  }
-  try {
-    writeConfig({ extensionId: id });
-  } catch {
-    // non-fatal: linking still succeeded where it could
-  }
-  return {
-    ok: updated.length > 0,
-    error: updated.length ? null : "no native messaging manifest found",
-    code: updated.length ? "OK" : "NO_MANIFEST",
-    extensionId: id,
-    updated,
-    command: [],
-  };
 }
 
 // Loopback MSE relays started by an `mseStart` action, keyed by their token so
@@ -300,6 +124,12 @@ async function handle(msg, deps = {}) {
     }
     case "launch":
       return launchThin(msg);
+    case "handoffControl": {
+      const session = handoffSessions.get(msg.launchId);
+      const ok = session ? await session.control(msg).catch(() => false) : false;
+      return { handoffReply: true, ok };
+    }
+    case "launchHandoff":
     case "launchPlan":
       // The real router is injected only at the host entry point. Unit tests
       // and embedded callers pass their own fake, so a test run can never touch
@@ -386,7 +216,7 @@ async function livePlayerState(state, deps = {}) {
   if (!players.isLive(state, check)) return false;
   try {
     const reply = await ipcSend(["get_property", "pid"], state.pipe, 500);
-    return Boolean(reply && reply.error === "success");
+    return Boolean(reply && reply.error === "success" && Number(reply.data) === state.pid);
   } catch {
     return false;
   }
@@ -1649,7 +1479,6 @@ async function holdFallbackPlayer(fallback, deps = {}) {
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
 // three candidates; the click path then reads only non-secret cache data.
 // Bounded standby sequence: one pipe per pre-warmed player, unique per host run.
-let standbySeq = 0;
 
 // Lazy prewarm: while the user is actively watching, the extension asks the
 // host to have one hidden, idling mpv ready so the next click only needs a
@@ -1662,7 +1491,7 @@ async function prewarmStandbyPlayer(msg, deps = {}) {
   const registryFile = players.registryPath(deps);
   const mpvBin = (deps.findMpv || findMpv)();
   if (!mpvBin) return { ok: false, error: null, skipped: "no_mpv", command: [] };
-  const standbyPipe = deps.standbyPipe || resolveCache.uniqueIpcPipe(process.pid, ++standbySeq);
+  const standbyPipe = deps.standbyPipe || resolveCache.uniqueIpcPipe(process.pid, ++launchSeq);
   // A reused standby must be option-identical to a cold spawn: the same subtitle
   // auto-selection and the same lavf fast-start appends, or a warm click would
   // play without subtitles and without the bounded probesize/analyzeduration
@@ -2020,7 +1849,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   ));
   // Every plan fallback is a fresh player: no player.json attach/handoff, and
   // the port stays open for as long as that player runs.
-  const startThinFallback = (fallbackMsg) =>
+  const handoff = msg.action === "launchHandoff";
+  const startThinFallback = (fallbackMsg) => handoff
+    ? { ok: false, code: "HANDOFF_CANCELLED", error: "The browser kept playback." } :
     (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
   const finishThinFallback = async (fallback) => {
     await holdFallbackPlayer(fallback, deps);
@@ -2122,6 +1953,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Strategy memory is keyed by the origin that actually serves the stream and
   // by the arm that leads the ladder. The planner already wrote both fields;
   // a ladder supplied by the extension falls back to classifying its primary.
+  if (handoff && (plan.primary.url !== msg.handoffSource ||
+      !validated.intent.candidates.some((item) => item.url === msg.handoffSource))) {
+    for (const file of synthesizedMasterPathsForPlan(plan)) unlinkSynthesizedMaster(file);
+    send("failed", { code: "HANDOFF_CANCELLED", reason: "The selected source changed. Playback continues in the browser." });
+    return { ok: false, code: "HANDOFF_CANCELLED", events };
+  }
   let strategyOutcome = null;
   if (strategy) {
     try {
@@ -2211,6 +2048,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }).catch(() => [])
     : null;
 
+  let snapshot = null;
   let primaryRelayToken = null;
   const primaryNeedsManifestRelay =
     plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true;
@@ -2251,6 +2089,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
   }
   const stopPrimaryRelay = () => {
+    snapshot?.close();
+    snapshot = null;
     if (!primaryRelayToken) return;
     const token = primaryRelayToken;
     primaryRelayToken = null;
@@ -2276,6 +2116,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
   const registryFile = players.registryPath(deps);
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
+  if (handoff) extraArgs.push("--mute=yes", "--window-minimized=yes", "--focus-on=never");
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
   // Promotable headers become global CLI flags so every nested request the
@@ -2393,13 +2234,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     firstFailedRung ||= { reason: rungFailureReason(rung.reason, rung.httpStatus), httpStatus: rung.httpStatus };
   };
   const failoverTargets = new Set();
-  const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
+
   // A pre-warmed standby player is already running and only needs the ladder
   // loaded over its pipe. An hls-synthesized master is a host-owned local file
   // in os.tmpdir(): the standby is spawned with load-unsafe-playlists and the
   // file+http protocol whitelist, so it can open that master and its remote
   // children exactly like a cold planned spawn.
-  const standbyUsable = cfg.keepWarm !== false && !primaryRelayToken;
+  const standbyUsable = !handoff && cfg.keepWarm !== false && !primaryRelayToken;
   if (standbyUsable && (!deps.spawn || deps.standbyPipe)) {
     // Read the standby under the registry lock: a concurrent prewarm or launch
     // must not hand back a record that is already being retired.
@@ -2585,13 +2426,19 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     return failedToStart("Could not retire the previous player");
   }
 
+  if (planSource === "probe" && !primaryNeedsManifestRelay && isSynthesizedEntry(plan.primary)) {
+    snapshot = await (deps.serveVodSnapshot || require("./vod-snapshot").serveVodSnapshot)(
+      plan, validated.allowLoopback).catch(() => null);
+    if (snapshot) plan.primary.url = snapshot.url;
+  }
+  const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
   let child;
   try {
     child = (deps.spawn || spawn)(mpvBin, [...args, ...ladderArgs], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: false,
       shell: false,
-      env: { ...process.env, ENHANCED_MPV_LADDER: "1" },
+      env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0" },
     });
   } catch {
     stopAudioRelays();
@@ -2620,7 +2467,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       players.writeRegistry(registryFile, registry);
     }, deps).catch(() => {});
   };
+  let handoffTimer;
   const releaseOwned = () => {
+    clearTimeout(handoffTimer);
+    handoffSessions.delete(plannedId);
     if (childExited) return;
     childExited = true;
     cancelLateSubtitleSession(plannedId);
@@ -2638,6 +2488,31 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
     releaseOwned();
   };
+  if (handoff) {
+    const cancel = () => {
+      if (!childExited) child.kill();
+    };
+    let committed = false;
+    handoffTimer = setTimeout(cancel, 12000);
+    handoffSessions.set(plannedId, {
+      cancel,
+      markCommitted() { committed = true; },
+      async control(message) {
+        if (message.op === "cancel") { cancel(); return true; }
+        if (message.op === "finish" && committed) {
+          clearTimeout(handoffTimer);
+          handoffSessions.delete(plannedId);
+          return true;
+        }
+        if (!["align", "commit"].includes(message.op) || !Number.isFinite(message.position) ||
+            message.position < 0 || committed || childExited) return false;
+        const reply = await (deps.sendIpc || sendIpc)(["script-message", "enhanced-mpv-handoff",
+          message.op, String(message.position), message.muted === true ? "yes" : "no",
+          String(Number.isFinite(message.volume) ? Math.max(0, Math.min(1, message.volume)) : 1)], ipcPipe, 650);
+        return reply?.error === "success";
+      },
+    });
+  }
   child.once("exit", (code) => {
     observedExit = true;
     flushOutput();
@@ -2789,7 +2664,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // computed from this instead of being inferred from the plan alone.
   const handleMarker = (marker) => {
     if (!marker || typeof marker !== "object") return;
-    if (marker.event === "first-frame") emitFirstFrame(marker.ms);
+    if (handoff && marker.event === "handoff") {
+      if (marker.stage === "committed") handoffSessions.get(plannedId)?.markCommitted();
+      send("handoff", marker);
+    } else if (marker.event === "first-frame") emitFirstFrame(marker.ms);
     else if (marker.event === "failover") emitFailover(marker.from, marker.to, marker.reason, marker.position);
     else if (marker.event === "telemetry") {
       const rung = rungs[currentRung];
@@ -3248,6 +3126,7 @@ function scheduleStartupSweep(deps = {}) {
       sweep({ synthesizedMasterTtlMs: config().synthesizedMasterTtlMs });
     } catch { /* best effort */ }
     cleanStaleTempSubs(deps.subtitleDir);
+    void (deps.sweepSockets || require("./posix-sockets").sweepStaleSockets)().catch(() => {});
   }, STARTUP_SWEEP_DELAY_MS);
   if (timer && typeof timer.unref === "function") timer.unref();
   return timer;
@@ -3287,7 +3166,7 @@ function main() {
     try {
       const result = await handle(msg, { emit: writeOut, writeTelemetry: true });
       writeOut(result);
-      if (msg && msg.action === "launchPlan") stdinEnded = true;
+      if (["launchPlan", "launchHandoff"].includes(msg?.action)) stdinEnded = true;
     } catch (err) {
       writeOut({
         ok: false,
@@ -3306,6 +3185,7 @@ function main() {
   process.stdin.on("data", (chunk) => framer.push(chunk));
   process.stdin.on("end", () => {
     stdinEnded = true;
+    for (const session of handoffSessions.values()) session.cancel();
     closeAllMseRelays();
     maybeExit();
   });

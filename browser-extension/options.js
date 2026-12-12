@@ -35,6 +35,7 @@ function fill(cfg) {
 }
 
 async function load() {
+  $("save").disabled = true;
   $("status").textContent = "Loading ~/.enhanced-mpv/config.json …";
   const res = await native({ action: "getConfig" });
   if (!res.ok) {
@@ -42,8 +43,16 @@ async function load() {
     return;
   }
   fill(res.config || {});
+  let ext;
+  try {
+    ext = await chrome.storage.sync.get(["autoIntercept", "autoInterceptDomains", "extension"]);
+  } catch {
+    $("status").textContent = "Host settings loaded. Browser settings are unavailable. Reload to try again.";
+    return;
+  }
   $("status").textContent = "Loaded.";
-  const ext = await chrome.storage.sync.get(["autoIntercept", "autoInterceptDomains"]);
+  $("seamlessHandoff").checked = ext.extension?.seamlessHandoff !== false;
+  $("save").disabled = false;
   if (typeof ext.autoIntercept === "boolean") $("autoIntercept").checked = ext.autoIntercept;
   if (Array.isArray(ext.autoInterceptDomains)) {
     $("autoInterceptDomains").value = ext.autoInterceptDomains.join(", ");
@@ -77,20 +86,35 @@ async function save() {
     profiles,
   };
   const res = await native({ action: "setConfig", config });
-  await chrome.storage.sync.set({
-    autoIntercept: config.autoIntercept,
-    autoInterceptDomains: config.autoInterceptDomains,
-    extension: { videoQuality: config.videoQuality, profile: config.profile },
-  });
-  $("status").textContent = res.ok ? "Saved to ~/.enhanced-mpv/config.json" : ("Save failed: " + (res.error || ""));
+  if (!res.ok) {
+    $("status").textContent = "Could not save host settings. " + (res.error || "Reload from host and try again.");
+    return;
+  }
+  try {
+    const { extension } = await chrome.storage.sync.get("extension");
+    await chrome.storage.sync.set({
+      autoIntercept: config.autoIntercept,
+      autoInterceptDomains: config.autoInterceptDomains,
+      extension: { ...extension, videoQuality: config.videoQuality, profile: config.profile,
+        seamlessHandoff: $("seamlessHandoff").checked },
+    });
+    $("status").textContent = "Saved host and browser settings.";
+  } catch {
+    $("status").textContent = "Host settings saved. Browser settings could not sync. Try saving again.";
+  }
 }
 
 $("save").addEventListener("click", save);
 $("reload").addEventListener("click", load);
 $("doctor").addEventListener("click", async () => {
-  $("doctorOut").textContent = "Running…";
+  $("doctorSummary").textContent = "Checking native host and player…";
+  $("doctorDetails").hidden = true;
   const res = await native({ action: "doctor" });
+  const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+  $("doctorSummary").textContent = [res.ok ? "Native host and player checked." : res.error || "Native host unavailable.",
+    ...warnings].join(" ");
   $("doctorOut").textContent = JSON.stringify(res, null, 2);
+  $("doctorDetails").hidden = false;
 });
 
 load();

@@ -58,7 +58,7 @@ function walkFiles(root, rel, out) {
 // Sorted { "scripts/x.lua": "<sha256>" } for every tracked file under mpvDir.
 function hashTree(mpvDir) {
   const files = {};
-  const found = [];
+  const found = fs.existsSync(path.join(mpvDir, "mpv.conf")) ? ["mpv.conf"] : [];
   for (const dir of TRACKED_DIRS) walkFiles(mpvDir, dir, found);
   for (const rel of found.sort()) {
     const hash = sha256File(path.join(mpvDir, rel));
@@ -88,10 +88,9 @@ function writeManifest(mpvDir, deps = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n", "utf8");
   } catch {
-    // A read-only install must still leave playback working; the doctor will
-    // simply report the manifest as missing.
+    return { file, manifest, written: false };
   }
-  return { file, manifest };
+  return { file, manifest, written: true };
 }
 
 function readManifest(file) {

@@ -75,13 +75,16 @@ test("extension and onboarding CSS use ink/paper tokens outside the generated ro
   }
 });
 
-test("muted text meets AA on canvas", () => {
+test("popup and menu text meet AA on their status and row backgrounds", () => {
   const { colors } = require("../../shared/tokens.json");
   const luminance = (hex) => hex.slice(1).match(/../g).reduce((sum, pair, i) => {
     const c = parseInt(pair, 16) / 255;
     return sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
   }, 0);
-  assert.ok((luminance(colors.canvas) + 0.05) / (luminance(colors.muted) + 0.05) >= 4.5);
+  for (const [ink, paper] of [["muted", "canvas"], ["text", "canvas"], ["textSecondary", "surfaceHover"],
+    ["text", "surfaceHover"], ["text", "danger"]]) {
+    assert.ok((luminance(colors[paper]) + 0.05) / (luminance(colors[ink]) + 0.05) >= 4.5, ink + " on " + paper);
+  }
 });
 
 test("onboarding copy is an independent native button with keyboard focus styling", () => {

@@ -362,6 +362,8 @@
 
     #pageTitle {
       display: block;
+      height: auto;
+      min-height: 24px;
       max-width: 100%;
       margin: 0;
       padding: 0;
@@ -379,7 +381,8 @@
     }
 
     #pageTitle[hidden] {
-      display: none;
+      display: block;
+      visibility: hidden;
     }
 
     #pageTitle[aria-expanded="true"] {
@@ -439,12 +442,16 @@
       display: flex;
       flex-direction: column;
       gap: 4px;
-      max-height: 132px;
+      box-sizing: border-box;
+      height: 86px;
+      scrollbar-gutter: stable;
       overflow-y: auto;
       overscroll-behavior: contain;
       scrollbar-width: thin;
       scrollbar-color: var(--empv-dim) transparent;
     }
+
+    #subs.list { height: 44px; }
 
     #videos.list.muted,
     #subs.list.muted {
@@ -455,7 +462,6 @@
       justify-content: space-between;
       gap: 6px;
       padding: 3px 8px;
-      max-height: 44px;
       background: var(--empv-canvas);
       border: 1px dashed var(--empv-muted);
       border-radius: 4px;
@@ -556,6 +562,7 @@
 
     #videos.list > .stream-row,
     #subs.list > .stream-row {
+      flex: 0 0 auto;
       justify-content: flex-start;
     }
 
@@ -1140,7 +1147,7 @@
       <div id="launchProgress" class="launch-progress" hidden>
         <div class="progress-step" data-step="1">
           <span class="step-icon">1</span>
-          <span id="firstLaunchStep" class="step-label">Pausing browser player</span>
+          <span id="firstLaunchStep" class="step-label">Reading playback position</span>
         </div>
         <div class="progress-step" data-step="2">
           <span class="step-icon">2</span>

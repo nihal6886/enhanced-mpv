@@ -429,7 +429,9 @@ function uniqueIpcPipe(pid = process.pid, seq = 0, platform = process.platform, 
   if (platform === "win32") {
     return "\\\\.\\pipe\\enhanced-mpv-" + suffix;
   }
-  return path.join(tmpdir, "enhanced-mpv-" + suffix + ".sock");
+  const name = "enhanced-mpv-" + suffix + ".sock";
+  const socket = path.join(tmpdir, name);
+  return Buffer.byteLength(socket) < 104 ? socket : path.join("/tmp", name);
 }
 
 function computeStartSeconds(start, duration, startTimeSource) {

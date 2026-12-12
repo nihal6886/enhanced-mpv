@@ -14,6 +14,8 @@
 //
 // Run from the repo root: node scripts/live/first-frame-bench.js
 // Env:
+//   BENCH_PLAYLIST_DELAY_MS=150  add fixture latency to split video playlist reads
+//   BENCH_BASELINE=1      disable the VOD snapshot for a paired comparison
 //   BENCH_RUNS=5          runs per scenario
 //   BENCH_STAGES=1        sample mpv event/curtain milestones on the host clock
 //   BENCH_VO=gpu-next     real video output instead of the null VO
@@ -117,6 +119,7 @@ async function plannedRun(fixture, candidates) {
     }, {
       allowLoopback: true,
       originStrategy: false,
+      ...(process.env.BENCH_BASELINE === "1" && { serveVodSnapshot: async () => null }),
       pollMs: 100,
       idleQuitGraceMs: 800,
       noFrameTimeoutMs: 10000,
@@ -216,7 +219,8 @@ async function main() {
       playReadaheadSecs: 15,
     }));
   }
-  const fixture = await start();
+  const playlistDelayMs = Math.min(1500, Math.max(0, Number(process.env.BENCH_PLAYLIST_DELAY_MS) || 0));
+  const fixture = await start({ playlistDelayMs });
   try {
     // The fixture media routes require the page Referer, exactly like a real
     // site; sending it also exercises the planned header path.

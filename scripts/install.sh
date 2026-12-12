@@ -32,7 +32,7 @@ OS="$(uname -s)"
 HOME_DIR="${HOME}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
 MPV_DIR="$CONFIG_HOME/mpv"
-USER_CFG="$HOME_DIR/.enhanced-mpv"
+USER_CFG="${ENHANCED_MPV_CONFIG_DIR:-$HOME_DIR/.enhanced-mpv}"
 BACKUP_DIR="$USER_CFG/backups"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 
@@ -52,7 +52,7 @@ install_pkg() {
 ensure_bins() {
   [[ "$SKIP_DEPS" = 1 ]] && return 0
   local missing=()
-  have mpv || missing+=(mpv)
+  have mpv || [[ -x "${MPV_PATH:-}" || -x /Applications/mpv.app/Contents/MacOS/mpv || -x /var/lib/flatpak/exports/bin/io.mpv.Mpv || -x "$HOME/.local/share/flatpak/exports/bin/io.mpv.Mpv" ]] || missing+=(mpv)
   have node || missing+=(node)
   have ffmpeg || missing+=(ffmpeg)
   have yt-dlp || missing+=(yt-dlp)
@@ -169,20 +169,6 @@ copy_our_config() {
   cp -f "$ROOT/assets/enhanced-mpv.ico" "$MPV_DIR/enhanced-mpv.ico"
 }
 
-pin_thumbfast() {
-  local mpv_bin conf tmp
-  mpv_bin="$(command -v mpv || true)"
-  conf="$MPV_DIR/script-opts/thumbfast.conf"
-  [[ -n "$mpv_bin" && -f "$conf" ]] || return 0
-  tmp="$conf.tmp.$$"
-  awk -v mpv="$mpv_bin" '
-    /^mpv_path=/ { print "mpv_path=" mpv; next }
-    /^network=/ { print "network=no"; next }
-    { print }
-  ' "$conf" > "$tmp"
-  mv "$tmp" "$conf"
-}
-
 write_user_config() {
   mkdir -p "$USER_CFG"
   if [[ ! -f "$USER_CFG/config.json" ]]; then
@@ -190,7 +176,7 @@ write_user_config() {
   fi
 
   # sha256 per installed file, so doctor.js can detect a stale install.
-  node "$ROOT/scripts/install-manifest.js" "$MPV_DIR" >/dev/null 2>&1 || true
+  node "$ROOT/scripts/install-manifest.js" "$MPV_DIR" || echo "Could not record installed hashes." >&2
 }
 
 chrome_manifest_dirs() {
@@ -221,8 +207,7 @@ firefox_manifest_dir() {
 }
 
 install_host() {
-  chmod +x "$ROOT/native-host/host.sh" "$ROOT/native-host/index.js" || true
-  local host_path="$ROOT/native-host/host.sh"
+  local host_path="$USER_CFG/host.sh"
   if [[ -z "$EXT_ID" ]]; then
     echo
     echo "Enter your unpacked Chromium extension ID"
@@ -231,10 +216,10 @@ install_host() {
     read -r EXT_ID || true
   fi
   [[ -z "$EXT_ID" ]] && EXT_ID="oaholhjabdiapfijakeojjjoideniecl"
-  local chrome_json
-  chrome_json="$(sed -e "s|HOST_PATH|$host_path|g" -e "s|EXTENSION_ID|$EXT_ID|g" "$ROOT/native-host/manifests/chrome.json")"
-  local ff_json
-  ff_json="$(sed -e "s|HOST_PATH|$host_path|g" "$ROOT/native-host/manifests/firefox.json")"
+  [[ "$EXT_ID" =~ ^[a-p]{32}$ ]] || { echo "Invalid Chromium extension ID" >&2; return 1; }
+  local chrome_json ff_json
+  chrome_json="$(node "$ROOT/scripts/posix-profile.js" --manifest chrome "$host_path" "$EXT_ID")"
+  ff_json="$(node "$ROOT/scripts/posix-profile.js" --manifest firefox "$host_path")"
   while IFS= read -r dir; do
     mkdir -p "$dir"
     printf '%s\n' "$chrome_json" > "$dir/$HOST_NAME.json"
@@ -253,6 +238,7 @@ uninstall() {
     rm -f "$dir/$HOST_NAME.json"
   done < <(chrome_manifest_dirs)
   rm -f "$(firefox_manifest_dir)/$HOST_NAME.json"
+  rm -f "$USER_CFG/host.sh"
   for f in window-icon.lua enhanced-mpv.lua smart-sub-manager.lua quick-subtitle-edit.lua loading-screen.lua player-menus.lua stream-controller.lua performance-governor.lua dev-tools.lua; do
     rm -f "$MPV_DIR/scripts/$f"
   done
@@ -274,12 +260,14 @@ main() {
     exit 0
   fi
   ensure_bins
-  have mpv && have node || { echo "mpv and node are required."; exit 1; }
+  have node || { echo "Node is required."; exit 1; }
+  MPV_BIN="$(node -p 'require(process.argv[1]).findMpv() || ""' "$ROOT/native-host/mpv-launcher")"
+  [[ -x "$MPV_BIN" ]] || { echo "Set MPV_PATH to an executable mpv player."; exit 1; }
   echo "Generating browser-extension icons…"
   node "$ROOT/scripts/generate-icons.js"
   install_third_party
   copy_our_config
-  pin_thumbfast
+  node "$ROOT/scripts/posix-profile.js" "$MPV_DIR" "$USER_CFG" "$ROOT" "$MPV_BIN" "$(command -v yt-dlp || true)"
   write_user_config
   install_host
   echo

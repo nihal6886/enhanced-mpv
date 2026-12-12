@@ -120,7 +120,7 @@ async function readExact(stream, n) {
 
 // Card S4a: launch-port events. The host emits these on the connectNative port;
 // they carry no header values, cookies or tokens.
-const HOST_EVENTS = new Set(["planned", "started", "first-frame", "failover", "failed", "ended", "quality"]);
+const HOST_EVENTS = new Set(["handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality"]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
 
@@ -205,6 +205,13 @@ function sanitizeEvent(event, options = {}) {
     // A launch served by a pre-warmed standby player, so the extension can
     // tell a warm reveal from a cold start.
     if (event.standbyReused === true) out.standbyReused = true;
+  } else if (name === "handoff") {
+    if (!["committed", "position", "cancelled"].includes(event.stage)) return null;
+    out.stage = event.stage;
+    if (event.stage === "position") {
+      if (!Number.isFinite(event.position) || event.position < 0) return null;
+      out.position = event.position;
+    }
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);
   } else if (name === "failover") {

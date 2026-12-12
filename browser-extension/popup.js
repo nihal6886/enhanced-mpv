@@ -23,9 +23,10 @@ function shortUrl(u) {
 // Adds AUDIO+VIDEO badge for verified master manifests with audio, or video-only with paired audio.
 // Adds a VIDEO ONLY warning for video-only sub-playlists without paired audio.
 function qualityBadges(it) {
-  const u = String(it.url || "").toLowerCase();
+  let u = "";
+  try { u = new URL(it.url).pathname.toLowerCase(); } catch { /* use explicit metadata */ }
   const badges = [];
-  if (it.primary || it.type === "ytdlp") badges.push({ text: "YT-DLP", class: "" });
+  if (it.type === "ytdlp") badges.push({ text: "YT-DLP", class: "" });
   if (it.height && it.height >= 2160) badges.push({ text: "4K", class: "" });
   else if (it.height && it.height >= 1440) badges.push({ text: "1440p", class: "" });
   else if (it.height && it.height >= 1080) badges.push({ text: "1080p", class: "" });
@@ -36,9 +37,11 @@ function qualityBadges(it) {
   else if (/1440|2k|qhd/.test(u)) badges.push({ text: "1440p", class: "" });
   else if (/1080|fhd/.test(u)) badges.push({ text: "1080p", class: "" });
   else if (/720/.test(u)) badges.push({ text: "720p", class: "" });
-  if (/\.m3u8/.test(u)) badges.push({ text: "HLS", class: "" });
+  if (/\.m3u8$/.test(u) || String(it.kind || "").startsWith("hls-")) badges.push({ text: "HLS", class: "" });
   else if (/\.mpd/.test(u)) badges.push({ text: "DASH", class: "" });
   else if (/\.(mp4|mkv|webm)/.test(u)) badges.push({ text: "FILE", class: "" });
+  const captions = /\.(vtt|srt|ass|ssa|ttml)$/.exec(u);
+  if (captions) badges.push({ text: captions[1].toUpperCase(), class: "" });
   if (badges.length === 0 && it.type) badges.push({ text: String(it.type).toUpperCase(), class: "" });
 
   // AUDIO+VIDEO badge for verified master manifests with audio track
@@ -67,7 +70,8 @@ function qualityBadges(it) {
     }
   }
 
-  return badges.slice(0, 5).map((b) => '<span class="quality-tag ' + escapeHtml(b.class) + '">' + escapeHtml(b.text) + "</span>").join("");
+  const distinct = badges.filter((badge, i) => badges.findIndex((b) => b.text === badge.text) === i);
+  return distinct.slice(0, 5).map((b) => '<span class="quality-tag ' + escapeHtml(b.class) + '">' + escapeHtml(b.text) + "</span>").join("");
 }
 
 const COPY_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">'
@@ -89,6 +93,7 @@ function hydrateLazySticker(el) {
 }
 
 const renderedItems = new WeakMap();
+const renderedMarkup = new WeakMap();
 
 function findStreamIndex(items, previous) {
   if (!previous) return -1;
@@ -101,7 +106,8 @@ function renderList(el, items, empty, radioName) {
   const previous = renderedItems.get(el) || [];
   renderedItems.set(el, items);
   if (items.length === 0) {
-    el.textContent = empty;
+    if (el.textContent !== empty) el.textContent = empty;
+    renderedMarkup.delete(el);
     el.classList.add("muted");
     hydrateLazySticker(el);
     return;
@@ -115,8 +121,7 @@ function renderList(el, items, empty, radioName) {
     ? findStreamIndex(items, previous[Array.from(el.querySelectorAll(focusSelector)).indexOf(focused)])
     : -1;
   el.classList.remove("muted");
-  el.innerHTML = items.map((it, i) => {
-    const tag = it.label || it.language || "";
+  const markup = items.map((it, i) => {
     const isSubList = radioName === "sub-stream";
     const subLabel = it.label
       ? (it.language && it.language !== "und" && !it.label.toLowerCase().includes(it.language.toLowerCase())
@@ -130,23 +135,40 @@ function renderList(el, items, empty, radioName) {
     const extraInfo = bitrateInfo + codecInfo + fpsInfo;
     return '<div class="stream-row' + (it.primary ? " primary" : "") + '">'
       + '<input type="radio" name="' + radioName + '" value="' + i + '" aria-label="' + escapeHtml(text) + '"'
-      + (i === selectedIndex ? " checked" : "") + " />"
+      + " />"
       + '<span class="stream-text" title="' + escapeHtml(it.url) + '">' + escapeHtml(text) + "</span>"
-      + (it.primary && tag ? '<span class="muted small">' + escapeHtml(tag) + "</span>" : "")
       + (extraInfo ? '<span class="muted small" style="margin-left:8px;">' + escapeHtml(extraInfo) + "</span>" : "")
       + '<span class="quality">' + qualityBadges(it) + "</span>"
       + '<button type="button" class="copy-url" data-url="' + escapeHtml(it.url) + '"'
       + ' title="Copy stream URL" aria-label="Copy stream URL">' + COPY_ICON + "</button>"
       + "</div>";
   }).join("");
+  if (renderedMarkup.get(el) === markup) return;
+  const scrollTop = el.scrollTop;
+  const oldTop = focusIndex >= 0 ? focused.getBoundingClientRect?.().top : undefined;
+  el.innerHTML = markup;
+  renderedMarkup.set(el, markup);
+  el.querySelectorAll('input[type="radio"]')[selectedIndex].checked = true;
+  el.scrollTop = scrollTop;
   if (focusSelector) {
     const target = focusIndex >= 0 ? el.querySelectorAll(focusSelector)[focusIndex]
       : el.querySelectorAll('input[type="radio"]')[selectedIndex];
-    target.focus();
+    target.focus({ preventScroll: true });
+    if (Number.isFinite(oldTop)) el.scrollTop += target.getBoundingClientRect().top - oldTop;
   }
 }
 
 function bindList(el) {
+  el.addEventListener("keydown", (event) => {
+    if (event.key !== "Home" && event.key !== "End") return;
+    const radios = Array.from(el.querySelectorAll('input[type="radio"]'));
+    if (!radios.includes(event.target)) return;
+    event.preventDefault();
+    const radio = event.key === "Home" ? radios[0] : radios[radios.length - 1];
+    radio.checked = true;
+    radio.focus();
+    if (el === $("videos")) showSelectedMediaTitle();
+  });
   el.addEventListener("click", async (e) => {
     const copy = e.target.closest(".copy-url");
     if (copy) {
@@ -198,6 +220,7 @@ function launchStatusLabel(status) {
     case "planning": return "Planning stream…";
     case "planned":
     case "starting": return "Starting player…";
+    case "aligning": return "Matching browser position…";
     case "playing": return "Playing";
     case "failover": return "Trying backup source…";
     case "ended": return "Player closed";
@@ -230,7 +253,7 @@ function renderLaunchStatus(status) {
     return;
   }
   box.hidden = false;
-  const live = ["planning", "planned", "starting", "playing", "failover"].includes(status.state);
+  const live = ["planning", "planned", "starting", "aligning", "playing", "failover"].includes(status.state);
   box.classList.toggle("live", live);
   box.classList.toggle("playing", status.state === "playing");
   box.classList.toggle("failed", status.state === "failed");
@@ -405,14 +428,6 @@ function isYoutubeTab(tab) {
   } catch { return false; }
 }
 
-async function pauseBrowserVideos(tabId) {
-  try {
-    await chrome.tabs.sendMessage(tabId, { type: "pauseVideos" });
-  } catch {
-    // content script not present on this page
-  }
-}
-
 // Injected into every frame (allFrames: true): report every <video> (light
 // DOM, open shadow roots, and closed shadow roots via the MAIN-world media
 // hook) with currentTime/duration/area/readyState so the popup can recover the
@@ -487,65 +502,6 @@ async function collectPlaybackFrame() {
   return { frameUrl, videos };
 }
 
-// Injected into a single frame: pause the exact media element the popup
-// selected (through the MAIN-world hook for closed Shadow DOM players).
-async function pausePlaybackFrame(target) {
-  let done = false;
-  if (target.hookId != null) {
-    try {
-      const id = "p" + Date.now() + Math.random();
-      const reply = await new Promise((resolve) => {
-        const onRes = (e) => {
-          try { const d = JSON.parse(String(e.detail || "{}")); if (d.id === id) resolve(d); } catch { /* ignore */ }
-        };
-        document.addEventListener("__empv_media_res", onRes);
-        document.dispatchEvent(new CustomEvent("__empv_media_req", {
-          detail: JSON.stringify({ id, op: "pause", hookId: target.hookId }),
-        }));
-        setTimeout(() => {
-          document.removeEventListener("__empv_media_res", onRes);
-          resolve(null);
-        }, 100);
-      });
-      done = Boolean(reply && reply.paused > 0);
-    } catch {
-      // media hook unavailable
-    }
-  }
-  try {
-    const deep = (root, out) => {
-      try {
-        for (const el of root.querySelectorAll("*")) {
-          if (el instanceof HTMLVideoElement) out.push(el);
-          if (el.shadowRoot) deep(el.shadowRoot, out);
-        }
-      } catch { /* ignore */ }
-      return out;
-    };
-    const nodes = deep(document, []);
-    let chosen = null;
-    let bestDiff = Infinity;
-    for (const el of nodes) {
-      let src = "";
-      try { src = el.currentSrc || el.src || ""; } catch { src = ""; }
-      if (src !== target.src) continue;
-      const diff = Math.abs((Number(el.currentTime) || 0) - target.currentTime);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        chosen = el;
-      }
-    }
-    if ((!chosen || bestDiff >= 3) && target.index >= 0) chosen = nodes[target.index];
-    if (chosen) {
-      try { chosen.pause(); } catch { /* ignore */ }
-      done = true;
-    }
-  } catch {
-    // ignore
-  }
-  return done;
-}
-
 // Collect playback state from the top frame AND every iframe in the tab.
 async function collectPlaybackFrames(tabId) {
   try {
@@ -608,19 +564,6 @@ async function videoStateAcrossFrames(tabId, frameIds) {
       .catch(() => null)];
   const settled = await Promise.allSettled(asks);
   return settled.filter((r) => r.status === "fulfilled" && r.value).map((r) => r.value);
-}
-
-// Pause the selected video inside its own frame so the browser stops decoding.
-async function pausePlaybackInFrame(tabId, best) {
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [best.frameId] },
-      func: pausePlaybackFrame,
-      args: [{ src: best.src, currentTime: best.currentTime, index: best.index, hookId: best.hookId }],
-    });
-  } catch {
-    // frame may have navigated away
-  }
 }
 
 let launchPending = false;
@@ -719,7 +662,6 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   const checkedSub = subList.querySelector('input[type="radio"]:checked');
   const selectedSubtitleUrl = renderedItems.get(subList)?.[checkedSub?.value]?.url || "";
   const subtitlesDisabled = Boolean($("disableSubtitles")?.checked);
-  const pauseForPlay = action === "play";
   const progressEl = $("launchProgress");
   const primaryActions = document.querySelector(".primary-actions");
 
@@ -727,7 +669,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   showError(null);
   if (liveLaunchStatus?.state === "failed") renderLaunchStatus(null);
   liveLaunchStatus = null;
-  const firstStep = pauseForPlay ? "Pausing browser player" : "Reading playback position";
+  const firstStep = "Reading playback position";
   $("firstLaunchStep").textContent = firstStep;
   announceLaunch(firstStep);
   if ($("play")) $("play").disabled = true;
@@ -744,26 +686,21 @@ async function go(action, explicitUrl, forcePageUrl = false) {
 
   let out;
   try {
-    // Step 1: Collect the resume position and pause the browser for Play.
+    // Sample the selected frame before the worker negotiates playback ownership.
     setStep(progressEl, 1, "active");
     const tab = await activeTab();
     popupTabId = tab?.id ?? null;
-    // Start takeover, stream selection, YouTube audio-track probe, and playback
-    // collection/pause in parallel once the active tab is known.
-    const takeover = pauseForPlay && tab && tab.id != null
-      ? chrome.tabs.sendMessage(tab.id, { type: "TAKEOVER_PAUSE" }).catch(() => null)
-      : Promise.resolve(null);
     const selectedStreamTask = explicitUrl
       ? Promise.resolve({ url: explicitUrl, candidate: null })
       : selectedStream(tab);
     const selectedAudioTrackTask = tab && tab.id != null && isYoutubeTab(tab)
       ? selectedYoutubeAudioTrack(tab.id)
       : Promise.resolve(null);
-    const autoPlayChecked = Boolean($("autoPlay") && $("autoPlay").checked);
     const playbackTask = (async () => {
       let startTime;
       let duration;
       let startTimeSource = "none";
+      let player = null;
       if (tab && tab.id != null) {
         // Recover playback position from every frame (works for iframe players like
         // febbox.com / ShowBox / CineSrc where the top frame reports currentTime 0).
@@ -780,24 +717,15 @@ async function go(action, explicitUrl, forcePageUrl = false) {
           duration = best.duration;
           startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
         }
-        if (pauseForPlay) {
-          const toPause = best || pickBestPlayback(results, false);
-          if (toPause && (toPause.src || toPause.hookId != null)) {
-            await pausePlaybackInFrame(tab.id, toPause);
-          } else if (toPause) {
-            try { await chrome.tabs.sendMessage(tab.id, { type: "pauseVideos" }, { frameId: toPause.frameId }); } catch { /* no content script */ }
-          } else if (autoPlayChecked) {
-            await pauseBrowserVideos(tab.id);
-          }
-        }
+        const selected = best || pickBestPlayback(results, false);
+        if (selected) player = { frameId: selected.frameId, src: selected.src || "", paused: selected.paused };
       }
-      return { startTime, duration, startTimeSource };
+      return { startTime, duration, startTimeSource, player };
     })();
 
-    const [playback, selection, , selectedAudioTrack] = await Promise.all([
+    const [playback, selection, selectedAudioTrack] = await Promise.all([
       playbackTask,
       selectedStreamTask,
-      takeover,
       selectedAudioTrackTask,
     ]);
 
@@ -810,6 +738,8 @@ async function go(action, explicitUrl, forcePageUrl = false) {
       url: selection.url,
       candidate: forcePageUrl ? null : selection.candidate,
       action,
+      sampledTabId: tab?.id,
+      player: playback.player,
       start: playback.startTime,
       startTime: playback.startTime,
       duration: playback.duration,
@@ -836,7 +766,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   const result = out?.result || { ok: false, error: "Launch failed." };
   if (liveLaunchStatus?.state !== "failed") showError(result);
   if (result.ok && action === "queue") announceLaunch("Queued in MPV");
-  if (result.ok && pauseForPlay && !liveLaunchStatus) announceLaunch("Opening Enhanced MPV…");
+  if (result.ok && action === "play" && !liveLaunchStatus) announceLaunch("Opening Enhanced MPV…");
 }
 
 function setStep(container, stepNum, state) {

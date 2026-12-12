@@ -49,7 +49,7 @@ local sticker_paths = {}
 for i, asset in ipairs(STICKER_ASSETS) do
     sticker_paths[i] = mp.find_config_file(asset.file)
     if not sticker_paths[i] then
-        msg.warn("missing sticker asset: " .. asset.file .. " (re-run scripts/install.ps1)")
+        msg.warn("missing sticker asset: " .. asset.file .. " (restore the asset with the platform installer)")
     end
 end
 -- Last state sent to mpv per sticker overlay id (11..22): { x, y, asset, visible }.

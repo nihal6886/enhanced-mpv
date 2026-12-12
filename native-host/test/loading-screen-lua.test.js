@@ -465,6 +465,8 @@ for _, file in ipairs({ scripts .. "/loading-screen.lua", modules .. "/loading-s
 end
 package.path = modules .. "/?.lua;" .. package.path
 local core = require("loading-screen-core")
+assert(core.stage_title("TRYING BACKUP SOURCE", true, true) == "Trying another source...")
+assert(core.stage_title("NO WORKING STREAMS", false, false) == "Return to browser")
 local span, cx, cy = 720, 640, 360
 local px, py = core.idle_path(0, cx, cy, span)
 local worst = 0

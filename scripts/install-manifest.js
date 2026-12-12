@@ -11,6 +11,10 @@ if (!mpvDir) {
   process.stderr.write("usage: node scripts/install-manifest.js <mpv-config-dir>\n");
   process.exit(2);
 }
-const { file, manifest } = installed.writeManifest(mpvDir);
+const { file, manifest, written } = installed.writeManifest(mpvDir);
+if (!written) {
+  process.stderr.write("Could not write installed-file hashes. Check the user config directory permissions.\n");
+  process.exit(1);
+}
 process.stdout.write("installed manifest: " + file
   + " (" + Object.keys(manifest.files).length + " files)\n");

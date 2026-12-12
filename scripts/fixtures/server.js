@@ -91,8 +91,11 @@ async function start(options = {}) {
   let iframeOrigin = "";
   let mediaOrigin = "";
   const throttle = options.slowBytesPerSecond || 0;
-  const mediaServer = http.createServer((req, res) => {
+  const mediaServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://" + req.headers.host);
+    if (options.playlistDelayMs && url.pathname === "/split/video.m3u8") {
+      await new Promise((resolve) => setTimeout(resolve, options.playlistDelayMs));
+    }
     const referer = String(req.headers.referer || "");
     const cors = { "access-control-allow-origin": "*" };
     if (url.pathname === "/fixture.mp4") return serveRange(req, res, media.mp4, throttle, Number(options.slowSeekDelayMs) || 0);

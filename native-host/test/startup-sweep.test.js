@@ -22,6 +22,7 @@ test("scheduleStartupSweep defers the sweep to an unref'd timer", () => {
   const timer = fakeTimer();
   const calls = [];
   scheduleStartupSweep({
+    sweepSockets: async () => {},
     setTimer: timer.setTimer,
     sweep: (options) => calls.push(options),
     readConfig: () => ({ synthesizedMasterTtlMs: 1234 }),
@@ -37,6 +38,7 @@ test("scheduleStartupSweep defers the sweep to an unref'd timer", () => {
 test("a throwing sweep or config read never escapes the timer", () => {
   const timer = fakeTimer();
   scheduleStartupSweep({
+    sweepSockets: async () => {},
     setTimer: timer.setTimer,
     sweep: () => { throw new Error("EPERM"); },
     readConfig: () => ({}),
@@ -44,6 +46,7 @@ test("a throwing sweep or config read never escapes the timer", () => {
   assert.doesNotThrow(() => timer.fn());
   const timer2 = fakeTimer();
   scheduleStartupSweep({
+    sweepSockets: async () => {},
     setTimer: timer2.setTimer,
     sweep: () => assert.fail("not reached"),
     readConfig: () => { throw new Error("bad config"); },
