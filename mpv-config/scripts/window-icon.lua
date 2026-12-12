@@ -367,8 +367,9 @@ local function force_foreground(hwnd)
 end
 
 -- Reveal window to foreground immediately: ShowWindow + SetWindowPos + SetForegroundWindow
+local handoff_hidden = os.getenv("ENHANCED_MPV_HANDOFF") == "1"
 local function reveal_window(hwnd)
-  if revealed_hwnd == hwnd then return end
+  if handoff_hidden or revealed_hwnd == hwnd then return end
   local h = ffi.cast("void*", hwnd)
   if user32.IsWindowVisible(h) == 0 then
     user32.ShowWindow(h, SW_SHOWNORMAL)
@@ -400,6 +401,11 @@ end
 local function reapply()
   pcall(do_apply)
 end
+
+mp.register_script_message("handoff-reveal", function()
+  handoff_hidden = false
+  pcall(do_apply)
+end)
 
 -- Handle script-message bring-to-front from host (a reused window
 -- must surface again even after it was revealed once).

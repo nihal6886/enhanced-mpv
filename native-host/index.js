@@ -26,6 +26,7 @@ const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const LATE_SUBTITLE_SESSION_MS = 18000;
 const lateSubtitleSessions = new Map();
+const handoffSessions = new Map();
 
 // Bounded, anonymized launch telemetry: feature vectors and outcomes only. No
 // URL, header, cookie or token is ever written; the offline calibrator reads it.
@@ -123,6 +124,12 @@ async function handle(msg, deps = {}) {
     }
     case "launch":
       return launchThin(msg);
+    case "handoffControl": {
+      const session = handoffSessions.get(msg.launchId);
+      const ok = session ? await session.control(msg).catch(() => false) : false;
+      return { handoffReply: true, ok };
+    }
+    case "launchHandoff":
     case "launchPlan":
       // The real router is injected only at the host entry point. Unit tests
       // and embedded callers pass their own fake, so a test run can never touch
@@ -1842,7 +1849,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   ));
   // Every plan fallback is a fresh player: no player.json attach/handoff, and
   // the port stays open for as long as that player runs.
-  const startThinFallback = (fallbackMsg) =>
+  const handoff = msg.action === "launchHandoff";
+  const startThinFallback = (fallbackMsg) => handoff
+    ? { ok: false, code: "HANDOFF_CANCELLED", error: "The browser kept playback." } :
     (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
   const finishThinFallback = async (fallback) => {
     await holdFallbackPlayer(fallback, deps);
@@ -1944,6 +1953,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Strategy memory is keyed by the origin that actually serves the stream and
   // by the arm that leads the ladder. The planner already wrote both fields;
   // a ladder supplied by the extension falls back to classifying its primary.
+  if (handoff && (plan.primary.url !== msg.handoffSource ||
+      !validated.intent.candidates.some((item) => item.url === msg.handoffSource))) {
+    for (const file of synthesizedMasterPathsForPlan(plan)) unlinkSynthesizedMaster(file);
+    send("failed", { code: "HANDOFF_CANCELLED", reason: "The selected source changed. Playback continues in the browser." });
+    return { ok: false, code: "HANDOFF_CANCELLED", events };
+  }
   let strategyOutcome = null;
   if (strategy) {
     try {
@@ -2033,6 +2048,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }).catch(() => [])
     : null;
 
+  let snapshot = null;
   let primaryRelayToken = null;
   const primaryNeedsManifestRelay =
     plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true;
@@ -2073,6 +2089,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
   }
   const stopPrimaryRelay = () => {
+    snapshot?.close();
+    snapshot = null;
     if (!primaryRelayToken) return;
     const token = primaryRelayToken;
     primaryRelayToken = null;
@@ -2098,6 +2116,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
   const registryFile = players.registryPath(deps);
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
+  if (handoff) extraArgs.push("--mute=yes", "--window-minimized=yes", "--focus-on=never");
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
   // Promotable headers become global CLI flags so every nested request the
@@ -2215,13 +2234,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     firstFailedRung ||= { reason: rungFailureReason(rung.reason, rung.httpStatus), httpStatus: rung.httpStatus };
   };
   const failoverTargets = new Set();
-  const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
+
   // A pre-warmed standby player is already running and only needs the ladder
   // loaded over its pipe. An hls-synthesized master is a host-owned local file
   // in os.tmpdir(): the standby is spawned with load-unsafe-playlists and the
   // file+http protocol whitelist, so it can open that master and its remote
   // children exactly like a cold planned spawn.
-  const standbyUsable = cfg.keepWarm !== false && !primaryRelayToken;
+  const standbyUsable = !handoff && cfg.keepWarm !== false && !primaryRelayToken;
   if (standbyUsable && (!deps.spawn || deps.standbyPipe)) {
     // Read the standby under the registry lock: a concurrent prewarm or launch
     // must not hand back a record that is already being retired.
@@ -2407,13 +2426,19 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     return failedToStart("Could not retire the previous player");
   }
 
+  if (planSource === "probe" && !primaryNeedsManifestRelay && isSynthesizedEntry(plan.primary)) {
+    snapshot = await (deps.serveVodSnapshot || require("./vod-snapshot").serveVodSnapshot)(
+      plan, validated.allowLoopback).catch(() => null);
+    if (snapshot) plan.primary.url = snapshot.url;
+  }
+  const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
   let child;
   try {
     child = (deps.spawn || spawn)(mpvBin, [...args, ...ladderArgs], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: false,
       shell: false,
-      env: { ...process.env, ENHANCED_MPV_LADDER: "1" },
+      env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0" },
     });
   } catch {
     stopAudioRelays();
@@ -2442,7 +2467,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       players.writeRegistry(registryFile, registry);
     }, deps).catch(() => {});
   };
+  let handoffTimer;
   const releaseOwned = () => {
+    clearTimeout(handoffTimer);
+    handoffSessions.delete(plannedId);
     if (childExited) return;
     childExited = true;
     cancelLateSubtitleSession(plannedId);
@@ -2460,6 +2488,31 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
     releaseOwned();
   };
+  if (handoff) {
+    const cancel = () => {
+      if (!childExited) child.kill();
+    };
+    let committed = false;
+    handoffTimer = setTimeout(cancel, 12000);
+    handoffSessions.set(plannedId, {
+      cancel,
+      markCommitted() { committed = true; },
+      async control(message) {
+        if (message.op === "cancel") { cancel(); return true; }
+        if (message.op === "finish" && committed) {
+          clearTimeout(handoffTimer);
+          handoffSessions.delete(plannedId);
+          return true;
+        }
+        if (!["align", "commit"].includes(message.op) || !Number.isFinite(message.position) ||
+            message.position < 0 || committed || childExited) return false;
+        const reply = await (deps.sendIpc || sendIpc)(["script-message", "enhanced-mpv-handoff",
+          message.op, String(message.position), message.muted === true ? "yes" : "no",
+          String(Number.isFinite(message.volume) ? Math.max(0, Math.min(1, message.volume)) : 1)], ipcPipe, 650);
+        return reply?.error === "success";
+      },
+    });
+  }
   child.once("exit", (code) => {
     observedExit = true;
     flushOutput();
@@ -2611,7 +2664,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // computed from this instead of being inferred from the plan alone.
   const handleMarker = (marker) => {
     if (!marker || typeof marker !== "object") return;
-    if (marker.event === "first-frame") emitFirstFrame(marker.ms);
+    if (handoff && marker.event === "handoff") {
+      if (marker.stage === "committed") handoffSessions.get(plannedId)?.markCommitted();
+      send("handoff", marker);
+    } else if (marker.event === "first-frame") emitFirstFrame(marker.ms);
     else if (marker.event === "failover") emitFailover(marker.from, marker.to, marker.reason, marker.position);
     else if (marker.event === "telemetry") {
       const rung = rungs[currentRung];
@@ -3110,7 +3166,7 @@ function main() {
     try {
       const result = await handle(msg, { emit: writeOut, writeTelemetry: true });
       writeOut(result);
-      if (msg && msg.action === "launchPlan") stdinEnded = true;
+      if (["launchPlan", "launchHandoff"].includes(msg?.action)) stdinEnded = true;
     } catch (err) {
       writeOut({
         ok: false,
@@ -3129,6 +3185,7 @@ function main() {
   process.stdin.on("data", (chunk) => framer.push(chunk));
   process.stdin.on("end", () => {
     stdinEnded = true;
+    for (const session of handoffSessions.values()) session.cancel();
     closeAllMseRelays();
     maybeExit();
   });

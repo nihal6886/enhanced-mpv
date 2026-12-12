@@ -695,6 +695,9 @@ if ladder_mode then
     msg.error("stream-controller: script-modules/stream-controller-core.lua missing; ladder events disabled")
   else
     local core = core_module.create()
+    if os.getenv("ENHANCED_MPV_HANDOFF") == "1" then
+      require("playback-handoff").start(mp, emit_host_event)
+    end
 
     mp.observe_property("time-pos", "number", function(_, value)
       core.on_position(value)

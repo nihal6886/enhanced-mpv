@@ -1,0 +1,57 @@
+"use strict";
+
+// Exercise the actual mpv Lua/IPC transaction with a simulated browser clock.
+// Null VO cannot verify compositor focus or physical audio output.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const { start, stop } = require("../fixtures/server");
+const { handle, launchPlanned } = require("../../native-host/index");
+const { sendIpc } = require("../../native-host/mpv-launcher");
+
+async function main() {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "mpv-handoff-"));
+  process.env.ENHANCED_MPV_CONFIG_DIR = temp;
+  process.env.ENHANCED_MPV_CACHE_DIR = temp;
+  const fixture = await start();
+  try {
+    const source = fixture.urls.mp4;
+    const pipe = require("../../native-host/resolve-cache").uniqueIpcPipe(process.pid, 1);
+    const stages = [];
+    const commands = [];
+    let mutedBefore, mutedAfter;
+    const receive = async (event) => {
+      if (event.event !== "handoff") return;
+      stages.push(event.stage);
+      console.log("mpv handoff " + event.stage);
+      const control = (op, position) => handle({ action: "handoffControl", launchId: event.launchId, op, position });
+      if (event.stage === "position" && stages.length === 1) {
+        mutedBefore = (await sendIpc(["get_property", "mute"], pipe)).data;
+        await control("align", 1);
+      } else if (event.stage === "position") {
+        await control("commit", event.position);
+      } else if (event.stage === "committed") {
+        mutedAfter = (await sendIpc(["get_property", "mute"], pipe)).data;
+        await control("finish");
+        await sendIpc(["quit"], pipe);
+      }
+    };
+    await launchPlanned({ action: "launchHandoff", handoffSource: source,
+      intent: { candidates: [{ url: source, kind: "mp4" }] } },
+    (event) => commands.push(receive(event)), {
+      ipcPipe: pipe, allowLoopback: true, originStrategy: false, idleQuitGraceMs: 300,
+      extraMpvArgs: ["--config-dir=" + path.resolve(__dirname, "../../mpv-config"), "--vo=null", "--ao=null"],
+    });
+    await Promise.all(commands);
+    assert.deepEqual(stages, ["position", "position", "committed"]);
+    assert.equal(mutedBefore, true);
+    assert.equal(mutedAfter, false);
+    console.log("Confirmed rendered position, seek, matched commit and mute transition.");
+  } finally {
+    await stop(fixture);
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+main().catch((error) => { console.error(error.message); process.exitCode = 1; });

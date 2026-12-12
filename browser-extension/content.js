@@ -8,6 +8,51 @@ const RESOURCE_RE = /\.(m3u8|mpd|vtt|srt)(?:$|[?#])/i;
 const MANIFEST_RE = /\.(m3u8|mpd)(?:$|[?#])/i;
 let speculativeTimer = null;
 let takeoverRestore = [];
+let handoffOwner = null;
+
+function handoffMessage(msg) {
+  if (msg.op === "arm") {
+    const elements = deepVideos().filter((v) => !v.paused && !v.ended);
+    const v = elements[0];
+    if (elements.length !== 1 || v.currentSrc !== msg.src || !v.isConnected || v.mediaKeys ||
+        !Number.isFinite(v.duration) || v.seeking || v.playbackRate !== 1 || v.readyState < 2) return { ok: false };
+    handoffOwner?.events.abort();
+    const events = new AbortController();
+    handoffOwner = { events, id: msg.id, v, src: v.currentSrc, href: location.href, muted: v.muted,
+      volume: v.volume, start: v.currentTime, at: performance.now(), paused: false };
+    const owner = handoffOwner;
+    for (const event of ["seeking", "ratechange", "volumechange", "emptied", "pause", "play"]) {
+      v.addEventListener(event, () => {
+        if ((event !== "pause" || !owner.paused) && !owner.interrupted) {
+          owner.interrupted = true;
+          safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id });
+        }
+      }, { signal: events.signal });
+    }
+    return { ok: true, position: v.currentTime, duration: v.duration };
+  }
+  const owner = handoffOwner;
+  if (!owner || owner.id !== msg.id) return { ok: false };
+  const v = owner.v;
+  const same = v.isConnected && v.currentSrc === owner.src && location.href === owner.href;
+  if (msg.op === "cancel" || msg.op === "finish") {
+    handoffOwner = null;
+    owner.events.abort();
+    if (!owner.interrupted && msg.op === "cancel" && same && owner.paused && v.paused && v.muted === owner.muted &&
+        v.volume === owner.volume && v.currentTime === owner.stop) void v.play().catch(() => {});
+    return { ok: true };
+  }
+  const predicted = owner.start + (performance.now() - owner.at) / 1000;
+  if (owner.interrupted || !same || v.paused || v.seeking || v.ended || v.muted !== owner.muted || v.volume !== owner.volume ||
+      v.playbackRate !== 1 || Math.abs(predicted - v.currentTime) > 0.65) return { ok: false };
+  if (Math.abs(msg.position - v.currentTime) <= 0.24) {
+    v.pause();
+    if (!v.paused) return { ok: false };
+    owner.paused = true;
+    owner.stop = v.currentTime;
+  }
+  return { ok: true, paused: owner.paused, position: v.currentTime, muted: v.muted || v.volume === 0, volume: v.volume };
+}
 const titleDocumentStartedAt = performance.timeOrigin || Date.now();
 let titleRouteUrl = location.href;
 let titleRoute = 0;
@@ -850,6 +895,10 @@ document.addEventListener("visibilitychange", observeVideos);
 // async branches below run inside an IIFE and the synchronous `return true`
 // keeps the port open until sendResponse is called.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === "playbackHandoff") {
+    sendResponse(handoffMessage(msg));
+    return false;
+  }
   if (msg.type === "startLateSubtitleCapture") {
     const ok = startLateSubtitleCapture(msg.watchId, msg.durationMs);
     sendResponse({ ok });
@@ -872,13 +921,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg.type === "TAKEOVER_PAUSE") {
-    takeoverRestore = deepVideos().map((element) =>
+    const videos = deepVideos();
+    const active = videos.find((v) => v.currentSrc === msg.src) || videos.find((v) => !v.paused) || videos[0];
+    const position = active?.currentTime;
+    takeoverRestore = videos.map((element) =>
       (element.paused && element.muted && takeoverRestore.find((item) => item.element === element)) ||
       { element, paused: element.paused, muted: element.muted });
-    for (const v of deepVideos()) try { v.pause(); v.muted = true; } catch { /* ignore */ }
-    void hookRequest("pause");
-    sendResponse({ ok: true });
-    return false;
+    for (const v of videos) try { v.pause(); v.muted = true; } catch { /* ignore */ }
+    Promise.resolve(hookRequest("pause")).catch(() => {}).then(() => {
+      sendResponse({ ok: true, position, duration: active?.duration });
+    });
+    return true;
   }
   if (msg.type === "TAKEOVER_RESUME") {
     for (const item of takeoverRestore) {

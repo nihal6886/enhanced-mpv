@@ -56,3 +56,30 @@ test("repeated takeover and MSE relay handoff preserve the source player's playb
   assert.equal(video.paused, false);
   assert.equal(video.muted, false);
 });
+
+test("handoff samples and pauses only the original advancing element, then restores it on cancellation", () => {
+  const video = Object.assign(new EventTarget(), { currentSrc: "https://media.test/movie.mp4",
+    isConnected: true, currentTime: 12, duration: 60, playbackRate: 1, readyState: 4,
+    paused: false, volume: 0.5, muted: false, pause() { this.paused = true; },
+    play() { this.paused = false; return Promise.resolve(); } });
+  const context = { deepVideos: () => [video], location: { href: "https://page.test/watch" },
+    performance: { now: () => 0 }, AbortController, safeRuntimeSendMessage() {} };
+  const block = source.slice(source.indexOf("let handoffOwner"), source.indexOf("const titleDocumentStartedAt"));
+  require("node:vm").runInNewContext(block, context);
+  const send = (op, position, id = "a") => context.handoffMessage({ op, id, src: video.currentSrc, position });
+  assert.equal(send("arm").ok, true);
+  assert.equal(send("sample", 12, "old").ok, false);
+  assert.equal(send("sample", 10).paused, false);
+  assert.equal(send("sample", 12).paused, true);
+  assert.equal(video.paused, true);
+  send("cancel");
+  assert.equal(video.paused, false);
+  send("arm");
+  video.dispatchEvent(new Event("seeking"));
+  assert.equal(send("sample", 12).ok, false);
+  send("cancel");
+  send("arm");
+  context.location.href += "/next";
+  assert.equal(send("sample", 12).ok, false);
+  assert.equal(video.paused, false);
+});

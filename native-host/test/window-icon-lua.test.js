@@ -13,6 +13,12 @@ const source = fs.readFileSync(
   "utf8",
 );
 
+test("an armed handoff suppresses automatic Windows foreground requests until the ownership commit", () => {
+  assert.match(source, /local handoff_hidden = os.getenv\("ENHANCED_MPV_HANDOFF"\) == "1"/);
+  assert.match(source, /local function reveal_window\(hwnd\)\s+if handoff_hidden or revealed_hwnd == hwnd then return end/);
+  assert.match(source, /register_script_message\("handoff-reveal", function\(\)\s+handoff_hidden = false/);
+});
+
 test("window icon path never adds a second overlay or outline stroke", () => {
   assert.equal((source.match(/create_osd_overlay/g) || []).length, 1,
     "the hairline must be the only ASS overlay in this script");
