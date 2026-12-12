@@ -288,7 +288,7 @@ advance_candidate = function()
   if #state.candidates <= 1 then
     msg.warn("stream-controller: no fallback candidates available")
     update_loading_screen("NO FALLBACK STREAMS")
-    notify_toast("error", "No fallback streams available", 2.5)
+    notify_toast("error", "No backup source. Refresh the browser page and launch again.", 4)
     send_state_update("failover_exhausted", {})
     return false
   end
@@ -305,7 +305,7 @@ advance_candidate = function()
   if not next_idx then
     msg.warn("stream-controller: all candidates failed")
     update_loading_screen("NO WORKING STREAMS")
-    notify_toast("error", "All stream candidates failed", 3)
+    notify_toast("error", "Every source failed. Play the video in the browser and launch again.", 4)
     send_state_update("failover_exhausted", {})
     return false
   end
@@ -879,6 +879,7 @@ if ladder_mode then
         end
       elseif ev then
         emit_host_event(ev.event, ev)
+        update_loading_screen("TRYING BACKUP SOURCE")
         notify_testing(ev.to + 1, input.playlist_count)
         -- A health failover produces no end-file, so mpv would sit on the dead
         -- rung while the host advanced its own index. Jump the playlist here;

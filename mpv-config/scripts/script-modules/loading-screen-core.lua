@@ -314,6 +314,8 @@ local STAGE_TITLES = {
 }
 
 function M.stage_title(raw_status, file_loaded, tracks_ready)
+    if raw_status == "TRYING BACKUP SOURCE" then return "Trying another source..." end
+    if raw_status == "NO FALLBACK STREAMS" or raw_status == "NO WORKING STREAMS" then return "Return to browser" end
     local label = M.stage_label(raw_status, file_loaded, tracks_ready)
     return STAGE_TITLES[label] or "Probing\226\128\166"
 end

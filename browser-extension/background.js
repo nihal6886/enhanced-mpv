@@ -4865,11 +4865,15 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     activeLaunchPort = port;
     if (handoff) {
       handoff.stop = () => {
+        const error = "Playback stayed in the browser. Try again when playback is steady.";
+        if (activeLaunchPort === port) {
+          recordLaunchEvent({ event: "failed", launchId: handoff.launchId, code: "HANDOFF_CANCELLED", reason: error });
+        }
         if (handoff.launchId) {
           try { port.postMessage({ action: "handoffControl", op: "cancel", launchId: handoff.launchId }); } catch { /* closed */ }
         }
         closePort();
-        settle({ result: { ok: false, code: "HANDOFF_CANCELLED", error: "Playback stayed in the browser." } });
+        settle({ result: { ok: false, code: "HANDOFF_CANCELLED", error } });
       };
     }
     const stopOwnedLaunch = () => {
@@ -4892,6 +4896,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           });
           if (message.stage === "committed" && handoff.committing) {
             try { control("finish"); } catch { handoff.release("cancel"); return; }
+            if (activeLaunchPort === port) emitLaunchStatus({ ...launchStatus, state: "playing", updatedAt: Date.now() });
             handoff.release("finish");
             settle({ result: { ok: true, planned: true, code: "OK", command: [] } });
           } else if (message.stage === "cancelled") handoff.release("cancel");
@@ -4912,6 +4917,14 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         if (typeof message.event === "string") {
           if (handoff?.current()) {
             if (message.event === "planned") handoff.launchId = message.launchId;
+            if (handoff.launchId && message.launchId && message.launchId !== handoff.launchId) return;
+            if (message.event === "first-frame") {
+              if (activeLaunchPort === port) {
+                const framed = applyLaunchEvent(launchStatus, message, Date.now());
+                emitLaunchStatus({ ...framed, state: "aligning" });
+              }
+              return;
+            }
             if (["failed", "failover", "ended"].includes(message.event)) { handoff.release("cancel"); return; }
           }
           sawEvent = true;
@@ -4920,7 +4933,6 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           if (message.event === "started") {
             if (!mseAttempt && !handoff) settle({ result: { ok: true, error: null, code: "OK", pid: Number(message.pid) || null, planned: true, command: [] } });
           } else if (message.event === "first-frame") {
-            if (handoff?.current()) return;
             settle({ result: { ok: true, error: null, code: "OK", planned: true, firstFrameMs: status.firstFrameMs, command: [] } });
           } else if (message.event === "failed") {
             const wasSettled = settled;

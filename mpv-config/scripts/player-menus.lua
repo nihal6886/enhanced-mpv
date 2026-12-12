@@ -17,13 +17,12 @@ end
 package.path = module_pattern:gsub("\\", "/") .. ";" .. package.path
 local TOKENS = require("design-tokens")
 
-local NEON_GREEN = TOKENS.ass.accent
+local SELECTED_BG = TOKENS.ass.surfaceHover
 local DARK_BG = TOKENS.ass.canvas
 local DARK_CARD = TOKENS.ass.surfaceElevated
-local TEXT_WHITE = TOKENS.ass.text
+local INK = TOKENS.ass.text
 local TEXT_MUTED = TOKENS.ass.muted
 local BORDER_COLOR = TOKENS.ass.border
-local HOVER_BG = TOKENS.ass.surfaceHover
 
 local menu_overlay = mp.create_osd_overlay("ass-events")
 local active_menu = nil
@@ -252,7 +251,12 @@ end
 
 local function build_menu_ass(title, items, selected)
   local ass = {}
-  local x, y, w, row_h = 70, 90, 620, 40
+  local dims = mp.get_property_native("osd-dimensions") or {}
+  local w_px, h_px = tonumber(dims.w) or 0, tonumber(dims.h) or 0
+  local width = w_px > 0 and h_px > 0 and math.floor(1080 * w_px / h_px + 0.5) or 1920
+  menu_overlay.res_x, menu_overlay.res_y = width, 1080
+  local x, y, row_h = math.min(70, math.max(20, math.floor(width * 0.04))), 90, 40
+  local w = math.max(40, math.min(620, width - 2 * x + 18))
   local max_offset = math.max(0, #items - MAX_VISIBLE_ROWS)
   if scroll_offset < 0 then scroll_offset = 0 end
   if scroll_offset > max_offset then scroll_offset = max_offset end
@@ -261,14 +265,15 @@ local function build_menu_ass(title, items, selected)
   local visible_count = math.max(1, end_idx - start_idx + 1)
   local panel_h = 84 + (visible_count * row_h)
   table.insert(ass, string.format(
-    "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c%s\\3c%s\\alpha&H18&}{\\p1}" ..
+    "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c%s\\3c%s\\alpha&H00&}{\\p1}" ..
     "m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
      x - 18, y - 16, ass_rgb(DARK_BG), ass_rgb(BORDER_COLOR), w, w, panel_h, panel_h))
   table.insert(ass, string.format("{\\an7\\pos(%d,%d)\\fs30\\b1\\bord0\\shad0\\1c%s}%s", x, y,
-     ass_rgb(NEON_GREEN), safe_ass_text(title)))
+     ass_rgb(INK), safe_ass_text(title)))
   local hint = "Up/Down or j/k \xC2\xB7 Enter select \xC2\xB7 Esc close"
   if #items > MAX_VISIBLE_ROWS then
-    hint = hint .. string.format(" \xC2\xB7 %d-%d/%d", start_idx, end_idx, #items)
+    hint = string.format("PgUp/PgDn \xC2\xB7 Enter select \xC2\xB7 Esc close \xC2\xB7 %d-%d/%d",
+      start_idx, end_idx, #items)
   end
   table.insert(ass, string.format("{\\an7\\pos(%d,%d)\\fs16\\bord0\\shad0\\1c%s}%s", x, y + 36,
      ass_rgb(TEXT_MUTED), hint))
@@ -283,9 +288,8 @@ local function build_menu_ass(title, items, selected)
     local is_selected = (i == selected)
     local is_active = item.selected or (item.height and item.height == get_current_quality())
     local row_y = y + 66 + (i - start_idx) * row_h
-    local bg_color = is_selected and HOVER_BG or DARK_CARD
-    local border = is_selected and NEON_GREEN or BORDER_COLOR
-    local text_color = is_active and NEON_GREEN or TEXT_WHITE
+    local bg_color = is_selected and SELECTED_BG or DARK_CARD
+    local border = is_selected and INK or BORDER_COLOR
     local prefix = is_active and "* " or "  "
 
     local display_label = item.label
@@ -320,7 +324,7 @@ local function build_menu_ass(title, items, selected)
     end
 
     table.insert(ass, string.format(
-      "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c%s\\3c%s\\alpha&H10&}{\\p1}" ..
+      "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c%s\\3c%s\\alpha&H00&}{\\p1}" ..
       "m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
        x - 8, row_y - 4, ass_rgb(bg_color), ass_rgb(border), w - 20, w - 20, row_h - 6, row_h - 6))
     if item.hint and item.hint ~= "" then
@@ -330,7 +334,7 @@ local function build_menu_ass(title, items, selected)
     table.insert(ass, string.format(
       "{\\an7\\q2\\pos(%d,%d)\\clip(%d,%d,%d,%d)\\fs22\\bord0\\shad0\\1c%s}%s%s",
       x + 6, row_y + 2, x + 4, row_y - 3, x + w - 32, row_y + row_h - 10,
-      ass_rgb(text_color), prefix, flatten_ass_label(display_label)))
+      ass_rgb(INK), prefix, flatten_ass_label(display_label)))
   end
 
   return table.concat(ass, "\n")
@@ -355,6 +359,8 @@ local function bind_menu_nav()
   mp.add_forced_key_binding("DOWN", "empv-menu-down", function() navigate_menu(1) end, { repeatable = true })
   mp.add_forced_key_binding("k", "empv-menu-k", function() navigate_menu(-1) end, { repeatable = true })
   mp.add_forced_key_binding("j", "empv-menu-j", function() navigate_menu(1) end, { repeatable = true })
+  mp.add_forced_key_binding("PGUP", "empv-menu-pgup", function() navigate_menu(-MAX_VISIBLE_ROWS) end)
+  mp.add_forced_key_binding("PGDWN", "empv-menu-pgdn", function() navigate_menu(MAX_VISIBLE_ROWS) end)
   mp.add_forced_key_binding("ENTER", "empv-menu-enter", function() activate_menu_item() end)
   mp.add_forced_key_binding("ESC", "empv-menu-esc", function() hide_menu() end)
 end
@@ -363,7 +369,7 @@ local function unbind_menu_nav()
   if not nav_bound then return end
   nav_bound = false
   for _, name in ipairs({ "empv-menu-up", "empv-menu-down", "empv-menu-k", "empv-menu-j", "empv-menu-enter",
-     "empv-menu-esc" }) do
+     "empv-menu-esc", "empv-menu-pgup", "empv-menu-pgdn" }) do
     mp.remove_key_binding(name)
   end
 end
@@ -446,8 +452,6 @@ local function show_menu(menu_type)
   if selected_index > scroll_offset + MAX_VISIBLE_ROWS then
     scroll_offset = selected_index - MAX_VISIBLE_ROWS
   end
-  menu_overlay.res_x = 1920
-  menu_overlay.res_y = 1080
   menu_overlay.data = build_menu_ass(title, menu_items, selected_index)
   menu_overlay:update()
   bind_menu_nav()
@@ -467,6 +471,7 @@ end
 navigate_menu = function(direction)
   if not active_menu or #menu_items == 0 then return end
   selected_index = selected_index + direction
+  if math.abs(direction) > 1 then selected_index = math.max(1, math.min(#menu_items, selected_index)) end
   if selected_index < 1 then selected_index = #menu_items end
   if selected_index > #menu_items then selected_index = 1 end
   if selected_index <= scroll_offset then
@@ -604,19 +609,21 @@ mp.register_script_message("open-menu", function(raw)
   menu_items = converted
   selected_index = initial_idx
   scroll_offset = math.max(0, selected_index - MAX_VISIBLE_ROWS)
-  menu_overlay.res_x = 1920
-  menu_overlay.res_y = 1080
   menu_overlay.data = build_menu_ass(custom_title, menu_items, selected_index)
   menu_overlay:update()
   bind_menu_nav()
 end)
 
-local function set_performance_tier(value)
-  performance_tier = tonumber(value) or 0
+local function redraw_visible_menu()
   if active_menu then
     menu_overlay.data = build_menu_ass(active_menu_title(), menu_items, selected_index)
     menu_overlay:update()
   end
+end
+mp.observe_property("osd-dimensions", "native", redraw_visible_menu)
+local function set_performance_tier(value)
+  performance_tier = tonumber(value) or 0
+  redraw_visible_menu()
 end
 mp.observe_property("user-data/enhanced-mpv/tier", "number", function(_, value) set_performance_tier(value) end)
 mp.register_script_message("enhanced-mpv-performance-tier", set_performance_tier)

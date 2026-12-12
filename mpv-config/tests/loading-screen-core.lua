@@ -3,6 +3,8 @@ local config_dir = mp.get_property("config-dir") or ""
 package.path = config_dir:gsub("\\", "/") .. "/scripts/script-modules/?.lua;" .. package.path
 local core = require("loading-screen-core")
 
+assert(core.stage_title("TRYING BACKUP SOURCE", true, true) == "Trying another source...")
+assert(core.stage_title("NO WORKING STREAMS", false, false) == "Return to browser")
 local x, v = core.spring(0, 0, 100, 1)
 assert(x == 70 and v == 1400, "spring dt must clamp to 50 ms")
 local x2, v2 = core.spring(x, v, 100, 0.016)

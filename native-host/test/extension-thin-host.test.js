@@ -210,6 +210,8 @@ it("keeps the frame playing until a matching native launch aligns and acknowledg
   port.emit({ event: "started", launchId, pid: 1 });
   port.emit({ event: "first-frame", launchId, ms: 10 });
   port.emit({ event: "handoff", launchId: "old", stage: "position", position: 15 });
+  assert.equal(h.sessionStore.launchStatus.state, "aligning");
+  assert.equal(h.sessionStore.launchStatus.firstFrameMs, 10);
   assert.deepEqual(frameOps, []);
   port.emit({ event: "handoff", launchId, stage: "position", position: 15 });
   await new Promise((resolve) => setImmediate(resolve));
@@ -217,6 +219,7 @@ it("keeps the frame playing until a matching native launch aligns and acknowledg
   assert.equal(port.posted.at(-1).muted, true);
   port.emit({ event: "handoff", launchId, stage: "committed" });
   assert.equal((await result).result.ok, true);
+  assert.equal(h.sessionStore.launchStatus.state, "playing");
   assert.deepEqual(frameOps, ["sample", "finish"]);
   assert.equal(port.posted.at(-1).op, "finish");
 });
@@ -229,6 +232,7 @@ it("cancels a pending handoff on failover without pausing the page", async () =>
   port.emit({ event: "planned", launchId: "planned-2" });
   port.emit({ event: "failover", launchId: "planned-2" });
   assert.equal((await result).result.code, "HANDOFF_CANCELLED");
+  assert.equal(h.sessionStore.launchStatus.code, "HANDOFF_CANCELLED");
   assert.deepEqual(h.tabMessages.map((m) => m.msg.op), ["cancel"]);
   assert.equal(port.disconnected, true);
 });
@@ -276,8 +280,8 @@ function createPopupHarness({
       style: {},
       classList: makeClassList(),
       addEventListener: (event, listener) => listeners.set(event, listener),
-      dispatch: (event, target) => listeners.get(event)?.({
-        target, preventDefault() {}, stopPropagation() {},
+      dispatch: (event, target, key) => listeners.get(event)?.({
+        target, key, preventDefault() {}, stopPropagation() {},
       }),
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -1499,6 +1503,13 @@ describe("Popup UI polish", () => {
     const videos = p.elements.get("videos");
     const subs = p.elements.get("subs");
     const radios = (list) => list.querySelectorAll('input[type="radio"]');
+    const first = radios(videos)[0];
+    p.popup.renderList(videos, [videoA, videoB, videoC], "", "video-stream");
+    assert.equal(radios(videos)[0], first);
+    videos.dispatch("keydown", first, "End");
+    assert.equal(radios(videos)[2].checked, true);
+    videos.dispatch("keydown", radios(videos)[2], "Home");
+    assert.equal(first.checked, true);
     radios(videos)[1].checked = true;
     radios(subs)[1].checked = true;
     radios(subs)[1].focus();

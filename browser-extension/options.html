@@ -191,23 +191,6 @@
       color: var(--empv-text-secondary);
     }
 
-    .ready-pill {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      height: 18px;
-      padding: 0 6px;
-      border-radius: 4px;
-      border: 1.5px solid var(--empv-ink-primary);
-      background: var(--empv-accent-vivid);
-      color: var(--empv-ink-primary);
-      font-family: var(--term-font);
-      font-size: 9.5px;
-      font-weight: 800;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-    }
-
     .path-pill {
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
@@ -617,9 +600,6 @@
             <div class="login-banner" aria-hidden="true">native host: config store</div>
             <div class="eyebrow">~/.enhanced-mpv/config.json</div>
           </div>
-          <div class="header-right">
-            <span class="ready-pill" aria-hidden="true">SYNCED</span>
-          </div>
         </div>
         <div class="title-row">
           <h1>Enhanced MPV</h1>
@@ -631,7 +611,7 @@
 
         <div class="status-bar">
           <span class="status-dot" aria-hidden="true"></span>
-          <p id="status" class="status muted"></p>
+          <p id="status" class="status muted" role="status"></p>
           <img class="status-stamp-img" src="icons/stickers/sticker-04.png" alt="" aria-hidden="true" />
         </div>
       </header>
@@ -671,7 +651,11 @@
         </label>
         <label class="checkbox-row">
           <input type="checkbox" id="keepWarm" />
-          <span>Warm Standby (instant reuse, &lt; 20 ms startup)</span>
+          <span>Keep mpv ready between launches</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="seamlessHandoff" checked />
+          <span>Keep eligible videos playing until mpv matches the browser position</span>
         </label>
         <label class="checkbox-row">
           <input type="checkbox" id="autoIntercept" />
@@ -718,12 +702,16 @@
       </section>
 
       <div class="row">
-        <button class="primary" id="save" type="button">Save to disk</button>
+        <button class="primary" id="save" type="button" disabled>Save to disk</button>
         <button id="reload" type="button">Reload from host</button>
         <button id="doctor" type="button">Run doctor</button>
       </div>
 
-      <pre id="doctorOut" class="card muted"></pre>
+      <p id="doctorSummary" class="muted" role="status"></p>
+      <details id="doctorDetails" hidden>
+        <summary>Diagnostic details</summary>
+        <pre id="doctorOut" class="card muted"></pre>
+      </details>
 
       <div class="shell-footer" aria-hidden="true">
         <div>
