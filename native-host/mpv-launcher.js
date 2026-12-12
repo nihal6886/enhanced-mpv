@@ -8,7 +8,7 @@ const https = require("https");
 const http = require("http");
 const { spawnSync } = require("child_process");
 
-const { convertSubtitle, isStoryboardVtt, hasBrowserCues, vttToSrt } = require("./vtt-converter");
+const { convertSubtitle, isStoryboardVtt, hasBrowserCues, hasInlineVtt, vttToSrt } = require("./vtt-converter");
 const { tempSubDir, ensureDir, configDir } = require("./config");
 const {
   isSafeUrl,
@@ -215,14 +215,28 @@ async function materializeSubtitles(payload, { download = downloadBuffer } = {})
       return null;
     }
     try {
-      let text = sub.inlineVtt;
+      let text = "";
+      let fromBrowser = inline;
+      const hasDialogue = (body) => /^(?:\s*\d+:)?\s*\d{1,2}:\d{2}[.,]\d+\s+-->[^\n]+\n\s*\S/m.test(body) ||
+        /^Dialogue\s*:.+,\s*\S.*$/im.test(body);
+      let converted = "";
       if (!inline) {
         const inherited = isSafeUrl(payload.url) ? redirectHeaders(payload.headers || {}, payload.url, sub.url) : payload.headers;
         const headers = {};
         for (const { name, value } of normalizeHeaderMap({ ...inherited, ...sub.headers }).values()) {
           headers[name] = value;
         }
-        text = (await download(sub.url, headers, 3000)).toString("utf8");
+        try {
+          text = (await download(sub.url, headers, 3000)).toString("utf8");
+          converted = convertSubtitle(text, sub.url);
+        } catch (error) {
+          if (!hasInlineVtt(sub)) throw error;
+        }
+        fromBrowser = hasInlineVtt(sub) && (!hasDialogue(converted) || isStoryboardVtt(text));
+      }
+      if (fromBrowser) {
+        text = sub.inlineVtt;
+        converted = vttToSrt(text);
       }
       // Storyboard/sprite VTT would otherwise be written as a subtitle and
       // attached; it is only thumbnails.
@@ -230,16 +244,14 @@ async function materializeSubtitles(payload, { download = downloadBuffer } = {})
         report("storyboard");
         return null;
       }
-      const converted = inline ? vttToSrt(text) : convertSubtitle(text, sub.url);
       // A throttled timedtext reply can be an empty 200. Writing it as a sidecar
       // would give sid=auto a blank track to select instead of no track at all.
-      if (!/^(?:\s*\d+:)?\s*\d{1,2}:\d{2}[.,]\d+\s+-->[^\n]+\n\s*\S/m.test(converted) &&
-          !/^Dialogue\s*:.+,\s*\S.*$/im.test(converted)) {
+      if (!hasDialogue(converted)) {
         report("empty");
         return null;
       }
       const lang = langFromSub(sub, i);
-      const ext = inline ? ".srt" : subtitleExtension(converted, sub.url);
+      const ext = fromBrowser ? ".srt" : subtitleExtension(converted, sub.url);
       const dest = path.join(dir, "web-" + crypto.randomUUID() + "." + lang + ext);
       const resolved = path.resolve(dest);
       if (!resolved.startsWith(path.resolve(dir) + path.sep)) return null;

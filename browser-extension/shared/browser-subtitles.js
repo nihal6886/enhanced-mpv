@@ -3,7 +3,8 @@
 // Runs in the player frame. A disabled native track may expose no cues even
 // though a custom renderer is displaying captions from the same object URL.
 async function readBrowserSubtitle(src) {
-  if (!src.startsWith("blob:")) return "";
+  const blob = src.startsWith("blob:");
+  if (!blob && !/^https?:\/\//i.test(src)) return "";
   const limit = 262144;
   const el = Array.from(document.querySelectorAll("track")).find((item) =>
     item.src === src && /^(captions|subtitles)$/.test(item.kind));
@@ -20,6 +21,9 @@ async function readBrowserSubtitle(src) {
     }
     if (body.length > "WEBVTT\n\n".length) return body;
   }
+  // For a network track only the owning document may supply readable cues.
+  // Native HTTP remains responsible for ordinary external downloads.
+  if (!blob) return "";
   if (!el && new URL(src).origin !== location.origin) return "";
   try {
     const response = await fetch(src);

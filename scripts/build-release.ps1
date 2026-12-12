@@ -124,7 +124,7 @@ Copy-Item (Join-Path $Root "assets\enhanced-mpv.ico") (Join-Path $MpvStage "enha
 
 foreach ($required in @(
     "mpv.conf", "input.conf", "script-opts\modernz.conf", "script-opts\thumbfast.conf",
-    "fonts\modernz-icons.ttf", "scripts\window-icon.lua", "scripts\loading-screen.lua",
+    "fonts\modernz-icons.ttf", "scripts\window-icon.lua", "scripts\window-fit.lua", "scripts\loading-screen.lua",
     "scripts\player-menus.lua", "scripts\stream-controller.lua", "scripts\dev-tools.lua",
     "scripts\script-modules\design-tokens.lua", "scripts\script-modules\loading-screen-core.lua",
     "scripts\modernz.lua", "scripts\thumbfast.lua", "scripts\sub-select.lua"

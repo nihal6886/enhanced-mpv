@@ -661,7 +661,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   const subList = $("subs");
   const checkedSub = subList.querySelector('input[type="radio"]:checked');
   const selectedSubtitleUrl = renderedItems.get(subList)?.[checkedSub?.value]?.url || "";
-  const subtitlesDisabled = Boolean($("disableSubtitles")?.checked);
+  const subtitlesDisabled = $("includeSubtitles")?.checked === false;
   const progressEl = $("launchProgress");
   const primaryActions = document.querySelector(".primary-actions");
 

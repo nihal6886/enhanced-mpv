@@ -2,7 +2,7 @@
 
 const os = require("os");
 const path = require("path");
-const { hasBrowserCues } = require("./vtt-converter");
+const { hasBrowserCues, hasInlineVtt } = require("./vtt-converter");
 const { PLAYER_ARCHETYPES } = require("../browser-extension/shared/player-taxonomy.js");
 
 const MAX_MESSAGE = 1024 * 1024;
@@ -20,7 +20,7 @@ function cleanPlanSubtitle(raw, options = {}) {
   return {
     url: String(rawUrl),
     kind,
-    ...(inline ? { inlineVtt: raw.inlineVtt } : {}),
+    ...(hasInlineVtt(raw) ? { inlineVtt: raw.inlineVtt } : {}),
     ...(raw.selected === true ? { selected: true } : {}),
     language: cleanText(raw.language || raw.srclang, 20),
     label: cleanText(raw.label || raw.name, 80),

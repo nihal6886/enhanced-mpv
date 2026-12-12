@@ -3880,7 +3880,11 @@ async function buildPayload(tab, url, extra) {
     }
     const headers = backfillStreamHeaders(state.requestHeaders.get(sub.url) || sub.headers || {},
       sub.url, sub.frameUrl || frameGraphFor(state, sub.frameId)?.origin, pageUrl);
-    return { ...sub, selected, headers: withCookie(headers, await cookiesForUrl(sub.url)) };
+    const [cookie, inlineVtt] = await Promise.all([
+      cookiesForUrl(sub.url),
+      selected && !extra?.preparing ? globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "",
+    ]);
+    return { ...sub, selected, headers: withCookie(headers, cookie), ...(inlineVtt ? { inlineVtt } : {}) };
   }));
 
   return {
@@ -4360,7 +4364,8 @@ function buildLaunchPlanMessage(payload) {
       url: href,
       kind,
       ...(raw.selected ? { selected: true } : {}),
-      ...(href.startsWith("blob:") ? { inlineVtt: raw.inlineVtt } : {}),
+      ...(typeof raw.inlineVtt === "string" && raw.inlineVtt.startsWith("WEBVTT\n") && raw.inlineVtt.length <= 262144
+        ? { inlineVtt: raw.inlineVtt } : {}),
       language: String(raw.language || raw.srclang || "").slice(0, 20),
       srclang: String(raw.srclang || raw.language || "").slice(0, 20),
       label: String(raw.label || raw.name || "").slice(0, 80),

@@ -143,7 +143,7 @@ copy_our_config() {
     backup_file "$MPV_DIR/$f"
     cp -f "$ROOT/mpv-config/$f" "$MPV_DIR/$f"
   done
-  for f in window-icon.lua enhanced-mpv.lua smart-sub-manager.lua quick-subtitle-edit.lua loading-screen.lua player-menus.lua stream-controller.lua performance-governor.lua dev-tools.lua; do
+  for f in window-fit.lua window-icon.lua enhanced-mpv.lua smart-sub-manager.lua quick-subtitle-edit.lua loading-screen.lua player-menus.lua stream-controller.lua performance-governor.lua dev-tools.lua; do
     if [ -f "$ROOT/mpv-config/scripts/$f" ]; then
       cp -f "$ROOT/mpv-config/scripts/$f" "$MPV_DIR/scripts/$f"
     fi
@@ -239,7 +239,7 @@ uninstall() {
   done < <(chrome_manifest_dirs)
   rm -f "$(firefox_manifest_dir)/$HOST_NAME.json"
   rm -f "$USER_CFG/host.sh"
-  for f in window-icon.lua enhanced-mpv.lua smart-sub-manager.lua quick-subtitle-edit.lua loading-screen.lua player-menus.lua stream-controller.lua performance-governor.lua dev-tools.lua; do
+  for f in window-fit.lua window-icon.lua enhanced-mpv.lua smart-sub-manager.lua quick-subtitle-edit.lua loading-screen.lua player-menus.lua stream-controller.lua performance-governor.lua dev-tools.lua; do
     rm -f "$MPV_DIR/scripts/$f"
   done
   rm -f "$MPV_DIR/scripts/script-modules/sticker-toast.lua"

@@ -348,7 +348,7 @@ function createPopupHarness({
     ["count", makeElement("count")],
     ["videos", makeElement("videos")],
     ["subs", makeElement("subs")],
-    ["disableSubtitles", makeElement("disableSubtitles")],
+    ["includeSubtitles", makeElement("includeSubtitles")],
     ["launchStatus", makeElement("launchStatus")],
     ["launchStatusText", makeElement("launchStatusText")],
     ["launchAnnouncement", makeElement("launchAnnouncement")],
@@ -360,7 +360,7 @@ function createPopupHarness({
   ]);
   elements.get("errorBox").hidden = true;
   elements.get("launchStatus").hidden = true;
-  elements.get("disableSubtitles").checked = false;
+  elements.get("includeSubtitles").checked = true;
   Object.defineProperty(elements.get("launchAnnouncement"), "textContent", {
     get: () => announcementChanges.at(-1) || "",
     set: (value) => { announcementChanges.push(value); },
@@ -2153,6 +2153,33 @@ it("a browser-local caption reaches the planner as timed text without probing it
   assert.match(plan.subs[0]?.inlineVtt || "", /00:07:25\.000 --> 00:07:27\.000\nYou scum\./);
 });
 
+it("materializes the selected HTTP track from its frame when native HTTP is denied or empty", async () => {
+  const h = createBackgroundHarness();
+  const tab = { id: 42, url: "https://page.test/watch" };
+  const url = "https://media.test/english.vtt";
+  const video = { url: "https://media.test/video.mp4", frameId: 3, kind: "mp4" };
+  h.bg.getState(42).videos = [video];
+  h.bg.getState(42).subs = [{ url, frameId: 3, kind: "captions" }];
+  h.bg.chrome.scripting.executeScript = async ({ func, args, target }) => {
+    assert.deepEqual([...target.frameIds], [3]);
+    const document = { querySelectorAll: () => [{ src: url, kind: "captions",
+      track: { cues: [{ startTime: 0, endTime: 2, text: "From player" }] } }] };
+    return [{ result: await vm.runInNewContext("(" + func + ")", { document })(...args) }];
+  };
+  const payload = await h.bg.buildPayload(tab, video.url, { selectedSubtitleUrl: url });
+  const validated = validateLaunchPlan(h.bg.buildLaunchPlanMessage(payload));
+  const plan = await buildPlan(validated.intent, {}, { probe: async (candidate) => ({ ok: true, candidate, kind: "mp4" }) });
+  for (const response of [null, "", "WEBVTT\n\n00:00.000 --> 00:02.000\nComplete download\n"]) {
+    const files = await require("../mpv-launcher").materializeSubtitles({ subtitles: plan.subs }, {
+      download: async () => { if (response === null) throw Error("denied"); return Buffer.from(response); },
+    });
+    try {
+      assert.equal(files.length, 1);
+      assert.ok(fs.readFileSync(files[0], "utf8").includes(response ? "Complete download" : "From player"));
+    } finally { for (const file of files) fs.unlinkSync(file); }
+  }
+});
+
 it("a popup subtitle choice survives the launch handoff", async () => {
   const subs = ["en", "es"].map((language) => ({ language, url: "https://subs.test/" + language + ".srt" }));
   const p = createPopupHarness({ getStateResponse: { videos: [], subs } });
@@ -2250,7 +2277,7 @@ it("does not arm late capture for YouTube, existing captions, queues or an expli
 
 it("passes the popup's explicit no-subtitles choice through the launch message", async () => {
   const p = createPopupHarness();
-  p.elements.get("disableSubtitles").checked = true;
+  p.elements.get("includeSubtitles").checked = false;
   await p.popup.go("play");
   const launch = p.runtimeMessages.find((message) => message.type === "launch");
   assert.equal(launch.subtitlesDisabled, true);

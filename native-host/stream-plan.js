@@ -7,7 +7,7 @@ const { isSafeUrl, isSafePlanUrl, redirectTarget, redirectHeaders, launchHeaders
 const { synthesizedMasterPath: safeSynthesizedMasterPath } = require("./protocol");
 const { armForEntry, hostnameForPlan } = require("./origin-strategy");
 const { detectDisguisedMediaOffset } = require("./stream-relay");
-const { hasBrowserCues } = require("./vtt-converter");
+const { hasBrowserCues, hasInlineVtt } = require("./vtt-converter");
 const { mediaDisplayTitle } = require("./mpv-launcher");
 const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
@@ -1183,6 +1183,7 @@ function intentSubs(intent, baseUrl, headers, options) {
     const label = track.label || track.name || "";
     subs.push({ url: trackUrl, language: track.language || track.srclang || "", name: label, label,
       ...(track.selected === true ? { selected: true } : {}),
+      ...(hasInlineVtt(track) ? { inlineVtt: track.inlineVtt } : {}),
       headers: { ...headersForUrl(headers, baseUrl, trackUrl), ...headerMap(track.headers) } });
   }
   return subs;

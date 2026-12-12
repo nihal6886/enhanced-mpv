@@ -268,8 +268,11 @@ function scoreSubtitleSample(cues) {
 // A blob identifier is only a track identity. Its validated WebVTT body is
 // converted locally and the host must never try to open the identifier.
 function hasBrowserCues(track) {
-  return typeof track?.url === "string" && track.url.startsWith("blob:") &&
-    typeof track.inlineVtt === "string" && track.inlineVtt.length <= 262144 &&
+  return typeof track?.url === "string" && track.url.startsWith("blob:") && hasInlineVtt(track);
+}
+
+function hasInlineVtt(track) {
+  return typeof track?.inlineVtt === "string" && track.inlineVtt.length <= 262144 &&
     track.inlineVtt.startsWith("WEBVTT\n");
 }
 
@@ -286,6 +289,7 @@ function convertSubtitle(text, url) {
 
 module.exports = {
   hasBrowserCues,
+  hasInlineVtt,
   vttToSrt,
   ttmlToSrt,
   convertSubtitle,
