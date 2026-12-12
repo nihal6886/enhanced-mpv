@@ -4381,8 +4381,9 @@ function buildLaunchPlanMessage(payload) {
       headers,
     };
   };
-  const subtitles = (Array.isArray(source.subtitles) ? source.subtitles : [])
-    .map(cleanSubtitle)
+  const sourceTracks = Array.isArray(source.subtitles) ? source.subtitles : [];
+  const checkedBlob = sourceTracks.find((track) => track?.selected && track.url?.startsWith("blob:"));
+  const subtitles = sourceTracks.map(cleanSubtitle)
     .filter(Boolean)
     .slice(0, 20);
   const now = source.nowPlaying && typeof source.nowPlaying === "object" ? source.nowPlaying : null;
@@ -4413,6 +4414,9 @@ function buildLaunchPlanMessage(payload) {
       title: typeof source.title === "string" ? source.title.slice(0, 300) : "",
       candidates,
       tracks: subtitles,
+      ...(checkedBlob || subtitles.some((track) => track.selected) ? { requestSelectedCues: true } : {}),
+      ...(checkedBlob ? { pendingCaption: { url: checkedBlob.url.slice(0, 2048),
+        language: String(checkedBlob.language || "").slice(0, 20), label: String(checkedBlob.label || "").slice(0, 80) } } : {}),
       currentTime: Number.isFinite(Number(source.startTime)) ? Math.max(0, Number(source.startTime)) : 0,
       duration: Number.isFinite(Number(source.duration)) ? Math.max(0, Number(source.duration)) : 0,
       nowPlaying: now ? {
@@ -4664,7 +4668,7 @@ function launchStatusEvent(event, at) {
   return out;
 }
 
-const LAUNCH_EVENT_NAMES = new Set(["planned", "started", "first-frame", "failover", "quality", "failed", "ended"]);
+const LAUNCH_EVENT_NAMES = new Set(["caption-unavailable", "planned", "started", "first-frame", "failover", "quality", "failed", "ended"]);
 
 function applyLaunchEvent(status, event, at) {
   const base = status && typeof status === "object" ? status : launchStatusBase();
@@ -4694,6 +4698,8 @@ function applyLaunchEvent(status, event, at) {
   } else if (detail.event === "started") {
     if (next.state !== "failed") next.state = "starting";
     if (detail.thin) next.thinFallback = true;
+  } else if (detail.event === "caption-unavailable") {
+    next.captionUnavailable = true;
   } else if (detail.event === "first-frame") {
     if (next.state !== "failed") next.state = "playing";
     next.firstFrameMs = detail.ms;
@@ -4868,6 +4874,9 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     let port = null;
     let settled = false;
     let sawEvent = false;
+    let nativeLaunchId = null;
+    let captionRequested = false;
+    const page = Number.isInteger(plannedTabId) ? getState(plannedTabId) : null;
     let timer = null;
     const settle = (result) => {
       if (settled) return;
@@ -4914,6 +4923,20 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     if (port.onMessage && typeof port.onMessage.addListener === "function") {
       port.onMessage.addListener((message) => {
         if (mseAttempt?.cancelled || !message || typeof message !== "object") return;
+        if (message.event === "planned") nativeLaunchId = message.launchId;
+        if (message.event === "caption-request") {
+          if (captionRequested || !nativeLaunchId || message.launchId !== nativeLaunchId) return;
+          captionRequested = true;
+          const selected = (retryPayload?.subtitles || planMessage.intent?.tracks || []).find((track) => track.selected);
+          const current = () => page && getState(plannedTabId) === page && activeLaunchPort === port;
+          void (async () => {
+            const inlineVtt = selected && current() ? await globalThis.browserSubtitleCues(plannedTabId, selected) : "";
+            const reply = { action: "browserCaptionReply", launchId: nativeLaunchId, inlineVtt: current() ? inlineVtt : "" };
+            if (new TextEncoder().encode(JSON.stringify(reply)).length > 1024 * 1024) reply.inlineVtt = "";
+            try { port.postMessage(reply); } catch { /* launch ended */ }
+          })().catch(() => {});
+          return;
+        }
         if (handoff && message.handoffReply) {
           if (!message.ok) handoff.release("cancel");
           return;
@@ -4996,7 +5019,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             // Ask the tab for the URL it is playing now and relaunch once.
             // A failure before "started" is retried by launchPlanDispatch so
             // the two paths never relaunch twice.
-            if (wasSettled && planMessage.liveRetry !== true && isStaleLaunchFailure(failure)) {
+            if (wasSettled && !mseAttempt && planMessage.liveRetry !== true && isStaleLaunchFailure(failure)) {
               void retryWithLiveCandidate(retryPayload || planMessage).catch(() => {});
             }
           } else if (message.event === "ended") {
@@ -5220,7 +5243,7 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     handoff.offset = Number.isFinite(hook.offset) ? hook.offset : 0;
     bindHandoffSource(planMessage, handoff, ready.videoRelayUrl);
   }
-  const outcome = await openLaunchPort(planMessage, null, attempt, null, handoff);
+  const outcome = await openLaunchPort(planMessage, payload, attempt, null, handoff);
   if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
   if (!outcome || !outcome.result || !outcome.result.ok) {
     cleanup();

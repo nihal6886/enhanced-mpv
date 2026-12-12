@@ -83,7 +83,7 @@ async function browserSubtitleCues(tabId, sub) {
   };
   if (Number.isInteger(sub.frameId)) {
     const cues = await read({ tabId, frameIds: [sub.frameId] });
-    if (cues || !sub.selected) return cues;
+    if (cues || !sub.selected || !sub.url.startsWith("blob:")) return cues;
   }
   return read({ tabId, allFrames: true });
 }

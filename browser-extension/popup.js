@@ -222,7 +222,7 @@ function launchStatusLabel(status) {
     case "starting": return "Starting player…";
     case "aligning": return "Matching browser position…";
     case "opened": return "Opened mpv";
-    case "playing": return "Playing";
+    case "playing": return status.captionUnavailable ? "Playing · Selected subtitle unavailable" : "Playing";
     case "failover": return "Trying backup source…";
     case "ended": return "Player closed";
     case "failed": return "Player failed";

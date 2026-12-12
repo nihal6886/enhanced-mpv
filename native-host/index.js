@@ -16,7 +16,7 @@ const { isSafeUrl, launchHeaders, sharedHeaderPromotion, promotedHeaderValues, g
 const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, buildYtdlRawOptions,
   readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
-const { convertSubtitle } = require("./vtt-converter");
+const { convertSubtitle, hasInlineVtt } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
 const resolveCache = require("./resolve-cache");
 const prepareCache = require("./prepare-cache");
@@ -27,6 +27,23 @@ const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 const LATE_SUBTITLE_SESSION_MS = 18000;
 const lateSubtitleSessions = new Map();
 const handoffSessions = new Map();
+const captionReads = new Map();
+
+// A request carries only the launch ID. The worker still owns the selected
+// track and its frame. A reply supplies bounded text, never a URL to fetch.
+function requestSelectedCues(launchId, send) {
+  return new Promise((resolve) => {
+    const finish = (body) => {
+      clearTimeout(timer);
+      captionReads.delete(launchId);
+      resolve(body);
+    };
+    const timer = setTimeout(() => finish(""), 2200);
+    timer.unref?.();
+    captionReads.set(launchId, finish);
+    send("caption-request");
+  });
+}
 
 // Bounded, anonymized launch telemetry: feature vectors and outcomes only. No
 // URL, header, cookie or token is ever written; the offline calibrator reads it.
@@ -124,6 +141,9 @@ async function handle(msg, deps = {}) {
     }
     case "launch":
       return launchThin(msg);
+    case "browserCaptionReply":
+      captionReads.get(msg.launchId)?.(hasInlineVtt(msg) ? msg.inlineVtt : "");
+      return { ok: true, captionReply: true };
     case "handoffControl": {
       const session = handoffSessions.get(msg.launchId);
       const ok = session ? await session.control(msg).catch(() => false) : false;
@@ -1207,12 +1227,14 @@ async function preparePlannedSubtitles(msg, subs, deps = {}) {
   const materialized = await mapPool(candidates, 4, async (sub) => {
     const files = await materialize({
       subtitles: [sub],
+      requestCues: sub.selected ? deps.requestCues : undefined,
       headers: sub.headers || {},
       onSkip: (reason) => {
         const safe = /^(http-status \d{3}|timeout|unsafe-url|network [A-Z0-9_]{2,32}|network unknown|storyboard|empty)$/.test(reason);
         (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=" + (safe ? reason : "unavailable"));
       },
     });
+    if (sub.selected && !files?.length) deps.onSelectedUnavailable?.();
     return (Array.isArray(files) ? files : []).map((file) => {
       let lang = String(sub.language || "").trim();
       if (!lang || lang.toLowerCase() === "und") lang = detectSubtitleLanguage(file);
@@ -2040,9 +2062,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // Fetch and classify sidecars while mpv starts instead of after file-loaded:
   // unlabeled tracks need their text read before the attach order is decided.
   // The promise is consumed by attachPlannedSubtitles and never blocks spawn.
+  // A checked track can be missing from an HLS variant or still loading in the frame.
+  const selected = validated.intent.subs.find((sub) => sub.selected) || validated.intent.pendingCaption;
+  if (selected && !plan.subs?.some((sub) => sub.selected && sub.url === selected.url)) {
+    plan.subs = [selected, ...(plan.subs || []).filter((sub) => sub.url !== selected.url)];
+  }
+  let cueRead;
   const preparedSubsPromise = Array.isArray(plan.subs) && plan.subs.length
     ? preparePlannedSubtitles(msg, plan.subs, {
       materializeSubtitles: deps.materializeSubtitles,
+      onSelectedUnavailable: () => send("caption-unavailable"),
+      requestCues: validated.intent.requestSelectedCues ? () => (cueRead ||= requestSelectedCues(plannedId, send)) : undefined,
       appendLaunchLog: deps.appendLaunchLog,
       subtitleLangs: cfg.subtitleLangs,
     }).catch(() => [])
@@ -3206,6 +3236,7 @@ function main() {
   process.stdin.on("end", () => {
     stdinEnded = true;
     for (const session of handoffSessions.values()) session.cancel();
+    for (const finish of captionReads.values()) finish("");
     closeAllMseRelays();
     maybeExit();
   });

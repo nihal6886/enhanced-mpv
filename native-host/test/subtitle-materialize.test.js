@@ -251,6 +251,17 @@ describe("materializeSubtitles", () => {
   });
 });
 
+it("a previously unreadable browser selection waits for valid frame cues without opening its object URL", async () => {
+  const files = await materializeSubtitles({
+    subtitles: [{ selected: true, url: "blob:https://frame.test/captions", language: "en" }],
+    requestCues: async () => "WEBVTT\n\n00:00.000 --> 00:02.000\nNew frame cue\n",
+  }, { download: async () => assert.fail("a browser-only URL must stay in its owning frame") });
+  try {
+    assert.equal(files.length, 1);
+    assert.match(fs.readFileSync(files[0], "utf8"), /New frame cue/);
+  } finally { for (const file of files) fs.unlinkSync(file); }
+});
+
 it("materializes browser cues as SRT and rejects a cue-less blob", async () => {
   const url = "blob:https://player.test/captions";
   const files = await materializeSubtitles({ subtitles: [

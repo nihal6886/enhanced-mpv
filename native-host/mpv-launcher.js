@@ -210,7 +210,9 @@ async function materializeSubtitles(payload, { download = downloadBuffer } = {})
   };
   const downloaded = await Promise.all(subs.map(async (sub, i) => {
     const inline = hasBrowserCues(sub);
-    if (!inline && (!sub || !sub.url || !isSafeUrl(sub.url))) {
+    const canRefresh = sub?.selected === true && typeof payload.requestCues === "function";
+    const browserTrack = typeof sub?.url === "string" && sub.url.startsWith("blob:");
+    if (!(browserTrack && (inline || canRefresh)) && !isSafeUrl(sub?.url)) {
       report("unsafe-url");
       return null;
     }
@@ -220,7 +222,7 @@ async function materializeSubtitles(payload, { download = downloadBuffer } = {})
       const hasDialogue = (body) => /^(?:\s*\d+:)?\s*\d{1,2}:\d{2}[.,]\d+\s+-->[^\n]+\n\s*\S/m.test(body) ||
         /^Dialogue\s*:.+,\s*\S.*$/im.test(body);
       let converted = "";
-      if (!inline) {
+      if (!browserTrack) {
         const inherited = isSafeUrl(payload.url) ? redirectHeaders(payload.headers || {}, payload.url, sub.url) : payload.headers;
         const headers = {};
         for (const { name, value } of normalizeHeaderMap({ ...inherited, ...sub.headers }).values()) {
@@ -230,7 +232,7 @@ async function materializeSubtitles(payload, { download = downloadBuffer } = {})
           text = (await download(sub.url, headers, 3000)).toString("utf8");
           converted = convertSubtitle(text, sub.url);
         } catch (error) {
-          if (!hasInlineVtt(sub)) throw error;
+          if (!hasInlineVtt(sub) && !canRefresh) throw error;
         }
         fromBrowser = hasInlineVtt(sub) && (!hasDialogue(converted) || isStoryboardVtt(text));
       }
@@ -238,8 +240,14 @@ async function materializeSubtitles(payload, { download = downloadBuffer } = {})
         text = sub.inlineVtt;
         converted = vttToSrt(text);
       }
-      // Storyboard/sprite VTT would otherwise be written as a subtitle and
-      // attached; it is only thumbnails.
+      if (canRefresh && (!hasDialogue(converted) || isStoryboardVtt(text))) {
+        const live = await payload.requestCues();
+        if (hasInlineVtt({ inlineVtt: live })) {
+          text = live;
+          converted = vttToSrt(live);
+          fromBrowser = true;
+        }
+      }
       if (isStoryboardVtt(text)) {
         report("storyboard");
         return null;

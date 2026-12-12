@@ -49,3 +49,7 @@ VERIFIED on the same Windows machine with real Chromium playback, mpv and local 
 - `node scripts/live/browser-roundtrip-check.js mse` measured 31 ms, 29 ms and 33 ms. The first fragments were already buffered before the tee started. The production hook captured later appends from the selected MediaSource with a two-second SourceBuffer offset. The relay retained media timestamps and adjusted native playback speed or waited for the browser when the streams needed alignment. The browser continued producing data while muted and regained audio on return.
 
 The frame comparison uses a shared timeline. Sequence-mode buffers, ambiguous video buffers and tracks with inconsistent offsets decline a synchronized transfer. The browser remains the playback owner when alignment fails. Live site behavior and installed Chrome, Brave, Edge and Firefox integration on each supported OS still need maintainer verification.
+
+### Caption recovery after launch
+
+VERIFIED the MP4 round-trip fixture returned an unavailable external subtitle response, then exposed a new timed cue in a programmatic Chromium text track. The production launcher requested fresh cues for the checked track. The player reported the expected external subtitle as selected over real IPC before returning playback. Replies expire, are accepted once per launch and are discarded if the owning document changes. A checked blob that has no readable cues yet retains its selection for this exchange. If both sources remain unreadable, the popup reports that the selected subtitle is unavailable.

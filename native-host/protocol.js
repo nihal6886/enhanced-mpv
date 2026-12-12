@@ -120,7 +120,7 @@ async function readExact(stream, n) {
 
 // Card S4a: launch-port events. The host emits these on the connectNative port;
 // they carry no header values, cookies or tokens.
-const HOST_EVENTS = new Set(["handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality"]);
+const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality"]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
 
@@ -376,9 +376,15 @@ function validateLaunchPlan(msg, options = {}) {
       : Array.isArray(rawIntent.tracks) ? rawIntent.tracks : [];
   const subs = rawSubs.map(subEntry).filter(Boolean).slice(0, 20);
 
+  const pending = rawIntent.pendingCaption;
+  const pendingCaption = rawIntent.requestSelectedCues === true && !subs.some((sub) => sub.selected) &&
+    typeof pending?.url === "string" && pending.url.startsWith("blob:") && pending.url.length <= 2048
+    ? { url: pending.url, language: cleanText(pending.language, 20), label: cleanText(pending.label, 80), selected: true } : null;
   const intent = {
     pageUrl: isSafePlanUrl(rawIntent.pageUrl, strictUrlPolicy) ? String(rawIntent.pageUrl) : "",
     tabId: finite(rawIntent.tabId),
+    pendingCaption,
+    requestSelectedCues: rawIntent.requestSelectedCues === true && (Boolean(pendingCaption) || subs.some((sub) => sub.selected)),
     allowLateSubtitles: rawIntent.allowLateSubtitles === true && subs.length === 0 &&
       !isYoutubePageUrl(rawIntent.pageUrl) &&
       !candidates.some((candidate) => /(^|\.)googlevideo\.com$/i.test((() => {

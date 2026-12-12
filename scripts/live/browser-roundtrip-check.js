@@ -140,6 +140,11 @@ async function main() {
     await evaluate(fs.readFileSync(path.join(root, "browser-extension/content.js"), "utf8"));
     if (route === "mse") relay = await startMseFixture(evaluate, fixture, root);
     await evaluate("v.playbackRate = 1.25");
+    const captionUrl = fixture.appOrigin + "/unavailable.vtt";
+    if (route === "mp4") {
+      const helper = fs.readFileSync(path.join(root, "browser-extension/shared/browser-subtitles.js"), "utf8");
+      await evaluate(helper + "\nwindow.fixtureCues = readBrowserSubtitle;");
+    }
     const armed = await evaluate('request("arm")');
     assert.equal(armed.ok, true);
     const pipe = uniqueIpcPipe(process.pid, 1);
@@ -153,6 +158,17 @@ async function main() {
     let corrections = 0;
     const watchdog = setTimeout(() => { void sendIpc(["quit"], pipe); }, 15000);
     async function receive(event) {
+      if (event.event === "caption-request") {
+        const cues = await evaluate(`(async () => {
+          const track = v.addTextTrack("captions", "Live captions", "en");
+          track.mode = "hidden";
+          track.addCue(new VTTCue(0, 9, "Browser dialogue"));
+          return fixtureCues(${JSON.stringify(captionUrl)}, { owned: true, label: "Live captions", language: "en" });
+        })()`);
+        assert.ok(cues.includes("Browser dialogue"));
+        await handle({ action: "browserCaptionReply", launchId: event.launchId, inlineVtt: cues });
+        return;
+      }
       if (event.event !== "handoff") return;
       const control = (op, extra) => handle({ action: "handoffControl", op, launchId: event.launchId, ...extra });
       if (event.stage === "position") {
@@ -171,6 +187,18 @@ async function main() {
         assert.equal(await evaluate(relay ? "!v.paused && v.muted" : "v.paused"), true);
         await evaluate('request("finish")');
         await control("finish");
+        if (route === "mp4") {
+          const deadline = performance.now() + 3000;
+          do {
+            const tracks = (await sendIpc(["get_property", "track-list"], pipe)).data || [];
+            if (tracks.some((item) => item.type === "sub" && item.external && item.selected && item.title === "Live captions")) {
+              measured.selectedCaption = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 30));
+          } while (performance.now() < deadline);
+          assert.equal(measured.selectedCaption, true);
+        }
         assert.equal((await sendIpc(["get_property", "speed"], pipe)).data, 1.25);
         await sendIpc(["set_property", "speed", 1.5], pipe);
         await sendIpc(["script-message", "enhanced-mpv-browser-return"], pipe);
@@ -190,6 +218,8 @@ async function main() {
     try {
       await launchPlanned({ action: "launchHandoff", handoffSource: src, handoffFeeder: Boolean(relay), handoffRate: armed.rate, ...(route === "page" ? { ladder: [entry] } : {}), intent: {
         pageUrl, candidates: [entry], currentTime: relay ? 0 : armed.position,
+        ...(route === "mp4" ? { requestSelectedCues: true,
+          tracks: [{ url: captionUrl, label: "Live captions", language: "en", selected: true }] } : {}),
       } }, (event) => operations.push(receive(event).catch(async (error) => {
         failure ||= error;
         await sendIpc(["quit"], pipe);

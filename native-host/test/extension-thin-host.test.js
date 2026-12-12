@@ -2170,6 +2170,49 @@ it("a browser-local caption reaches the planner as timed text without probing it
   assert.match(plan.subs[0]?.inlineVtt || "", /00:07:25\.000 --> 00:07:27\.000\nYou scum\./);
 });
 
+it("refreshes only the selected frame on a matching launch, once, and discards a reply after navigation", async () => {
+  for (const navigated of [false, true]) {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const selected = { selected: true, url: "https://media.test/sub.vtt", frameId: 3 };
+    const plan = h.bg.buildLaunchPlanMessage({ tabId: 42, candidates: [{ url: "https://media.test/v.mp4" }],
+      subtitles: [selected] });
+    let resolveCues;
+    let reads = 0;
+    h.bg.browserSubtitleCues = async (tabId, sub) => {
+      assert.equal(tabId, 42);
+      assert.equal(sub.frameId, 3);
+      reads++;
+      return new Promise((resolve) => { resolveCues = resolve; });
+    };
+    const out = h.bg.openLaunchPort(plan, { subtitles: [selected] });
+    const port = h.ports[0];
+    port.emit({ event: "planned", launchId: "launch-1" });
+    port.emit({ event: "started", launchId: "launch-1" });
+    port.emit({ event: "caption-request", launchId: "other" });
+    for (let i = 0; i < 2; i++) port.emit({ event: "caption-request", launchId: "launch-1" });
+    assert.equal(reads, 1);
+    if (navigated) h.bg.resetTabState(42);
+    const cues = "WEBVTT\n\n00:00.000 --> 00:02.000\nLive\n";
+    resolveCues(cues);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(port.posted.at(-1).action, "browserCaptionReply");
+    assert.equal(port.posted.at(-1).inlineVtt, navigated ? "" : cues);
+    assert.equal((await out).result.ok, true);
+  }
+});
+
+it("keeps the identity of a checked blob whose timed cues have not arrived", () => {
+  const h = createBackgroundHarness();
+  const url = "blob:https://frame.test/captions";
+  const plan = h.bg.buildLaunchPlanMessage({ candidates: [{ url: "https://media.test/v.mp4" }],
+    subtitles: [{ selected: true, url, label: "Spanish", language: "es" }] });
+  assert.equal(plan.intent.tracks.length, 0);
+  const { intent } = validateLaunchPlan(plan);
+  assert.equal(intent.requestSelectedCues, true);
+  assert.equal(intent.pendingCaption.url, url);
+  assert.equal(intent.pendingCaption.language, "es");
+});
+
 it("materializes the selected HTTP track from its frame when native HTTP is denied or empty", async () => {
   const h = createBackgroundHarness();
   const tab = { id: 42, url: "https://page.test/watch" };
