@@ -212,6 +212,7 @@ function sanitizeEvent(event, options = {}) {
       if (!Number.isFinite(event.position) || event.position < 0) return null;
       out.position = event.position;
       if (event.advancing === true) out.advancing = true;
+      if (event.stage === "return" && Number.isFinite(event.rate) && event.rate > 0 && event.rate <= 16) out.rate = event.rate;
     }
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);

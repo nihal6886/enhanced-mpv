@@ -39,3 +39,13 @@ VERIFIED the final three-run Windows null-VO medians for split HLS, ordinary HLS
 VERIFIED `node scripts/live/browser-roundtrip-check.js` exercised a real Chromium media element, production content listener, native launcher, Lua controller and mpv IPC over a fixture transport. In one run the outgoing cut differed by 30 ms. The browser reported a new video frame 102 ms after the return request with a timestamp difference of 33 ms. The fixture uses Chromium's autoplay allowance and a private debugging pipe. Installed extension transport, background-tab autoplay policy and physical audio overlap need maintainer checks.
 
 VERIFIED `node scripts/live/playback-handoff-check.js` exercised timestamp correction, mute ownership, refusal recovery, successful return and direct reveal for MP4, HLS and split HLS. A frame that cannot be identified or a legacy host that supplies no motion evidence cannot authorize a browser pause. Protected video, unexposed caption text, unrelated live timelines and compositor-enforced window bounds limit the guarantees available from these APIs.
+
+### Extractor and MediaSource round trips
+
+VERIFIED on the same Windows machine with real Chromium playback, mpv and local fixtures. The browser played at 1.25×, mpv inherited that rate, and the browser resumed at 1.5× after the rate changed in mpv. Each command below ran once. The three numbers are outgoing timestamp difference, time to the first returning browser frame, and returning timestamp difference.
+
+- `node scripts/live/browser-roundtrip-check.js mp4` measured 129 ms, 95 ms and 33 ms.
+- `node scripts/live/browser-roundtrip-check.js page` measured 7 ms, 107 ms and 33 ms for a local HTML page with the extractor enabled.
+- `node scripts/live/browser-roundtrip-check.js mse` measured 31 ms, 29 ms and 33 ms. The first fragments were already buffered before the tee started. The production hook captured later appends from the selected MediaSource with a two-second SourceBuffer offset. The relay retained media timestamps and adjusted native playback speed or waited for the browser when the streams needed alignment. The browser continued producing data while muted and regained audio on return.
+
+The frame comparison uses a shared timeline. Sequence-mode buffers, ambiguous video buffers and tracks with inconsistent offsets decline a synchronized transfer. The browser remains the playback owner when alignment fails. Live site behavior and installed Chrome, Brave, Edge and Firefox integration on each supported OS still need maintainer verification.

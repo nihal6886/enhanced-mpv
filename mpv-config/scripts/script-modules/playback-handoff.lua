@@ -8,9 +8,10 @@ function M.start(mp, emit)
     local playlist = mp.get_property_native("playlist") or {}
     return loaded and playlist[1] and playlist[1].playing and playlist[1].id == entry
   end
-  local generation = 0
+  local feeder = os.getenv("ENHANCED_MPV_HANDOFF_FEEDER") == "1"
+  local generation, pacing = 0, false
   local function sample(epoch, previous, remaining)
-    if not active or epoch ~= generation or not same_entry() then return end
+    if not active or pacing or epoch ~= generation or not same_entry() then return end
     local pts = mp.get_property_number("time-pos")
     local frames = mp.get_property_number("estimated-vf-fps", 0)
     local ready = mp.get_property_native("vo-configured") and mp.get_property_native("video-frame-info")
@@ -49,7 +50,7 @@ function M.start(mp, emit)
       if not pts or pts < 0 or mp.get_property_native("seeking") then return end
       returning, was_paused = true, mp.get_property_native("pause")
       mp.set_property_native("pause", true)
-      emit("handoff", { stage = "return", position = pts })
+      emit("handoff", { stage = "return", position = pts, rate = mp.get_property_number("speed", 1) })
       return
     end
     if returning and same_entry() then
@@ -67,10 +68,29 @@ function M.start(mp, emit)
     if not active or not same_entry() or not target or target < 0 then return end
     if op == "align" then
       generation = generation + 1
-      mp.commandv("seek", tostring(target), "absolute+exact")
+      if not feeder then
+        mp.commandv("seek", tostring(target), "absolute+exact")
+        return
+      end
+      -- A live append-only relay cannot seek. Let the browser catch up to a
+      -- buffered keyframe, or consume buffered native video at double speed.
+      local rate = mp.get_property_number("speed", 1)
+      local delta = ((mp.get_property_number("time-pos") or target) - target) / rate
+      if math.abs(delta) > 8 then emit("handoff", { stage = "cancelled" }); return end
+      pacing = true
+      if delta > 0 then mp.set_property_native("pause", true) else mp.set_property_number("speed", 2 * rate) end
+      mp.add_timeout(math.abs(delta), function()
+        if not active or not same_entry() then return end
+        pacing = false
+        mp.set_property_number("speed", rate)
+        mp.set_property_native("pause", false)
+        generation = generation + 1
+        sample(generation, nil, 200)
+      end)
     elseif op == "commit" then
       local pts = mp.get_property_number("time-pos")
-      if mp.get_property_native("seeking") or not pts or math.abs(pts - target) > 0.45 then
+      if mp.get_property_native("seeking") or mp.get_property_native("core-idle") or mp.get_property_native("pause")
+        or not pts or math.abs(pts - target) > 0.45 then
         emit("handoff", { stage = "cancelled" })
         return
       end

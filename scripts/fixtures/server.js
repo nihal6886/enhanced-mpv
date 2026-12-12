@@ -131,6 +131,10 @@ async function start(options = {}) {
       return;
     }
     if (url.pathname === "/iframe.html") return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><iframe src=\"" + iframeOrigin + "/player.html\"></iframe>");
+    if (url.pathname === "/roundtrip.html") {
+      return res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+        .end('<!doctype html><title>Round trip</title><video controls src="' + mediaOrigin + '/fixture.mp4"></video>');
+    }
     if (url.pathname === "/two-videos.html") return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><video src=\"/media/hls/master.m3u8\"></video><video src=\"" + mediaOrigin + "/fixture.mp4\"></video>");
     if (url.pathname === "/mse.html" && mseAvailable) return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><script src=\"/hls.js\"></script><video id=\"v\"></video><script>const h=new Hls();h.loadSource('/media/hls/master.m3u8');h.attachMedia(v)</script>");
     if (url.pathname === "/hls.js" && mseAvailable) return serveFile(req, res, hlsJs);

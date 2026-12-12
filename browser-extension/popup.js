@@ -221,6 +221,7 @@ function launchStatusLabel(status) {
     case "planned":
     case "starting": return "Starting player…";
     case "aligning": return "Matching browser position…";
+    case "opened": return "Opened mpv";
     case "playing": return "Playing";
     case "failover": return "Trying backup source…";
     case "ended": return "Player closed";

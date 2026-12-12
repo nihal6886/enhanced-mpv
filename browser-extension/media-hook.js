@@ -236,12 +236,23 @@
     return nativeSend.apply(this, args);
   };
 
+  const mediaSourceIdentities = new WeakMap();
+  const sourceIdentity = (source) => {
+    if (!mediaSourceIdentities.has(source)) mediaSourceIdentities.set(source, new Set());
+    return mediaSourceIdentities.get(source);
+  };
   if (typeof MediaSource !== "undefined") {
     try {
       const nativeCreateObjectURL = URL.createObjectURL;
       URL.createObjectURL = function createObjectURL(value) {
-        if (value instanceof MediaSource) observeMedia(location.href, "mse");
-        return nativeCreateObjectURL.call(this, value);
+        const url = nativeCreateObjectURL.call(this, value);
+        if (value instanceof MediaSource) {
+          const urls = sourceIdentity(value);
+          if (urls.size >= 16) urls.delete(urls.values().next().value);
+          urls.add(url);
+          observeMedia(location.href, "mse");
+        }
+        return url;
       };
     } catch { /* URL.createObjectURL may be non-writable */ }
   }
@@ -255,6 +266,8 @@
   const sourceBufferMeta = new WeakMap();
   const mseTracks = [];
   let mseRelayActive = false;
+  let relayTracks = new Set();
+  let relayOffset = null;
 
   function toUint8Slice(data) {
     if (!data) return null;
@@ -281,6 +294,9 @@
           kind: /^audio/i.test(String(mime || "")) ? "audio" : "video",
           mime: String(mime || "video/mp4"),
           initBase64: null,
+          source: sourceIdentity(this),
+          offset: 0,
+          sequence: false,
         };
         sourceBufferMeta.set(sb, info);
         if (mseTracks.length < 4) mseTracks.push(info);
@@ -294,11 +310,17 @@
         try {
           const info = sourceBufferMeta.get(this);
           if (info) {
+            info.offset = Number(this.timestampOffset) || 0;
+            info.sequence = this.mode === "sequence";
+            if (mseRelayActive && relayTracks.has(info) && relayOffset !== null &&
+                (info.sequence || info.offset !== relayOffset)) {
+              document.dispatchEvent(new CustomEvent("__empv_mse_clock_changed"));
+            }
             const bytes = toUint8Slice(data);
             if (bytes && bytes.length) {
               if (!info.initBase64 && bytes.length <= MSE_MAX_INIT_BYTES) {
                 info.initBase64 = bytesToBase64(bytes);
-              } else if (mseRelayActive) {
+              } else if (mseRelayActive && relayTracks.has(info)) {
                 const hasDrm = live().some((el) => Boolean(el && el.mediaKeys));
                 if (!hasDrm) {
                   for (let offset = 0; offset < bytes.length; offset += MSE_SLICE_BYTES) {
@@ -583,17 +605,23 @@
     }
     if (req.op === "mseStart") {
       const hasDrm = media.some((el) => Boolean(el && el.mediaKeys));
-      if (!hasDrm) mseRelayActive = true;
+      const tracks = mseTracks.filter((track) => track.initBase64 && (!req.src || track.source.has(req.src)));
+      const video = tracks.filter((track) => track.kind === "video");
+      const timeline = !req.src || (video.length === 1 && tracks.every((track) =>
+        !track.sequence && track.offset === video[0].offset));
+      mseRelayActive = !hasDrm && timeline && tracks.length > 0;
+      relayTracks = new Set(mseRelayActive ? tracks : []);
+      relayOffset = req.src && video.length === 1 ? video[0].offset : null;
       respond({
-        id: req.id,
-        ok: !hasDrm && mseTracks.some((t) => Boolean(t.initBase64)),
-        hasDrm,
-        tracks: hasDrm ? [] : mseTracks.filter((t) => Boolean(t.initBase64)),
+        id: req.id, ok: mseRelayActive, hasDrm,
+        offset: video[0]?.offset || 0,
+        tracks: [...relayTracks].map(({ kind, mime, initBase64 }) => ({ kind, mime, initBase64 })),
       });
       return;
     }
     if (req.op === "mseStop") {
       mseRelayActive = false;
+      relayTracks.clear();
       respond({ id: req.id, ok: true });
       return;
     }
@@ -613,6 +641,7 @@
   function resetRouteState() {
     mseRelayActive = false;
     stopSubtitlePlayerEvents();
+    relayTracks.clear();
     mseTracks.length = 0;
     observedBodies.clear();
     observedUrls.clear();

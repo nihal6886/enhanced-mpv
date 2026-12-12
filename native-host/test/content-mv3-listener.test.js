@@ -39,7 +39,7 @@ test("every async branch keeps the channel open with a synchronous return true",
 test("starting and stopping an MSE reader leaves the live producer running", async () => {
   const context = { chrome: { runtime: { onMessage: { addListener(fn) { context.listener = fn; } } } },
     hookRequest: async () => ({ ok: true }) };
-  require("node:vm").runInNewContext("let relayFeeder = null;\n" + listenerBody(), context);
+  require("node:vm").runInNewContext("let relayFeeder = null; function releaseFeeder() {}\n" + listenerBody(), context);
   for (const type of ["mseStart", "mseStop"]) {
     assert.equal((await new Promise((res) => context.listener({ type }, {}, res))).ok, true);
   }
@@ -72,6 +72,27 @@ test("return playback requires the original element and a seekable timestamp, an
   assert.equal(video.currentTime, 31);
   assert.equal(video.paused, false);
   assert.equal((await back(32)).ok, false);
+});
+
+test("an offset MSE producer transfers only its audio and releases its mute when a newer owner supersedes it", () => {
+  let time = 0;
+  const video = Object.assign(new EventTarget(), { currentSrc: "blob:https://media.test/movie",
+    isConnected: true, currentTime: 4, duration: Infinity, playbackRate: 1.5,
+    readyState: 4, paused: false, volume: 0.5, muted: false });
+  const context = { deepVideos: () => [video], location: { href: "https://page.test/watch" },
+    performance: { now: () => time }, AbortController, safeRuntimeSendMessage() {} };
+  const block = source.slice(source.indexOf("let relayFeeder"), source.indexOf("const titleDocumentStartedAt"));
+  require("node:vm").runInNewContext(block, context);
+  const send = (id, op, position) => context.handoffMessage({ id, op, src: video.currentSrc, position });
+  assert.equal(send("old", "arm").rate, 1.5);
+  time = 1000;
+  video.currentTime = 5.5;
+  assert.equal(send("old", "sampleFeeder", 5.5).muted, false);
+  assert.equal(video.muted, true);
+  assert.equal(video.paused, false);
+  assert.equal(send("new", "arm").ok, true);
+  assert.equal(video.muted, false);
+  assert.equal(send("old", "cancel").ok, false);
 });
 
 test("handoff samples and pauses only the original advancing element, then restores it on cancellation", () => {

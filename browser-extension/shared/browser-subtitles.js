@@ -2,13 +2,36 @@
 
 // Runs in the player frame. A disabled native track may expose no cues even
 // though a custom renderer is displaying captions from the same object URL.
-async function readBrowserSubtitle(src) {
+async function readBrowserSubtitle(src, match = {}) {
   const blob = src.startsWith("blob:");
   if (!blob && !/^https?:\/\//i.test(src)) return "";
   const limit = 262144;
-  const el = Array.from(document.querySelectorAll("track")).find((item) =>
-    item.src === src && /^(captions|subtitles)$/.test(item.kind));
-  const cues = el?.track?.cues;
+  const dialogue = (item) => /^(captions|subtitles)$/.test(item.kind);
+  const lookup = (root) => Array.from(root.querySelectorAll("track")).find((item) => item.src === src && dialogue(item));
+  let el = lookup(document);
+  const players = new Set();
+  if (!el) {
+    const roots = [document];
+    while (roots.length && !el) {
+      const root = roots.pop();
+      if (root !== document) el = lookup(root);
+      if (el) break;
+      for (const node of root.querySelectorAll("*")) {
+        if (node.textTracks) players.add(node);
+        const shadow = node.shadowRoot || globalThis.chrome?.dom?.openOrClosedShadowRoot?.(node) || node.openOrClosedShadowRoot;
+        if (shadow) roots.push(shadow);
+      }
+    }
+  }
+  let track = el?.track;
+  if (!track && match.owned && players.size === 1) {
+    const tracks = Array.from([...players][0].textTracks).filter((item) => dialogue(item) &&
+      (match.label || (match.language && match.language !== "und")) &&
+      (!match.label || item.label === match.label) &&
+      (!match.language || match.language === "und" || item.language === match.language));
+    if (tracks.length === 1) track = tracks[0];
+  }
+  const cues = track?.cues;
   if (cues?.length && cues.length <= 8000) {
     const stamp = (seconds) => new Date(Math.round(seconds * 1000)).toISOString().slice(11, 23);
     let body = "WEBVTT\n\n";
@@ -21,12 +44,11 @@ async function readBrowserSubtitle(src) {
     }
     if (body.length > "WEBVTT\n\n".length) return body;
   }
-  // For a network track only the owning document may supply readable cues.
-  // Native HTTP remains responsible for ordinary external downloads.
-  if (!blob) return "";
-  if (!el && new URL(src).origin !== location.origin) return "";
+  // Native fetch may have a different session. Read only an actual track
+  // element or an object URL belonging to this origin, subject to browser CORS.
+  if (!el && (!blob || new URL(src).origin !== location.origin)) return "";
   try {
-    const response = await fetch(src);
+    const response = await fetch(src, { signal: globalThis.AbortSignal?.timeout?.(1200) });
     if (!response.ok || !response.body) return "";
     // A player may also have video blobs. Bound the read even when the browser
     // supplies no Content-Length, and keep the existing inline caption limit.
@@ -53,7 +75,9 @@ async function browserSubtitleCues(tabId, sub) {
   if (!Number.isInteger(tabId)) return "";
   const read = async (target) => {
     try {
-      const results = await chrome.scripting.executeScript({ target, args: [sub.url], func: readBrowserSubtitle });
+      const results = await chrome.scripting.executeScript({ target, args: [sub.url, {
+        owned: Boolean(target.frameIds), language: sub.language || "", label: sub.label || "",
+      }], func: readBrowserSubtitle });
       return results.find((item) => item.result)?.result || "";
     } catch { return ""; }
   };

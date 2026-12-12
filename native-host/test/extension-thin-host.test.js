@@ -244,6 +244,14 @@ it("rejects a stationary or legacy position report without touching browser play
   assert.deepEqual(h.tabMessages.map((item) => item.msg.op), ["cancel"]);
 });
 
+it("reports an unobserved thin launch as opened for the initiating tab", async () => {
+  const h = createBackgroundHarness();
+  await h.bg.openThinPlayer({ url: "https://page.test/watch", tabId: 42 });
+  assert.equal(h.sessionStore.launchStatus.state, "opened");
+  assert.equal(h.sessionStore.launchStatus.tabId, 42);
+  assert.equal(h.sessionStore.launchStatus.firstFrameMs, null);
+});
+
 it("uses a supervised page rung for a frame-owned extractor launch", async () => {
   const h = createBackgroundHarness({ launchEvents: () => [] });
   const pageUrl = "https://player.test/watch";

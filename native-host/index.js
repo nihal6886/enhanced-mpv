@@ -2116,6 +2116,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
   const registryFile = players.registryPath(deps);
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
+  const feeder = handoff && msg.handoffFeeder === true && validated.allowLoopback && isLoopbackUrl(msg.handoffSource);
+  if (feeder) extraArgs.push("--rebase-start-time=no");
+  if (handoff && Number.isFinite(msg.handoffRate) && msg.handoffRate > 0 && msg.handoffRate <= 16) {
+    extraArgs.push("--speed=" + msg.handoffRate);
+  }
   if (handoff) extraArgs.push("--mute=yes", "--window-minimized=yes", "--focus-on=never");
   const hlsBitrate = Number(plan.mpvOptions && plan.mpvOptions.hlsBitrate) || 0;
   if (hlsBitrate > 0) extraArgs.push("--hls-bitrate=" + String(Math.round(hlsBitrate)));
@@ -2438,7 +2443,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: false,
       shell: false,
-      env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0" },
+      env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0",
+        ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0" },
     });
   } catch {
     stopAudioRelays();

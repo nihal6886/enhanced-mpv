@@ -11,6 +11,12 @@ let relayFeeder = null;
 let handoffOwner = null;
 let returnOwner = null;
 
+function releaseFeeder(owner) {
+  if (!owner || relayFeeder !== owner) return;
+  relayFeeder = null;
+  if (owner.muteOwned && owner.v.currentSrc === owner.src && owner.v.muted) owner.v.muted = owner.muted;
+}
+
 function forgetReturn() {
   returnOwner?.events.abort();
   returnOwner = null;
@@ -30,6 +36,7 @@ async function returnPlayback(msg) {
   const before = v.currentTime;
   let timer;
   try {
+    if (Number.isFinite(msg.rate) && msg.rate > 0 && msg.rate <= 16) v.playbackRate = msg.rate;
     v.currentTime = target;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("Browser playback timed out")), 4000);
@@ -37,10 +44,11 @@ async function returnPlayback(msg) {
     await Promise.race([v.play(), deadline]);
     if (!current()) return { ok: false };
     if (v.paused || v.ended || Math.abs(v.currentTime - target) > 0.45) throw new Error("Browser position changed");
-    if (owner.feeding) { v.muted = owner.muted; relayFeeder = null; }
+    if (owner.feeding) releaseFeeder(owner);
     forgetReturn();
     return { ok: true };
   } catch {
+    if (current()) v.playbackRate = owner.rate;
     if (current() && !owner.feeding) {
       v.pause();
       v.currentTime = before;
@@ -52,18 +60,19 @@ async function returnPlayback(msg) {
 
 function handoffMessage(msg) {
   if (msg.op === "arm") {
-    const elements = deepVideos().filter((v) => !v.paused && !v.ended && v.currentSrc === msg.src);
+    const elements = deepVideos(undefined, [], true).filter((v) => !v.paused && !v.ended && v.currentSrc === msg.src);
     const v = elements[0];
     if (elements.length !== 1 || v.currentSrc !== msg.src || !v.isConnected || v.mediaKeys ||
-        v.seeking || v.playbackRate !== 1 || v.readyState < 2) return { ok: false };
+        v.seeking || !Number.isFinite(v.playbackRate) || v.playbackRate <= 0 || v.playbackRate > 16 || v.readyState < 2) return { ok: false };
     forgetReturn();
-    handoffOwner?.events.abort();
+    if (handoffOwner) handoffMessage({ op: "cancel", id: handoffOwner.id });
     const events = new AbortController();
     handoffOwner = { events, id: msg.id, v, src: v.currentSrc, href: location.href, muted: v.muted,
-      volume: v.volume, start: v.currentTime, at: performance.now(), paused: false };
+      volume: v.volume, rate: v.playbackRate, start: v.currentTime, at: performance.now(), paused: false };
     const owner = handoffOwner;
     for (const event of ["seeking", "ratechange", "volumechange", "emptied", "pause", "play"]) {
       v.addEventListener(event, () => {
+        if (event === "volumechange" && owner.feeding && !v.muted) owner.muteOwned = false;
         if (owner.returning) return;
         if (event === "volumechange" && owner.feeding && v.muted && v.volume === owner.volume) return;
         if ((event !== "pause" || !owner.paused) && !owner.interrupted) {
@@ -72,7 +81,7 @@ function handoffMessage(msg) {
         }
       }, { signal: events.signal });
     }
-    return { ok: true, position: v.currentTime, duration: v.duration };
+    return { ok: true, position: v.currentTime, duration: v.duration, rate: owner.rate };
   }
   if (msg.op === "forget") {
     if (returnOwner?.id === msg.id) forgetReturn();
@@ -86,21 +95,19 @@ function handoffMessage(msg) {
     handoffOwner = null;
     if (msg.op === "finish") returnOwner = owner;
     else owner.events.abort();
-    if (msg.op === "cancel" && owner.feeding && same && relayFeeder === owner) {
-      if (!owner.interrupted && v.muted) v.muted = owner.muted;
-      relayFeeder = null;
-    }
+    if (msg.op === "cancel" && owner.feeding) releaseFeeder(owner);
     if (!owner.interrupted && msg.op === "cancel" && same && owner.paused && v.paused && v.muted === owner.muted &&
         v.volume === owner.volume && v.currentTime === owner.stop) void v.play().catch(() => {});
     return { ok: true };
   }
   if (!["sample", "sampleFeeder"].includes(msg.op) || !Number.isFinite(msg.position)) return { ok: false };
-  const predicted = owner.start + (performance.now() - owner.at) / 1000;
+  const predicted = owner.start + (performance.now() - owner.at) * owner.rate / 1000;
   if (owner.interrupted || !same || v.paused || v.seeking || v.ended || v.muted !== owner.muted || v.volume !== owner.volume ||
-      v.playbackRate !== 1 || Math.abs(predicted - v.currentTime) > 0.65) return { ok: false };
+      v.playbackRate !== owner.rate || Math.abs(predicted - v.currentTime) > 0.65) return { ok: false };
   if (Math.abs(msg.position - v.currentTime) <= 0.24) {
     if (msg.op === "sampleFeeder") {
       owner.feeding = true;
+      owner.muteOwned = !v.muted;
       relayFeeder = owner;
       v.muted = true;
     } else {
@@ -324,6 +331,13 @@ function hookRequest(op, extra) {
 
 // The MAIN-world hook tees SourceBuffer appends into this event only while a
 // relay is armed, so the bridge stays silent on every other page.
+document.addEventListener("__empv_mse_clock_changed", () => {
+  const owner = handoffOwner || relayFeeder;
+  if (owner) {
+    owner.interrupted = true;
+    safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id });
+  }
+});
 document.addEventListener("__empv_mse_chunk", (event) => {
   try {
     const detail = JSON.parse(String(event.detail || "{}"));
@@ -340,13 +354,14 @@ document.addEventListener("__empv_mse_chunk", (event) => {
 
 // Every <video> in the document and in open shadow roots (closed roots are
 // covered by the MAIN-world hook).
-function deepVideos(root, out) {
+function deepVideos(root, out, includeClosed = false) {
   const list = out || [];
   const scope = root || document;
   try {
     for (const el of scope.querySelectorAll("*")) {
       if (el instanceof HTMLVideoElement) list.push(el);
-      if (el.shadowRoot) deepVideos(el.shadowRoot, list);
+      const shadow = el.shadowRoot || (includeClosed && (globalThis.chrome?.dom?.openOrClosedShadowRoot?.(el) || el.openOrClosedShadowRoot));
+      if (shadow) deepVideos(shadow, list, includeClosed);
     }
   } catch {
     // ignore inaccessible roots
@@ -893,8 +908,8 @@ function refreshMediaRoute() {
   routeStartTime = performance.now();
   previousRouteTitles = lastRouteTitles;
   lastRouteTitles = new Set();
+  releaseFeeder(relayFeeder);
   forgetReturn();
-  relayFeeder = null;
   clearTimeout(speculativeTimer);
   speculativeTimer = null;
   safeRuntimeSendMessage({ type: "spaNavigate", url, capture: mediaCapture() });
@@ -989,12 +1004,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.type === "mseStart" || msg.type === "mseStop") {
-    if (msg.type === "mseStop" && relayFeeder) {
-      const { v, src, href, muted, interrupted } = relayFeeder;
-      if (!interrupted && v.isConnected && v.currentSrc === src && location.href === href && v.muted) v.muted = muted;
-      relayFeeder = null;
-    }
-    void hookRequest(msg.type).then((res) => {
+    if (msg.type === "mseStop") releaseFeeder(relayFeeder);
+    void hookRequest(msg.type, msg.src ? { src: msg.src } : {}).then((res) => {
       try { sendResponse(res || { ok: false }); } catch { /* channel closed */ }
     });
     return true;

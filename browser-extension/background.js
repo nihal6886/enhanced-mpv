@@ -4814,22 +4814,34 @@ function handleLateSubtitleLaunchEvent(watch, port, message) {
   }
 }
 
-function markThinLaunchFallback(result) {
-  const base = launchStatus || launchStatusBase();
-  return emitLaunchStatus({
-    ...base,
-    state: result && result.ok ? "playing" : "failed",
+async function openThinPlayer(payload) {
+  const result = await nativeSend(buildThinLaunchMessage(payload));
+  emitLaunchStatus({
+    ...launchStatusBase({ intent: payload }),
+    state: result?.ok ? "opened" : "failed",
     thinFallback: true,
-    updatedAt: Date.now(),
-    error: result && result.ok ? null : (result && result.error) || "launch failed",
-    code: result && result.ok ? "OK" : (result && result.code) || "LAUNCH_FAILED",
+    error: result?.ok ? null : result?.error || "launch failed",
+    code: result?.ok ? "OK" : result?.code || "LAUNCH_FAILED",
   });
+  return result;
+}
+
+function bindHandoffSource(message, handoff, source) {
+  message.action = "launchHandoff";
+  message.handoffRate = handoff.rate;
+  message.handoffSource = source;
+  delete message.url;
+  if (handoff.feeder) {
+    message.handoffFeeder = true;
+    message.intent.currentTime = 0;
+    message.start = 0;
+  }
 }
 
 function beginHandoff(tabId, frameId, src) {
   const id = generateId();
-  const frame = (op, position) => chrome.tabs.sendMessage(tabId,
-    { type: "playbackHandoff", op, id, src, position }, { frameId }).catch(() => null);
+  const frame = (op, position, rate) => chrome.tabs.sendMessage(tabId,
+    { type: "playbackHandoff", op, id, src, position, rate }, { frameId }).catch(() => null);
   const owner = {
     id, src, frameId, frame, corrections: 0, busy: false, committing: false,
     current: () => pendingHandoffs.get(tabId) === owner,
@@ -4916,7 +4928,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           }
           if (message.stage === "return") {
             const resume = returnOwners.get(plannedTabId) === handoff && Number.isFinite(message.position)
-              ? handoff.frame("return", message.position) : Promise.resolve(null);
+              ? handoff.frame("return", message.position + (handoff.offset || 0), message.rate) : Promise.resolve(null);
             void resume.then((state) => {
               try { port.postMessage({ action: "handoffControl", op: state?.ok ? "returned" : "returnFailed",
                 launchId: handoff.launchId }); } catch { /* player exited */ }
@@ -4936,13 +4948,13 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           else if (message.stage === "position" && !handoff.busy && !handoff.committing) {
             if (message.advancing !== true) { handoff.release("cancel"); return; }
             handoff.busy = true;
-            void handoff.frame(handoff.feeder ? "sampleFeeder" : "sample", message.position).then((state) => {
+            void handoff.frame(handoff.feeder ? "sampleFeeder" : "sample", message.position + (handoff.offset || 0)).then((state) => {
               if (!handoff.current()) return;
               if (!state?.ok || !Number.isFinite(state.position)) { handoff.release("cancel"); return; }
               if (state.paused) {
                 handoff.committing = true;
-                control("commit", { position: state.position, muted: state.muted === true, volume: state.volume });
-              } else if (handoff.corrections++ < 2) control("align", { position: state.position + 0.08 });
+                control("commit", { position: state.position - (handoff.offset || 0), muted: state.muted === true, volume: state.volume });
+              } else if (handoff.corrections++ < 2) control("align", { position: Math.max(0, state.position - (handoff.offset || 0) + 0.08) });
               else handoff.release("cancel");
             }).catch(() => handoff.release("cancel")).finally(() => { handoff.busy = false; });
           }
@@ -5106,7 +5118,7 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
   let hook = null;
   if (Number.isInteger(activeFrameId)) {
     hook = await Promise.race([
-      aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart" }, { frameId: activeFrameId }).catch(() => null),
+      aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart", ...(handoff ? { src: handoff.src } : {}) }, { frameId: activeFrameId }).catch(() => null),
     ]);
   }
   // A page may have armed its hook before the frame id was known; broadcast is
@@ -5204,10 +5216,9 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
   }
   if (handoff) {
     if (!handoff.current()) { cleanup(); return MSE_LAUNCH_CANCELLED; }
-    planMessage.action = "launchHandoff";
-    planMessage.handoffSource = ready.videoRelayUrl;
-    delete planMessage.url;
     handoff.feeder = true;
+    handoff.offset = Number.isFinite(hook.offset) ? hook.offset : 0;
+    bindHandoffSource(planMessage, handoff, ready.videoRelayUrl);
   }
   const outcome = await openLaunchPort(planMessage, null, attempt, null, handoff);
   if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
@@ -5234,9 +5245,7 @@ async function launchPlanDispatch(payload, handoff = null) {
   const pageRoute = payload && (payload.forcePageUrl || isYoutubeVideoPage(payload.pageUrl));
   if (!handoff && payload && isYoutubeVideoPage(payload.pageUrl)) {
     stopMseRelay(payload.tabId);
-    const result = await nativeSend(buildThinLaunchMessage({ ...payload, url: payload.pageUrl }));
-    markThinLaunchFallback(result);
-    return result;
+    return openThinPlayer({ ...payload, url: payload.pageUrl });
   }
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
@@ -5251,11 +5260,7 @@ async function launchPlanDispatch(payload, handoff = null) {
     if (!hasRelayableCandidate(payload) && !isYtdlPage(payload.pageUrl)) return mseResult;
   }
   const freshness = handoff ? {} : await refreshStaleCandidate(payload);
-  if (freshness.pageLaunch) {
-    const result = await nativeSend(buildThinLaunchMessage({ ...payload, url: payload.pageUrl }));
-    markThinLaunchFallback(result);
-    return result;
-  }
+  if (freshness.pageLaunch) return openThinPlayer({ ...payload, url: payload.pageUrl });
   const planMessage = buildLaunchPlanMessage(payload);
   if (handoff && (pageRoute || !planMessage.intent.candidates.length)) {
     const page = { url: payload.pageUrl, kind: "page", start: payload.startTime };
@@ -5267,9 +5272,7 @@ async function launchPlanDispatch(payload, handoff = null) {
     if (handoff) return { ok: false, code: "HANDOFF_CANCELLED", error: "Could not confirm the selected source." };
     // No sniffed stream (page-URL fallback) or an old browser: keep the thin
     // launch so the user still gets a player window.
-    const result = await nativeSend(buildThinLaunchMessage(payload));
-    markThinLaunchFallback(result);
-    return result;
+    return openThinPlayer(payload);
   }
   let lateWatch = null;
   if (canWatchLateSubtitles(payload, planMessage)) {
@@ -5278,12 +5281,10 @@ async function launchPlanDispatch(payload, handoff = null) {
   }
   if (handoff) {
     if (!handoff.current()) return { ok: false, code: "LAUNCH_SUPERSEDED" };
-    planMessage.action = "launchHandoff";
     const candidate = planMessage.intent.candidates.find((item) => item.url === handoff.src) ||
       planMessage.intent.candidates.find((item) => item.frameId === handoff.frameId);
     if (!candidate) return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected frame changed." };
-    planMessage.handoffSource = candidate.url;
-    delete planMessage.url;
+    bindHandoffSource(planMessage, handoff, candidate.url);
   }
   const outcome = await openLaunchPort(planMessage, payload, null, lateWatch, handoff);
   if (handoff) {
@@ -5294,9 +5295,7 @@ async function launchPlanDispatch(payload, handoff = null) {
   if (outcome && outcome.portFailed) {
     if (lateWatch) cancelLateSubtitleWatch(lateWatch);
     bgLog("launchPlan port unavailable: " + String(outcome.error || "unknown") + "; falling back to thin launch");
-    const result = await nativeSend(buildThinLaunchMessage(payload));
-    markThinLaunchFallback(result);
-    return result;
+    return openThinPlayer(payload);
   }
   if (outcome && isStaleLaunchFailure(outcome.result)) {
     if (lateWatch) cancelLateSubtitleWatch(lateWatch);
@@ -5438,7 +5437,10 @@ async function launch(tab, url, action, extra) {
     owner = beginHandoff(tab.id, player.frameId, player.src);
     const reply = await owner.frame("arm");
     if (!owner.current()) return null;
-    if (reply?.ok) return reply;
+    if (reply?.ok) {
+      owner.rate = reply.rate;
+      return reply;
+    }
     owner.release("cancel");
     owner = null;
     return null;

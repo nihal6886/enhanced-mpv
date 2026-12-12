@@ -170,6 +170,37 @@ describe("stale tab state lifecycle", () => {
     assert.equal(message.intent.tracks[0]?.url, sub.url);
     h.bg.stopMseRelay(tabId);
   });
+  it("binds a live relay to the owning blob, frame, clock and speed without issuing an initial seek", async () => {
+    const h = createBackgroundHarness();
+    const tabId = 72;
+    const src = "blob:https://player.example.test/source";
+    const owner = h.bg.beginHandoff(tabId, 4, src);
+    owner.rate = 1.25;
+    h.bg.getState(tabId).mse = true;
+    h.bg.chrome.tabs.sendMessage = async (_tab, message, target) => {
+      if (message.type !== "mseStart") return null;
+      assert.equal(target.frameId, 4);
+      assert.equal(message.src, src);
+      return { ok: true, offset: 2, tracks: [{ mime: "video/mp4" }] };
+    };
+    let launch;
+    h.bg.openLaunchPort = async (plan, _payload, _attempt, _watch, bound) => {
+      assert.equal(bound, owner);
+      launch = plan;
+      return { result: { ok: true } };
+    };
+    const result = h.bg.tryMseFallbackLaunch(tabId, { tabId, startTime: 14, action: "play" }, owner);
+    await flush();
+    h.ports[0].receive({ ok: true, token: require("node:crypto").randomUUID(), videoRelayUrl: "http://127.0.0.1:11000/video" });
+    assert.equal((await result).ok, true);
+    assert.equal(launch.handoffFeeder, true);
+    assert.equal(launch.handoffRate, 1.25);
+    assert.equal(owner.offset, 2);
+    assert.equal(launch.intent.currentTime, 0);
+    assert.equal(launch.start, 0);
+    h.bg.stopMseRelay(tabId);
+  });
+
   for (const invalidate of ["removed", "reset", "superseded", "disconnected"]) {
     it("cancels a pending MSE startup when " + invalidate, async () => {
       const h = createBackgroundHarness();
