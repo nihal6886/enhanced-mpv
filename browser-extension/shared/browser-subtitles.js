@@ -23,6 +23,17 @@ async function readBrowserSubtitle(src, match = {}) {
       }
     }
   }
+  // Script-created TextTracks have no URL. Only read the showing dialogue
+  // track on the exact player in its owning frame. Never fetch this key.
+  if (match.playerSrc) {
+    if (!match.owned) return "";
+    const owners = [...players].filter((node) => node.currentSrc === match.playerSrc);
+    if (owners.length !== 1) return "";
+    const showing = Array.from(owners[0].textTracks).find((item) => dialogue(item) && item.mode === "showing" &&
+      (item.language || "und") === match.language && (item.label || "") === match.label);
+    if (!showing) return "";
+    el = { track: showing };
+  }
   let track = el?.track;
   if (!track && match.owned && players.size === 1) {
     const tracks = Array.from([...players][0].textTracks).filter((item) => dialogue(item) &&
@@ -44,6 +55,7 @@ async function readBrowserSubtitle(src, match = {}) {
     }
     if (body.length > "WEBVTT\n\n".length) return body;
   }
+  if (match.playerSrc) return "";
   // Native fetch may have a different session. Read only an actual track
   // element or an object URL belonging to this origin, subject to browser CORS.
   if (!el && (!blob || new URL(src).origin !== location.origin)) return "";
@@ -76,14 +88,14 @@ async function browserSubtitleCues(tabId, sub) {
   const read = async (target) => {
     try {
       const results = await chrome.scripting.executeScript({ target, args: [sub.url, {
-        owned: Boolean(target.frameIds), language: sub.language || "", label: sub.label || "",
+        owned: Boolean(target.frameIds), playerSrc: sub.playerSrc || "", language: sub.language || "", label: sub.label || "",
       }], func: readBrowserSubtitle });
       return results.find((item) => item.result)?.result || "";
     } catch { return ""; }
   };
   if (Number.isInteger(sub.frameId)) {
     const cues = await read({ tabId, frameIds: [sub.frameId] });
-    if (cues || !sub.selected || !sub.url.startsWith("blob:")) return cues;
+    if (cues || sub.playerSrc || !sub.selected || !sub.url.startsWith("blob:")) return cues;
   }
   return read({ tabId, allFrames: true });
 }

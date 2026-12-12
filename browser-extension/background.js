@@ -310,6 +310,7 @@ function classifyStreamCandidate(url, responseHeaders = {}) {
   // never captured as a candidate, whatever their extension claims.
   if (sharedTaxonomy && sharedTaxonomy.adEndpointReason(value, contentType)) return "junk";
   if (/^(?:image\/|font\/|text\/(?:css|javascript|html)|application\/(?:x-)?javascript|application\/json)/i.test(contentType)) return "junk";
+  if (isProbeNoise(value)) return "junk";
   if (isInitSegment(value)) return "segment-init";
   if (CHUNK_RE.test(value) || /(?:seg(?:ment)?|chunk|frag)[_-]?\d+/i.test(lower)) return "segment";
   if (/text\/vtt|application\/(?:ttml|x-subrip)|subtitle/i.test(contentType) || SUB_RE.test(value)) return "subtitle";
@@ -522,8 +523,8 @@ async function restoreSessionState() {
       restored.segmentEvidence = new Map(Object.entries(value.segmentEvidence || {}));
       restored.frameResources = new Map(Object.entries(value.frameResources || {}));
       restored.frameGraph = new Map(Object.entries(value.frameGraph || {}));
-      restored.videos = Array.isArray(value.videos) ? value.videos : [];
-      restored.audioStreams = Array.isArray(value.audioStreams) ? value.audioStreams : [];
+      restored.videos = Array.isArray(value.videos) ? value.videos.filter((v) => v && !isProbeNoise(v.url)) : [];
+      restored.audioStreams = Array.isArray(value.audioStreams) ? value.audioStreams.filter((v) => v && !isProbeNoise(v.url)) : [];
       restored.subs = Array.isArray(value.subs) ? value.subs : [];
       restored.pageResources = Array.isArray(value.pageResources) ? value.pageResources : [];
       restored.adUrls = new Set(Array.isArray(value.adUrls) ? value.adUrls : []);
@@ -716,6 +717,22 @@ function titleForPage(state, url) {
   return frame.mediaTitle?.title || "";
 }
 
+function observePlayback(state, info, sender) {
+  if (!info || typeof info !== "object") return;
+  const frameId = captureFrameId(sender) ?? 0;
+  touchFrameGraph(state, { frameId, documentUrl: sender.url });
+  const current = state.nowPlaying;
+  if (info.paused && current?.paused === false && current.frameId !== frameId &&
+      frameGraphFor(state, current.frameId)) return;
+  const { playerSrc, caption, ...summary } = info;
+  state.nowPlaying = { ...summary, frameId };
+  // Exact addresses are only for live rechecks, never serialized snapshots.
+  Object.defineProperties(state.nowPlaying, {
+    playerSrc: { value: playerSrc },
+    caption: { value: caption },
+  });
+}
+
 function updateFrameGraphFromTracks(state, msg, sender) {
   const frameId = sender && Number.isInteger(sender.frameId) ? sender.frameId : 0;
   const node = frameGraphNode(state, frameId);
@@ -732,7 +749,7 @@ function updateFrameGraphFromTracks(state, msg, sender) {
     if (!active) { active = video; continue; }
     const current = Number(video.currentTime) || 0;
     const previous = Number(active.currentTime) || 0;
-    if (current > previous || (video.paused === false && active.paused !== false)) active = video;
+    if ((video.paused === active.paused && current > previous) || (video.paused === false && active.paused !== false)) active = video;
   }
   if (active) {
     node.activeVideo = {
@@ -963,12 +980,21 @@ function pageStreamItem(url) {
   };
 }
 
+function captureFrameId(item) {
+  return Number.isInteger(item?.frameId) && item.frameId >= 0 ? item.frameId : null;
+}
+
+function isProbeNoise(url) {
+  const path = String(url || "").split(/[?#]/, 1)[0];
+  return /\.mp3$|\/(?:previews?|storyboards?|thumbnails?|sprites?)(?:[./_-]|$)/i.test(path);
+}
+
 function isDisplayVideo(v) {
   if (!v) return false;
   if (v.kind === "unknown" || v.gated === true || v.isAd === true) return false;
   if (!Number.isFinite(Number(v.score)) || Number(v.score) <= 0) return false;
   if (v.kind === "hls-audio-only" || v.kind === "junk" || v.kind === "segment" || v.kind === "chunk" || v.kind === "segment-init") return false;
-  if (isAudioPlaylistUrl(v.url)) return false;
+  if (isAudioCandidateItem(v) || isProbeNoise(v.url)) return false;
   return true;
 }
 
@@ -1046,6 +1072,7 @@ function effectiveVideoScore(v, context = {}) {
 function viewState(tabId, pageUrl) {
   const state = getState(tabId);
   const item = pageStreamItem(pageUrl || state.page.url);
+  if (item) item.frameId = captureFrameId(state.nowPlaying) ?? 0;
   const base = item
     ? state.videos.filter((v) => v.url.split("?")[0] !== item.url.split("?")[0])
     : state.videos;
@@ -1093,7 +1120,7 @@ function viewState(tabId, pageUrl) {
       ...video,
       title: video === item ? titleForPage(state, item.url) : titleForCapturedVideo(state, video),
     })),
-    subs: state.subs,
+    subs: orderedSubtitles(state),
     page: state.page,
     mediaTitle: titleForPage(state, pageUrl || state.page.url),
   };
@@ -1146,7 +1173,7 @@ function diagnosticHeaderNames(...headers) {
 function diagnosticNowPlaying(nowPlaying) {
   if (!nowPlaying || typeof nowPlaying !== "object") return null;
   const out = {};
-  for (const key of ["currentTime", "duration", "width", "height", "area", "readyState", "decodedByteGrowth"]) {
+  for (const key of ["frameId", "currentTime", "duration", "width", "height", "area", "readyState", "decodedByteGrowth"]) {
     const value = Number(nowPlaying[key]);
     if (Number.isFinite(value)) out[key] = value;
   }
@@ -1175,7 +1202,15 @@ function diagnosticCandidate(candidate) {
 }
 
 function diagnosticFrames(state) {
-  return [...(state.frameResources || new Map()).entries()].slice(0, 50).map(([frameId, resources]) => ({
+  const frames = new Map();
+  for (const item of [state.nowPlaying, ...state.frameGraph.values(), ...state.videos, ...state.audioStreams]) {
+    const id = captureFrameId(item);
+    if (id !== null) frames.set(id, []);
+  }
+  for (const [id, resources] of state.frameResources) {
+    if (Number.isInteger(Number(id))) frames.set(Number(id), resources);
+  }
+  return [...frames].slice(0, 50).map(([frameId, resources]) => ({
     frameId: Number.isInteger(Number(frameId)) ? Number(frameId) : null,
     resourceCount: Array.isArray(resources) ? resources.length : 0,
     resourceTypes: [...new Set((resources || []).map((resource) => String(resource && resource.type || "unknown").slice(0, 40)))].sort().slice(0, 5),
@@ -1192,7 +1227,7 @@ function diagnosticStderrTail(value) {
 
 function diagnosticLaunch(status) {
   if (!status || typeof status !== "object") return null;
-  const numberOrNull = (value) => (Number.isFinite(Number(value)) ? Number(value) : null);
+  const numberOrNull = (value) => (value != null && Number.isFinite(Number(value)) ? Number(value) : null);
   return {
     state: String(status.state || "").slice(0, 20),
     tabId: Number.isInteger(status.tabId) ? status.tabId : null,
@@ -1217,7 +1252,7 @@ function buildDiagnostics(tabId) {
   const state = getState(tabId);
   const diagnostics = {
     extensionVersion: (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "",
-    candidates: [...state.videos, ...state.audioStreams].slice(0, MAX_CANDIDATES_PER_TAB).map(diagnosticCandidate),
+    candidates: [...state.videos, ...state.audioStreams].filter((v) => !isProbeNoise(v.url)).slice(0, MAX_CANDIDATES_PER_TAB).map(diagnosticCandidate),
     frames: diagnosticFrames(state),
     nowPlaying: diagnosticNowPlaying(state.nowPlaying),
     mse: Boolean(state.mse),
@@ -1383,11 +1418,11 @@ function isVideoOnlyVideo(v) {
 
 function isAudioCandidateItem(item) {
   if (!item || typeof item.url !== "string" || !item.url) return false;
-  return item.kind === "hls-audio-only" ||
+  return !isProbeNoise(item.url) && (item.kind === "hls-audio-only" ||
     item.kind === "audio" ||
     item.classification === "audio" ||
     isAudioPlaylistUrl(item.url) ||
-    PROXY_AUDIO_RE.test(item.url);
+    PROXY_AUDIO_RE.test(item.url));
 }
 
 // A captured video whose sound travels in a separate resource. HLS video-only
@@ -1469,9 +1504,9 @@ function preferredAudioStream(audioStreams, selectedTrack) {
 function addAudioStream(tabId, url, extra) {
   if (!url || tabId == null || tabId < 0) return;
   const state = getState(tabId);
-  if (isJunkVideo(url, extra)) return;
+  if (isProbeNoise(url) || isJunkVideo(url, extra)) return;
   const headers = requestHeaderMap((extra && extra.headers) || state.requestHeaders.get(url) || {});
-  const frameId = (extra && extra.frameId) || null;
+  const frameId = captureFrameId(extra);
   upsert(state.audioStreams, {
     url,
     source: extra && extra.source || "",
@@ -1664,7 +1699,10 @@ async function recoverAudioForVideo(tabId, videoUrl, headers) {
     const clean = sib.split("?")[0];
     const present = allUrls.has(sib) || allUrls.has(clean);
     const hasAudio = (getState(tabId).audioStreams || []).length > 0;
-    if (present || !hasAudio) addAudioStream(tabId, sib, { frameId: null, headers });
+    if (present || !hasAudio) {
+      const video = getState(tabId).videos.find((item) => item.url === videoUrl);
+      addAudioStream(tabId, sib, { frameId: captureFrameId(video), headers });
+    }
   }
   rekindleAudioPairing(tabId, videoUrl);
 }
@@ -1935,7 +1973,7 @@ function ensureAudioRecovery(tabId, url, headers, frameId) {
         if (!bestAudioForVideo(getState(tabId), { url, frameId }, null)) {
           const sib = siblingAudioUrl(url);
           if (sib) {
-            addAudioStream(tabId, sib, { frameId: null, headers });
+            addAudioStream(tabId, sib, { frameId, headers });
           } else if (!hasSignedQueryParams(url)) {
             await probeAndPromoteParentMaster(tabId, url, headers);
           }
@@ -2012,6 +2050,7 @@ function pairedAudioFor(url, frameId, allVideos = [], audioStreams = []) {
     ...(audioStreams || []),
   ];
   const audioCandidates = audioPool
+    .filter((a) => !isProbeNoise(a.url))
     .map((a) => {
       const graphScore = audioGraphScore(url, a.url, {
         videoFrameId: frameId,
@@ -2021,7 +2060,7 @@ function pairedAudioFor(url, frameId, allVideos = [], audioStreams = []) {
       return {
         ...a,
         graphScore,
-        pairScore: (a.score || 0) + graphScore + (frameId && a.frameId === frameId ? 100 : 0),
+        pairScore: (a.score || 0) + graphScore + (Number.isInteger(frameId) && a.frameId === frameId ? 100 : 0),
       };
     })
     .filter((a) => !isCrossFrame({ frameId }, a) || a.graphScore >= 35)
@@ -2413,15 +2452,7 @@ function capCandidates(state) {
 
 function logCapturedCandidate(candidate) {
   if (!console || typeof console.debug !== "function") return;
-  const nowPlaying = candidate.nowPlaying ? { ...candidate.nowPlaying } : null;
-  if (nowPlaying && nowPlaying.frameUrl) {
-    try {
-      const frame = new URL(nowPlaying.frameUrl);
-      nowPlaying.frameUrl = frame.origin + frame.pathname;
-    } catch {
-      nowPlaying.frameUrl = "";
-    }
-  }
+  const nowPlaying = diagnosticNowPlaying(candidate.nowPlaying);
   console.debug("[Enhanced MPV] captured candidate", { kind: candidate.kind, nowPlaying });
 }
 
@@ -2430,7 +2461,7 @@ function addVideo(tabId, url, extra) {
   const classification = (extra && extra.classification) || classifyStreamCandidate(url, extra && extra.responseHeaders);
   if (classification === "segment-init" || isInitSegment(url)) return;
   if (!["hls", "dash", "progressive", "audio"].includes(classification) && !VIDEO_RE.test(url) && !extractedYoutubeMedia) return;
-  if (isJunkVideo(url, extra)) return;
+  if (isProbeNoise(url) || isJunkVideo(url, extra)) return;
   const state = getState(tabId);
   const normalizedUrl = String(url || "").split("?")[0];
   if (state.adUrls && state.adUrls.has(normalizedUrl)) return;
@@ -2447,7 +2478,7 @@ function addVideo(tabId, url, extra) {
     (extra && (extra.frameUrl || extra.documentUrl)) || "",
     (state.page && state.page.url) || "",
   ));
-  const frameId = extra?.frameId || null;
+  const frameId = captureFrameId(extra);
   schedulePrepareHint(tabId);
 
   const streamScore = extractedYoutubeMedia
@@ -2751,6 +2782,50 @@ function subtitleStorageKey(url) {
   return url.split("?")[0];
 }
 
+let preferredLanguages = ["eng", "spa"];
+
+function subtitleLanguage(value) {
+  const code = String(value || "").toLowerCase().split(/[-_]/)[0];
+  if (!code || code === "und") return "";
+  // Intl also canonicalizes ISO 639-2 preferences to HTML language codes.
+  try { return new Intl.Locale(code).language; } catch { return code; }
+}
+
+function orderedSubtitles(state, selectedUrl, player) {
+  const now = state.nowPlaying;
+  const frameId = captureFrameId(player) ?? captureFrameId(now);
+  const local = frameId === captureFrameId(now);
+  const showing = player?.caption ?? (local ? now?.caption : null);
+  const language = subtitleLanguage(showing?.language || (local && now?.subLang));
+  const preferred = preferredLanguages.map(subtitleLanguage);
+  const tracks = (state.subs || []).slice();
+  if (showing && frameId !== null) {
+    const url = showing.url || ("blob:empv-text/" + frameId);
+    const matching = tracks.findIndex((track) => track.url === url);
+    if (matching >= 0) tracks[matching] = { ...tracks[matching], frameId };
+    else if (showing.url || player?.src || now?.playerSrc) {
+      tracks.push({ url, language: showing.language, label: showing.label, kind: "captions", frameId,
+        ...(!showing.url ? { playerSrc: player?.src || now.playerSrc } : {}) });
+    }
+  }
+  return tracks.map((track) => {
+    const code = subtitleLanguage(track.language);
+    const sameFrame = frameId === null || track.frameId === frameId;
+    const active = sameFrame && (showing ? (showing.url ? track.url === showing.url : Boolean(track.playerSrc))
+      : (track.active || Boolean(language && code === language)));
+    const automatic = Boolean(track.automatic || /auto[- ]?generated|automatic captions/i.test(track.label));
+    const pref = code ? preferred.indexOf(code) : -1;
+    return { ...track, active: Boolean(active), automatic, preferred: pref,
+      rank: [track.url === selectedUrl, active, sameFrame, pref >= 0, -pref, !automatic, Boolean(code || track.label)] };
+  }).sort((a, b) => {
+    for (let i = 0; i < a.rank.length; i++) {
+      const diff = Number(b.rank[i]) - Number(a.rank[i]);
+      if (diff) return diff;
+    }
+    return 0;
+  }).map((track) => { delete track.rank; return track; });
+}
+
 function addSub(tabId, url, extra) {
   const fmtMatch = SUB_FMT_KIND_RE.exec(url);
   if (!SUB_RE.test(url) && !SUB_FMT_RE.test(url) && !/ttml|dfxp/i.test(url) &&
@@ -2777,7 +2852,9 @@ function addSub(tabId, url, extra) {
     url,
     language,
     label,
-    ...(Number.isInteger(extra?.frameId) ? { frameId: extra.frameId } : {}),
+    ...(captureFrameId(extra) !== null ? { frameId: extra.frameId } : {}),
+    ...(typeof extra?.active === "boolean" ? { active: extra.active } : {}),
+    ...(typeof extra?.automatic === "boolean" ? { automatic: extra.automatic } : {}),
     ...(extra?.frameUrl ? { frameUrl: extra.frameUrl } : {}),
     ...(state.requestHeaders.has(url) ? { headers: requestHeaderMap(state.requestHeaders.get(url)) } : {}),
     kind: ((url.match(SUB_RE) || [, (fmtMatch && fmtMatch[1]) || "vtt"])[1] || "vtt").toLowerCase(),
@@ -3057,7 +3134,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!acceptMediaCapture(state, msg, sender, "tracks")) {
         sendResponse({ ok: true, ignored: true }); return;
       }
-      if (msg.nowPlaying && typeof msg.nowPlaying === "object") state.nowPlaying = msg.nowPlaying;
+      observePlayback(state, msg.nowPlaying, sender);
       if (msg.page && (sender.frameId ?? 0) === 0) {
         state.page = {
           ...state.page,
@@ -3090,15 +3167,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (res.type === "manifest") {
             addVideo(tabId, res.url, { type: "performance", frameId: sender.frameId });
           } else if (res.type === "subtitle") {
-            addSub(tabId, res.url, {});
+            addSub(tabId, res.url, { frameId: sender.frameId, frameUrl: sender.url });
           }
         }
       }
       if (msg.frames && Array.isArray(msg.frames)) {
         for (const frame of msg.frames) {
-          const frameId = frame.frameId;
+          // DOM names are not browser frame IDs.
+          const frameId = captureFrameId(frame);
           if (frame.resources && Array.isArray(frame.resources)) {
-            state.frameResources.set(frameId, frame.resources);
+            if (frameId !== null) state.frameResources.set(frameId, frame.resources);
             for (const res of frame.resources) {
               if (res.type === "manifest") {
                 addVideo(tabId, res.url, { type: "frame-performance", frameId });
@@ -3135,7 +3213,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!acceptMediaCapture(state, msg, sender, "media")) {
         sendResponse({ ok: true, ignored: true }); return;
       }
-      if (msg.nowPlaying && typeof msg.nowPlaying === "object") state.nowPlaying = msg.nowPlaying;
+      observePlayback(state, msg.nowPlaying, sender);
       if (msg.kind === "mse") {
         state.mse = true;
         if (Number.isInteger(sender.frameId)) state.mseFrameId = sender.frameId;
@@ -3209,7 +3287,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const state = getState(id);
         const frameIds = new Set([0]);
         if (state.frameResources && typeof state.frameResources.keys === "function") {
-          for (const frameId of state.frameResources.keys()) frameIds.add(frameId);
+          for (const frameId of state.frameResources.keys()) if (Number.isInteger(Number(frameId))) frameIds.add(Number(frameId));
         }
         for (const frame of state.frameGraph.values()) {
           if (Number.isInteger(frame.frameId)) frameIds.add(frame.frameId);
@@ -3320,12 +3398,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(await prewarmNative(payload));
         return;
       }
+      if (payload.action === "play") {
+        const target = sender.tab || (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+        if (target) {
+          const out = await launch(target, payload.url || target.url, "play", payload);
+          sendResponse(out.result);
+          return;
+        }
+      }
       if (payload.action === "play" || payload.action === "queue") {
         if (sender.tab && Number.isInteger(sender.tab.id)) flushPersist(sender.tab.id);
         sendResponse(await nativeSend(buildThinLaunchMessage(payload)));
         return;
       }
-      sendResponse(await nativeSend(payload));
+      const reply = await nativeSend(payload);
+      if (payload.action === "getConfig" && Array.isArray(reply.config?.preferredSubtitleLanguages)) {
+        preferredLanguages = reply.config.preferredSubtitleLanguages.slice(0, 20);
+      }
+      sendResponse(reply);
       return;
     }
     if (msg.type === "linkExtension") {
@@ -3423,6 +3513,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           for (const cap of data.captions) {
             if (!cap || typeof cap.url !== "string" || !cap.url) continue;
             addSub(tabId, cap.url, {
+              frameId, frameUrl: sender.url || routeUrl,
+              active: cap.active === true, automatic: cap.automatic === true,
               language: cap.language || "und",
               label: cap.label || "",
               kind: cap.kind || "subtitles",
@@ -3526,7 +3618,7 @@ function bestAudioForVideo(state, video, selectedTrack) {
   const frameId = video && video.frameId;
   const videoNode = frameGraphFor(state, frameId);
   const pool = [
-    ...(state.audioStreams || []),
+    ...(state.audioStreams || []).filter((item) => !isProbeNoise(item.url)),
     ...(state.videos || []).filter(isAudioCandidateItem),
   ];
   const activeTrack = normalizeAudioTrack(selectedTrack) ||
@@ -3635,7 +3727,7 @@ function videoNeedsSeparateAudio(state, video, videos) {
         isSplitAudioEligibleVideo(video, state.audioStreams, videos)));
 }
 
-function rankedCandidates(state, selectedVideo, selectedAudioTrack) {
+function rankedCandidates(state, selectedVideo, selectedAudioTrack, player) {
   if (!selectedVideo) return [];
   const selectedKey = selectedVideo.url.split("?")[0];
   const videos = state.videos || [];
@@ -3646,7 +3738,8 @@ function rankedCandidates(state, selectedVideo, selectedAudioTrack) {
     selectedVideo,
     ...videos.filter((v) => isDisplayVideo(v) && v.url.split("?")[0] !== selectedKey),
   ]) {
-    if (!video || typeof video.url !== "string" || !video.url) continue;
+    if (!video || typeof video.url !== "string" || !video.url || isProbeNoise(video.url) || isAudioCandidateItem(video)) continue;
+    if (player && video !== selectedVideo && video.frameId !== player.frameId) continue;
     if (seenUrls.has(video.url)) continue;
     seenUrls.add(video.url);
     const candidate = candidateFromVideo(state, video, "", selectedAudioTrack);
@@ -3674,7 +3767,8 @@ function rankedCandidates(state, selectedVideo, selectedAudioTrack) {
       candidate: { ...entry.candidate, score: effective },
       effective,
     };
-  }).sort((a, b) => b.effective - a.effective);
+  }).sort((a, b) => (player && Number(b.source === selectedVideo) - Number(a.source === selectedVideo)) ||
+    b.effective - a.effective);
 
   // FebBox-style sites capture video and audio as two playlists. Keep the
   // audio sibling directly behind a split-audio top candidate (or behind the
@@ -3684,7 +3778,7 @@ function rankedCandidates(state, selectedVideo, selectedAudioTrack) {
   const topNeedsAudio = videoNeedsSeparateAudio(state, top.source, videos);
   const anyNeedsAudio = rankedDisplay.some((entry) => videoNeedsSeparateAudio(state, entry.source, videos));
   const rawAudioPool = anyNeedsAudio
-    ? [...(state.audioStreams || []), ...videos.filter(isAudioCandidateItem)]
+    ? [...(state.audioStreams || []).filter((a) => !isProbeNoise(a.url)), ...videos.filter(isAudioCandidateItem)]
     : [];
   const audioCandidates = [];
   for (const audio of rawAudioPool) {
@@ -3702,8 +3796,10 @@ function rankedCandidates(state, selectedVideo, selectedAudioTrack) {
 
 async function buildPayload(tab, url, extra) {
   const state = tab ? getState(tab.id) : emptyState();
-  const pageUrl = (tab && tab.url) || url;
-  const pageCookies = state.cookies || null;
+  const player = extra?.player;
+  const pageUrl = (player?.frameId > 0 && /^https?:\/\//i.test(player.frameUrl) && !extra.forcePageUrl
+    ? player.frameUrl : tab?.url) || url;
+  const pageCookies = pageUrl === tab?.url ? state.cookies : null;
   const settings = extra?.settings || chrome.storage.sync.get("extension");
   // The payload keeps the requested candidate so its audio language and
   // start time survive. launchPlanDispatch switches a YouTube watch page to the
@@ -3711,7 +3807,8 @@ async function buildPayload(tab, url, extra) {
   const suppliedCandidate = extra?.forcePageUrl !== true && extra?.candidate &&
     typeof extra.candidate.url === "string" && extra.candidate.url ? extra.candidate : null;
   const now = Date.now();
-  const displayVideos = (state.videos || []).filter(isDisplayVideo);
+  const displayVideos = (state.videos || []).filter((v) => isDisplayVideo(v) &&
+    (!player || v.frameId === player.frameId || v.url === player.src));
   const pickContext = {
     now,
     hasUnpairedVideoOnly: displayVideos.some(isUnpairedHlsVideoOnly),
@@ -3719,14 +3816,19 @@ async function buildPayload(tab, url, extra) {
   };
   const bestStateVideo = displayVideos.sort((a, b) =>
     effectiveVideoScore(b, pickContext) - effectiveVideoScore(a, pickContext))[0];
-  const automaticPage = !suppliedCandidate && (!url || url === pageUrl) && !isYoutubeVideoPage(pageUrl);
-  const selected = extra?.forcePageUrl === true ? pageUrl
+  const automaticPage = !suppliedCandidate && (!url || url === pageUrl || url === tab?.url || player) && !isYoutubeVideoPage(pageUrl);
+  const selected = extra?.forcePageUrl === true || (player && isYoutubeVideoPage(pageUrl)) ? pageUrl
     : suppliedCandidate?.url || (automaticPage && bestStateVideo?.url) || url || pageUrl;
   const cfg = (await settings).extension || {};
-  const storedVideo = state.videos.find(v => v.url.split("?")[0] === selected.split("?")[0]);
+  const storedVideo = state.videos.find((v) => v.url === selected) || state.videos.find(v => v.url.split("?")[0] === selected.split("?")[0]);
   let selectedVideo = suppliedCandidate
     ? { ...(storedVideo || {}), ...suppliedCandidate }
     : storedVideo;
+  if (player && (isYoutubeVideoPage(pageUrl) || extra.forcePageUrl || suppliedCandidate?.type === "ytdlp")) {
+    selectedVideo = null;
+  } else if (player && selectedVideo) {
+    selectedVideo = { ...selectedVideo, frameId: player.frameId };
+  }
   const selectedAudioTrack = normalizeAudioTrack(extra && extra.selectedAudioTrack) ||
     normalizeAudioTrack(state.page && state.page.selectedAudioTrack);
 
@@ -3812,7 +3914,7 @@ async function buildPayload(tab, url, extra) {
   }
 
   const title = titleForCapturedVideo(state, selectedVideo) || (selected === pageUrl ? titleForPage(state, pageUrl) : "");
-  const candidates = rankedCandidates(state, selectedVideo, selectedAudioTrack);
+  const candidates = rankedCandidates(state, selectedVideo, selectedAudioTrack, player);
   const qualities = selectedVideo ? buildQualityTiers(selectedVideo, manifestInfo) : [];
   // nowPlaying is forwarded to the plan worker; keep it free of the frame URL
   // (it can carry signed query tokens) and of anything not needed to plan.
@@ -3820,8 +3922,8 @@ async function buildPayload(tab, url, extra) {
     ? {
         currentTime: Number(state.nowPlaying.currentTime) || 0,
         duration: Number(state.nowPlaying.duration) || 0,
-        width: Number(state.nowPlaying.width) || 0,
-        height: Number(state.nowPlaying.height) || 0,
+        width: Number(state.nowPlaying.videoWidth || state.nowPlaying.width) || 0,
+        height: Number(state.nowPlaying.videoHeight || state.nowPlaying.height) || 0,
         paused: state.nowPlaying.paused === true,
         playbackRate: Number(state.nowPlaying.playbackRate) || 0,
         isLive: state.nowPlaying.isLive === true,
@@ -3869,19 +3971,10 @@ async function buildPayload(tab, url, extra) {
     playCookies,
   );
 
-  // The planner materializes the first tracks it sees, so a labelled/known
-  // sidecar must reach it before any unlabeled "und" duplicate captured from a
-  // later scan.
-  const orderedSubs = (Array.isArray(state.subs) ? state.subs : [])
-    .slice()
-    .sort((a, b) => {
-      const rank = (sub) => (
-        sub && ((sub.language && sub.language.toLowerCase() !== "und") || sub.label)
-      ) ? 0 : 1;
-      return Number(b.url === extra?.selectedSubtitleUrl) - Number(a.url === extra?.selectedSubtitleUrl) || rank(a) - rank(b);
-    }).slice(0, 20);
+  const orderedSubs = orderedSubtitles(state, extra?.selectedSubtitleUrl, extra?.player).slice(0, 20);
+  const checkedUrl = extra?.selectedSubtitleUrl || (orderedSubs[0]?.active ? orderedSubs[0].url : "");
   const subtitles = extra?.subtitlesDisabled === true ? [] : await Promise.all(orderedSubs.map(async (sub) => {
-    const selected = sub.url === extra?.selectedSubtitleUrl;
+    const selected = sub.url === checkedUrl;
     if (sub.url.startsWith("blob:")) {
       const inlineVtt = extra?.preparing ? "" : await globalThis.browserSubtitleCues(tab?.id, { ...sub, selected });
       if (selected && !extra?.preparing && !inlineVtt) bgLog("selected browser subtitle had no readable timed cues");
@@ -3898,7 +3991,9 @@ async function buildPayload(tab, url, extra) {
 
   return {
     action: extra && extra.action ? extra.action : "play",
-    ...(extra?.forcePageUrl ? { forcePageUrl: true } : {}),
+    ...(extra?.forcePageUrl || suppliedCandidate?.type === "ytdlp" ? { forcePageUrl: true } : {}),
+    ...(player || captureFrameId(state.nowPlaying) !== null
+      ? { frameId: player?.frameId ?? state.nowPlaying.frameId } : {}),
     candidateId: candidates[0] && candidates[0].id || selectedVideo?.id || "",
     playerArchetype: capturedPlayerArchetype(state,
       state.videos.find((video) => video.id && video.id === candidates[0]?.id) || selectedVideo),
@@ -4104,11 +4199,15 @@ async function probeStreamUrl(candidate) {
 
 // The tab's player knows which URL still works: prefer the one that is actually
 // playing, then the longest. Header and query values stay in memory only.
-function liveCandidateFromState(state) {
+function liveCandidateFromState(state, frameId) {
   const videos = Array.isArray(state && state.videos) ? state.videos : [];
   return videos
-    .filter((video) => video && typeof video.url === "string" && video.url)
+    .filter((v) => v && !v.ended && (!Number.isInteger(frameId) || v.frameId === frameId))
+    .map((v) => v.url ? v : { url: v.src, paused: v.paused, frameId: v.frameId,
+      currentTime: v.currentTime, duration: v.duration })
+    .filter((v) => /^https?:\/\//i.test(v.url) && !isProbeNoise(v.url) && !isAudioCandidateItem(v))
     .sort((a, b) => {
+      if ((a.paused === false) !== (b.paused === false)) return Number(b.paused === false) - Number(a.paused === false);
       const playing = (Number(b.currentTime) > 0 ? 1 : 0) - (Number(a.currentTime) > 0 ? 1 : 0);
       if (playing !== 0) return playing;
       return (Number(b.duration) || 0) - (Number(a.duration) || 0);
@@ -4116,7 +4215,7 @@ function liveCandidateFromState(state) {
 }
 
 async function getTabVideoState(tabId, preferredFrameId = null) {
-  if (!Number.isInteger(tabId) || tabId <= 0) return null;
+  if (!Number.isInteger(tabId) || tabId < 0) return null;
   const state = getState(tabId);
   const frameIds = new Set([0]);
   const addFrame = (raw) => {
@@ -4124,6 +4223,9 @@ async function getTabVideoState(tabId, preferredFrameId = null) {
     if (Number.isInteger(id) && id >= 0) frameIds.add(id);
   };
   addFrame(preferredFrameId);
+  addFrame(state.nowPlaying?.frameId);
+  addFrame(state.mseFrameId);
+  for (const frame of state.frameGraph.values()) addFrame(frame.frameId);
   if (state.frameResources && typeof state.frameResources.keys === "function") {
     for (const frameId of state.frameResources.keys()) addFrame(frameId);
   }
@@ -4138,7 +4240,7 @@ async function getTabVideoState(tabId, preferredFrameId = null) {
       const list = Array.isArray(res && res.videos) ? res.videos : [];
       for (const item of list) {
         if (item && typeof item === "object") {
-          videos.push(item.frameId != null ? item : { ...item, frameId });
+          videos.push({ ...item, frameUrl: res.frameUrl || item.frameUrl, frameId });
         }
       }
     } catch { /* frame may not have content script */ }
@@ -4147,6 +4249,14 @@ async function getTabVideoState(tabId, preferredFrameId = null) {
 }
 
 function mergeLiveCandidate(tabId, current, live) {
+  // A live replacement can move to a different CDN. Never replay the
+  // previous origin's headers or cached manifest against the new address.
+  if (current && safeOrigin(current.url) !== safeOrigin(live.url)) current = null;
+  if (current?.url !== live.url && current) {
+    current = { ...current };
+    delete current.manifestBody;
+    delete current.playUrl;
+  }
   const tabStateEntry = tabId > 0 ? getState(tabId) : null;
   const capturedHeaders = tabStateEntry && tabStateEntry.requestHeaders.get(live.url);
   const baseHeaders = (live.headers && Object.keys(live.headers).length ? live.headers : null) ||
@@ -4186,7 +4296,8 @@ async function refreshStaleCandidate(payload) {
   if (horizonMs != null && horizonMs <= TOKEN_REFRESH_HORIZON_MS) {
     const nearTabId = Number.isInteger(source.tabId) ? source.tabId : 0;
     const state = nearTabId > 0 ? await getTabVideoState(nearTabId, selected.frameId) : null;
-    const live = liveCandidateFromState(state);
+    const live = liveCandidateFromState(state, selected.frameId);
+    if (live?.paused === false) return { player: live };
     if (live && live.url && live.url !== selected.url) {
       const next = mergeLiveCandidate(nearTabId, selected, live);
       source.candidates = [next, ...candidates.slice(1).filter((item) => item && item.url !== next.url)];
@@ -4214,7 +4325,8 @@ async function refreshStaleCandidate(payload) {
   selected.verified = false;
   const tabId = Number.isInteger(source.tabId) ? source.tabId : 0;
   const state = tabId > 0 ? await getTabVideoState(tabId, selected.frameId) : null;
-  const live = liveCandidateFromState(state);
+  const live = liveCandidateFromState(state, selected.frameId);
+  if (live?.paused === false) return { player: live };
   if (live && live.url !== selected.url) {
     const next = mergeLiveCandidate(tabId, selected, live);
     source.candidates = [next, ...candidates.slice(1).filter((item) => item && item.url !== next.url)];
@@ -4242,6 +4354,20 @@ function isStaleLaunchFailure(result) {
   return STALE_LAUNCH_FAILURE_RE.test(String(result.error || "") + " " + String(result.code || ""));
 }
 
+// A cold launch can become a live transfer during a freshness check or
+// startup retry. Re-enter through arm so it cannot open a second audible player.
+async function launchRefreshedPlayer(source, live) {
+  const tab = await chrome.tabs.get(source.tabId).catch(() => null);
+  if (!tab || (tab.url !== source.pageUrl && live.frameId === 0)) return ownershipFailure();
+  const candidate = mergeLiveCandidate(tab.id, source.candidates?.[0], live);
+  const out = await launch(tab, live.url, "play", {
+    candidate, sampledTabId: tab.id, player: { ...live, src: live.url },
+    subtitlesDisabled: source.subtitlesDisabled, selectedAudioTrack: source.selectedAudioTrack,
+    selectedSubtitleUrl: source.subtitles?.find((track) => track.selected)?.url,
+  });
+  return out.result;
+}
+
 async function retryWithLiveCandidate(payload) {
   const source = payload && typeof payload === "object" ? payload : {};
   if (source.liveRetry === true) return null;
@@ -4252,7 +4378,8 @@ async function retryWithLiveCandidate(payload) {
     : (source.intent && Array.isArray(source.intent.candidates) ? source.intent.candidates : []);
   const current = currentList[0] || null;
   const state = await getTabVideoState(tabId, current && current.frameId);
-  const live = liveCandidateFromState(state);
+  const live = liveCandidateFromState(state, current?.frameId);
+  if (live?.paused === false) return launchRefreshedPlayer(source, live);
   if (!live || typeof live.url !== "string" || !live.url) return null;
   if (current && current.url === live.url) return null;
   const next = mergeLiveCandidate(tabId, current, live);
@@ -4275,7 +4402,7 @@ async function retryWithLiveCandidate(payload) {
 function buildLaunchPlanMessage(payload) {
   const source = payload && typeof payload === "object" ? payload : {};
   const cleanCandidate = (candidate) => {
-    if (!candidate || typeof candidate.url !== "string" || !candidate.url) return null;
+    if (!candidate || typeof candidate.url !== "string" || !candidate.url || isProbeNoise(candidate.url)) return null;
     let href;
     try {
       const parsed = new URL(candidate.url);
@@ -4303,7 +4430,7 @@ function buildLaunchPlanMessage(payload) {
     // split HLS). Dropping it here forced the host to rediscover audio from a
     // candidate list that excludes audio-only streams, so the plan had no audio.
     let audioUrl = "";
-    if (typeof candidate.audioUrl === "string" && candidate.audioUrl) {
+    if (typeof candidate.audioUrl === "string" && candidate.audioUrl && !isProbeNoise(candidate.audioUrl)) {
       try {
         const parsed = new URL(candidate.audioUrl);
         if (parsed.protocol === "http:" || parsed.protocol === "https:") audioUrl = parsed.href;
@@ -4687,6 +4814,7 @@ function applyLaunchEvent(status, event, at) {
     events: [...(Array.isArray(base.events) ? base.events : []), detail].slice(-MAX_LAUNCH_EVENTS),
   };
   if (detail.launchId) next.launchId = detail.launchId;
+  if (["planned", "ended", "failed", "failover"].includes(detail.event)) next.canReturn = false;
   if (detail.event === "planned") {
     next.state = "planned";
     next.planned = {
@@ -4953,6 +5081,11 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             const resume = returnOwners.get(plannedTabId) === handoff && Number.isFinite(message.position)
               ? handoff.frame("return", message.position + (handoff.offset || 0), message.rate) : Promise.resolve(null);
             void resume.then((state) => {
+              if (state?.ok && page?.nowPlaying?.frameId === handoff.frameId) {
+                page.nowPlaying.paused = false;
+                page.nowPlaying.currentTime = message.position + (handoff.offset || 0);
+                schedulePersist(plannedTabId);
+              }
               try { port.postMessage({ action: "handoffControl", op: state?.ok ? "returned" : "returnFailed",
                 launchId: handoff.launchId }); } catch { /* player exited */ }
             });
@@ -4964,7 +5097,12 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           });
           if (message.stage === "committed" && handoff.committing) {
             try { control("finish"); } catch { handoff.release("cancel"); return; }
-            if (activeLaunchPort === port) emitLaunchStatus({ ...launchStatus, state: "playing", updatedAt: Date.now() });
+            if (page?.nowPlaying?.frameId === handoff.frameId) {
+              page.nowPlaying.paused = !handoff.feeder;
+              page.nowPlaying.currentTime = handoff.position;
+              schedulePersist(plannedTabId);
+            }
+            if (activeLaunchPort === port) emitLaunchStatus({ ...launchStatus, state: "playing", canReturn: true, updatedAt: Date.now() });
             handoff.release("finish");
             settle({ result: { ok: true, planned: true, code: "OK", command: [] } });
           } else if (message.stage === "cancelled") handoff.release("cancel");
@@ -4975,7 +5113,8 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             void handoff.frame(handoff.feeder ? "sampleFeeder" : "sample", message.position + (handoff.offset || 0)).then((state) => {
               if (!handoff.current()) return;
               if (!state?.ok || !Number.isFinite(state.position)) { handoff.release("cancel"); return; }
-              if (state.paused) {
+              if (state.paused === true) {
+                handoff.position = state.position;
                 handoff.committing = true;
                 control("commit", { position: state.position - (handoff.offset || 0), muted: state.muted === true, volume: state.volume });
               } else if (handoff.corrections++ < 2) control("align", { position: Math.max(0, state.position - (handoff.offset || 0) + 0.08) });
@@ -5024,7 +5163,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             // Ask the tab for the URL it is playing now and relaunch once.
             // A failure before "started" is retried by launchPlanDispatch so
             // the two paths never relaunch twice.
-            if (wasSettled && !mseAttempt && planMessage.liveRetry !== true && isStaleLaunchFailure(failure)) {
+            if (wasSettled && !handoff && !mseAttempt && planMessage.liveRetry !== true && isStaleLaunchFailure(failure)) {
               void retryWithLiveCandidate(retryPayload || planMessage).catch(() => {});
             }
           } else if (message.event === "ended") {
@@ -5080,7 +5219,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
       if (lateWatch) cancelLateSubtitleWatch(lateWatch);
       closePort();
       settle({ result: { ok: false, error: "native host did not respond", code: "HOST_TIMEOUT", command: [] } });
-    }, LAUNCH_PORT_TIMEOUT_MS);
+    }, handoff ? 16000 : LAUNCH_PORT_TIMEOUT_MS);
     if (timer && timer.unref) timer.unref();
     try {
       port.postMessage(planMessage);
@@ -5226,6 +5365,7 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
       url: ready.videoRelayUrl,
       kind: "progressive",
       type: "mp4",
+      frameId: attempt.frameId,
       headers: {},
       // A relay URL must not be probed: the request would steal the init
       // segment from the player and the response is raw fragmented MP4, not a
@@ -5262,7 +5402,11 @@ async function recoverCapturedLadder(payload) {
   const state = getState(payload.tabId);
   if (!state.mse || !state.videos?.some(isDisplayVideo)) return payload;
   const tab = { id: payload.tabId, url: payload.pageUrl };
-  return buildPayload(tab, tab.url, { ...payload, selectedSubtitleUrl: payload.subtitles?.find((sub) => sub.selected)?.url });
+  const player = Number.isInteger(payload.frameId) ? { frameId: payload.frameId, src: state.nowPlaying?.playerSrc } : null;
+  const refreshed = await buildPayload(tab, tab.url, { ...payload, player,
+    selectedSubtitleUrl: payload.subtitles?.find((sub) => sub.selected)?.url });
+  if (payload.subtitles?.length) refreshed.subtitles = payload.subtitles;
+  return refreshed;
 }
 
 async function launchPlanDispatch(payload, handoff = null) {
@@ -5271,13 +5415,16 @@ async function launchPlanDispatch(payload, handoff = null) {
   // googlevideo.com plan has no captionTracks. Keep this gate before the plan
   // message so a selected candidate cannot bypass it.
   const pageRoute = payload && (payload.forcePageUrl || isYoutubeVideoPage(payload.pageUrl));
-  if (!handoff && payload && isYoutubeVideoPage(payload.pageUrl)) {
-    stopMseRelay(payload.tabId);
+  const live = payload?.nowPlaying?.paused === false;
+  const supervised = Boolean(handoff || payload?.forcePageUrl || Number.isInteger(payload?.frameId) || payload?.subtitles?.length);
+  if (live && !handoff) return ownershipFailure();
+  if (pageRoute) stopMseRelay(payload.tabId);
+  if (!supervised && payload && isYoutubeVideoPage(payload.pageUrl)) {
     return openThinPlayer({ ...payload, url: payload.pageUrl });
   }
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
-  payload = await recoverCapturedLadder(payload);
+  if (!pageRoute) payload = await recoverCapturedLadder(payload);
   const mseResult = pageRoute ? null : await tryMseFallbackLaunch(payload && payload.tabId, payload, handoff);
   if (mseResult === MSE_LAUNCH_CANCELLED) {
     return { ok: false, error: "Launch superseded", code: "LAUNCH_SUPERSEDED", command: [] };
@@ -5287,17 +5434,18 @@ async function launchPlanDispatch(payload, handoff = null) {
     payload = await recoverCapturedLadder(payload);
     if (!hasRelayableCandidate(payload) && !isYtdlPage(payload.pageUrl)) return mseResult;
   }
-  const freshness = handoff ? {} : await refreshStaleCandidate(payload);
-  if (freshness.pageLaunch) return openThinPlayer({ ...payload, url: payload.pageUrl });
+  const freshness = handoff || pageRoute ? {} : await refreshStaleCandidate(payload);
+  if (freshness.player) return launchRefreshedPlayer(payload, freshness.player);
+  if (!supervised && freshness.pageLaunch) return openThinPlayer({ ...payload, url: payload.pageUrl });
   const planMessage = buildLaunchPlanMessage(payload);
-  if (handoff && (pageRoute || !planMessage.intent.candidates.length)) {
+  if (supervised && (pageRoute || freshness.pageLaunch || !planMessage.intent.candidates.length)) {
     const page = { url: payload.pageUrl, kind: "page", start: payload.startTime };
     planMessage.ladder = [page];
-    planMessage.intent.candidates = [{ ...page, frameId: handoff.frameId }];
+    planMessage.intent.candidates = [{ ...page, frameId: handoff?.frameId ?? payload.frameId ?? null }];
   }
   const hasCandidate = planMessage && planMessage.intent && planMessage.intent.candidates.length > 0;
   if (!hasCandidate || typeof chrome.runtime.connectNative !== "function") {
-    if (handoff) return { ok: false, code: "HANDOFF_CANCELLED", error: "Could not confirm the selected source." };
+    if (supervised) return ownershipFailure();
     // No sniffed stream (page-URL fallback) or an old browser: keep the thin
     // launch so the user still gets a player window.
     return openThinPlayer(payload);
@@ -5317,11 +5465,11 @@ async function launchPlanDispatch(payload, handoff = null) {
   const outcome = await openLaunchPort(planMessage, payload, null, lateWatch, handoff);
   if (handoff) {
     if (!outcome?.result?.ok) handoff.release("cancel");
-    if (outcome?.result?.code === "BAD_URL" && outcome.result.error === "unknown action") return launchPlanDispatch(payload);
     return outcome.result || { ok: false, code: "HOST_DISCONNECTED", error: "Reconnect the native host and try again." };
   }
   if (outcome && outcome.portFailed) {
     if (lateWatch) cancelLateSubtitleWatch(lateWatch);
+    if (supervised) return { ok: false, code: "HOST_DISCONNECTED", error: "Reconnect the native host and try again." };
     bgLog("launchPlan port unavailable: " + String(outcome.error || "unknown") + "; falling back to thin launch");
     return openThinPlayer(payload);
   }
@@ -5438,6 +5586,26 @@ function redactPayload(payload) {
   return { action: payload.action, tabId: payload.tabId, headerNames: Object.keys(payload.headers || {}) };
 }
 
+function ownershipFailure() {
+  return { ok: false, code: "HANDOFF_CANCELLED",
+    error: "Could not confirm the playing video. Pause it or retry when playback is steady." };
+}
+
+function selectPlayer(videos, selected, now) {
+  const pool = videos.filter((v) => !v.ended && typeof v.paused === "boolean");
+  const score = (v) => [!v.paused, v.src === selected?.url, v.frameId === selected?.frameId,
+    v.frameId === now?.frameId, !v.muted, Number(v.area) || 0, Number(v.readyState) || 0];
+  return pool.sort((a, b) => {
+    const left = score(a);
+    const right = score(b);
+    for (let i = 0; i < left.length; i++) {
+      const diff = Number(right[i]) - Number(left[i]);
+      if (diff) return diff;
+    }
+    return a.frameId - b.frameId;
+  })[0];
+}
+
 async function launch(tab, url, action, extra) {
   cancelLateSubtitleWatch();
   await sessionRestorePromise;
@@ -5451,41 +5619,90 @@ async function launch(tab, url, action, extra) {
   if (playing) forgetBrowserReturn(tab.id);
   if (playing) for (const pending of pendingHandoffs.values()) pending.release("cancel");
   let owner = null;
-  const sampled = extra?.sampledTabId === tab?.id ? extra?.player : null;
-  const discovery = playing && !sampled ? getTabVideoState(tab.id).catch(() => null) : null;
+  const sample = extra?.sampledTabId === tab?.id ? extra?.player : null;
+  const sampled = sample?.frameId === 0 && sample.frameUrl && sample.frameUrl !== tab.url ? null : sample;
+  const state = tab ? getState(tab.id) : null;
+  let candidate = extra?.candidate;
+  const confirmedSample = sampled?.paused === false && sampled.src && captureFrameId(sampled) !== null;
+  const discovery = playing && !confirmedSample ? getTabVideoState(tab.id, candidate?.frameId).catch(() => null) : null;
+  let player;
+  let independentLink = false;
   const takeover = (async () => {
-    if (!playing || typeof chrome.runtime.connectNative !== "function" ||
-        (await settings).extension?.seamlessHandoff === false) return null;
-    const active = (await discovery)?.videos.filter((v) => !v.ended && v.paused === false);
-    const player = sampled || (active?.length === 1 ? active[0] : null);
-    if (request !== playRequest || !Number.isInteger(player?.frameId) || !player.src || player.paused !== false) return null;
-    const selected = extra?.candidate;
-    if (selected && selected.url !== player.src && selected.frameId !== player.frameId) return null;
-    if (!selected && url !== tab.url && url !== player.src) return null;
-    owner = beginHandoff(tab.id, player.frameId, player.src);
-    const reply = await owner.frame("arm");
-    if (!owner.current()) return null;
-    if (reply?.ok) {
-      owner.rate = reply.rate;
-      return reply;
+    if (!playing) return null;
+    const videos = (await discovery)?.videos || [];
+    const now = state.nowPlaying;
+    player = confirmedSample ? sampled : selectPlayer(videos, candidate, now) || sampled;
+    // Context-menu links can target unrelated media. Only transfer a page or a
+    // stream selected for this player, never an arbitrary link in its tab.
+    if (!candidate && !sampled && url && url !== tab.url && url !== player?.src && url !== now?.playerSrc) {
+      player = null;
+      independentLink = true;
+      return null;
     }
-    owner.release("cancel");
-    owner = null;
-    return null;
+    if (!player && now?.paused === false) {
+      const src = now.playerSrc || frameGraphFor(state, now.frameId)?.activeVideo?.url;
+      player = { src, paused: false, frameId: now.frameId };
+    }
+    if (request !== playRequest) return null;
+    if (!player) return null;
+    if (captureFrameId(player) === null) return ownershipFailure();
+    if (player.paused !== false) {
+      if (now?.paused === false && now.frameId !== player.frameId) return ownershipFailure();
+      observePlayback(state, { currentTime: player.currentTime, duration: player.duration, paused: true,
+        caption: player.caption, playerSrc: player.src, subLang: player.subLang, audioLang: player.audioLang }, player);
+      return null;
+    }
+    if (!player.src || typeof chrome.runtime.connectNative !== "function" ||
+        (await settings).extension?.seamlessHandoff === false) return ownershipFailure();
+    if (request !== playRequest) return null;
+    const page = candidate?.type === "ytdlp" || candidate?.url === tab.url;
+    if (!page && candidate && (isProbeNoise(candidate.url) || isAudioCandidateItem(candidate))) return ownershipFailure();
+    if (candidate && !page && candidate.url !== player.src && captureFrameId(candidate) !== null &&
+        candidate.frameId !== player.frameId) return ownershipFailure();
+    owner = beginHandoff(tab.id, player.frameId, player.src);
+    let reply = await owner.frame("arm");
+    if (reply == null && owner.current()) {
+      // An open tab may predate the content-script registration.
+      await injectTabContentScripts(tab.id);
+      if (owner.current()) reply = await owner.frame("arm");
+    }
+    if (!owner.current()) return null;
+    if (!reply?.ok) {
+      owner.release("cancel");
+      owner = null;
+      return ownershipFailure();
+    }
+    owner.rate = reply.rate;
+    player = { ...player, frameUrl: reply.frameUrl || player.frameUrl, caption: reply.caption || player.caption };
+    observePlayback(state, { ...(now?.frameId === player.frameId ? now : {}), paused: false,
+      playerSrc: player.src, currentTime: reply.position, duration: reply.duration,
+      caption: player.caption, frameUrl: player.frameUrl }, player);
+    if (!page && !extra?.forcePageUrl && /^https?:\/\//i.test(player.src) &&
+        (!candidate || candidate.url === player.src)) {
+      const known = state.videos.find((v) => v.url === player.src);
+      candidate = { kind: classifyStreamCandidate(player.src), score: SCORE_PROGRESSIVE,
+        ...known, ...candidate, url: player.src, frameId: player.frameId };
+    }
+    return reply;
   })();
   let startTime = extra && extra.startTime;
   let duration = extra && extra.duration;
   let startTimeSource = extra && extra.startTimeSource;
   const probeStart = startTime == null && (!extra || extra.start == null) && !startTimeSource &&
     tab && Number.isInteger(tab.id) && tab.id >= 0;
-  const videoStateTask = probeStart
+  const videoStateTask = probeStart && !confirmedSample
     ? discovery || getTabVideoState(tab.id).catch(() => null)
     : Promise.resolve(null);
   let payload;
   try {
     const [videoState, ack] = await Promise.all([videoStateTask, takeover]);
     if ((playing && request !== playRequest) || (owner && !owner.current())) return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
-    if ((owner || !startTimeSource) && Number.isFinite(ack?.position) && Number.isFinite(ack.duration)) {
+    if (ack?.ok === false) {
+      emitLaunchStatus({ ...launchStatusBase({ intent: { tabId: tab.id } }), state: "failed",
+        error: ack.error, code: ack.code });
+      return { result: ack };
+    }
+    if ((owner || !startTimeSource) && Number.isFinite(ack?.position)) {
       startTime = ack.position;
       duration = ack.duration;
       startTimeSource = "frame acknowledgment";
@@ -5503,9 +5720,9 @@ async function launch(tab, url, action, extra) {
     }
     payload = await buildPayload(tab, url, {
       settings, action,
-      candidate: extra && extra.candidate,
+      candidate, player,
       selectedAudioTrack: extra && extra.selectedAudioTrack,
-      selectedSubtitleUrl: extra && extra.selectedSubtitleUrl,
+      selectedSubtitleUrl: extra?.explicitSubtitle === false && player?.caption ? "" : extra?.selectedSubtitleUrl,
       subtitlesDisabled: extra && extra.subtitlesDisabled === true,
       forcePageUrl: extra && extra.forcePageUrl === true,
       startTime,
@@ -5514,14 +5731,19 @@ async function launch(tab, url, action, extra) {
       startTimeSource,
       userAgent: extra && extra.userAgent,
     });
+    if (independentLink && payload.nowPlaying) {
+      // The unrelated tab can supply a resolution preference only.
+      const { width, height } = payload.nowPlaying;
+      payload.nowPlaying = { width, height };
+      delete payload.frameId;
+    }
   } catch (err) {
     await takeover;
     owner?.release("cancel");
     throw err;
   }
-  const state = tab ? getState(tab.id) : null;
   if (state) state.lastLaunch = { time: Date.now(), url: payload.url };
-  if (playing && request !== playRequest) return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+  if (playing && (request !== playRequest || (owner && !owner.current()))) return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
   const dispatchStartedAt = Date.now();
   bgLog("launch dispatch begin action=" + payload.action + " candidate=" + String(payload.candidateId || "unknown"));
   let result = null;

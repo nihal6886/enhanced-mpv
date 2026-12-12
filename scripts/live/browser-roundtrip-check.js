@@ -141,12 +141,29 @@ async function main() {
     if (route === "mse") relay = await startMseFixture(evaluate, fixture, root);
     await evaluate("v.playbackRate = 1.25");
     const captionUrl = fixture.appOrigin + "/unavailable.vtt";
-    if (route === "mp4") {
+    if (route === "mp4" || route === "page") {
       const helper = fs.readFileSync(path.join(root, "browser-extension/shared/browser-subtitles.js"), "utf8");
       await evaluate(helper + "\nwindow.fixtureCues = readBrowserSubtitle;");
     }
+    if (route === "page") {
+      await evaluate(`(() => {
+        const track = v.addTextTrack("captions", "Live captions", "en");
+        track.addCue(new VTTCue(0, 9, "Showing dialogue"));
+        track.mode = "showing";
+      })()`);
+    }
     const armed = await evaluate('request("arm")');
     assert.equal(armed.ok, true);
+    const pageTracks = [];
+    if (route === "page") {
+      assert.equal(armed.caption.language, "en");
+      const url = "blob:empv-text/0";
+      const inlineVtt = await evaluate(`fixtureCues("blob:empv-text/0", {
+        ...${JSON.stringify(armed.caption)}, playerSrc: v.currentSrc, owned: true
+      })`);
+      assert.ok(inlineVtt.includes("Showing dialogue"));
+      pageTracks.push({ ...armed.caption, url, inlineVtt, selected: true });
+    }
     const pipe = uniqueIpcPipe(process.pid, 1);
     const src = relay?.videoRelayUrl || (route === "page" ? pageUrl : fixture.urls.mp4);
     const entry = { url: src, kind: route === "page" ? "page" : "mp4",
@@ -191,7 +208,7 @@ async function main() {
         assert.equal(await evaluate(relay ? "!v.paused && v.muted" : "v.paused"), true);
         await evaluate('request("finish")');
         await control("finish");
-        if (route === "mp4") {
+        if (route === "mp4" || route === "page") {
           const deadline = performance.now() + 3000;
           do {
             const tracks = (await sendIpc(["get_property", "track-list"], pipe)).data || [];
@@ -222,7 +239,7 @@ async function main() {
     try {
       await launchPlanned({ action: "launchHandoff", handoffSource: src, handoffFeeder: Boolean(relay), handoffRate: armed.rate, ...(route === "page" ? { ladder: [entry] } : {}),
         ...(route === "failover" ? { ladder: [{ ...entry, url: fixture.appOrigin + "/missing.mp4", sourceUrl: src }, entry] } : {}), intent: {
-        pageUrl, candidates: [entry], currentTime: relay ? 0 : armed.position,
+        pageUrl, candidates: [entry], currentTime: relay ? 0 : armed.position, tracks: pageTracks,
         ...(route === "mp4" ? { requestSelectedCues: true,
           tracks: [{ url: captionUrl, label: "Live captions", language: "en", selected: true }] } : {}),
       } }, (event) => operations.push(receive(event).catch(async (error) => {

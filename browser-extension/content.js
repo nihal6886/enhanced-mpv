@@ -58,6 +58,14 @@ async function returnPlayback(msg) {
   } finally { clearTimeout(timer); owner.returning = false; }
 }
 
+function showingCaption(video) {
+  const track = Array.from(video.textTracks || []).find((t) =>
+    t.mode === "showing" && /^(subtitles|captions)$/.test(t.kind));
+  if (!track) return null;
+  const element = Array.from(video.querySelectorAll?.("track") || []).find((el) => el.track === track);
+  return { url: element?.src || "", language: track.language || "und", label: track.label || "" };
+}
+
 function handoffMessage(msg) {
   if (msg.op === "arm") {
     const elements = deepVideos(undefined, [], true).filter((v) => !v.paused && !v.ended && v.currentSrc === msg.src);
@@ -81,7 +89,8 @@ function handoffMessage(msg) {
         }
       }, { signal: events.signal });
     }
-    return { ok: true, position: v.currentTime, duration: v.duration, rate: owner.rate };
+    return { ok: true, position: v.currentTime, duration: v.duration, rate: owner.rate,
+      caption: showingCaption(v), frameUrl: location.href };
   }
   if (msg.op === "forget") {
     if (returnOwner?.id === msg.id) forgetReturn();
@@ -386,16 +395,11 @@ function finiteOrZero(n) {
 // Merge DOM-visible videos with hook-registered media so closed Shadow DOM
 // players are reported with their true playback position.
 async function videoState() {
-  const videos = deepVideos().map((el, index) => {
+  const videos = deepVideos(undefined, [], true).map((el, index) => {
     trackVideo(el);
     let src = "";
     try { src = el.currentSrc || el.src || ""; } catch { src = ""; }
-    const textTracks = [];
-    try {
-      for (const track of el.textTracks || []) {
-        if (track.mode === "showing") textTracks.push({ language: track.language || "", label: track.label || "" });
-      }
-    } catch { /* ignore */ }
+    const caption = showingCaption(el);
     let audioLang = "";
     try {
       const track = [...(el.audioTracks || [])].find((item) => item.enabled);
@@ -422,7 +426,8 @@ async function videoState() {
       videoHeight: Number(el.videoHeight) || 0,
       decodedBytes: Number(el.webkitVideoDecodedByteCount) || 0,
       audioLang,
-      subLang: textTracks.map((track) => track.language).filter(Boolean)[0] || "",
+      caption,
+      subLang: caption?.language || "",
       recentInteraction: interactionTimes.get(el) || 0,
     };
   });
@@ -636,6 +641,8 @@ function nowPlayingFor(video) {
   const duration = Number(video.duration);
   return {
     frameUrl: location.href,
+    caption: video.caption || null,
+    playerSrc: video.src || "",
     currentTime: finiteOrZero(video.currentTime),
     duration: Number.isFinite(duration) ? duration : 0,
     paused: Boolean(video.paused),
@@ -813,12 +820,11 @@ async function collect() {
       paused: v.paused,
       duration: v.duration,
       currentTime: v.currentTime,
-      frameId: 0,
       audioLang: v.audioLang || "",
     };
   }).filter((v) => v && v.src && !v.src.startsWith("blob:"));
 
-  const tracks = [...document.querySelectorAll("track")].map((el) => ({
+  const tracks = deepSubtitleTracks().map((el) => ({
     src: el.src,
     srclang: el.srclang || el.getAttribute("srclang") || "",
     label: el.label || "",
@@ -934,6 +940,8 @@ function watchVideo(video) {
   const ready = () => { if (video.readyState >= 1) scheduleSpeculativeScan(); };
   video.addEventListener("loadedmetadata", ready, { passive: true });
   video.addEventListener("playing", ready, { passive: true });
+  video.addEventListener("pause", ready, { passive: true });
+  video.textTracks?.addEventListener?.("change", ready);
   // MSE players (hls.js, Shaka, dash.js) switch rendition without a new
   // loadedmetadata: only the intrinsic size changes. Report that immediately so
   // the worker can promote the higher rung and re-bind split audio instead of
@@ -1011,7 +1019,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.type === "getVideoState") {
-    videoState().then(videos => sendResponse({ videos: videos.filter((v) => v.src || v.hookId != null) }));
+    videoState().then(videos => sendResponse({ frameUrl: location.href,
+      videos: videos.filter((v) => v.src || v.hookId != null) }));
     return true;
   }
   if (msg.type === "scan") {

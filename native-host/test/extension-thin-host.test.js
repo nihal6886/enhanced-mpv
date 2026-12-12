@@ -2495,3 +2495,262 @@ it("keeps oversized, cue-less and revoked caption blobs out of the native messag
     assert.equal(wire.intent.tracks.length, 0);
   }
 });
+
+describe("frame-owned launches from capture to native commit", () => {
+  const tab = { id: 52, url: "https://site.test/watch" };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const movie = "https://media.test/feature.mp4";
+  const subtitle = "https://media.test/english.vtt";
+  const cues = "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello\n\n";
+
+  for (const [kind, frameId, media] of [
+    ["progressive", 0, movie], ["dash", 5, "https://media.test/movie.mpd"],
+    ["hls-master", 0, "https://media.test/master.m3u8"], ["hls-video-only", 12, "https://media.test/video.m3u8"],
+    ["page", 0, "https://youtu.be/example"], ["fallback", 9, tab.url],
+  ]) {
+    it("requires advancing video and a pause acknowledgment for " + kind, async () => {
+      const h = createBackgroundHarness({ launchEvents: () => [] });
+      const page = kind === "page" ? { ...tab, url: media } : tab;
+      const src = media === movie ? movie : "blob:https://site.test/movie";
+      const player = { src, paused: false, currentTime: 4, duration: 0 };
+      const state = h.bg.getState(tab.id);
+      await messageBackground(h, { type: "tracks", nowPlaying: { ...player, subLang: "en" },
+        tracks: [{ src: subtitle, kind: "captions", srclang: "en" }], videos: [player] }, { tab: page, frameId });
+      const diag = h.bg.buildDiagnostics(tab.id);
+      assert.equal(diag.frames[0].frameId, frameId);
+      assert.equal(diag.nowPlaying.frameId, frameId);
+      if (media === movie) assert.equal(state.videos[0].frameId, 0);
+      const candidate = kind === "page" ? h.bg.viewState(tab.id, media).videos[0] :
+        kind === "fallback" ? null : { url: media, kind, frameId, score: 500,
+          ...(kind === "hls-video-only" ? { audioUrl: "https://media.test/audio.m3u8" } : {}) };
+      const ops = [];
+      h.bg.chrome.tabs.sendMessage = async (_, msg, target) => {
+        if (msg.type === "getVideoState") return { videos: target.frameId === frameId ? [player] : [] };
+        assert.equal(target.frameId, frameId);
+        ops.push(msg.op);
+        return { ok: true, paused: msg.op === "sample", position: 4, duration: null, rate: 1 };
+      };
+      h.bg.chrome.scripting.executeScript = async ({ target }) => {
+        assert.deepEqual([...target.frameIds], [frameId]);
+        return [{ result: cues }];
+      };
+      const pending = h.bg.launch(page, media, "play", { candidate, forcePageUrl: kind === "fallback",
+        ...(frameId === 0 ? { sampledTabId: tab.id, player: { ...player, frameId } } : {}) });
+      await settle();
+      const port = h.ports[0];
+      const wire = port.posted[0];
+      assert.equal(wire.action, "launchHandoff");
+      const plan = validateLaunchPlan(wire);
+      assert.equal(plan.intent.candidates[0].frameId, frameId);
+      assert.equal(plan.intent.subs[0].inlineVtt, cues);
+      assert.equal(plan.intent.subs[0].selected, true);
+      if (candidate?.audioUrl) assert.equal(plan.intent.candidates[0].audioUrl, candidate.audioUrl);
+      if (kind === "page" || kind === "fallback") assert.equal(plan.ladder[0].kind, "page");
+      const launchId = "owned";
+      port.emit({ event: "planned", launchId });
+      port.emit({ event: "started", launchId });
+      port.emit({ event: "first-frame", launchId, ms: 18 });
+      assert.deepEqual(ops, ["arm"]);
+      assert.equal(h.bg.getLaunchStatus().state, "aligning");
+      port.emit({ event: "handoff", launchId, stage: "position", position: 4, advancing: true });
+      await settle();
+      assert.equal(port.posted.at(-1).op, "commit");
+      port.emit({ event: "handoff", launchId, stage: "committed" });
+      assert.equal((await pending).result.planned, true);
+      assert.equal(h.bg.getLaunchStatus().canReturn, true);
+      assert.equal(h.bg.buildDiagnostics(tab.id).nowPlaying.paused, true);
+      assert.deepEqual(ops, ["arm", "sample", "finish"]);
+      assert.equal(h.nativeCalls.some((msg) => msg.action === "launch"), false);
+      port.emit({ event: "ended", launchId });
+      assert.equal(h.bg.getLaunchStatus().canReturn, false);
+    });
+  }
+
+  it("never retries a rejected owner or an incompatible host as detached playback", async () => {
+    for (const failure of ["missing", "refused", "disconnected", "unsupported", "disabled"]) {
+      const h = createBackgroundHarness({ launchEvents: () => [] });
+      const state = h.bg.getState(tab.id);
+      state.nowPlaying = { paused: false, frameId: 0, currentTime: 16 };
+      if (failure !== "missing") state.nowPlaying.playerSrc = movie;
+      if (failure === "disabled") h.bg.chrome.storage.sync.get = async () => ({ extension: { seamlessHandoff: false } });
+      h.bg.chrome.tabs.sendMessage = async (_, msg) => msg.op ? { ok: failure !== "refused", position: 16 } : null;
+      const launch = h.bg.launch(tab, tab.url, "play");
+      await settle();
+      if (failure === "disconnected") h.ports[0].emitDisconnect();
+      if (failure === "unsupported") h.ports[0].emit({ ok: false, code: "BAD_URL", error: "unknown action" });
+      assert.equal((await launch).result.ok, false);
+      assert.equal(state.nowPlaying.paused, false);
+      assert.equal(h.nativeCalls.some((msg) => msg.action === "launch"), false);
+      assert.ok(h.ports.length <= 1);
+    }
+  });
+
+  it("ignores audio fragments and previews irrespective of capture order and boost", async () => {
+    const h = createBackgroundHarness();
+    const state = h.bg.getState(tab.id);
+    for (const score of [1, 10800, Number.MAX_SAFE_INTEGER]) {
+      for (const path of ["probe.mp3", "preview.mp4", "previews/clip.m3u8", "storyboard.mp4"]) {
+        const probe = { url: "https://media.test/" + path, score, kind: "progressive", liveBoosted: true };
+        const video = { url: movie, score: 50, kind: "progressive", frameId: 0 };
+        const sound = { url: "https://media.test/audio.m3u8", kind: "hls-audio-only", score };
+        for (const order of [[probe, sound, video], [video, probe, sound]]) {
+          state.videos = order;
+          assert.deepEqual([...h.bg.viewState(tab.id, tab.url).videos].map((item) => item.url), [movie]);
+          const payload = await h.bg.buildPayload(tab, tab.url, {});
+          assert.equal(payload.candidates[0].url, movie);
+          assert.ok(!payload.candidates.some((item) => item.url === probe.url));
+        }
+      }
+    }
+  });
+
+  it("ranks showing and preferred captions ahead of arbitrary automatic tracks before truncation", async () => {
+    const h = createBackgroundHarness();
+    const state = h.bg.getState(tab.id);
+    state.nowPlaying = { frameId: 0, paused: true, subLang: "de" };
+    state.subs = Array.from({ length: 24 }, (_, n) => ({ url: "https://media.test/" + n + ".vtt",
+      language: "fr", label: "French (auto-generated)", frameId: 0 }));
+    const active = "https://media.test/german.vtt";
+    h.bg.addSub(tab.id, subtitle, { language: "en-US", frameId: 0 });
+    h.bg.addSub(tab.id, active, { language: "de", frameId: 0 });
+    assert.deepEqual([...h.bg.viewState(tab.id, tab.url).subs].slice(0, 2).map((s) => s.url), [active, subtitle]);
+    const payload = await h.bg.buildPayload(tab, tab.url, { selectedSubtitleUrl: subtitle });
+    assert.equal(payload.subtitles[0].url, subtitle);
+    assert.equal(payload.subtitles[0].selected, true);
+    assert.equal(payload.subtitles.length, 20);
+  });
+
+  it("materializes a script-created showing track from its player only", async () => {
+    const h = createBackgroundHarness();
+    const player = { src: movie, frameId: 8, paused: false, caption: { language: "en", label: "CC" } };
+    const textTracks = [{ mode: "showing", kind: "captions", language: "en", label: "CC",
+      cues: [{ startTime: 1, endTime: 4, text: "Hello" }] }];
+    h.bg.chrome.scripting.executeScript = async ({ func, args, target }) => {
+      assert.deepEqual([...target.frameIds], [8]);
+      const document = { querySelectorAll: (selector) => selector === "track" ? [] :
+        [{ currentSrc: "other", textTracks: [] }, { currentSrc: movie, textTracks }] };
+      return [{ result: await vm.runInNewContext("(" + func + ")", { document })(...args) }];
+    };
+    const payload = await h.bg.buildPayload(tab, tab.url, { player, forcePageUrl: true });
+    const plan = validateLaunchPlan({ ...h.bg.buildLaunchPlanMessage(payload), ladder: [{ kind: "page", url: tab.url }] });
+    assert.equal(plan.intent.subs[0].inlineVtt, cues);
+    assert.equal(plan.intent.subs[0].selected, true);
+  });
+});
+
+it("budgets four whole rows per picker and a single fixed status slot in every popup state", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../../browser-extension/popup.html"), "utf8");
+  const rule = (selector) => html.slice(html.indexOf(selector + " {")).split("}")[0];
+  const px = (css, prop) => Number(css.split(prop + ": ")[1].split("px")[0]);
+  const main = rule("main");
+  const row = px(main, "--row");
+  const count = Number(main.match(/--list: calc\((\d+) \* var\(--row\)\)/)[1]);
+  const picker = Number(main.match(/--picker: calc\((\d+)px \+ var\(--list\)\)/)[1]) + row * count;
+  const slots = main.match(/grid-template-rows: ([^;]+)/)[1].split(" ")
+    .map((value) => value === "var(--picker)" ? picker : Number.parseInt(value, 10));
+  assert.equal(slots.filter((size) => size === picker).length, 2);
+  assert.ok(count >= 4 && row >= 30);
+  assert.match(rule(".stream-row"), /height: var\(--row\)/);
+  assert.match(rule(".picker"), /grid-template-rows: 28px var\(--list\)/);
+  assert.match(rule(".feedback > div"), /position: absolute; inset: 0/);
+  const feedback = html.split('<section class="feedback">')[1].split("</section>")[0];
+  for (const id of ["launchProgress", "launchStatus", "errorBox", "returnHint"]) {
+    assert.ok(feedback.includes('id="' + id + '"'));
+  }
+  const height = slots.reduce((a, b) => a + b, 0) + (slots.length - 1) * px(main, "gap") + 2 * px(main, "padding");
+  assert.ok(height <= 580);
+});
+
+it("samples short and unbounded playing videos before paused resumable previews", () => {
+  const p = createPopupHarness();
+  for (const duration of [0, 4, 15, Infinity]) {
+    const picked = p.popup.pickBestPlayback([
+      { frameId: 0, result: { videos: [{ paused: true, duration: 600, currentTime: 50, area: 500 }] } },
+      { frameId: 6, result: { videos: [{ paused: false, duration, currentTime: 1, area: 50 }] } },
+    ], false);
+    assert.equal(picked.frameId, 6);
+  }
+});
+
+it("supervises paused extractor launches without requesting direct reveal or return", async () => {
+  const tab = { id: 71, url: "https://youtu.be/example" };
+  const src = "blob:https://player.test/movie";
+  const h = createBackgroundHarness({ videoState: { videos: [{ src, paused: true, duration: 90, currentTime: 12 }] } });
+  const label = "Showing captions";
+  const file = path.join(__dirname, "../../browser-extension/content-extractor.js");
+  const url = "https://media.test/dialogue.vtt";
+  const window = {
+    movie_player: { getOption: () => ({ languageCode: "fr" }) },
+    ytInitialPlayerResponse: { videoDetails: { videoId: "example" }, captions: {
+      playerCaptionsTracklistRenderer: { captionTracks: [
+        { baseUrl: "https://media.test/auto.vtt", kind: "asr", languageCode: "en" },
+        { baseUrl: url, languageCode: "fr", name: { simpleText: label } },
+      ] },
+    } },
+    addEventListener() {}, postMessage(message) { window.last = message; },
+  };
+  const document = { readyState: "complete", visibilityState: "visible",
+    querySelector: () => null, getElementById: () => null, addEventListener() {} };
+  vm.runInNewContext(fs.readFileSync(file, "utf8"), { window, document, URL, location: { href: tab.url }, console,
+    XMLHttpRequest: class {}, HTMLMediaElement: class {}, setInterval: () => 0, setTimeout: () => 0 });
+  await messageBackground(h, { type: "extractedStreams", data: window.last.data }, { tab, frameId: 0 });
+  const view = h.bg.viewState(tab.id, tab.url);
+  assert.equal(view.subs[0].label, label);
+  assert.equal(view.subs[0].frameId, 0);
+  const out = await h.bg.launch(tab, tab.url, "play", { candidate: view.videos[0] });
+  assert.equal(out.result.ok, true);
+  const wire = h.ports[0].posted[0];
+  assert.equal(wire.action, "launchPlan");
+  assert.equal(wire.ladder[0].kind, "page");
+  assert.equal(wire.intent.tracks[0].selected, true);
+  assert.equal(wire.intent.tracks[0].label, label);
+  assert.ok(!wire.handoffSource);
+  assert.ok(!h.bg.getLaunchStatus().canReturn);
+});
+
+it("cannot commit an aligned sample without a positive browser pause acknowledgment", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const owner = h.bg.beginHandoff(42, 0, "https://media.test/movie.mp4");
+  h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, paused: false, position: 8 });
+  const launch = h.bg.openLaunchPort({ action: "launchHandoff", intent: { tabId: 42 } }, null, null, null, owner);
+  const port = h.ports[0];
+  const launchId = "no-pause";
+  port.emit({ event: "planned", launchId });
+  for (let i = 0; i < 3; i++) {
+    port.emit({ event: "handoff", launchId, stage: "position", position: 8, advancing: true });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal((await launch).result.code, "HANDOFF_CANCELLED");
+  assert.ok(!port.posted.some((msg) => msg.op === "commit"));
+  assert.ok(!h.bg.getLaunchStatus().canReturn);
+});
+
+it("re-arms a player that starts during a cold manifest refresh using the content script's src field", async () => {
+  const tab = { id: 42, url: "https://site.test/watch" };
+  const src = "https://new-media.test/movie.mp4";
+  const h = createBackgroundHarness({ fetchImpl: () => ({ ok: false, status: 403 }) });
+  h.bg.chrome.tabs.get = async () => tab;
+  const calls = [];
+  h.bg.chrome.tabs.sendMessage = async (_, msg, target) => {
+    calls.push([msg.type, msg.op, target.frameId]);
+    if (msg.type === "getVideoState") return { videos: [{ src, paused: false, currentTime: 10 }] };
+    return { ok: false };
+  };
+  const result = await h.bg.launchPlanDispatch({ action: "play", tabId: tab.id, pageUrl: tab.url,
+    candidates: [{ url: "https://old-media.test/expired.mp4", kind: "mp4", frameId: 0 }] });
+  assert.equal(result.code, "HANDOFF_CANCELLED");
+  assert.deepEqual(calls[1], ["playbackHandoff", "arm", 0]);
+  assert.equal(h.ports.length, 0);
+  assert.ok(!h.nativeCalls.some((msg) => msg.action === "launch"));
+});
+
+it("rejects a live payload sent directly to dispatch without a frame transaction", async () => {
+  const h = createBackgroundHarness();
+  for (const frameId of [0, 4, null]) {
+    const result = await h.bg.launchPlanDispatch({ action: "play", tabId: 11, pageUrl: "https://media.test/watch",
+      candidates: [{ url: "https://media.test/movie.mp4", frameId }], nowPlaying: { paused: false } });
+    assert.equal(result.code, "HANDOFF_CANCELLED");
+  }
+  assert.equal(h.ports.length, 0);
+  assert.equal(h.nativeCalls.length, 0);
+});

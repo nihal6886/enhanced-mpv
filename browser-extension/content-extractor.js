@@ -59,6 +59,11 @@ function extractCaptionTracks(playerResponse) {
   if (!Array.isArray(raw) || !raw.length) return [];
   const out = [];
   const seen = new Set();
+  let selected;
+  try {
+    const player = window.movie_player || document.getElementById("movie_player");
+    selected = player?.getOption?.("captions", "track");
+  } catch { /* Captions may be disabled or the player may still be loading. */ }
   for (const track of raw) {
     if (!track || typeof track.baseUrl !== "string" || !/^https?:\/\//i.test(track.baseUrl)) continue;
     let url = track.baseUrl;
@@ -74,19 +79,22 @@ function extractCaptionTracks(playerResponse) {
       language: String(track.languageCode || "und"),
       label: String(label || track.languageCode || "").slice(0, 80),
       kind: "subtitles",
+      automatic: track.kind === "asr",
+      active: Boolean(selected?.languageCode && selected.languageCode === track.languageCode &&
+        (selected.kind || "") === (track.kind || "")),
     });
-    if (out.length >= 16) break;
   }
-  return out;
+  return out.sort((a, b) => Number(b.active) - Number(a.active) || Number(a.automatic) - Number(b.automatic)).slice(0, 64);
 }
 
 function extractStreamingData(playerResponse) {
-  if (!playerResponse || !playerResponse.streamingData) return null;
+  if (!playerResponse) return null;
+  const captions = extractCaptionTracks(playerResponse);
   const formats = [
-    ...(playerResponse.streamingData.adaptiveFormats || []),
-    ...(playerResponse.streamingData.formats || []),
+    ...(playerResponse.streamingData?.adaptiveFormats || []),
+    ...(playerResponse.streamingData?.formats || []),
   ];
-  if (!formats.length) return null;
+  if (!formats.length && !captions.length) return null;
 
   const streams = formats
     .filter((f) => f.url || (f.signatureCipher && f.s) || (f.cipher && f.s))
@@ -141,7 +149,7 @@ function extractStreamingData(playerResponse) {
     })
     .filter(Boolean);
 
-  if (!streams.length) return null;
+  if (!streams.length && !captions.length) return null;
 
   const videoStreams = streams.filter((s) => !s.isAudioOnly);
   const audioStreams = streams.filter((s) => s.isAudioOnly);
@@ -159,7 +167,7 @@ function extractStreamingData(playerResponse) {
     videoId: playerResponse.videoDetails?.videoId || "",
     videoStreams,
     audioStreams,
-    captions: extractCaptionTracks(playerResponse),
+    captions,
     selectedAudioTrack: selectedAudioTrack(),
     extractedAt: Date.now(),
   };
@@ -177,7 +185,7 @@ function generateId() {
 function tryExtractFromYtInitialData() {
   if (window[YT_INITIAL_PLAYER_RESPONSE]) {
     const data = window[YT_INITIAL_PLAYER_RESPONSE];
-    if (data && data.streamingData) return extractStreamingData(data);
+    if (data) return extractStreamingData(data);
   }
   return null;
 }
@@ -187,7 +195,7 @@ function tryExtractFromPlayer() {
     const player = window.movie_player || document.getElementById("movie_player");
     if (player && typeof player.getPlayerResponse === "function") {
       const response = player.getPlayerResponse();
-      if (response && response.streamingData) return extractStreamingData(response);
+      if (response) return extractStreamingData(response);
     }
   } catch {
     // player not ready or cross-origin

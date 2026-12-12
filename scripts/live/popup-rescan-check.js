@@ -32,7 +32,38 @@ function measureLayout() {
   applyPopupState({ videos: videos.slice().reverse(), subs });
   const reordered = top();
   const focusRestored = document.activeElement.value === String(videos.length - 1);
-  const result = { scale: devicePixelRatio, empty, populated, reordered, retained, focusRestored };
+  const el = (id) => document.getElementById(id);
+  const states = ["idle", "probing", "planning", "aligning", "playing", "opened", "failover", "ended", "failed"];
+  const issues = [];
+  const sizes = new Set();
+  const rowCounts = new Set();
+  for (const state of states) {
+    const long = "A".repeat(400);
+    applyPopupState({ videos: videos.map((video) => ({ ...video, title: long, height: 1080 })),
+      subs: videos.map((video) => ({ url: video.url + ".vtt", label: long, language: "en", active: true })) });
+    el("launchProgress").hidden = state !== "probing";
+    setStep(el("launchProgress"), 1, "active");
+    renderLaunchStatus(["idle", "probing"].includes(state) ? null :
+      { state, canReturn: state === "playing", planned: { fallbackCount: 12 }, firstFrameMs: 1234 });
+    showError(state === "failed" ? { ok: false, error: long } : null);
+    el("linkText").textContent = "Connected";
+    const rect = (item) => item.getBoundingClientRect();
+    const main = document.querySelector("main");
+    sizes.add(main.scrollHeight);
+    const shown = [...document.querySelectorAll(".feedback > div")].filter((node) => rect(node).height);
+    if (shown.length !== 1 || main.scrollHeight > 580 || main.scrollWidth > main.clientWidth ||
+        rect(document.querySelector("header")).top < 0 || rect(el("linkStatus")).bottom > 580 ||
+        top() !== populated || el("returnHint").hidden === (state === "playing")) issues.push({ state, shown: shown.map((node) => node.id),
+      width: main.scrollWidth, client: main.clientWidth, top: top(), footer: rect(el("linkStatus")).bottom });
+    for (const id of ["videos", "subs"]) {
+      const picker = el(id);
+      const count = picker.clientHeight / rect(picker.firstElementChild).height;
+      rowCounts.add(count);
+      if (count < 4 || !Number.isInteger(count) || picker.scrollWidth > picker.clientWidth) issues.push(state + id);
+    }
+  }
+  const result = { scale: devicePixelRatio, empty, populated, reordered, retained, focusRestored,
+    states: states.length, heights: [...sizes], rows: [...rowCounts], issues };
   document.body.dataset.measurements = JSON.stringify(result);
 }
 
@@ -60,6 +91,8 @@ try {
     assert.equal(data.empty, data.populated);
     assert.equal(data.empty, data.reordered);
     assert.ok(data.retained && data.focusRestored);
+    assert.deepEqual(data.issues, []);
+    assert.equal(data.heights.length, 1);
   }
 } finally {
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });

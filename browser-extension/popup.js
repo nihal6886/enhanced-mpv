@@ -78,20 +78,7 @@ const COPY_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="
   + '<rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/>'
   + '<path d="M3.5 10.5V3.5a1 1 0 0 1 1-1h7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
 
-const LAZY_STICKERS = {
-  videos: { variable: "--empv-sticker-05-url", cls: "lazy-sticker-05", src: "icons/stickers/sticker-05.png" },
-  subs: { variable: "--empv-sticker-09-url", cls: "lazy-sticker-09", src: "icons/stickers/sticker-09.png" },
-};
-
-function hydrateLazySticker(el) {
-  const spec = LAZY_STICKERS[el.id];
-  if (!spec || !el.classList || el.classList.contains(spec.cls)) return;
-  if (el.style && typeof el.style.setProperty === "function") {
-    el.style.setProperty(spec.variable, 'url("' + spec.src + '")');
-  }
-  el.classList.add(spec.cls);
-}
-
+const manualSelection = new WeakSet();
 const renderedItems = new WeakMap();
 const renderedMarkup = new WeakMap();
 
@@ -109,11 +96,12 @@ function renderList(el, items, empty, radioName) {
     if (el.textContent !== empty) el.textContent = empty;
     renderedMarkup.delete(el);
     el.classList.add("muted");
-    hydrateLazySticker(el);
+    manualSelection.delete(el);
     return;
   }
   const checked = el.querySelector('input[type="radio"]:checked');
-  const selectedIndex = Math.max(0, findStreamIndex(items, checked && previous[checked.value]));
+  const keep = manualSelection.has(el) || Number(checked?.value) > 0 || !items[0]?.active && !(items[0]?.preferred >= 0);
+  const selectedIndex = keep ? Math.max(0, findStreamIndex(items, checked && previous[checked.value])) : 0;
   const focused = document.activeElement;
   const controls = ['input[type="radio"]', ".copy-url"];
   const focusSelector = controls.find((selector) => Array.from(el.querySelectorAll(selector)).includes(focused));
@@ -128,18 +116,16 @@ function renderList(el, items, empty, radioName) {
         ? `${it.label} (${it.language})`
         : it.label)
       : (it.language && it.language !== "und" ? it.language : shortUrl(it.url));
-    const text = isSubList ? subLabel : (it.primary && it.label ? it.label : shortUrl(it.url));
-    const bitrateInfo = it.bitrate ? ` · ${Math.round(it.bitrate / 1000)}k` : "";
-    const codecInfo = it.codecs ? ` · ${it.codecs}` : "";
-    const fpsInfo = it.fps ? ` · ${it.fps}fps` : "";
-    const extraInfo = bitrateInfo + codecInfo + fpsInfo;
+    const text = isSubList ? subLabel : (it.type === "ytdlp" ? "Page stream" : shortUrl(it.url));
+    const badges = isSubList && (it.active || it.automatic || it.preferred >= 0)
+      ? '<span class="quality-tag' + (it.active ? ' audio-video' : '') + '">' +
+        (it.active ? "SHOWING" : it.automatic ? "AUTO" : "PREFERRED") + "</span>" : "";
     return '<div class="stream-row' + (it.primary ? " primary" : "") + '">'
       + '<input type="radio" name="' + radioName + '" value="' + i + '" aria-label="' + escapeHtml(text) + '"'
       + " />"
       + '<span class="stream-text" title="' + escapeHtml(it.url) + '">' + escapeHtml(text) + "</span>"
-      + (extraInfo ? '<span class="muted small" style="margin-left:8px;">' + escapeHtml(extraInfo) + "</span>" : "")
-      + '<span class="quality">' + qualityBadges(it) + "</span>"
-      + '<button type="button" class="copy-url" data-url="' + escapeHtml(it.url) + '"'
+      + '<span class="quality">' + badges + qualityBadges(it) + "</span>"
+      + '<button type="button" class="copy-url"' + (it.playerSrc ? " hidden" : "") + ' data-url="' + escapeHtml(it.url) + '"'
       + ' title="Copy stream URL" aria-label="Copy stream URL">' + COPY_ICON + "</button>"
       + "</div>";
   }).join("");
@@ -159,12 +145,14 @@ function renderList(el, items, empty, radioName) {
 }
 
 function bindList(el) {
+  el.addEventListener("change", () => manualSelection.add(el));
   el.addEventListener("keydown", (event) => {
     if (event.key !== "Home" && event.key !== "End") return;
     const radios = Array.from(el.querySelectorAll('input[type="radio"]'));
     if (!radios.includes(event.target)) return;
     event.preventDefault();
     const radio = event.key === "Home" ? radios[0] : radios[radios.length - 1];
+    manualSelection.add(el);
     radio.checked = true;
     radio.focus();
     if (el === $("videos")) showSelectedMediaTitle();
@@ -186,6 +174,7 @@ function bindList(el) {
     const row = e.target.closest(".stream-row");
     const radio = row && row.querySelector('input[type="radio"]');
     if (radio) {
+      manualSelection.add(el);
       radio.checked = true;
       if (el === $("videos")) showSelectedMediaTitle();
     }
@@ -250,6 +239,7 @@ function renderLaunchStatus(status) {
   const box = $("launchStatus");
   if (!box) return;
   if (!status || !status.state) {
+    if ($("returnHint")) $("returnHint").hidden = true;
     box.hidden = true;
     return;
   }
@@ -258,12 +248,7 @@ function renderLaunchStatus(status) {
   box.classList.toggle("live", live);
   box.classList.toggle("playing", status.state === "playing");
   box.classList.toggle("failed", status.state === "failed");
-  const stamp = $("perfectStamp");
-  if (stamp) {
-    const show = status.state === "playing";
-    if (show && !stamp.src && stamp.dataset && stamp.dataset.src) stamp.src = stamp.dataset.src;
-    stamp.hidden = !show;
-  }
+  if ($("returnHint")) $("returnHint").hidden = !(status.state === "playing" && status.canReturn === true);
   if ($("launchStatusText")) $("launchStatusText").textContent = launchStatusLabel(status);
   const planned = status.planned || null;
   if ($("telPlan")) {
@@ -333,13 +318,21 @@ async function refreshLinkStatus() {
   const dot = $("linkDot");
   const btn = $("linkExtension");
   const text = $("linkText");
-  const res = await chrome.runtime.sendMessage({ type: "native", payload: { action: "getConfig" } });
+  const res = await loadPointerPrewarm();
   const linked = Boolean(res && res.ok && res.config && res.config.extensionId === chrome.runtime.id);
   dot.classList.toggle("connected", linked);
   dot.classList.toggle("offline", !linked);
   btn.hidden = linked;
   text.textContent = linked ? "Connected" : (res && res.ok ? "Not linked" : "Host offline");
 
+  if (popupTabId != null && lastState?.subs?.length && Array.isArray(res?.config?.preferredSubtitleLanguages)) {
+    // The native language preferences may arrive after the initial cache hit.
+    const update = await chrome.runtime.sendMessage({ type: "getState", tabId: popupTabId });
+    if (Array.isArray(update?.subs)) {
+      lastState = { ...lastState, subs: update.subs };
+      applyPopupState(lastState);
+    }
+  }
   return linked;
 }
 
@@ -375,20 +368,26 @@ function applyPopupState(state) {
   renderList($("videos"), videos, "None yet. Play the page video once.", "video-stream");
   renderList($("subs"), subs, "None captured.", "sub-stream");
   showSelectedMediaTitle(state);
+  if ($("videoCount")) $("videoCount").textContent = String(videos.length);
+  if ($("subCount")) $("subCount").textContent = String(subs.length);
   if ($("count")) $("count").textContent = String(videos.length + subs.length);
 }
 
 async function load() {
+  const link = refreshLinkStatus().catch(() => false);
   const tab = await activeTab();
   popupTabId = tab && tab.id != null ? tab.id : null;
   if (tab) {
-    let state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
-    if (needsAudioScan(state)) {
-      const rescanned = await chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url });
-      if (rescanned) state = rescanned;
-    }
+    const state = await chrome.runtime.sendMessage({ type: "getState", tabId: tab.id });
     lastState = state;
     applyPopupState(state);
+    if (needsAudioScan(state)) {
+      const rescanned = await chrome.runtime.sendMessage({ type: "scanAudio", tabId: tab.id, pageUrl: tab.url });
+      if (rescanned) {
+        lastState = rescanned;
+        applyPopupState(lastState);
+      }
+    }
     if (tab.id != null) {
       chrome.runtime.sendMessage({ type: "REQUEST_TAB_SCAN", tabId: tab.id })
         .then((scanned) => {
@@ -408,13 +407,11 @@ async function load() {
     }
   }
   if (chrome.storage && chrome.storage.sync && typeof chrome.storage.sync.get === "function") {
-    await loadPointerPrewarm();
     const sync = await chrome.storage.sync.get(["autoIntercept", "autoPlay"]);
     if ($("autoIntercept")) $("autoIntercept").checked = Boolean(sync && sync.autoIntercept);
     if ($("autoPlay")) $("autoPlay").checked = !(sync && sync.autoPlay === false);
   }
-  await refreshLinkStatus();
-  await restoreLaunchFeedback();
+  await Promise.all([link, restoreLaunchFeedback()]);
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -527,24 +524,25 @@ function isResumable(v) {
     v.currentTime > 3 && v.duration > 15 && v.currentTime < v.duration - 10;
 }
 
-// Pick the true visible player: visible first, then playing, then largest
-// area, highest readyState, longest duration. With resumableOnly=false, fall
-// back to the best long video (to pause it).
-function pickBestPlayback(results, resumableOnly = true) {
+// Ownership and seek eligibility are independent. A live stream or a short
+// clip can be the selected player even without a usable duration.
+function pickBestPlayback(results, resumableOnly = true, candidate) {
   const candidates = [];
   for (const r of results) {
     if (!r || r.error || !r.result) continue;
     const frame = r.result;
     for (const v of (frame.videos || [])) {
-      if (v.ended || !(v.duration > 15)) continue;
+      if (v.ended) continue;
       if (resumableOnly && !isResumable(v)) continue;
       candidates.push({ ...v, frameId: r.frameId, frameUrl: frame.frameUrl });
     }
   }
   if (!candidates.length) return null;
   candidates.sort((a, b) =>
+    (b.paused === false) - (a.paused === false) ||
+    (b.src === candidate?.url) - (a.src === candidate?.url) ||
+    (b.frameId === candidate?.frameId) - (a.frameId === candidate?.frameId) ||
     ((b.area || 0) > 0) - ((a.area || 0) > 0) ||
-    (!b.paused) - (!a.paused) ||
     (b.area || 0) - (a.area || 0) ||
     (b.readyState || 0) - (a.readyState || 0) ||
     b.duration - a.duration);
@@ -560,7 +558,7 @@ async function videoStateAcrossFrames(tabId, frameIds) {
     ? ids.map((frameId) => chrome.tabs.sendMessage(tabId, { type: "getVideoState" }, { frameId })
       .then((state) => ({ frameId, result: { frameUrl: "", videos: (state && state.videos) || [] } }))
       .catch(() => null))
-    : [chrome.tabs.sendMessage(tabId, { type: "getVideoState" })
+    : [chrome.tabs.sendMessage(tabId, { type: "getVideoState" }, { frameId: 0 })
       .then((state) => ({ frameId: 0, result: { frameUrl: "", videos: (state && state.videos) || [] } }))
       .catch(() => null)];
   const settled = await Promise.allSettled(asks);
@@ -638,6 +636,7 @@ async function loadPointerPrewarm() {
     if (res && res.ok && res.config && typeof res.config.pointerPrewarm === "boolean") {
       pointerPrewarm = res.config.pointerPrewarm;
     }
+    return res;
   } catch { /* prewarm is an optimization; the click still launches */ }
 }
 
@@ -662,13 +661,14 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   const subList = $("subs");
   const checkedSub = subList.querySelector('input[type="radio"]:checked');
   const selectedSubtitleUrl = renderedItems.get(subList)?.[checkedSub?.value]?.url || "";
+  const explicitSubtitle = manualSelection.has(subList) || Number(checkedSub?.value) > 0;
   const subtitlesDisabled = $("includeSubtitles")?.checked === false;
   const progressEl = $("launchProgress");
   const primaryActions = document.querySelector(".primary-actions");
 
   // Show progress indicator immediately (< 16ms)
   showError(null);
-  if (liveLaunchStatus?.state === "failed") renderLaunchStatus(null);
+  renderLaunchStatus(null);
   liveLaunchStatus = null;
   const firstStep = "Reading playback position";
   $("firstLaunchStep").textContent = firstStep;
@@ -676,7 +676,6 @@ async function go(action, explicitUrl, forcePageUrl = false) {
   if ($("play")) $("play").disabled = true;
   if ($("queue")) $("queue").disabled = true;
   if ($("fallback")) $("fallback").disabled = true;
-  if (primaryActions) primaryActions.style.display = "none";
   if (progressEl) {
     progressEl.hidden = false;
     // Reset all steps
@@ -705,12 +704,14 @@ async function go(action, explicitUrl, forcePageUrl = false) {
       if (tab && tab.id != null) {
         // Recover playback position from every frame (works for iframe players like
         // febbox.com / ShowBox / CineSrc where the top frame reports currentTime 0).
-        const results = await collectPlaybackFrames(tab.id);
-        let best = pickBestPlayback(results);
+        const [results, selection] = await Promise.all([collectPlaybackFrames(tab.id), selectedStreamTask]);
+        let selected = pickBestPlayback(results, false, selection.candidate);
+        let best = selected && isResumable(selected) ? selected : null;
         let via = "executeScript";
-        if (!best) {
+        if (!selected) {
           const states = await videoStateAcrossFrames(tab.id, results.map((r) => r && r.frameId));
-          best = pickBestPlayback(states);
+          selected = pickBestPlayback(states, false, selection.candidate);
+          best = selected && isResumable(selected) ? selected : null;
           via = "getVideoState";
         }
         if (best) {
@@ -718,8 +719,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
           duration = best.duration;
           startTimeSource = via + " frame=" + best.frameId + (best.frameUrl ? " host=" + frameHost(best.frameUrl) : "");
         }
-        const selected = best || pickBestPlayback(results, false);
-        if (selected) player = { frameId: selected.frameId, src: selected.src || "", paused: selected.paused };
+        if (selected) player = { frameId: selected.frameId, frameUrl: selected.frameUrl, src: selected.src || "", paused: selected.paused };
       }
       return { startTime, duration, startTimeSource, player };
     })();
@@ -747,6 +747,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
       startTimeSource: playback.startTimeSource,
       forcePageUrl,
       selectedSubtitleUrl,
+      explicitSubtitle,
       subtitlesDisabled,
       selectedAudioTrack,
     });
@@ -803,7 +804,7 @@ $("copyCmd").addEventListener("click", async () => {
   if (!cmd) return;
   await navigator.clipboard.writeText(cmd);
   $("copyCmd").textContent = "Copied";
-  setTimeout(() => { $("copyCmd").textContent = "Copy mpv CLI command"; }, 1500);
+  setTimeout(() => { $("copyCmd").textContent = "Copy command"; }, 1500);
 });
 
 $("copyDiagnostics").addEventListener("click", async () => {
@@ -842,181 +843,42 @@ if (chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessag
 bindList($("videos"));
 bindList($("subs"));
 
-// Aurora & Micro-Grid Background Animation (moved from inline script for CSP compliance)
-(function initAuroraGrid() {
-  try {
-    const canvas = document.getElementById("geminiBgCanvas");
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    // popup.html ships #geminiBgCanvas as display:none. Rendering it with a
-    // requestAnimationFrame loop burns a frame callback on every popup repaint
-    // while nothing is ever visible.
-    const hiddenByCss = typeof window.getComputedStyle === "function" &&
-      window.getComputedStyle(canvas).display === "none";
-
-    const prefersReduced =
-      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-    let width = 0;
-    let height = 0;
-    let dpr = 1;
-    let rafId = null;
-
-    function resizeCanvas() {
-      try {
-        const rect = canvas.getBoundingClientRect();
-        width = Math.max(rect.width || window.innerWidth || 440, 1);
-        height = Math.max(rect.height || window.innerHeight || 600, 1);
-        dpr = Math.min(window.devicePixelRatio || 1, 2);
-
-        canvas.width = Math.round(width * dpr);
-        canvas.height = Math.round(height * dpr);
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      } catch {
-        // ignore resize errors
-      }
-    }
-
-    function drawAurora(timeSec) {
-      ctx.clearRect(0, 0, width, height);
-
-      ctx.fillStyle = "#040507";
-      ctx.fillRect(0, 0, width, height);
-
-      const minDim = Math.min(width, height);
-      const washSpan = Math.max(minDim * 0.68, 260);
-      const orbs = [
-        {
-          x: width * (0.5 + Math.cos(timeSec * 0.68) * 0.25),
-          y: height * (0.5 + Math.sin(timeSec * 0.54) * 0.23),
-          r: washSpan,
-          color: "rgba(50, 215, 75, 0.30)"
-        },
-        {
-          x: width * (0.5 + Math.cos(timeSec * 0.58 + 2.2) * 0.27),
-          y: height * (0.5 + Math.sin(timeSec * 0.74 + 1.1) * 0.25),
-          r: washSpan * 0.95,
-          color: "rgba(100, 210, 255, 0.22)"
-        },
-        {
-          x: width * (0.5 + Math.sin(timeSec * 0.64 + 4.1) * 0.22),
-          y: height * (0.5 + Math.cos(timeSec * 0.60 + 2.9) * 0.24),
-          r: washSpan * 0.85,
-          color: "rgba(52, 211, 153, 0.24)"
-        }
-      ];
-
-      ctx.save();
-      ctx.globalCompositeOperation = "screen";
-
-      for (let i = 0; i < orbs.length; i++) {
-        const orb = orbs[i];
-        const grad = ctx.createRadialGradient(orb.x, orb.y, 0, orb.x, orb.y, orb.r);
-        grad.addColorStop(0, orb.color);
-        grad.addColorStop(0.42, orb.color.replace(/0\.\d+\)$/, "0.12)"));
-        grad.addColorStop(0.76, orb.color.replace(/0\.\d+\)$/, "0.025)"));
-        grad.addColorStop(1, "rgba(4, 5, 7, 0)");
-
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, width, height);
-      }
-
-      ctx.restore();
-    }
-
-    function drawGrid() {
-      const step = 24;
-      ctx.save();
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.028)";
-      ctx.lineWidth = 1;
-
-      ctx.beginPath();
-      for (let x = 0; x <= width; x += step) {
-        const alignedX = Math.floor(x) + 0.5;
-        ctx.moveTo(alignedX, 0);
-        ctx.lineTo(alignedX, height);
-      }
-
-      for (let y = 0; y <= height; y += step) {
-        const alignedY = Math.floor(y) + 0.5;
-        ctx.moveTo(0, alignedY);
-        ctx.lineTo(width, alignedY);
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    function renderFrame(nowMs) {
-      try {
-        const elapsedSec = (nowMs || 0) * 0.001;
-        drawAurora(elapsedSec);
-        drawGrid();
-
-        if (!prefersReduced) {
-          rafId = window.requestAnimationFrame(renderFrame);
-        }
-      } catch {
-        // ignore render errors
-      }
-    }
-
-    if (!hiddenByCss) {
-      resizeCanvas();
-      renderFrame(performance.now());
-
-      window.addEventListener("resize", function handleResize() {
-        resizeCanvas();
-        if (prefersReduced) {
-          renderFrame(0);
-        }
-      });
-    }
-
-    // Easter egg: clicking the EM header badge cycles real decoded pop-art stickers
-    const emBadge = document.getElementById("emBadge");
-    const stickerPop = document.getElementById("stickerPop");
-    if (emBadge && stickerPop) {
-      const stickers = [
-        { src: "icons/stickers/sticker-04.png", alt: "Perfect" },
-        { src: "icons/stickers/sticker-06.png", alt: "OMG" },
-        { src: "icons/stickers/sticker-09.png", alt: "Yummy" },
-        { src: "icons/stickers/sticker-05.png", alt: "Headphones" },
-        { src: "icons/stickers/sticker-08.png", alt: "Penguin" },
-        { src: "icons/stickers/sticker-07.png", alt: "COOL" },
-        { src: "icons/stickers/sticker-10.png", alt: "MONEY" },
-      ];
-      let stickerIdx = -1;
-      emBadge.addEventListener("click", function cycleSticker() {
-        stickerIdx = (stickerIdx + 1) % stickers.length;
-        const item = stickers[stickerIdx];
-        stickerPop.src = item.src;
-        stickerPop.alt = item.alt;
-        stickerPop.hidden = false;
-        stickerPop.style.animation = "none";
-        void stickerPop.offsetWidth;
-        stickerPop.style.animation = "";
-      });
-    }
-
-    // Keyboard shortcut: Cmd/Ctrl + Enter triggers primary Launch button
-    window.addEventListener("keydown", function handleKeydown(e) {
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        const playBtn = document.getElementById("play");
-        if (playBtn && !playBtn.disabled) {
-          e.preventDefault();
-          playBtn.click();
-        }
-      }
+(() => {
+  // Easter egg: clicking the EM header badge cycles real decoded pop-art stickers
+  const emBadge = document.getElementById("emBadge");
+  const stickerPop = document.getElementById("stickerPop");
+  if (emBadge && stickerPop) {
+    const stickers = [
+      { src: "icons/stickers/sticker-04.png", alt: "Perfect" },
+      { src: "icons/stickers/sticker-06.png", alt: "OMG" },
+      { src: "icons/stickers/sticker-09.png", alt: "Yummy" },
+      { src: "icons/stickers/sticker-05.png", alt: "Headphones" },
+      { src: "icons/stickers/sticker-08.png", alt: "Penguin" },
+      { src: "icons/stickers/sticker-07.png", alt: "COOL" },
+      { src: "icons/stickers/sticker-10.png", alt: "MONEY" },
+    ];
+    let stickerIdx = -1;
+    emBadge.addEventListener("click", function cycleSticker() {
+      stickerIdx = (stickerIdx + 1) % stickers.length;
+      const item = stickers[stickerIdx];
+      stickerPop.src = item.src;
+      stickerPop.alt = item.alt;
+      stickerPop.hidden = false;
+      stickerPop.style.animation = "none";
+      void stickerPop.offsetWidth;
+      stickerPop.style.animation = "";
     });
-
-    window.addEventListener("pagehide", function handleHide() {
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-    });
-  } catch {
-    // ignore initialization errors
   }
+
+  // Keyboard shortcut: Cmd/Ctrl + Enter triggers primary Launch button
+  window.addEventListener("keydown", function handleKeydown(e) {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      const playBtn = document.getElementById("play");
+      if (playBtn && !playBtn.disabled) {
+        e.preventDefault();
+        playBtn.click();
+      }
+    }
+  });
+
 })();
