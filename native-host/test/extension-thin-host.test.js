@@ -455,10 +455,19 @@ it("starts YouTube default Play through yt-dlp despite a late raw capture and pr
   assert.equal((await run).result.ok, true);
 });
 
+// Live Brave on ?t=..&v=.. skipped the warm extraction ("not-requested", 8923 ms
+// cold) because the player reported its itag as the active track's identity and
+// the gate read "140" as a dubbed language.
 it("asks for the prewarm whenever the page exposes only its own audio track", async () => {
   const cases = [
     [{ id: "und", language: "und", isDefault: false }, true],
     [{ id: "140", language: "en", isDefault: true }, true],
+    [{ id: "140" }, true],
+    [{ id: "251-1" }, true],
+    [{ id: "140", language: "" }, true],
+    [{ id: "140", language: "English" }, true],
+    // A bare language tag in the id is still a language, not an itag.
+    [{ id: "en-US" }, false],
     [{ id: "140", language: "hi", isDefault: false }, false],
   ];
   for (const [selectedAudioTrack, expected] of cases) {
@@ -469,10 +478,27 @@ it("asks for the prewarm whenever the page exposes only its own audio track", as
     const pending = h.bg.launchPlanDispatch(payload);
     await new Promise(setImmediate);
     assert.equal(Boolean(h.ports[0].posted[0].usePrewarm), expected,
-      "a single undetermined browser track is not an explicit audio pick");
+      "a page's own track is not an explicit audio pick: " + JSON.stringify(selectedAudioTrack));
     h.ports[0].emit({ event: "failed", reason: "test", code: "TEST" });
     await pending;
   }
+});
+
+// forcePageUrl only rejects captured media URLs; the warm extraction is this
+// page's own ytdl output, so an explicit page route still consumes it.
+it("consumes the prewarm for an explicit page route with a t= offset", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://www.youtube.com/watch?t=26&v=ZO4ZKkZg_d0" };
+  h.bg.getState(tab.id).nowPlaying = { frameId: 0, src: "blob:https://media.test/movie", paused: true };
+  const payload = await h.bg.buildPayload(tab, tab.url, { action: "play", forcePageUrl: true,
+    selectedAudioTrack: { id: "140" } });
+  const pending = h.bg.launchPlanDispatch(payload);
+  await new Promise(setImmediate);
+  const wire = h.ports[0].posted[0];
+  assert.equal(wire.usePrewarm, true);
+  assert.equal(validateLaunchPlan(wire).ladder[0].kind, "page");
+  h.ports[0].emit({ event: "failed", reason: "test", code: "TEST" });
+  await pending;
 });
 
 it("reconnects an orphaned frame before pausing its page launch and recovers its captions", async () => {
@@ -555,6 +581,10 @@ it("holds the owned element at every planned launch and rolls back before first 
 it("uses a supervised page rung for a frame-owned extractor launch", async () => {
   const h = createBackgroundHarness({ launchEvents: () => [] });
   const pageUrl = "https://player.test/watch";
+  // The pre-spawn pause now waits (bounded) for the frame's answer, so a refusing
+  // frame aborts before the port exists. This launch is about the page rung.
+  h.bg.chrome.tabs.sendMessage = async (_, msg) => (msg.op
+    ? { ok: true, paused: true, position: 12, duration: 80 } : null);
   const owner = h.bg.beginHandoff(42, 3, "blob:https://player.test/movie");
   const out = h.bg.launchPlanDispatch({ tabId: 42, url: pageUrl, pageUrl, forcePageUrl: true, startTime: 12 }, owner);
   await new Promise((resolve) => setImmediate(resolve));
@@ -3055,6 +3085,10 @@ describe("frame-owned launches from capture to native commit", () => {
         return port;
       };
       if (mode === "timeout") h.bg.setTimeout = (fn) => { expire = fn; };
+      // A refused hold now aborts before the port opens, so this launch needs a
+      // frame that acknowledges the pause to reach the host at all.
+      h.bg.chrome.tabs.sendMessage = async (_, msg) => (msg.op
+        ? { ok: true, paused: true, position: 12 } : null);
       const owner = mode === "ended" || mode === "failed" ? h.bg.beginHandoff(tab.id, 0, movie) : null;
       const launch = h.bg.launchPlanDispatch(payload, owner);
       if (owner || mode === "disconnect") {
@@ -3104,6 +3138,66 @@ describe("frame-owned launches from capture to native commit", () => {
     assert.equal(plan.handoffLoader, undefined, "the alignment protocol stays untouched");
     assert.equal(h.bg.currentLaunchHandoff().reveal, "first-frame");
     owner.release("cancel");
+  });
+
+  // Live Brave: pause=handoff-pending with hold=paused, because the frame's ack
+  // landed a tick after pausePageForLaunch read it. Waiting for that answer is
+  // what turns the reveal into the first ready frame instead of live alignment.
+  it("waits out a hold ack that lands after the pause was consulted", async () => {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const owner = h.bg.beginHandoff(tab.id, 0, movie);
+    let answer;
+    h.bg.chrome.tabs.sendMessage = async () => new Promise((resolve) => { answer = resolve; });
+    const planned = { event: "planned", primary: { kind: "youtube-extracted" } };
+    h.bg.holdPageHandoff(owner, planned, true);
+    assert.equal(owner.holdPaused, undefined, "the frame has not answered yet");
+    const waiting = h.bg.awaitPendingHold(owner);
+    setTimeout(() => answer({ ok: true, paused: true, position: 12.5 }), 20);
+    assert.equal(await waiting, true);
+    await owner.pageHold;
+    assert.equal(owner.holdPaused, true);
+    const plan = { intent: { tabId: tab.id, currentTime: 12.5 } };
+    h.bg.bindHandoffSource(plan, owner, movie);
+    assert.equal(plan.handoffPaused, true);
+    owner.release("cancel");
+  });
+
+  it("resolves a handoff-pending pause once the frame answers it", async () => {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const owner = h.bg.beginHandoff(tab.id, 0, movie);
+    let answer;
+    h.bg.chrome.tabs.sendMessage = async () => new Promise((resolve) => { answer = resolve; });
+    const planned = { event: "planned", primary: { kind: "youtube-extracted" } };
+    h.bg.holdPageHandoff(owner, planned, true);
+    const pause = h.bg.pausePageForLaunch(tab.id, owner, {});
+    setTimeout(() => answer({ ok: true, paused: true, position: 12.5 }), 20);
+    assert.equal(await pause, "acknowledged");
+    assert.equal(owner.holdPaused, true);
+    owner.release("cancel");
+  });
+
+  it("aborts a launch whose hold was refused before the port opens", async () => {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const owner = h.bg.beginHandoff(tab.id, 0, movie);
+    h.bg.chrome.tabs.sendMessage = async () => null;
+    const out = await h.bg.launchPlanDispatch({ tabId: tab.id, url: tab.url, pageUrl: tab.url,
+      forcePageUrl: true, startTime: 12 }, owner);
+    assert.equal(out.code, "HANDOFF_CANCELLED");
+    assert.equal(h.ports.length, 0, "a refused hold never opens a player port");
+    assert.equal(owner.pagePaused, true, "the refused hold still paused the tab");
+  });
+
+  it("never blocks the plan on a hold no frame answers", async () => {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const owner = h.bg.beginHandoff(tab.id, 0, movie);
+    h.bg.chrome.tabs.sendMessage = async () => new Promise(() => {});
+    h.bg.holdPageHandoff(owner, { event: "planned", primary: { kind: "youtube-extracted" } }, true);
+    const startedAt = Date.now();
+    assert.equal(await h.bg.awaitPendingHold(owner), false);
+    assert.ok(Date.now() - startedAt < 1200, "the bounded wait must end the launch");
+    assert.equal(await h.bg.awaitPendingHold({}), false);
+    owner.release("cancel");
+    assert.equal(h.bg.getLaunchStatus(), null);
   });
 
   it("does not claim a paused reveal when the hold was never acknowledged", async () => {
@@ -3187,7 +3281,8 @@ describe("frame-owned launches from capture to native commit", () => {
       const state = h.bg.getState(tab.id);
       state.nowPlaying = { paused: false, frameId: 0, currentTime: 16 };
       state.nowPlaying.playerSrc = movie;
-      h.bg.chrome.tabs.sendMessage = async (_, msg) => msg.op ? { ok: true, position: 16 } : null;
+      h.bg.chrome.tabs.sendMessage = async (_, msg) => (msg.op
+        ? { ok: true, paused: true, position: 16 } : null);
       h.bg.chrome.notifications.create = async () => { throw new Error("Notifications disabled"); };
       const launch = h.bg.launch(tab, tab.url, "play");
       await settle();

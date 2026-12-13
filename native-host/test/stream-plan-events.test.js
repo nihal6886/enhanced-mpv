@@ -1308,9 +1308,15 @@ describe("launchPlanned ladder", () => {
   // A browser AudioTrack carries no default flag and reports "und", so the
   // page's only track must not be mistaken for an explicit language pick: that
   // silently disabled the prewarm on every YouTube click (measured 9.4 s cold).
+  // Live Brave reported {"id":"140"} with no language at all; the itag used to
+  // read as a dubbed language and dropped the warm entry (8923 ms cold start).
   for (const selectedAudioTrack of [
     { id: "und", language: "und", isDefault: false },
     { id: "140", language: "en", isDefault: true },
+    { id: "140" },
+    { id: "251-1" },
+    { id: "140", language: "" },
+    { id: "140", language: "English" },
     undefined,
   ]) {
     it("consumes the prewarm for a default audio selection (" +

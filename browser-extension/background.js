@@ -204,6 +204,9 @@ function forgetBrowserReturn(tabId) {
   void owner.frame("forget");
 }
 let playRequest = 0;
+// A frame answers the pre-spawn hold in a few milliseconds, but the port must not
+// wait on a frame that never answers: the plan opens either way.
+const HANDOFF_HOLD_WAIT_MS = 300;
 const LATE_SUBTITLE_WATCH_MS = 9000;
 let lateSubtitleWatchSeq = 0;
 let activeLateSubtitleWatch = null;
@@ -1518,10 +1521,16 @@ function audioLanguageKey(value) {
 // language, so a single page track looks like an explicit pick to the resolver
 // gate: the prewarmed extraction already returns that same track. Only a known,
 // non-default language needs a fresh extraction at click time.
+// YouTube's active track often has no language at all, and then the player's
+// itag ("140", "251-1") is all that is left: an itag is not a language, so it
+// must not turn the page's own track into a dubbed-language pick.
 function explicitAudioSelection(track) {
   if (!track || track.isDefault === true) return false;
-  const language = audioLanguageKey(track.language || track.id);
-  return Boolean(language) && language !== "und";
+  const languageTag = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i;
+  const id = String(track.id || "");
+  const source = String(track.language || "").trim() || (languageTag.test(id) ? id : "");
+  const language = audioLanguageKey(source);
+  return /^[a-z]{2,3}$/.test(language) && language !== "und";
 }
 
 function audioTrackMatchScore(candidate, selectedTrack) {
@@ -5072,8 +5081,17 @@ async function pausePageForLaunch(tabId, handoff, options = {}) {
     if (handoff.holdPaused === true) return "acknowledged";
     if (handoff.pagePaused === true) return "tab-paused";
     // The hold handler pauses the tab itself when the frame refuses, so a
-    // pending hold must not block the plan on a frame that never answers.
-    return handoff.pageHold ? "handoff-pending" : "no-element";
+    // pending hold must not block the plan on a frame that never answers. The
+    // frame itself answers in a few milliseconds, so wait for that bounded
+    // answer: the launch must record the same outcome the hold promise reports
+    // and reveal at the first frame instead of aligning to a stopped page.
+    if (handoff.pageHold) {
+      await awaitPendingHold(handoff);
+      if (handoff.holdPaused === true) return "acknowledged";
+      if (handoff.pagePaused === true) return "tab-paused";
+      return "handoff-pending";
+    }
+    return "no-element";
   }
   // A link opened for its own sake (context menu on another page) never takes
   // this tab's playback, so it leaves the page alone. Everything else takes the
@@ -5151,6 +5169,21 @@ function holdPageHandoff(handoff, message, force = false) {
     if (handoff.tabId != null) void quietOtherMedia(handoff.tabId);
     return state;
   });
+}
+
+// A pending hold is answered by the frame, not by the port. Await it briefly so
+// the launch records the same outcome diagnostics already shows as "paused".
+async function awaitPendingHold(handoff) {
+  if (!handoff || handoff.holdPaused === true) return handoff?.holdPaused === true;
+  if (!handoff.pageHold) return false;
+  let timer = null;
+  try {
+    await Promise.race([handoff.pageHold,
+      new Promise((resolve) => { timer = setTimeout(resolve, HANDOFF_HOLD_WAIT_MS); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return handoff.holdPaused === true;
 }
 
 // Only one frame sample can be in flight. Align in mpv time, but retain
@@ -5738,9 +5771,11 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   planMessage.requirePlan = true;
   if (pageRoute || freshness.pageLaunch || !planMessage.intent.candidates.length) {
     const page = { url: payload.pageUrl, kind: "page", start: payload.startTime };
-    // Any eligible extractor page can consume a completed background resolve.
-    // Explicit non-default audio needs a fresh extraction, so skip the cache.
-    if (!payload.forcePageUrl && !explicitAudioSelection(payload.selectedAudioTrack) &&
+    // Any eligible extractor page can consume a completed background resolve,
+    // including an explicit page route (forcePageUrl only rejects captured
+    // media URLs) and a page whose own track is language-tagged. Explicit
+    // non-default audio still needs a fresh extraction, so skip the cache.
+    if (explicitAudioSelection(payload.selectedAudioTrack) === false &&
         prewarmPageUrl(payload.pageUrl)) {
       planMessage.usePrewarm = true;
     }
@@ -5779,7 +5814,11 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   if (handoff && handoff.pagePaused === true) pauseReason = "tab-paused";
   setLaunchHandoff({ pause: pauseReason, ownsTab });
   bgLog("launch pause=" + pauseReason + " tab=" + String(payload.tabId) + " handoff=" + Boolean(handoff));
-  if (handoff && !handoff.current() && pauseReason !== "tab-paused") {
+  // Waiting out the hold means a refusal can land before the port exists, so the
+  // end-of-stream teardown that used to catch it never opens. The frame is gone
+  // either way: a refused hold has already paused the tab, and there is no owner
+  // left to hand the player to.
+  if (handoff && !handoff.current()) {
     return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected frame changed." };
   }
   // Bind after the pause outcome is known: an acknowledged hold tells the host

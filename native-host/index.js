@@ -1904,13 +1904,18 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
 // language, so a page's only track would otherwise look like an explicit pick
 // and disable the prewarm. The cached extraction already returns that same
 // track; only a known, non-default language needs a fresh extraction.
+// YouTube's active track often reports no language at all, and then the player's
+// itag ("140", "251-1") is all that is left: an itag is not a language, so it
+// must not turn the page's own track into a dubbed-language pick.
 function explicitAudioSelection(track) {
   if (!track || track.isDefault === true) return false;
-  const language = String(track.language || track.id || "").trim().toLowerCase()
-    .replace(/_/g, "-").split(/[.,]/)[0].split("-")[0];
+  const languageTag = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i;
+  const id = String(track.id || "").trim();
+  const source = String(track.language || "").trim() || (languageTag.test(id) ? id : "");
+  const language = source.toLowerCase().replace(/_/g, "-").split(/[.,]/)[0].split("-")[0];
   const aliases = { eng: "en", spa: "es", jpn: "ja", deu: "de", ger: "de", fra: "fr", fre: "fr", rus: "ru", hin: "hi" };
   const key = aliases[language] || language;
-  return Boolean(key) && key !== "und";
+  return /^[a-z]{2,3}$/.test(key) && key !== "und";
 }
 
 // Only consume a completed prewarm, or join one already in flight, for this
