@@ -111,6 +111,12 @@ function handoffMessage(msg) {
           return;
         }
         if (event === "volumechange" && owner.feeding && v.muted && v.volume === owner.volume) return;
+        // Before the hold the page's own player still owns the element: a
+        // buffering resume or an MSE source swap belongs to it, and the hold
+        // is about to pause exactly that element. Playback taken back after
+        // the hold still breaks the transfer, and a rate change before it
+        // keeps the arm's rate stale, so that stays an interruption too.
+        if (!owner.paused && !owner.feeding && (event === "play" || event === "emptied")) return;
         if ((event !== "pause" || !owner.paused) && !owner.interrupted) {
           owner.interrupted = true;
           safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id });
@@ -128,7 +134,7 @@ function handoffMessage(msg) {
   const owner = handoffOwner;
   if (!owner || owner.id !== msg.id) return { ok: false };
   const v = owner.v;
-  const same = v.isConnected && (v.currentSrc || v.src) === owner.src && location.href === owner.href;
+  let same = v.isConnected && (v.currentSrc || v.src) === owner.src && location.href === owner.href;
   if (msg.op === "cancel" || msg.op === "finish") {
     handoffOwner = null;
     if (msg.op === "finish") returnOwner = owner;
@@ -140,6 +146,14 @@ function handoffMessage(msg) {
   }
   const hold = msg.op === "hold" || msg.op === "holdFeeder";
   const feeder = msg.op === "sampleFeeder" || msg.op === "holdFeeder";
+  // A player can rotate its blob/MSE source between the arm reply and the hold
+  // (YouTube swaps currentSrc on a rendition change). The armed element is
+  // still the one this launch owns, so adopt the rotated source instead of
+  // refusing the pause and leaving the page playing behind mpv.
+  if (!same && hold && v.isConnected && location.href === owner.href && !v.ended && !v.mediaKeys) {
+    owner.src = v.currentSrc || v.src;
+    same = true;
+  }
   // A relay feeder that fails over to a page or a direct stream must stop
   // playing bytes the browser no longer relays: unmute, then pause the same
   // element. Setting owner.stop keeps Ctrl+Alt+B reversible from this state.

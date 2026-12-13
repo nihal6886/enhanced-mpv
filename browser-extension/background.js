@@ -1504,6 +1504,16 @@ function audioLanguageKey(value) {
   return aliases[language] || language;
 }
 
+// A browser AudioTrack carries no default flag and reports an undetermined
+// language, so a single page track looks like an explicit pick to the resolver
+// gate: the prewarmed extraction already returns that same track. Only a known,
+// non-default language needs a fresh extraction at click time.
+function explicitAudioSelection(track) {
+  if (!track || track.isDefault === true) return false;
+  const language = audioLanguageKey(track.language || track.id);
+  return Boolean(language) && language !== "und";
+}
+
 function audioTrackMatchScore(candidate, selectedTrack) {
   const wanted = normalizeAudioTrack(selectedTrack);
   const actual = normalizeAudioTrack(candidate && (candidate.audioTrack || candidate));
@@ -5022,7 +5032,13 @@ function holdPageHandoff(handoff, message, force = false) {
     handoff.loader = true;
   }
   handoff.pageHold = handoff.frame("hold").then((state) => {
-    if (!state?.ok || state.paused !== true || !Number.isFinite(state.position)) handoff.release("cancel");
+    if (state?.ok && state.paused === true && Number.isFinite(state.position)) return state;
+    // The frame refused the hold (the player swapped its source or restarted),
+    // so ownership is gone: fall back to a plain tab-wide pause. A page that
+    // keeps playing through the whole cold launch is unpaused background
+    // audio behind the player that replaced it.
+    if (handoff.tabId != null) void quietOtherMedia(handoff.tabId);
+    handoff.release("cancel");
     return state;
   });
 }
@@ -5070,7 +5086,7 @@ function beginHandoff(tabId, frameId, src) {
   const frame = (op, position, rate) => chrome.tabs.sendMessage(tabId,
     { type: "playbackHandoff", op, id, src: owner.src, position, rate }, { frameId }).catch(() => null);
   const owner = {
-    id, src, frameId, frame, corrections: 0, busy: false, committing: false,
+    id, src, frameId, tabId, frame, corrections: 0, busy: false, committing: false,
     current: () => pendingHandoffs.get(tabId) === owner,
     release(op) {
       if (!owner.current()) return;
@@ -5591,7 +5607,7 @@ async function launchPlanDispatch(payload, handoff = null) {
     const page = { url: payload.pageUrl, kind: "page", start: payload.startTime };
     // Any eligible extractor page can consume a completed background resolve.
     // Explicit non-default audio needs a fresh extraction, so skip the cache.
-    if (!payload.forcePageUrl && (!payload.selectedAudioTrack || payload.selectedAudioTrack.isDefault) &&
+    if (!payload.forcePageUrl && !explicitAudioSelection(payload.selectedAudioTrack) &&
         prewarmPageUrl(payload.pageUrl)) {
       planMessage.usePrewarm = true;
     }

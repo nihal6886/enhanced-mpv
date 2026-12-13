@@ -154,7 +154,7 @@ test("seeks rebase only during browser ownership at each supported rate and mute
   }
 });
 
-function handoffContext(overrides = {}) {
+function handoffContext(overrides = {}, contextOverrides = {}) {
   const video = Object.assign(new EventTarget(), {
     currentSrc: "https://media.test/movie.mp4", isConnected: true, currentTime: 30, duration: 120,
     playbackRate: 1, readyState: 4, paused: false, volume: 0.5, muted: false,
@@ -162,7 +162,8 @@ function handoffContext(overrides = {}) {
     seekable: { length: 1, start: () => 0, end: () => 120 }, ...overrides,
   });
   const context = { deepVideos: () => [video], location: { href: "https://page.test/watch" },
-    performance: { now: () => 0 }, AbortController, setTimeout, clearTimeout, safeRuntimeSendMessage() {} };
+    performance: { now: () => 0 }, AbortController, setTimeout, clearTimeout, safeRuntimeSendMessage() {},
+    ...contextOverrides };
   const block = source.slice(source.indexOf("let relayFeeder"), source.indexOf("const titleDocumentStartedAt"));
   require("node:vm").runInNewContext(block, context);
   const send = (op, position) => context.handoffMessage({ id: "a", op, src: video.currentSrc, position });
@@ -200,6 +201,53 @@ test("Ctrl+Alt+B unmutes and seeks a feeder that is still playing", async () => 
   assert.equal(video.muted, false, "browser audio returns with the element");
   assert.equal(video.currentTime, 58);
   assert.equal(video.paused, false);
+});
+
+// YouTube rotates its MSE blob between the arm reply and the hold. Refusing the
+// pause there left the page playing (unpaused audio) for the whole cold launch.
+test("a rotated player source still pauses the armed element", async () => {
+  const { video, context, send } = handoffContext();
+  assert.equal(send("arm").ok, true);
+  video.currentSrc = "blob:https://page.test/rotated";
+  const held = send("hold");
+  assert.equal(held.ok, true);
+  assert.equal(held.paused, true);
+  assert.equal(video.paused, true, "the page must stop before mpv starts");
+  assert.equal(send("sample", video.currentTime).ok, true, "the commit adopts the rotated source");
+  send("finish");
+  const back = await context.returnPlayback({ id: "a", position: 44 });
+  assert.equal(back.ok, true);
+  assert.equal(video.paused, false);
+});
+
+test("a buffering resume before the hold does not disable the pause", () => {
+  const sent = [];
+  const { video, send } = handoffContext({}, {
+    safeRuntimeSendMessage: (message) => sent.push(message),
+  });
+  assert.equal(send("arm").ok, true);
+  video.paused = true;
+  video.paused = false;
+  video.dispatchEvent(new Event("play"));
+  video.dispatchEvent(new Event("emptied"));
+  assert.equal(video.paused, false, "the page's own player still owns the element");
+  const held = send("hold");
+  assert.equal(held.ok, true);
+  assert.equal(held.paused, true);
+  assert.equal(video.paused, true);
+  assert.deepEqual(sent, [], "a page resume is not an interruption before the hold");
+});
+
+test("a resume after the hold still cancels the transfer", () => {
+  const sent = [];
+  const { video, send } = handoffContext({}, {
+    safeRuntimeSendMessage: (message) => sent.push(message),
+  });
+  assert.equal(send("arm").ok, true);
+  assert.equal(send("hold").ok, true);
+  video.paused = false;
+  video.dispatchEvent(new Event("play"));
+  assert.deepEqual(sent.map((message) => message.type), ["cancelPlaybackHandoff"]);
 });
 
 test("a held element pauses and only commits from an aligned paused position", () => {

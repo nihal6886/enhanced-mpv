@@ -247,7 +247,10 @@ it("requires a confirmed hold before accepting a stationary or legacy report", a
   port.emit({ event: "planned", launchId: "entry-1" });
   port.emit({ event: "handoff", launchId: "entry-1", stage: "position", position: 12 });
   assert.equal((await out).result.code, "HANDOFF_CANCELLED");
-  assert.deepEqual(h.tabMessages.map((item) => item.msg.op), ["hold", "cancel"]);
+  assert.deepEqual(h.tabMessages.filter((item) => item.msg.type === "playbackHandoff")
+    .map((item) => item.msg.op), ["hold", "cancel"]);
+  assert.ok(h.tabMessages.some((item) => item.msg.type === "quietOtherMedia"),
+    "a refused hold still pauses the tab before the launch");
 });
 
 it("plans an independent link without taking over unrelated playback in its tab", async () => {
@@ -341,6 +344,26 @@ it("starts YouTube default Play through yt-dlp despite a late raw capture and pr
   assert.equal(port.posted.at(-1).op, "loader");
   port.emit({ event: "handoff", launchId: "test", stage: "committed" });
   assert.equal((await run).result.ok, true);
+});
+
+it("asks for the prewarm whenever the page exposes only its own audio track", async () => {
+  const cases = [
+    [{ id: "und", language: "und", isDefault: false }, true],
+    [{ id: "140", language: "en", isDefault: true }, true],
+    [{ id: "140", language: "hi", isDefault: false }, false],
+  ];
+  for (const [selectedAudioTrack, expected] of cases) {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const tab = { id: 42, url: "https://www.youtube.com/watch?v=abcdefghijk" };
+    h.bg.getState(tab.id).nowPlaying = { frameId: 0, src: "blob:https://media.test/movie", paused: true };
+    const payload = await h.bg.buildPayload(tab, tab.url, { action: "play", selectedAudioTrack });
+    const pending = h.bg.launchPlanDispatch(payload);
+    await new Promise(setImmediate);
+    assert.equal(Boolean(h.ports[0].posted[0].usePrewarm), expected,
+      "a single undetermined browser track is not an explicit audio pick");
+    h.ports[0].emit({ event: "failed", reason: "test", code: "TEST" });
+    await pending;
+  }
 });
 
 it("reconnects an orphaned frame before pausing its page launch and recovers its captions", async () => {
@@ -446,7 +469,10 @@ it("restores browser ownership if the sampled rendition fails before commit", as
   port.emit({ event: "handoff", launchId, stage: "position", position: 8, advancing: true });
   port.emit({ event: "failover", launchId, handoffEligible: true });
   assert.equal((await result).result.code, "HANDOFF_CANCELLED");
-  assert.deepEqual(h.tabMessages.map((m) => m.msg.op), ["hold", "sample", "cancel"]);
+  assert.deepEqual(h.tabMessages.filter((m) => m.msg.type === "playbackHandoff").map((m) => m.msg.op),
+    ["hold", "sample", "cancel"]);
+  assert.ok(h.tabMessages.some((m) => m.msg.type === "quietOtherMedia"),
+    "a refused hold falls back to a tab-wide pause");
   assert.equal(port.posted.some((m) => m.op === "commit"), false);
 });
 
@@ -459,7 +485,8 @@ it("pauses then cancels a pending handoff on failover", async () => {
   port.emit({ event: "failover", launchId: "planned-2" });
   assert.equal((await result).result.code, "HANDOFF_CANCELLED");
   assert.equal(h.sessionStore.launchStatus.code, "HANDOFF_CANCELLED");
-  assert.deepEqual(h.tabMessages.map((m) => m.msg.op), ["hold", "cancel"]);
+  assert.deepEqual(h.tabMessages.filter((m) => m.msg.type === "playbackHandoff").map((m) => m.msg.op),
+    ["hold", "cancel"]);
   assert.equal(port.disconnected, true);
 });
 

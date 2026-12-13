@@ -1261,6 +1261,85 @@ describe("launchPlanned ladder", () => {
     }
   });
 
+  // A browser AudioTrack carries no default flag and reports "und", so the
+  // page's only track must not be mistaken for an explicit language pick: that
+  // silently disabled the prewarm on every YouTube click (measured 9.4 s cold).
+  for (const selectedAudioTrack of [
+    { id: "und", language: "und", isDefault: false },
+    { id: "140", language: "en", isDefault: true },
+    undefined,
+  ]) {
+    it("consumes the prewarm for a default audio selection (" +
+        String(selectedAudioTrack && selectedAudioTrack.id) + ")", async () => {
+      const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+      const media = "https://video.googlevideo.com/videoplayback";
+      const page = { kind: "page", url: pageUrl, frameId: 0 };
+      const child = new FakeChild();
+      const events = [];
+      const pending = launchPlanned({
+        action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+        ...(selectedAudioTrack ? { selectedAudioTrack } : {}),
+        intent: { pageUrl, candidates: [page] }, ladder: [page],
+      }, (event) => events.push(event), {
+        config: {}, findMpv: () => "mpv", spawn: () => child,
+        sendIpc: async () => ({ error: "success" }),
+        readPrewarm: () => ({ videoUrl: media }),
+      });
+      await until(() => events.some((event) => event.event === "started"));
+      const planned = events.find((event) => event.event === "planned");
+      assert.equal(planned.primary.url, media, "the cached stream must open first");
+      assert.equal(planned.primary.kind, "youtube-extracted");
+      child.emit("exit", 0);
+      await pending;
+    });
+  }
+
+  it("skips the prewarm for an explicit non-default audio language", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const page = { kind: "page", url: pageUrl, frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    const logged = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      selectedAudioTrack: { id: "140", language: "hi", isDefault: false },
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child,
+      sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: (line) => logged.push(line),
+      readPrewarm: () => assert.fail("a dubbed language needs a fresh extraction"),
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.kind, "page");
+    assert.ok(logged.some((line) => line.includes("prewarm miss reason=explicit-audio")),
+      "a cold click names the gate that dropped the entry");
+    child.emit("exit", 0);
+    await pending;
+  });
+
+  it("logs why a click found no prewarm entry", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const page = { kind: "page", url: pageUrl, frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    const logged = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child,
+      sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: (line) => logged.push(line),
+      readPrewarm: () => null,
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    assert.ok(logged.some((line) => line.includes("prewarm miss reason=cold")));
+    child.emit("exit", 0);
+    await pending;
+  });
+
   it("uses a completed prewarm for its page only and keeps the extractor as fallback", async () => {
     const pageUrl = "https://youtu.be/abcdefghijk";
     const media = "https://video.googlevideo.com/videoplayback";

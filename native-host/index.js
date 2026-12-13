@@ -129,7 +129,7 @@ async function handle(msg, deps = {}) {
     case "cancelLateSubtitles":
       return { ok: true, cancelled: cancelLateSubtitleSession(msg), lateSubtitleReply: true };
     case "prewarm":
-      return resolveCache.prewarm(msg.url || msg.videoId, msg);
+      return prewarmForExtension(msg, deps);
     case "cancelPrewarm":
       // Only an explicit flag comes from the extension: the resolver picks its
       // own cache directory and process-kill helpers.
@@ -1536,6 +1536,22 @@ async function holdFallbackPlayer(fallback, deps = {}) {
 // three candidates; the click path then reads only non-secret cache data.
 // Bounded standby sequence: one pipe per pre-warmed player, unique per host run.
 
+// The extension prewarms a page ahead of the click, so the launch log has to
+// name the key and the outcome: a cold click later is otherwise unattributable
+// to a failed worker, a deduped one or a missing request.
+async function prewarmForExtension(msg, deps = {}) {
+  const result = await resolveCache.prewarm(msg.url || msg.videoId, msg);
+  try {
+    (deps.appendLaunchLog || appendLaunchLog)("[" + new Date().toISOString() + "] prewarm key=" +
+      String(result.cacheKey || "-").slice(0, 40) +
+      " ok=" + (result.ok === true) + (result.cached ? " cached=1" : "") +
+      (result.started ? " started=1" : "") + (result.inFlight ? " inFlight=1" : "") +
+      (result.skipped ? " skipped=1" : "") +
+      (result.error ? " error=" + String(result.error).slice(0, 80) : ""));
+  } catch { /* logging must never fail a prewarm */ }
+  return result;
+}
+
 // Lazy prewarm: while the user is actively watching, the extension asks the
 // host to have one hidden, idling mpv ready so the next click only needs a
 // loadfile over its pipe instead of a cold spawn. Every failure is silent; the
@@ -1884,16 +1900,39 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
   await Promise.race([exited || Promise.resolve(), sleep(waitMs)]);
 }
 
+// A browser AudioTrack carries no default flag and reports an undetermined
+// language, so a page's only track would otherwise look like an explicit pick
+// and disable the prewarm. The cached extraction already returns that same
+// track; only a known, non-default language needs a fresh extraction.
+function explicitAudioSelection(track) {
+  if (!track || track.isDefault === true) return false;
+  const language = String(track.language || track.id || "").trim().toLowerCase()
+    .replace(/_/g, "-").split(/[.,]/)[0].split("-")[0];
+  const aliases = { eng: "en", spa: "es", jpn: "ja", deu: "de", ger: "de", fra: "fr", fre: "fr", rus: "ru", hin: "hi" };
+  const key = aliases[language] || language;
+  return Boolean(key) && key !== "und";
+}
+
 // Only consume a completed prewarm, or join one already in flight, for this
 // exact page. The wait is bounded: a slow extractor must not hold the launch,
 // and the normal page plan (with its own yt-dlp) takes over on timeout.
 async function prewarmedPage(msg, validated, deps) {
   const page = validated.ladder[0];
-  if (!msg.usePrewarm || (msg.selectedAudioTrack && msg.selectedAudioTrack.isDefault !== true) ||
-      validated.ladder.length !== 1 ||
-      page.kind !== "page" || page.url !== validated.intent.pageUrl) return null;
+  const miss = (reason) => {
+    // The launch log is the only prewarm evidence a maintainer has, so a cold
+    // click names the gate that dropped the cached entry.
+    try {
+      (deps.appendLaunchLog || appendLaunchLog)("[" + new Date().toISOString() +
+        "] prewarm miss reason=" + reason);
+    } catch { /* logging must never block a launch */ }
+    return null;
+  };
+  if (!msg.usePrewarm) return miss("not-requested");
+  if (explicitAudioSelection(msg.selectedAudioTrack)) return miss("explicit-audio");
+  if (validated.ladder.length !== 1) return miss("ladder" + validated.ladder.length);
+  if (page.kind !== "page" || page.url !== validated.intent.pageUrl) return miss("not-page");
   const cacheKey = resolveCache.prewarmKey(page.url);
-  if (!cacheKey) return null;
+  if (!cacheKey) return miss("no-key");
   try {
     const read = deps.readPrewarm || resolveCache.readEntry;
     const cacheOptions = deps.cacheOptions || {};
@@ -1901,7 +1940,7 @@ async function prewarmedPage(msg, validated, deps) {
     if (!cached) {
       const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
       if (wait) cached = await wait(page.url, { ...cacheOptions, inFlightWaitMs: 2000 });
-      if (!cached) return null;
+      if (!cached) return miss("cold");
     }
     const headers = cached.headers || {};
     const videoId = resolveCache.extractVideoId(page.url);
@@ -1912,10 +1951,10 @@ async function prewarmedPage(msg, validated, deps) {
       subs: msg.subtitlesDisabled ? [] : cached.subtitles,
     }] });
     const direct = checked.ladder?.[0];
-    if (!direct || (cached.audioUrl && !direct.audioFiles.length)) return null;
+    if (!direct || (cached.audioUrl && !direct.audioFiles.length)) return miss("plan-rejected");
     if (validated.intent.subs.length || validated.intent.pendingCaption) direct.subs = validated.intent.subs;
     return direct;
-  } catch { return null; }
+  } catch { return miss("error"); }
 }
 
 async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
