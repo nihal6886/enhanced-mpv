@@ -1285,6 +1285,9 @@ function diagnosticLaunch(status) {
       pause: String(status.handoff.pause || "").slice(0, 40),
       hold: String(status.handoff.hold || "").slice(0, 40),
       tabPaused: status.handoff.tabPaused === true,
+      // "first-frame" means the page had already stopped, so the player
+      // revealed at its first ready frame instead of aligning to a live clock.
+      reveal: String(status.handoff.reveal || "").slice(0, 20),
     } : null,
     error: status.error ? String(status.error).slice(0, 200) : null,
     code: status.code ? String(status.code).slice(0, 40) : null,
@@ -5016,6 +5019,13 @@ function handleLateSubtitleLaunchEvent(watch, port, message) {
 function bindHandoffSource(message, handoff, source) {
   message.action = "launchHandoff";
   if (handoff.loader) message.handoffLoader = true;
+  // The element answered the pause before this player spawned: no live position
+  // is coming, so the host reveals at the first ready frame instead of holding
+  // the window minimized for an alignment a stopped page never provides.
+  if (handoff.holdPaused === true) {
+    message.handoffPaused = true;
+    setLaunchHandoff({ reveal: "first-frame" });
+  }
   message.handoffRate = handoff.rate;
   message.handoffSource = source;
   delete message.url;
@@ -5101,8 +5111,13 @@ function holdPageHandoff(handoff, message, force = false) {
   const pageFailover = message.event === "failover" && message.pageFallback && message.handoffEligible;
   if ((!coldPage && !pageFailover) || handoff.autoPlay === false || handoff.pageHold || handoff.sampled) {
     if (coldPage || pageFailover) {
-      setLaunchHandoff({ hold: handoff.autoPlay === false ? "auto-play"
-        : handoff.pageHold ? "pending" : "sampled" });
+      // A repeat forced hold used to rewrite a settled note as "pending", so
+      // diagnostics claimed the pause was outstanding after it was acknowledged.
+      const known = String((launchHandoffNotes && launchHandoffNotes.hold) || "");
+      if (known !== "paused" && known !== "auto-play" && !known.startsWith("refused")) {
+        setLaunchHandoff({ hold: handoff.autoPlay === false ? "auto-play"
+          : handoff.holdPaused === true ? "paused" : handoff.pageHold ? "pending" : "sampled" });
+      }
     }
     return;
   }
@@ -5740,6 +5755,7 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
     planMessage.intent.allowLateSubtitles = true;
     lateWatch = armLateSubtitleWatch(payload, planMessage);
   }
+  let handoffCandidate = null;
   if (handoff) {
     if (!handoff.current()) return { ok: false, code: "LAUNCH_SUPERSEDED" };
     const candidate = planMessage.intent.candidates.find((item) => item.url === handoff.src) ||
@@ -5751,7 +5767,7 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
     // Any launch that does not use the MSE relay owns the browser element.
     // Pause (or unmute then pause) before the host spawns its player.
     holdPageHandoff(handoff, { event: "planned", primary: planMessage.intent.candidates[0] }, true);
-    bindHandoffSource(planMessage, handoff, candidate.url);
+    handoffCandidate = candidate;
   }
   // A launch with no handoff (no live sample, a stale arm) still replaces this
   // tab's playback, so the page is paused here instead of left playing behind
@@ -5766,6 +5782,9 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   if (handoff && !handoff.current() && pauseReason !== "tab-paused") {
     return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected frame changed." };
   }
+  // Bind after the pause outcome is known: an acknowledged hold tells the host
+  // to reveal at the first ready frame instead of aligning to a stopped page.
+  if (handoff && handoffCandidate) bindHandoffSource(planMessage, handoff, handoffCandidate.url);
   const outcome = await openLaunchPort(planMessage, payload, null, lateWatch, handoff);
   if (handoff) {
     if (!outcome?.result?.ok) handoff.release("cancel");

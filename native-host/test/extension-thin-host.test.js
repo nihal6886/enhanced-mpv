@@ -903,7 +903,7 @@ describe("Card S1b: copied diagnostics redaction", () => {
     const text = JSON.stringify(diagnostics);
     const candidate = diagnostics.candidates[0];
     assert.equal(JSON.stringify(diagnostics.launch.handoff),
-      JSON.stringify({ pause: "tab-paused", hold: "paused", tabPaused: true }),
+      JSON.stringify({ pause: "tab-paused", hold: "paused", tabPaused: true, reveal: "" }),
       "copy diagnostics must say whether the page stopped before the player");
 
     assert.equal(candidate.host, "media.example.test");
@@ -3080,6 +3080,40 @@ describe("frame-owned launches from capture to native commit", () => {
       assert.ok(expected.includes(out.code), mode + " -> " + out.code);
       assert.ok(!h.nativeCalls.some((m) => m.action === "launch"));
     }
+  });
+
+  // A cold launch holds the armed element twice: once while the plan is built
+  // and again through the forced pre-spawn pause. The second call used to
+  // rewrite an acknowledged hold as "pending", so diagnostics claimed the page
+  // had not stopped while index.js waited for a live position it never sent.
+  it("keeps an acknowledged hold and binds a paused handoff at the first frame", async () => {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const owner = h.bg.beginHandoff(tab.id, 0, movie);
+    h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, paused: true, position: 12.5 });
+    const planned = { event: "planned", primary: { kind: "youtube-extracted" } };
+    h.bg.holdPageHandoff(owner, planned, true);
+    await owner.pageHold;
+    assert.equal(owner.holdPaused, true);
+    assert.equal(h.bg.currentLaunchHandoff().hold, "paused");
+    h.bg.holdPageHandoff(owner, planned, true);
+    assert.equal(h.bg.currentLaunchHandoff().hold, "paused",
+      "a repeat forced hold must not downgrade the settled note");
+    const plan = { intent: { tabId: tab.id, currentTime: 12.5 } };
+    h.bg.bindHandoffSource(plan, owner, movie);
+    assert.equal(plan.handoffPaused, true, "the host must reveal without live alignment");
+    assert.equal(plan.handoffLoader, undefined, "the alignment protocol stays untouched");
+    assert.equal(h.bg.currentLaunchHandoff().reveal, "first-frame");
+    owner.release("cancel");
+  });
+
+  it("does not claim a paused reveal when the hold was never acknowledged", async () => {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const owner = h.bg.beginHandoff(tab.id, 0, movie);
+    owner.holdPaused = false;
+    const plan = { intent: { tabId: tab.id, currentTime: 12.5 } };
+    h.bg.bindHandoffSource(plan, owner, movie);
+    assert.equal(plan.handoffPaused, undefined);
+    owner.release("cancel");
   });
 
   it("cancels relay work on supersession and keeps its time offset out of the native start", async () => {

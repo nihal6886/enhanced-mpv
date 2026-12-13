@@ -1981,6 +1981,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const handoff = msg.action === "launchHandoff";
   const requirePlan = handoff || msg.requirePlan === true;
   const loader = handoff && (msg.handoffLoader === true || Boolean(recovery));
+  // The extension acknowledged a hold before this player spawned, so the page is
+  // already stopped: there is no live position to align, and the handoff offers
+  // its first ready frame instead of keeping the window minimized until an
+  // advancing position arrives. A relay feeder and the loader path keep their
+  // own protocol; this only shortens the reveal for a paused page.
+  const pausedHandoff = handoff && msg.handoffPaused === true;
   let handoffCancelled = false;
   const startThinFallback = (fallbackMsg) => (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
   const finishThinFallback = async (fallback) => {
@@ -2603,6 +2609,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       shell: false,
       env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0",
         ENHANCED_MPV_HANDOFF_LOADER: loader ? "1" : "0",
+        ENHANCED_MPV_HANDOFF_PAUSED: pausedHandoff && !feeder && !loader ? "1" : "0",
         ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0", ENHANCED_MPV_HANDOFF_RUNGS: [...handoffRungs].join(",") },
     });
   } catch {

@@ -24,6 +24,9 @@ function M.start(mp, emit)
   end
   local feeder = os.getenv("ENHANCED_MPV_HANDOFF_FEEDER") == "1"
   local loader = os.getenv("ENHANCED_MPV_HANDOFF_LOADER") == "1"
+  -- The page answered the pause before the spawn, so no live position is coming.
+  -- Offer the first ready frame instead of waiting for an advancing time-pos.
+  local held = os.getenv("ENHANCED_MPV_HANDOFF_PAUSED") == "1"
   local generation, pacing = 0, false
   local sample_timer, request_timer, pace_timer
   local function cancel_timers()
@@ -39,7 +42,7 @@ function M.start(mp, emit)
     local ready = mp.get_property_native("vo-configured") and mp.get_property_native("video-frame-info")
       and not mp.get_property_native("seeking") and not mp.get_property_native("core-idle")
       and not mp.get_property_native("pause")
-    if loader or mp.get_time() >= deadline then
+    if loader or (held and ready) or mp.get_time() >= deadline then
       offered = true
       emit("handoff", { stage = "unlocked" })
     elseif ready and pts and previous and pts > previous then

@@ -114,7 +114,8 @@ async function main() {
     : process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "chromium");
   const fixture = await start();
   const route = process.argv[2] || "mp4";
-  assert.ok(["page", "mp4", "mse", "failover", "recovery", "seek", "loader", "drift"].includes(route));
+  assert.ok(["page", "mp4", "mse", "failover", "recovery", "seek", "loader", "drift", "paused"]
+    .includes(route));
   // Drive the production worker's decision instead of copying its timing
   // thresholds into this benchmark. Only the transport is substituted.
   const worker = fs.readFileSync(path.join(root, "browser-extension/background.js"), "utf8");
@@ -304,7 +305,11 @@ async function main() {
     try {
       if (route === "seek") await evaluate("v.currentTime = 3");
       await launchPlanned({ action: "launchHandoff", handoffSource: src, handoffLoader: armed.loader,
-        handoffFeeder: Boolean(relay), handoffRate: armed.rate, ...(route === "page" ? { ladder: [entry] } : {}),
+        handoffFeeder: Boolean(relay), handoffRate: armed.rate,
+        // The extension acknowledges the pre-spawn pause, so the player must
+        // reveal at its first ready frame instead of aligning to a stopped page.
+        ...(route === "paused" ? { handoffPaused: true } : {}),
+        ...(route === "page" ? { ladder: [entry] } : {}),
         ...(stalled ? { ladder: [{ ...entry, url: stalled.url, sourceUrl: src }, entry] } : {}),
         ...(route === "failover" ? { ladder: [{ ...entry, url: fixture.appOrigin + "/missing.mp4", sourceUrl: src }, entry] } : {}), intent: {
         pageUrl, candidates: [entry], currentTime: relay ? 0 : armed.position, tracks: pageTracks,
@@ -324,6 +329,12 @@ async function main() {
       }
       if (route === "failover") assert.equal(measured.sameSourceFailover, true);
       if (route === "loader" || route === "drift") assert.ok(measured.loader && measured.selectedCaption);
+      if (route === "paused") {
+        // A stopped page cannot send an advancing position, so the reveal must
+        // arrive through the loader op once the first frame is ready.
+        assert.ok(measured.loader, "a paused handoff must reveal at its first ready frame");
+        assert.ok(measured.motionMs >= measured.frameMs - 400, "the reveal must follow the ready frame");
+      }
       console.log(JSON.stringify({ route, ...measured }));
     } finally { clearTimeout(watchdog); }
   } finally {

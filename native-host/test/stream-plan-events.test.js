@@ -650,6 +650,50 @@ describe("launchPlanned ladder", () => {
       ["seek", "sub-add", "audio-add"].includes(operation) || property === "duration"), []);
   });
 
+  // Live YouTube prewarm: first-frame fired at 978 ms while the window stayed
+  // minimized behind an already-paused tab until split audio attached at
+  // 1713 ms. A page that answered the hold has no live position to align, so the
+  // handoff must offer its first ready frame instead.
+  it("marks a paused handoff so the reveal never waits on live alignment", async () => {
+    const cases = [
+      { overrides: { handoffPaused: true }, loopback: false, expected: "1", minimized: "yes" },
+      { overrides: { handoffPaused: true, handoffLoader: true }, loopback: false, expected: "0", minimized: "no" },
+      { overrides: { handoffPaused: true, handoffFeeder: true }, loopback: true, expected: "0", minimized: "yes" },
+      { overrides: {}, loopback: false, expected: "0", minimized: "yes" },
+    ];
+    for (const { overrides, loopback, expected, minimized } of cases) {
+      const label = JSON.stringify(overrides);
+      const pageUrl = "https://youtu.be/abcdefghijk";
+      const url = "https://video.googlevideo.com/videoplayback";
+      const source = loopback ? "http://127.0.0.1:9000/relay/master.m3u8" : url;
+      const child = new FakeChild();
+      const events = [];
+      let launch = null;
+      const pending = launchPlanned({
+        action: "launchHandoff", handoffSource: source, ...overrides,
+        intent: { pageUrl, candidates: [{ url: source, kind: "youtube-extracted", frameId: 0 }] },
+      }, (event) => events.push(event), {
+        config: {}, findMpv: () => "mpv", sendIpc: async () => ({ error: "success" }),
+        ...(loopback ? { allowLoopback: true } : {}),
+        planOptions: { probe: () => assert.fail("already extracted") },
+        buildPlan: async () => ({
+          primary: entry(source, { kind: "youtube-extracted", headers: {} }), fallbacks: [], subs: [], reasons: [],
+        }),
+        spawn: (bin, args, options) => { launch = { args, options }; return child; },
+      });
+      try {
+        await until(() => launch !== null);
+        assert.equal(launch.options.env.ENHANCED_MPV_HANDOFF_PAUSED, expected, label);
+        assert.ok(launch.args.includes("--window-minimized=" + minimized),
+          "the window stays hidden until the handoff reveals the first frame: " + label);
+        assert.ok(launch.args.includes("--mute=yes"), label);
+      } finally {
+        child.emit("exit", 0);
+        await pending;
+      }
+    }
+  });
+
   it("discards audio and subtitles prepared for a superseded failover rung", async () => {
     const child = new FakeChild();
     const writes = [];
