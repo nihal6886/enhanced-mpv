@@ -129,7 +129,11 @@ async function handle(msg, deps = {}) {
     case "cancelLateSubtitles":
       return { ok: true, cancelled: cancelLateSubtitleSession(msg), lateSubtitleReply: true };
     case "prewarm":
-      return resolveCache.prewarm(msg.url || msg.videoId, msg);
+      return prewarmForExtension(msg, deps);
+    case "cancelPrewarm":
+      // Only an explicit flag comes from the extension: the resolver picks its
+      // own cache directory and process-kill helpers.
+      return resolveCache.cancelPrewarm(msg.url || msg.videoId, { invalidate: msg.invalidate === true });
     case "prepare":
       return prepareStreams(msg, deps);
     case "invalidatePrepare": {
@@ -1217,6 +1221,19 @@ function subtitleRank(sub, preferred) {
   return 2;
 }
 
+// YouTube signs every caption rendition on /api/timedtext and throttles a burst
+// from one IP, so a page's tracks are fetched one at a time; a broadcast burst
+// would also throttle the split-audio and manifest requests of the same launch.
+function isYoutubeTimedtextUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return /(^|\.)youtube(?:-nocookie)?\.com$/i.test(parsed.hostname) &&
+      parsed.pathname === "/api/timedtext";
+  } catch {
+    return false;
+  }
+}
+
 async function preparePlannedSubtitles(msg, subs, deps = {}) {
   if (!Array.isArray(subs) || !subs.length) return [];
   const materialize = deps.materializeSubtitles || materializeSubtitles;
@@ -1226,7 +1243,8 @@ async function preparePlannedSubtitles(msg, subs, deps = {}) {
     .slice()
     .sort((a, b) => subtitleRank(a, preferred) - subtitleRank(b, preferred))
     .slice(0, MAX_MATERIALIZE_SUBTITLES);
-  const materialized = await mapPool(candidates, 4, async (sub) => {
+  const sequential = candidates.some((sub) => isYoutubeTimedtextUrl(sub.url));
+  const materialized = await mapPool(candidates, sequential ? 1 : 4, async (sub) => {
     const files = await materialize({
       subtitles: [sub],
       requestCues: sub.selected ? deps.requestCues : undefined,
@@ -1531,6 +1549,22 @@ async function holdFallbackPlayer(fallback, deps = {}) {
 // Card S5: prepare. Spawns a short-lived detached worker that probes the top
 // three candidates; the click path then reads only non-secret cache data.
 // Bounded standby sequence: one pipe per pre-warmed player, unique per host run.
+
+// The extension prewarms a page ahead of the click, so the launch log has to
+// name the key and the outcome: a cold click later is otherwise unattributable
+// to a failed worker, a deduped one or a missing request.
+async function prewarmForExtension(msg, deps = {}) {
+  const result = await resolveCache.prewarm(msg.url || msg.videoId, msg);
+  try {
+    (deps.appendLaunchLog || appendLaunchLog)("[" + new Date().toISOString() + "] prewarm key=" +
+      String(result.cacheKey || "-").slice(0, 40) +
+      " ok=" + (result.ok === true) + (result.cached ? " cached=1" : "") +
+      (result.started ? " started=1" : "") + (result.inFlight ? " inFlight=1" : "") +
+      (result.skipped ? " skipped=1" : "") +
+      (result.error ? " error=" + String(result.error).slice(0, 80) : ""));
+  } catch { /* logging must never fail a prewarm */ }
+  return result;
+}
 
 // Lazy prewarm: while the user is actively watching, the extension asks the
 // host to have one hidden, idling mpv ready so the next click only needs a
@@ -1880,29 +1914,66 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
   await Promise.race([exited || Promise.resolve(), sleep(waitMs)]);
 }
 
-// Only consume an already completed prewarm for this exact page. Never wait
-// on another extractor or bypass the normal plan URL and header checks.
-function prewarmedPage(msg, validated, deps) {
+// A browser AudioTrack carries no default flag and reports an undetermined
+// language, so a page's only track would otherwise look like an explicit pick
+// and disable the prewarm. The cached extraction already returns that same
+// track; only a known, non-default language needs a fresh extraction.
+// YouTube's active track often reports no language at all, and then the player's
+// itag ("140", "251-1") is all that is left: an itag is not a language, so it
+// must not turn the page's own track into a dubbed-language pick.
+function explicitAudioSelection(track) {
+  if (!track || track.isDefault === true) return false;
+  const languageTag = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i;
+  const id = String(track.id || "").trim();
+  const source = String(track.language || "").trim() || (languageTag.test(id) ? id : "");
+  const language = source.toLowerCase().replace(/_/g, "-").split(/[.,]/)[0].split("-")[0];
+  const aliases = { eng: "en", spa: "es", jpn: "ja", deu: "de", ger: "de", fra: "fr", fre: "fr", rus: "ru", hin: "hi" };
+  const key = aliases[language] || language;
+  return /^[a-z]{2,3}$/.test(key) && key !== "und";
+}
+
+// Only consume a completed prewarm, or join one already in flight, for this
+// exact page. The wait is bounded: a slow extractor must not hold the launch,
+// and the normal page plan (with its own yt-dlp) takes over on timeout.
+async function prewarmedPage(msg, validated, deps) {
   const page = validated.ladder[0];
-  if (!msg.usePrewarm || (msg.selectedAudioTrack && msg.selectedAudioTrack.isDefault !== true) ||
-      validated.ladder.length !== 1 ||
-      page.kind !== "page" || page.url !== validated.intent.pageUrl) return null;
-  const id = resolveCache.extractVideoId(page.url);
-  if (!id) return null;
+  const miss = (reason) => {
+    // The launch log is the only prewarm evidence a maintainer has, so a cold
+    // click names the gate that dropped the cached entry.
+    try {
+      (deps.appendLaunchLog || appendLaunchLog)("[" + new Date().toISOString() +
+        "] prewarm miss reason=" + reason);
+    } catch { /* logging must never block a launch */ }
+    return null;
+  };
+  if (!msg.usePrewarm) return miss("not-requested");
+  if (explicitAudioSelection(msg.selectedAudioTrack)) return miss("explicit-audio");
+  if (validated.ladder.length !== 1) return miss("ladder" + validated.ladder.length);
+  if (page.kind !== "page" || page.url !== validated.intent.pageUrl) return miss("not-page");
+  const cacheKey = resolveCache.prewarmKey(page.url);
+  if (!cacheKey) return miss("no-key");
   try {
-    const cached = (deps.readPrewarm || resolveCache.readEntry)(id);
-    if (!cached) return null;
+    const read = deps.readPrewarm || resolveCache.readEntry;
+    const cacheOptions = deps.cacheOptions || {};
+    let cached = read(cacheKey, cacheOptions);
+    if (!cached) {
+      const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
+      if (wait) cached = await wait(page.url, { ...cacheOptions, inFlightWaitMs: 2000 });
+      if (!cached) return miss("cold");
+    }
     const headers = cached.headers || {};
+    const videoId = resolveCache.extractVideoId(page.url);
     const checked = validateLaunchPlan({ ladder: [{
-      url: cached.videoUrl, sourceUrl: page.url, kind: "youtube-extracted", headers, start: page.start,
+      url: cached.videoUrl, sourceUrl: page.url,
+      kind: videoId ? "youtube-extracted" : "extracted", headers, start: page.start,
       audioFiles: cached.audioUrl ? [{ url: cached.audioUrl, headers: cached.audioHeaders || headers }] : [],
       subs: msg.subtitlesDisabled ? [] : cached.subtitles,
     }] });
     const direct = checked.ladder?.[0];
-    if (!direct || (cached.audioUrl && !direct.audioFiles.length)) return null;
+    if (!direct || (cached.audioUrl && !direct.audioFiles.length)) return miss("plan-rejected");
     if (validated.intent.subs.length || validated.intent.pendingCaption) direct.subs = validated.intent.subs;
     return direct;
-  } catch { return null; }
+  } catch { return miss("error"); }
 }
 
 async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
@@ -1929,6 +2000,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const handoff = msg.action === "launchHandoff";
   const requirePlan = handoff || msg.requirePlan === true;
   const loader = handoff && (msg.handoffLoader === true || Boolean(recovery));
+  // The extension acknowledged a hold before this player spawned, so the page is
+  // already stopped: there is no live position to align, and the handoff offers
+  // its first ready frame instead of keeping the window minimized until an
+  // advancing position arrives. A relay feeder and the loader path keep their
+  // own protocol; this only shortens the reveal for a paused page.
+  const pausedHandoff = handoff && msg.handoffPaused === true;
   let handoffCancelled = false;
   const startThinFallback = (fallbackMsg) => (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
   const finishThinFallback = async (fallback) => {
@@ -1956,7 +2033,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let plan = null;
   let planSource = "probe";
   if (validated.ladder.length) {
-    const warm = prewarmedPage(msg, validated, deps);
+    const warm = await prewarmedPage(msg, validated, deps);
     const primary = warm || validated.ladder[0];
     const fallbacks = warm ? (cfg.pageRung === false ? [] : validated.ladder) : validated.ladder.slice(1);
     plan = { primary, fallbacks, reasons: [],
@@ -2323,6 +2400,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     const pageUrl = validated.intent.pageUrl;
     if (recovery || cfg.pageRung === false || msg.handoffFeeder || handoffCancelled ||
         deps.isLaunchDisconnected?.() || !pageUrl || plan.primary.url === pageUrl || plan.primary.kind === "page") return null;
+    // A signed prewarm URL that answered 403 can never be reused. Drop the
+    // entry so the next click extracts a fresh URL instead of replaying it.
+    if (firstFailedRung && resolveCache.shouldInvalidateStatus(firstFailedRung.httpStatus)) {
+      const staleKey = resolveCache.prewarmKey(pageUrl);
+      if (staleKey) resolveCache.deleteEntry(staleKey, deps.cacheOptions || {});
+    }
     const pageIndex = ladderEntries.findIndex((rung) => rung.kind === "page" && rung.url === pageUrl);
     const priorPage = rungs[pageIndex];
     // The controller announces a transition before the demuxer opens the page.
@@ -2545,6 +2628,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       shell: false,
       env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0",
         ENHANCED_MPV_HANDOFF_LOADER: loader ? "1" : "0",
+        ENHANCED_MPV_HANDOFF_PAUSED: pausedHandoff && !feeder && !loader ? "1" : "0",
         ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0", ENHANCED_MPV_HANDOFF_RUNGS: [...handoffRungs].join(",") },
     });
   } catch {

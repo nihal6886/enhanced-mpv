@@ -16,8 +16,9 @@ let handoffOwner = null;
 let returnOwner = null;
 
 function releaseFeeder(owner) {
-  if (!owner || relayFeeder !== owner) return;
-  relayFeeder = null;
+  if (!owner) return;
+  if (relayFeeder === owner) relayFeeder = null;
+  owner.feeding = false;
   if (owner.muteOwned && (owner.v.currentSrc || owner.v.src) === owner.src && owner.v.muted) owner.v.muted = owner.muted;
 }
 
@@ -30,10 +31,11 @@ async function returnPlayback(msg) {
   const owner = returnOwner;
   if (!owner || owner.id !== msg.id || owner.returning || owner.interrupted || !Number.isFinite(msg.position)) return { ok: false };
   const v = owner.v;
+  const feeder = owner.feeding === true;
   const current = () => returnOwner === owner && v.isConnected &&
     (v.currentSrc || v.src) === owner.src && location.href === owner.href;
   if (!current() || v.mediaKeys || v.ended || v.seeking || v.volume !== owner.volume ||
-      (owner.feeding ? !v.muted : !v.paused || v.muted !== owner.muted || v.currentTime !== owner.stop)) return { ok: false };
+      (!feeder && (!v.paused || v.muted !== owner.muted || v.currentTime !== owner.stop))) return { ok: false };
   const target = msg.position;
   if (target < 0 || !Array.from({ length: v.seekable.length }, (_, i) =>
     target >= v.seekable.start(i) && target <= v.seekable.end(i)).some(Boolean)) return { ok: false };
@@ -42,6 +44,10 @@ async function returnPlayback(msg) {
   let timer;
   try {
     if (Number.isFinite(msg.rate) && msg.rate > 0 && msg.rate <= 16) v.playbackRate = msg.rate;
+    // A muted MSE feeder kept playing after commit. Returning ownership means
+    // unmuting and seeking the live element, not expecting it to sit at the
+    // position where the relay muted it.
+    if (feeder) releaseFeeder(owner);
     v.currentTime = target;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("Browser playback timed out")), 4000);
@@ -49,12 +55,17 @@ async function returnPlayback(msg) {
     await Promise.race([v.play(), deadline]);
     if (!current()) return { ok: false };
     if (v.paused || v.ended || Math.abs(v.currentTime - target) > 0.45) throw new Error("Browser position changed");
-    if (owner.feeding) releaseFeeder(owner);
     forgetReturn();
     return { ok: true };
   } catch {
     if (current()) v.playbackRate = owner.rate;
-    if (current() && !owner.feeding) {
+    if (current() && feeder) {
+      // The player still owns the page: put the feeder back the way it was.
+      relayFeeder = owner;
+      owner.feeding = true;
+      if (!v.muted) { owner.muteOwned = true; v.muted = true; }
+      void v.play().catch(() => {});
+    } else if (current()) {
       v.pause();
       v.currentTime = before;
       owner.stop = before;
@@ -92,13 +103,20 @@ function handoffMessage(msg) {
         if (event === "volumechange" && owner.feeding && !v.muted) owner.muteOwned = false;
         if (owner.returning) return;
         // A real browser seek while the frame still owns playback moves
-        // the target. Never rebase an already paused or muted transfer.
+        // the target. A held launch paused the element already, so a seek
+        // now belongs to the page's own player, not the user rebasing.
         if (event === "seeking" && v.seeking && handoffOwner === owner &&
-            !owner.paused && !owner.feeding && !owner.interrupted) {
-          owner.rebasing = true;
+            !owner.feeding && !owner.interrupted) {
+          owner.rebasing = !owner.paused;
           return;
         }
         if (event === "volumechange" && owner.feeding && v.muted && v.volume === owner.volume) return;
+        // Before the hold the page's own player still owns the element: a
+        // buffering resume or an MSE source swap belongs to it, and the hold
+        // is about to pause exactly that element. Playback taken back after
+        // the hold still breaks the transfer, and a rate change before it
+        // keeps the arm's rate stale, so that stays an interruption too.
+        if (!owner.paused && !owner.feeding && (event === "play" || event === "emptied")) return;
         if ((event !== "pause" || !owner.paused) && !owner.interrupted) {
           owner.interrupted = true;
           safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id });
@@ -116,7 +134,7 @@ function handoffMessage(msg) {
   const owner = handoffOwner;
   if (!owner || owner.id !== msg.id) return { ok: false };
   const v = owner.v;
-  const same = v.isConnected && (v.currentSrc || v.src) === owner.src && location.href === owner.href;
+  let same = v.isConnected && (v.currentSrc || v.src) === owner.src && location.href === owner.href;
   if (msg.op === "cancel" || msg.op === "finish") {
     handoffOwner = null;
     if (msg.op === "finish") returnOwner = owner;
@@ -128,6 +146,32 @@ function handoffMessage(msg) {
   }
   const hold = msg.op === "hold" || msg.op === "holdFeeder";
   const feeder = msg.op === "sampleFeeder" || msg.op === "holdFeeder";
+  // A player can rotate its blob/MSE source between the arm reply and the hold
+  // (YouTube swaps currentSrc on a rendition change). The armed element is
+  // still the one this launch owns, so adopt the rotated source instead of
+  // refusing the pause and leaving the page playing behind mpv.
+  if (!same && hold && v.isConnected && location.href === owner.href && !v.ended && !v.mediaKeys) {
+    owner.src = v.currentSrc || v.src;
+    same = true;
+  }
+  // A relay feeder that fails over to a page or a direct stream must stop
+  // playing bytes the browser no longer relays: unmute, then pause the same
+  // element. Setting owner.stop keeps Ctrl+Alt+B reversible from this state.
+  if (hold && owner.feeding) {
+    releaseFeeder(owner);
+    owner.paused = true;
+    try { v.pause(); } catch { /* the element may be torn down */ }
+    if (!v.paused) {
+      owner.paused = false;
+      owner.muteOwned = !v.muted;
+      relayFeeder = owner;
+      owner.feeding = true;
+      v.muted = true;
+      return { ok: false };
+    }
+    owner.stop = v.currentTime;
+    return { ok: true, paused: true, position: v.currentTime, muted: owner.muted || v.volume === 0, volume: v.volume };
+  }
   if (!hold && (msg.op !== "sample" && !feeder || !Number.isFinite(msg.position))) return { ok: false };
   if (!hold && owner.rebasing && !owner.interrupted && same && !v.paused && !v.ended) {
     return { ok: true, paused: false, position: v.currentTime };
@@ -136,11 +180,25 @@ function handoffMessage(msg) {
   // Identity and explicit media events determine ownership, never elapsed time.
   if (owner.interrupted || !same || v.ended || v.mediaKeys || v.volume !== owner.volume ||
       v.playbackRate !== owner.rate || v.paused !== owner.paused ||
-      v.muted !== (owner.feeding || owner.muted)) return { ok: false };
+      v.muted !== (owner.feeding || owner.muted)) {
+    // A hold that cannot pause names its reason so Copy diagnostics shows why
+    // the page kept playing; sampling stays a bare refusal.
+    if (!hold) return { ok: false };
+    return { ok: false, reason: owner.interrupted ? "interrupted" : !same ? "element-changed"
+      : v.mediaKeys ? "protected" : v.ended ? "ended" : v.paused !== owner.paused ? "playback-state"
+        : v.muted !== (owner.feeding || owner.muted) ? "muted" : "volume-or-rate" };
+  }
   // Spend the first correction on a perceptible gap, but keep the original
   // bound for slow seeks and sources which cannot accurately seek.
   const correctable = feeder || (v.seekable?.length > 0 && Number.isFinite(v.duration));
   const tolerance = correctable && owner.samples++ === 0 ? 0.06 : 0.24;
+  // A held launch paused this element before the host started. Sampling can
+  // commit only when the paused position matches the native one; a mismatched
+  // clock keeps the loader (and never resumes the browser element).
+  if (owner.paused && !feeder) {
+    const aligned = v.paused && !v.seeking && Math.abs(msg.position - v.currentTime) <= tolerance;
+    return { ok: true, paused: aligned, position: v.currentTime, muted: owner.muted || v.volume === 0, volume: v.volume };
+  }
   if (!owner.paused && !owner.feeding && (hold || (!v.seeking && Math.abs(msg.position - v.currentTime) <= tolerance))) {
     if (feeder) {
       owner.feeding = true;
@@ -390,19 +448,42 @@ document.addEventListener("__empv_mse_chunk", (event) => {
   }
 });
 
+// chrome.dom.openOrClosedShadowRoot only accepts HTML elements: asking it about
+// an <svg> or <math> node throws ("Error in invocation of
+// dom.openOrClosedShadowRoot(HTMLElement element)"). One inline icon therefore
+// used to abort the whole walk below, which is why every video disappeared on a
+// page built from SVG icons (YouTube) while the MAIN-world hook still saw it.
+function shadowRootOf(el, includeClosed) {
+  try {
+    if (el.shadowRoot) return el.shadowRoot;
+    if (!includeClosed) return null;
+    if (typeof HTMLElement !== "undefined" && !(el instanceof HTMLElement)) return null;
+    return globalThis.chrome?.dom?.openOrClosedShadowRoot?.(el) || el.openOrClosedShadowRoot || null;
+  } catch {
+    return null;
+  }
+}
+
 // Every <video> in the document and in open shadow roots (closed roots are
-// covered by the MAIN-world hook).
+// covered by the MAIN-world hook). Each element is isolated so one hostile node
+// cannot hide the rest of the page.
 function deepVideos(root, out, includeClosed = false) {
   const list = out || [];
   const scope = root || document;
+  let nodes;
   try {
-    for (const el of scope.querySelectorAll("*")) {
-      if (el instanceof HTMLVideoElement) list.push(el);
-      const shadow = el.shadowRoot || (includeClosed && (globalThis.chrome?.dom?.openOrClosedShadowRoot?.(el) || el.openOrClosedShadowRoot));
-      if (shadow) deepVideos(shadow, list, includeClosed);
-    }
+    nodes = scope.querySelectorAll("*");
   } catch {
-    // ignore inaccessible roots
+    return list;
+  }
+  for (const el of nodes) {
+    try {
+      if (el instanceof HTMLVideoElement) list.push(el);
+      const shadow = shadowRootOf(el, includeClosed);
+      if (shadow) deepVideos(shadow, list, includeClosed);
+    } catch {
+      // ignore this node only
+    }
   }
   return list;
 }
@@ -505,12 +586,18 @@ async function requestPlayerGraphs() {
 let lateSubtitleCapture = null;
 
 function deepSubtitleTracks(root = document, out = []) {
+  let nodes;
   try {
-    for (const el of root.querySelectorAll("*")) {
+    nodes = root.querySelectorAll("*");
+  } catch {
+    return out;
+  }
+  for (const el of nodes) {
+    try {
       if (el instanceof HTMLTrackElement) out.push(el);
       if (el.shadowRoot) deepSubtitleTracks(el.shadowRoot, out);
-    }
-  } catch { /* closed or restricted roots are covered by the MAIN-world player hook */ }
+    } catch { /* closed or restricted roots are covered by the MAIN-world player hook */ }
+  }
   return out;
 }
 
@@ -1036,13 +1123,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg.type === "quietOtherMedia") {
-    // Broadcast only in the launching tab. A live MSE relay needs its muted feeder.
-    for (const v of deepVideos(undefined, [], true)) {
-      if (!v.paused && v !== relayFeeder?.v) v.pause();
-    }
-    for (const audio of document.querySelectorAll("audio")) if (!audio.paused) audio.pause();
-    sendResponse({ ok: true });
-    return false;
+    // The launching frame reports what it really stopped. A closed-shadow or
+    // hook-only player (YouTube) is invisible to deepVideos, so the MAIN-world
+    // hook pauses the elements this world cannot reach, and a live MSE relay
+    // feeder keeps streaming because it is the bytes mpv is reading.
+    (async () => {
+      const feeder = relayFeeder && relayFeeder.feeding ? relayFeeder.v : null;
+      const feederSrc = feeder ? (feeder.currentSrc || feeder.src || "") : "";
+      let paused = 0;
+      let known = 0;
+      for (const v of deepVideos(undefined, [], true)) {
+        if (v === feeder) continue;
+        known++;
+        if (!v.paused) { try { v.pause(); paused++; } catch { /* torn down */ } }
+      }
+      for (const audio of document.querySelectorAll("audio")) {
+        if (audio === feeder) continue;
+        known++;
+        if (!audio.paused) { try { audio.pause(); paused++; } catch { /* torn down */ } }
+      }
+      const hook = await hookRequest("pause", feederSrc ? { keepSrc: feederSrc } : {});
+      const hookKnown = Number(hook?.known) || 0;
+      const handled = hookKnown > 0 || known > 0;
+      try {
+        sendResponse({ ok: true, paused: paused + (Number(hook?.paused) || 0), known: known + hookKnown, handled });
+      } catch { /* the caller closed the channel */ }
+    })();
+    return true;
   }
   if (msg.type === "pauseVideos") {
     pauseAllMedia().then(() => sendResponse({ ok: true }));

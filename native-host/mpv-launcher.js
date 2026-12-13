@@ -161,6 +161,50 @@ function downloadBuffer(url, headers, timeoutMs, redirects = 0) {
   });
 }
 
+// YouTube throttles bursts of caption fetches per IP: the same signed
+// /api/timedtext URL answered 429, 200 and 429 again within 1.5 s on one machine,
+// so a single attempt lost every subtitle of the launch. Retry a throttled or
+// cue-less reply a few times with a bounded backoff before dropping the track.
+const SIDECAR_RETRY_DELAYS_MS = [250, 900, 2000];
+
+function retryableSidecarFailure(error) {
+  const message = String((error && error.message) || "");
+  if (/^download failed: (?:429|5\d\d)$/.test(message)) return true;
+  if (message === "timeout") return true;
+  return Boolean(error && typeof error.code === "string");
+}
+
+function sidecarPause(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+// A launch re-fetches the same signed timedtext URLs its page already carried, and
+// repeated clicks hit the same throttle. Keep the converted cue text of the last
+// few successful sidecars for this host process so a second click in the same
+// session still shows captions while YouTube answers 429.
+const SIDECAR_TEXT_CACHE_MAX = 8;
+const sidecarTextCache = new Map();
+
+function cachedSidecarText(url) {
+  const key = String(url || "");
+  if (!key || !sidecarTextCache.has(key)) return "";
+  // Refresh the insertion order so the bounded map evicts the coldest entry.
+  const text = sidecarTextCache.get(key);
+  sidecarTextCache.delete(key);
+  sidecarTextCache.set(key, text);
+  return text;
+}
+
+function rememberSidecarText(url, text) {
+  const key = String(url || "");
+  if (!key || typeof text !== "string" || !text.trim()) return;
+  sidecarTextCache.delete(key);
+  sidecarTextCache.set(key, text);
+  while (sidecarTextCache.size > SIDECAR_TEXT_CACHE_MAX) {
+    sidecarTextCache.delete(sidecarTextCache.keys().next().value);
+  }
+}
+
 // One fixed token per skip so a launch log can say why a caption never became
 // a sidecar without echoing a URL, a query string, a header or a body.
 function subtitleSkipReason(error) {
@@ -193,7 +237,8 @@ function subtitleExtension(text, url) {
   return ".srt";
 }
 
-async function materializeSubtitles(payload, { download = downloadBuffer } = {}) {
+async function materializeSubtitles(payload,
+  { download = downloadBuffer, retryDelaysMs = SIDECAR_RETRY_DELAYS_MS } = {}) {
   const subs = Array.isArray(payload.subtitles) ? payload.subtitles : [];
   const dir = tempSubDir();
   ensureDir(dir);
@@ -228,11 +273,32 @@ async function materializeSubtitles(payload, { download = downloadBuffer } = {})
         for (const { name, value } of normalizeHeaderMap({ ...inherited, ...sub.headers }).values()) {
           headers[name] = value;
         }
-        try {
-          text = (await download(sub.url, headers, 3000)).toString("utf8");
-          converted = convertSubtitle(text, sub.url);
-        } catch (error) {
-          if (!hasInlineVtt(sub) && !canRefresh) throw error;
+        // A caption that already materialized in this session needs no request:
+        // the signed URL is the same one the last launch carried.
+        const cached = cachedSidecarText(sub.url);
+        if (cached) {
+          text = cached;
+          converted = cached;
+        }
+        for (let attempt = 0; cached === ""; attempt++) {
+          const delay = retryDelaysMs[attempt];
+          let failure = null;
+          try {
+            text = (await download(sub.url, headers, 3000)).toString("utf8");
+            converted = convertSubtitle(text, sub.url);
+          } catch (error) {
+            failure = error;
+          }
+          // Only a throttled fetch or a cue-less 200 is worth another request;
+          // a storyboard, a refused URL or a page body stays refused.
+          const retry = delay !== undefined && !hasInlineVtt(sub) && (failure
+            ? retryableSidecarFailure(failure)
+            : !hasDialogue(converted) && !converted.trim().startsWith("<") && !isStoryboardVtt(text));
+          if (delay === undefined || !retry) {
+            if (failure && !hasInlineVtt(sub) && !canRefresh) throw failure;
+            break;
+          }
+          await sidecarPause(delay);
         }
         fromBrowser = hasInlineVtt(sub) && (!hasDialogue(converted) || isStoryboardVtt(text));
       }
@@ -258,6 +324,7 @@ async function materializeSubtitles(payload, { download = downloadBuffer } = {})
         report("empty");
         return null;
       }
+      if (!fromBrowser && isSafeUrl(sub.url)) rememberSidecarText(sub.url, converted);
       const lang = langFromSub(sub, i);
       const ext = fromBrowser ? ".srt" : subtitleExtension(converted, sub.url);
       const dest = path.join(dir, "web-" + crypto.randomUUID() + "." + lang + ext);

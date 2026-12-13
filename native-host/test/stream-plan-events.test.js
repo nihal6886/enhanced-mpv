@@ -7,7 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
-const { launchPlanned, holdFallbackPlayer, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded, attachPlannedSubtitles } = require("../index");
+const { launchPlanned, holdFallbackPlayer, handle, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded, attachPlannedSubtitles } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan, manifestResultFromBody, probeCandidate } = require("../stream-plan");
 const players = require("../players");
@@ -650,6 +650,50 @@ describe("launchPlanned ladder", () => {
       ["seek", "sub-add", "audio-add"].includes(operation) || property === "duration"), []);
   });
 
+  // Live YouTube prewarm: first-frame fired at 978 ms while the window stayed
+  // minimized behind an already-paused tab until split audio attached at
+  // 1713 ms. A page that answered the hold has no live position to align, so the
+  // handoff must offer its first ready frame instead.
+  it("marks a paused handoff so the reveal never waits on live alignment", async () => {
+    const cases = [
+      { overrides: { handoffPaused: true }, loopback: false, expected: "1", minimized: "yes" },
+      { overrides: { handoffPaused: true, handoffLoader: true }, loopback: false, expected: "0", minimized: "no" },
+      { overrides: { handoffPaused: true, handoffFeeder: true }, loopback: true, expected: "0", minimized: "yes" },
+      { overrides: {}, loopback: false, expected: "0", minimized: "yes" },
+    ];
+    for (const { overrides, loopback, expected, minimized } of cases) {
+      const label = JSON.stringify(overrides);
+      const pageUrl = "https://youtu.be/abcdefghijk";
+      const url = "https://video.googlevideo.com/videoplayback";
+      const source = loopback ? "http://127.0.0.1:9000/relay/master.m3u8" : url;
+      const child = new FakeChild();
+      const events = [];
+      let launch = null;
+      const pending = launchPlanned({
+        action: "launchHandoff", handoffSource: source, ...overrides,
+        intent: { pageUrl, candidates: [{ url: source, kind: "youtube-extracted", frameId: 0 }] },
+      }, (event) => events.push(event), {
+        config: {}, findMpv: () => "mpv", sendIpc: async () => ({ error: "success" }),
+        ...(loopback ? { allowLoopback: true } : {}),
+        planOptions: { probe: () => assert.fail("already extracted") },
+        buildPlan: async () => ({
+          primary: entry(source, { kind: "youtube-extracted", headers: {} }), fallbacks: [], subs: [], reasons: [],
+        }),
+        spawn: (bin, args, options) => { launch = { args, options }; return child; },
+      });
+      try {
+        await until(() => launch !== null);
+        assert.equal(launch.options.env.ENHANCED_MPV_HANDOFF_PAUSED, expected, label);
+        assert.ok(launch.args.includes("--window-minimized=" + minimized),
+          "the window stays hidden until the handoff reveals the first frame: " + label);
+        assert.ok(launch.args.includes("--mute=yes"), label);
+      } finally {
+        child.emit("exit", 0);
+        await pending;
+      }
+    }
+  });
+
   it("discards audio and subtitles prepared for a superseded failover rung", async () => {
     const child = new FakeChild();
     const writes = [];
@@ -1261,6 +1305,91 @@ describe("launchPlanned ladder", () => {
     }
   });
 
+  // A browser AudioTrack carries no default flag and reports "und", so the
+  // page's only track must not be mistaken for an explicit language pick: that
+  // silently disabled the prewarm on every YouTube click (measured 9.4 s cold).
+  // Live Brave reported {"id":"140"} with no language at all; the itag used to
+  // read as a dubbed language and dropped the warm entry (8923 ms cold start).
+  for (const selectedAudioTrack of [
+    { id: "und", language: "und", isDefault: false },
+    { id: "140", language: "en", isDefault: true },
+    { id: "140" },
+    { id: "251-1" },
+    { id: "140", language: "" },
+    { id: "140", language: "English" },
+    undefined,
+  ]) {
+    it("consumes the prewarm for a default audio selection (" +
+        String(selectedAudioTrack && selectedAudioTrack.id) + ")", async () => {
+      const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+      const media = "https://video.googlevideo.com/videoplayback";
+      const page = { kind: "page", url: pageUrl, frameId: 0 };
+      const child = new FakeChild();
+      const events = [];
+      const pending = launchPlanned({
+        action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+        ...(selectedAudioTrack ? { selectedAudioTrack } : {}),
+        intent: { pageUrl, candidates: [page] }, ladder: [page],
+      }, (event) => events.push(event), {
+        config: {}, findMpv: () => "mpv", spawn: () => child,
+        sendIpc: async () => ({ error: "success" }),
+        readPrewarm: () => ({ videoUrl: media }),
+      });
+      await until(() => events.some((event) => event.event === "started"));
+      const planned = events.find((event) => event.event === "planned");
+      assert.equal(planned.primary.url, media, "the cached stream must open first");
+      assert.equal(planned.primary.kind, "youtube-extracted");
+      child.emit("exit", 0);
+      await pending;
+    });
+  }
+
+  it("skips the prewarm for an explicit non-default audio language", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const page = { kind: "page", url: pageUrl, frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    const logged = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      selectedAudioTrack: { id: "140", language: "hi", isDefault: false },
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child,
+      sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: (line) => logged.push(line),
+      readPrewarm: () => assert.fail("a dubbed language needs a fresh extraction"),
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.kind, "page");
+    assert.ok(logged.some((line) => line.includes("prewarm miss reason=explicit-audio")),
+      "a cold click names the gate that dropped the entry");
+    child.emit("exit", 0);
+    await pending;
+  });
+
+  it("logs why a click found no prewarm entry", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const page = { kind: "page", url: pageUrl, frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    const logged = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child,
+      sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: (line) => logged.push(line),
+      readPrewarm: () => null,
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    assert.ok(logged.some((line) => line.includes("prewarm miss reason=cold")));
+    child.emit("exit", 0);
+    await pending;
+  });
+
   it("uses a completed prewarm for its page only and keeps the extractor as fallback", async () => {
     const pageUrl = "https://youtu.be/abcdefghijk";
     const media = "https://video.googlevideo.com/videoplayback";
@@ -1284,6 +1413,90 @@ describe("launchPlanned ladder", () => {
     assert.equal(planned.primary.url, media);
     assert.equal(planned.primary.kind, "youtube-extracted");
     assert.equal(planned.fallbackCount, 1);
+  });
+
+  it("joins a running prewarm for a generic extractor page instead of extracting again", async () => {
+    const resolveCache = require("../resolve-cache");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-prewarm-join-"));
+    const pageUrl = "https://vimeo.com/123456";
+    const media = "https://cdn.test/vimeo-123456.mp4";
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    let waited = 0;
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+      cacheOptions: { cacheDir },
+      waitPrewarm: async (url, options) => {
+        waited += 1;
+        assert.equal(url, pageUrl);
+        assert.equal(options.inFlightWaitMs, 2000, "a click never waits out a slow extractor");
+        return { videoUrl: media, headers: {} };
+      },
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    child.emit("exit", 0);
+    await pending;
+    assert.equal(waited, 1, "the in-flight worker was joined, not restarted");
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.url, media);
+    assert.equal(planned.primary.kind, "extracted");
+    assert.equal(resolveCache.readEntry(resolveCache.prewarmKey(pageUrl), { cacheDir }), null,
+      "joining never invents a cache entry");
+  });
+
+  it("routes a cancelPrewarm action to the resolver without trusting its options", async () => {
+    const out = await handle({ action: "cancelPrewarm", url: "https://vimeo.com/555000",
+      killPid: () => assert.fail("the message must not supply a kill helper"),
+      cacheDir: "C:/must-not-be-used" });
+    assert.equal(out.ok, true);
+    assert.equal(out.code, "OK");
+    assert.equal(out.cancelled, false, "no worker was running");
+  });
+
+  it("drops a 403 prewarm entry so the next click extracts again", async () => {
+    const resolveCache = require("../resolve-cache");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-prewarm-403-"));
+    const pageUrl = "https://vimeo.com/403403";
+    const media = "https://cdn.test/vimeo-403403.mp4";
+    const key = resolveCache.prewarmKey(pageUrl);
+    resolveCache.writeEntry(key, { pageUrl, videoUrl: media }, { cacheDir });
+    assert.ok(resolveCache.readEntry(key, { cacheDir }), "the prewarm must exist before the click");
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const children = [];
+    const events = [];
+    const commands = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, currentTime: 12, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv",
+      spawn: (_bin, args) => {
+        commands.push(args);
+        const child = new FakeChild(7000 + children.length);
+        children.push(child);
+        return child;
+      },
+      sendIpc: async () => ({ error: "success" }),
+      cacheOptions: { cacheDir },
+      readPrewarm: (id) => resolveCache.readEntry(id, { cacheDir }),
+      waitPrewarm: async () => {
+        assert.fail("a completed entry needs no wait");
+      },
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    assert.ok(commands[0].includes(media), "the prewarmed stream is opened first");
+    children[0].stderr.emit("data", Buffer.from("[curl] HTTP error 403\n"));
+    children[0].emit("exit", 2);
+    await until(() => events.filter((event) => event.event === "started").length === 2);
+    assert.equal(resolveCache.readEntry(key, { cacheDir }), null,
+      "a signed 403 URL must never be replayed from the cache");
+    children[1].stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":11}\n'));
+    children[1].emit("exit", 0);
+    assert.equal((await pending).ok, true);
   });
 
   for (const warm of [false, true]) {
@@ -2693,6 +2906,52 @@ test("the explicitly picked subtitle wins over the configured language after sub
     },
   });
   assert.ok(calls.some(([op, key, id]) => op === "set_property" && key === "sid" && id === 2));
+});
+
+// Live Brave lost every YouTube caption of a launch on 429s. The same signed
+// /api/timedtext URL answered 429 then 200 then 429 within 1.5 s, so a burst of
+// three tracks made its own throttling worse.
+test("fetches YouTube timedtext tracks one at a time", async () => {
+  const subs = ["en", "en-US", "en-GB"].map((language) => ({
+    url: "https://www.youtube.com/api/timedtext?lang=" + language + "&v=abcdefghijk&fmt=vtt",
+    language,
+  }));
+  let inFlight = 0;
+  let peak = 0;
+  const order = [];
+  const attached = await attachPlannedSubtitles({}, subs, "test", {
+    materializeSubtitles: async ({ subtitles }) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      order.push(subtitles[0].language);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight -= 1;
+      return ["web-" + subtitles[0].language + ".srt"];
+    },
+    sendIpc: async () => ({ error: "success", data: [] }),
+  });
+  assert.equal(peak, 1, "YouTube captions are fetched sequentially");
+  assert.equal(order.length, 3);
+  assert.equal(attached.length, 3);
+});
+
+test("fetches independent sidecars concurrently", async () => {
+  const subs = ["en", "en-US", "en-GB"].map((language) => ({
+    url: "https://subs.test/" + language + ".srt", language,
+  }));
+  let inFlight = 0;
+  let peak = 0;
+  await attachPlannedSubtitles({}, subs, "test", {
+    materializeSubtitles: async ({ subtitles }) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight -= 1;
+      return ["web-" + subtitles[0].language + ".srt"];
+    },
+    sendIpc: async () => ({ error: "success", data: [] }),
+  });
+  assert.ok(peak > 1, "plain sidecars keep the pooled fetch");
 });
 
 test("a failed planned subtitle download reports its bounded reason and uses the track headers", async () => {

@@ -204,6 +204,9 @@ function forgetBrowserReturn(tabId) {
   void owner.frame("forget");
 }
 let playRequest = 0;
+// A frame answers the pre-spawn hold in a few milliseconds, but the port must not
+// wait on a frame that never answers: the plan opens either way.
+const HANDOFF_HOLD_WAIT_MS = 300;
 const LATE_SUBTITLE_WATCH_MS = 9000;
 let lateSubtitleWatchSeq = 0;
 let activeLateSubtitleWatch = null;
@@ -817,6 +820,9 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   // A prewarmed plan belongs to the page that produced it. Drop it so the next
   // click re-probes instead of trusting a manifest this page no longer owns.
   if (staleUrls.length) void nativeSend({ action: "invalidatePrepare", urls: staleUrls.slice(0, 8) });
+  // Speculative extraction is page-scoped too: stop the worker (and its
+  // yt-dlp child) and drop the completed entry before the new route warms.
+  void cancelPrewarmForTab(tabId, { invalidate: true });
   clearTimeout(persistTimers.get(tabId)); persistTimers.delete(tabId);
   persist(tabId);
   return fresh;
@@ -1276,6 +1282,16 @@ function diagnosticLaunch(status) {
       primary: status.planned.primary || null,
       reasons: (Array.isArray(status.planned.reasons) ? status.planned.reasons : []).slice(0, 6).map((r) => String(r).slice(0, 200)),
     } : null,
+    // Did the page stop before the player started? A launch that keeps the tab
+    // playing behind mpv is the one failure mode diagnostics must name.
+    handoff: status.handoff ? {
+      pause: String(status.handoff.pause || "").slice(0, 40),
+      hold: String(status.handoff.hold || "").slice(0, 40),
+      tabPaused: status.handoff.tabPaused === true,
+      // "first-frame" means the page had already stopped, so the player
+      // revealed at its first ready frame instead of aligning to a live clock.
+      reveal: String(status.handoff.reveal || "").slice(0, 20),
+    } : null,
     error: status.error ? String(status.error).slice(0, 200) : null,
     code: status.code ? String(status.code).slice(0, 40) : null,
     stderrTail: diagnosticStderrTail(status.stderrTail),
@@ -1499,6 +1515,22 @@ function audioLanguageKey(value) {
   const language = String(value || "").trim().toLowerCase().replace(/_/g, "-").split(/[.,]/)[0].split("-")[0];
   const aliases = { eng: "en", spa: "es", jpn: "ja", deu: "de", ger: "de", fra: "fr", fre: "fr", rus: "ru", hin: "hi" };
   return aliases[language] || language;
+}
+
+// A browser AudioTrack carries no default flag and reports an undetermined
+// language, so a single page track looks like an explicit pick to the resolver
+// gate: the prewarmed extraction already returns that same track. Only a known,
+// non-default language needs a fresh extraction at click time.
+// YouTube's active track often has no language at all, and then the player's
+// itag ("140", "251-1") is all that is left: an itag is not a language, so it
+// must not turn the page's own track into a dubbed-language pick.
+function explicitAudioSelection(track) {
+  if (!track || track.isDefault === true) return false;
+  const languageTag = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i;
+  const id = String(track.id || "");
+  const source = String(track.language || "").trim() || (languageTag.test(id) ? id : "");
+  const language = audioLanguageKey(source);
+  return /^[a-z]{2,3}$/.test(language) && language !== "und";
 }
 
 function audioTrackMatchScore(candidate, selectedTrack) {
@@ -3293,7 +3325,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         fresh.previousTitleDocuments = state.previousTitleDocuments;
         acceptMediaCapture(fresh, msg, sender, "navigation");
         void persist(tabId);
-        void maybePrewarmYoutubeUrl(url);
+        void maybePrewarmPageUrl(tabId, url);
       }
       sendResponse({ ok: true }); return;
     }
@@ -3304,7 +3336,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const intent = autoPrewarmIntent(tabId, sender.tab, msg.playing === true);
         if (intent.schedule) {
           schedulePrepareHint(tabId);
-          void maybePrewarmYoutubeUrl(sender.tab?.url);
+          void maybePrewarmPageUrl(tabId, sender.tab?.url);
         }
         sendResponse({ ok: true, intentScore: intent.score, scheduled: intent.schedule });
       } else {
@@ -4904,17 +4936,22 @@ function applyLaunchEvent(status, event, at) {
 }
 
 function emitLaunchStatus(next) {
-  launchStatus = next;
+  // The pause notes survive every status replacement, so the stored status and
+  // the popup both carry them.
+  const merged = launchHandoffNotes
+    ? { ...next, handoff: { ...(next.handoff || {}), ...launchHandoffNotes } }
+    : next;
+  launchStatus = merged;
   try {
-    if (chrome.storage && chrome.storage.session) chrome.storage.session.set({ launchStatus: next });
+    if (chrome.storage && chrome.storage.session) chrome.storage.session.set({ launchStatus: merged });
   } catch { /* session storage is best effort */ }
   try {
     if (chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
-      const sent = chrome.runtime.sendMessage({ type: "launchStatus", status: next });
+      const sent = chrome.runtime.sendMessage({ type: "launchStatus", status: merged });
       if (sent && typeof sent.catch === "function") sent.catch(() => {});
     }
   } catch { /* popup may not be open */ }
-  return next;
+  return merged;
 }
 
 function recordLaunchEvent(event) {
@@ -4991,6 +5028,13 @@ function handleLateSubtitleLaunchEvent(watch, port, message) {
 function bindHandoffSource(message, handoff, source) {
   message.action = "launchHandoff";
   if (handoff.loader) message.handoffLoader = true;
+  // The element answered the pause before this player spawned: no live position
+  // is coming, so the host reveals at the first ready frame instead of holding
+  // the window minimized for an alignment a stopped page never provides.
+  if (handoff.holdPaused === true) {
+    message.handoffPaused = true;
+    setLaunchHandoff({ reveal: "first-frame" });
+  }
   message.handoffRate = handoff.rate;
   message.handoffSource = source;
   delete message.url;
@@ -5001,17 +5045,145 @@ function bindHandoffSource(message, handoff, source) {
   }
 }
 
+// The pause outcome travels with the launch status so "Copy diagnostics" names
+// why a page kept playing: auto-play, an acknowledged hold, a refused hold or a
+// tab-wide fallback pause. Notes are kept aside because the status object is
+// replaced once the host port opens.
+let launchHandoffNotes = null;
+
+function setLaunchHandoff(info) {
+  launchHandoffNotes = { ...(launchHandoffNotes || {}), ...info };
+  // The live benchmark runs this file in a bare sandbox with no launch status.
+  if (typeof launchStatus !== "undefined" && launchStatus && typeof launchStatus === "object") {
+    launchStatus.handoff = { ...(launchStatus.handoff || {}), ...info };
+  }
+}
+
+function currentLaunchHandoff() {
+  if (launchHandoffNotes) return launchHandoffNotes;
+  if (typeof launchStatus === "undefined" || !launchStatus) return null;
+  return launchStatus.handoff ? launchStatus.handoff : null;
+}
+
+// Auto-Play off is the one setting that may leave the page playing behind mpv.
+function mayPausePage(handoff, options = {}) {
+  return options.autoPlay !== false && (!handoff || handoff.autoPlay !== false);
+}
+
+// Every non-relay launch replaces this tab's playback, so the page has to stop
+// before the host spawns its player. An armed handoff pauses its own element and
+// reports the outcome (holdPaused/pagePaused); a launch with no handoff at all (a
+// stale sample, a refused arm) pauses the tab here instead of leaving the page
+// playing behind mpv for the whole plan.
+async function pausePageForLaunch(tabId, handoff, options = {}) {
+  if (!mayPausePage(handoff, options)) return "auto-play";
+  if (handoff) {
+    if (handoff.holdPaused === true) return "acknowledged";
+    if (handoff.pagePaused === true) return "tab-paused";
+    // The hold handler pauses the tab itself when the frame refuses, so a
+    // pending hold must not block the plan on a frame that never answers. The
+    // frame itself answers in a few milliseconds, so wait for that bounded
+    // answer: the launch must record the same outcome the hold promise reports
+    // and reveal at the first frame instead of aligning to a stopped page.
+    if (handoff.pageHold) {
+      await awaitPendingHold(handoff);
+      if (handoff.holdPaused === true) return "acknowledged";
+      if (handoff.pagePaused === true) return "tab-paused";
+      return "handoff-pending";
+    }
+    return "no-element";
+  }
+  // A link opened for its own sake (context menu on another page) never takes
+  // this tab's playback, so it leaves the page alone. Everything else takes the
+  // tab over and stops whatever plays there, even when the last probe still
+  // reports paused (the stale sample behind this report).
+  if (options.takeOverTab === false) return "not-owning";
+  if (!Number.isInteger(tabId) || tabId < 0) return "no-tab";
+  await quietOtherMedia(tabId);
+  setLaunchHandoff({ tabPaused: true });
+  bgLog("launch pause fallback tab=" + tabId + " handoff=" + Boolean(handoff));
+  return "tab-paused";
+}
+
+// A hold the frame never answers would otherwise leave the page running: once
+// the player has started, pause the tab unless the element already acknowledged.
+// Only a launch that owns this tab's playback is allowed to (a link opened for
+// its own sake is not), and Auto-Play off never pauses.
+async function pausePageAfterStart(tabId, handoff) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  if (handoff && (handoff.holdPaused === true || handoff.pagePaused === true)) return;
+  const planned = currentLaunchHandoff();
+  if (!planned || planned.ownsTab !== true) return;
+  await quietOtherMedia(tabId);
+  if (handoff) handoff.pagePaused = true;
+  setLaunchHandoff({ tabPaused: true });
+}
+
 // Extraction can take seconds. Pause the armed element once, keep rollback
-// available, and reuse its acknowledgment when mpv is ready to reveal.
-function holdPageHandoff(handoff, message) {
-  const coldPage = message.event === "planned" && message.primary?.kind === "page";
+// available, and reuse its acknowledgment when mpv is ready to reveal. The
+// forced path runs before any non-relay launch, so an MSE page that fell back
+// to its page or a direct URL never keeps streaming behind mpv. A muted relay
+// feeder is unmuted and paused by the same frame request.
+function holdPageHandoff(handoff, message, force = false) {
+  const coldPage = force || (message.event === "planned" && !handoff.feeder);
   const pageFailover = message.event === "failover" && message.pageFallback && message.handoffEligible;
-  if ((!coldPage && !pageFailover) || handoff.autoPlay === false || handoff.feeder || handoff.pageHold || handoff.sampled) return;
-  handoff.loader = true;
+  if ((!coldPage && !pageFailover) || handoff.autoPlay === false || handoff.pageHold || handoff.sampled) {
+    if (coldPage || pageFailover) {
+      // A repeat forced hold used to rewrite a settled note as "pending", so
+      // diagnostics claimed the pause was outstanding after it was acknowledged.
+      const known = String((launchHandoffNotes && launchHandoffNotes.hold) || "");
+      if (known !== "paused" && known !== "auto-play" && !known.startsWith("refused")) {
+        setLaunchHandoff({ hold: handoff.autoPlay === false ? "auto-play"
+          : handoff.holdPaused === true ? "paused" : handoff.pageHold ? "pending" : "sampled" });
+      }
+    }
+    return;
+  }
+  const fromFeeder = handoff.feeder === true;
+  if (fromFeeder) handoff.feeder = false;
+  const kind = String(message.primary?.kind || "").toLowerCase();
+  // Extractor/page rungs need the loader path; a direct stream keeps the
+  // normal sample/commit alignment even though the element was paused early.
+  if (message.event === "failover" || fromFeeder || kind === "page" || kind === "ytdlp") {
+    handoff.loader = true;
+  }
+  setLaunchHandoff({ hold: "requested" });
   handoff.pageHold = handoff.frame("hold").then((state) => {
-    if (!state?.ok || state.paused !== true || !Number.isFinite(state.position)) handoff.release("cancel");
+    if (state?.ok && state.paused === true && Number.isFinite(state.position)) {
+      handoff.holdPaused = true;
+      setLaunchHandoff({ hold: "paused" });
+      return state;
+    }
+    handoff.holdPaused = false;
+    // The frame refused the hold (the player swapped its source or restarted),
+    // so ownership is gone: fall back to a plain tab-wide pause. A page that
+    // keeps playing through the whole cold launch is unpaused background
+    // audio behind the player that replaced it. Release before the pause so a
+    // port opened since then is not torn down as HANDOFF_CANCELLED.
+    handoff.pagePaused = true;
+    setLaunchHandoff({
+      hold: state?.reason ? "refused:" + String(state.reason).slice(0, 18) : "refused",
+      tabPaused: true,
+    });
+    handoff.release("cancel");
+    if (handoff.tabId != null) void quietOtherMedia(handoff.tabId);
     return state;
   });
+}
+
+// A pending hold is answered by the frame, not by the port. Await it briefly so
+// the launch records the same outcome diagnostics already shows as "paused".
+async function awaitPendingHold(handoff) {
+  if (!handoff || handoff.holdPaused === true) return handoff?.holdPaused === true;
+  if (!handoff.pageHold) return false;
+  let timer = null;
+  try {
+    await Promise.race([handoff.pageHold,
+      new Promise((resolve) => { timer = setTimeout(resolve, HANDOFF_HOLD_WAIT_MS); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return handoff.holdPaused === true;
 }
 
 // Only one frame sample can be in flight. Align in mpv time, but retain
@@ -5057,7 +5229,7 @@ function beginHandoff(tabId, frameId, src) {
   const frame = (op, position, rate) => chrome.tabs.sendMessage(tabId,
     { type: "playbackHandoff", op, id, src: owner.src, position, rate }, { frameId }).catch(() => null);
   const owner = {
-    id, src, frameId, frame, corrections: 0, busy: false, committing: false,
+    id, src, frameId, tabId, frame, corrections: 0, busy: false, committing: false,
     current: () => pendingHandoffs.get(tabId) === owner,
     release(op) {
       if (!owner.current()) return;
@@ -5071,11 +5243,29 @@ function beginHandoff(tabId, frameId, src) {
   return owner;
 }
 
-// tabs.sendMessage without frameId reaches every content frame in this tab.
+// tabs.sendMessage without a frameId resolves with the FIRST frame that answers,
+// so any subframe ack used to swallow frame 0's pause and the player kept
+// streaming behind mpv (a YouTube player lives in frame 0 only). Ask frame 0 and
+// judge the outcome on its answer alone; sibling frames are quieted afterwards.
 async function quietOtherMedia(tabId) {
-  try {
-    if ((await chrome.tabs.sendMessage(tabId, { type: "quietOtherMedia" }))?.ok) return;
-  } catch { /* A tab can predate the current content script. */ }
+  if (!Number.isInteger(tabId) || tabId < 0) return false;
+  const quiet = async (target) => {
+    try {
+      return await chrome.tabs.sendMessage(tabId, { type: "quietOtherMedia" }, target);
+    } catch {
+      // A tab can predate the current content script, or the frame is gone.
+      return null;
+    }
+  };
+  const launching = await quiet({ frameId: 0 });
+  const handled = Boolean(launching && launching.ok === true &&
+    (launching.handled === true || Number(launching.paused) > 0));
+  if (handled) {
+    // A subframe player (an embedded trailer or a floating preview) goes quiet
+    // too, but its answer never decides whether frame 0 stopped.
+    void quiet(undefined);
+    return true;
+  }
   try {
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
@@ -5084,6 +5274,7 @@ async function quietOtherMedia(tabId) {
       },
     });
   } catch { /* Restricted frames cannot be controlled. */ }
+  return false;
 }
 
 // Opens the connectNative launch port and resolves as soon as playback has
@@ -5197,6 +5388,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             action: "handoffControl", op, launchId: handoff.launchId, ...data,
           });
           if (message.stage === "committed" && handoff.committing) {
+            if (mseAttempt) { mseAttempt.keepHandoff = false; mseAttempt.fallbackPending = false; }
             try { control("finish"); } catch { handoff.release("cancel"); return; }
             if (page?.nowPlaying?.frameId === handoff.frameId) {
               page.nowPlaying.paused = !handoff.feeder;
@@ -5242,11 +5434,18 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           const status = recordLaunchEvent(message);
           if (message.event === "started") {
             if (retryPayload?.loaderOnly && activeLaunchPort === port) void quietOtherMedia(plannedTabId);
+            // A frame that never answered its hold must not keep streaming
+            // behind the player that just started.
+            if (!mseAttempt && activeLaunchPort === port) void pausePageAfterStart(plannedTabId, handoff);
             if (!mseAttempt && !handoff) settle({ result: { ok: true, error: null, code: "OK", pid: Number(message.pid) || null, planned: true, command: [] } });
           } else if (message.event === "first-frame") {
             settle({ result: { ok: true, error: null, code: "OK", planned: true, firstFrameMs: status.firstFrameMs, command: [] } });
           } else if (message.event === "failed") {
             const wasSettled = settled;
+            // A relay that fails before the transfer commits is allowed to
+            // fall back to its page. Keep the handoff alive for that retry; a
+            // loss after the player was ours rolls the browser back instead.
+            if (mseAttempt && handoff && !wasSettled) mseAttempt.fallbackPending = true;
             closePort();
             if (mseAttempt) stopMseRelay(plannedTabId, mseAttempt);
             pruneTabAfterLaunch(plannedTabId, "failed");
@@ -5305,7 +5504,11 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           recordLaunchEvent({ event: "ended", code: null, cause: "host-lost" });
           pruneTabAfterLaunch(plannedTabId, "host-lost");
         }
-        handoff?.release("cancel");
+        // Own the fallback only while launchPlanDispatch is retrying. Once the
+        // initial relay attempt has settled, a disconnect is a real rollback.
+        if (!(mseAttempt && mseAttempt.keepHandoff && mseAttempt.fallbackPending)) {
+          handoff?.release("cancel");
+        }
       });
     }
     timer = setTimeout(() => {
@@ -5389,7 +5592,8 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
       : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : null));
   let abort;
   const aborted = new Promise((resolve) => { abort = () => resolve(null); });
-  const attempt = { frameId: activeFrameId, port: null, token: null, cancelled: false, abort, prefix: [], prefixSize: 0 };
+  const attempt = { frameId: activeFrameId, port: null, token: null, cancelled: false, abort, prefix: [], prefixSize: 0,
+    keepHandoff: Boolean(handoff), fallbackPending: false };
   activeMseTabs.set(tabId, attempt);
   const ownsRelay = () => activeMseTabs.get(tabId) === attempt;
   const cleanup = () => stopMseRelay(tabId, attempt);
@@ -5528,8 +5732,9 @@ async function recoverCapturedLadder(payload) {
   return { ...payload, ...refreshed };
 }
 
-async function launchPlanDispatch(payload, handoff = null) {
+async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   cancelLateSubtitleWatch();
+  launchHandoffNotes = null;
   const youtube = isYoutubeVideoPage(payload.pageUrl);
   const playable = payload.candidates?.some((item) => item.kind !== "page" && item.kind !== "ytdlp" &&
     !isAudioCandidateItem(item) && !isProbeNoise(item.url) &&
@@ -5546,12 +5751,19 @@ async function launchPlanDispatch(payload, handoff = null) {
   if (!pageRoute) payload = await recoverCapturedLadder(payload);
   const mseResult = pageRoute || payload.loaderOnly ? null : await tryMseFallbackLaunch(payload && payload.tabId, payload, handoff);
   if (mseResult === MSE_LAUNCH_CANCELLED) {
+    handoff?.release("cancel");
     return { ok: false, error: "Launch superseded", code: "LAUNCH_SUPERSEDED", command: [] };
   }
-  if (mseResult?.ok || (handoff && mseResult)) return mseResult;
+  if (mseResult?.ok) return mseResult;
   if (mseResult) {
+    // A relay that died after its handshake still owns a muted browser feeder.
+    // Recover the page's live ladder and run the normal non-relay launch; the
+    // forced hold below flips that feeder to paused before mpv is spawned.
+    if (!handoff || !handoff.current() || mseResult.code === "HANDOFF_CANCELLED") {
+      handoff?.release("cancel");
+      return mseResult;
+    }
     payload = await recoverCapturedLadder(payload);
-    if (!hasRelayableCandidate(payload) && !isYtdlPage(payload.pageUrl)) return mseResult;
   }
   const freshness = handoff || pageRoute || payload.loaderOnly ? {} : await refreshStaleCandidate(payload);
   if (freshness.player) return launchRefreshedPlayer(payload, freshness.player);
@@ -5559,7 +5771,12 @@ async function launchPlanDispatch(payload, handoff = null) {
   planMessage.requirePlan = true;
   if (pageRoute || freshness.pageLaunch || !planMessage.intent.candidates.length) {
     const page = { url: payload.pageUrl, kind: "page", start: payload.startTime };
-    if (youtube && !payload.forcePageUrl && (!payload.selectedAudioTrack || payload.selectedAudioTrack.isDefault)) {
+    // Any eligible extractor page can consume a completed background resolve,
+    // including an explicit page route (forcePageUrl only rejects captured
+    // media URLs) and a page whose own track is language-tagged. Explicit
+    // non-default audio still needs a fresh extraction, so skip the cache.
+    if (explicitAudioSelection(payload.selectedAudioTrack) === false &&
+        prewarmPageUrl(payload.pageUrl)) {
       planMessage.usePrewarm = true;
     }
     planMessage.ladder = [page];
@@ -5573,13 +5790,40 @@ async function launchPlanDispatch(payload, handoff = null) {
     planMessage.intent.allowLateSubtitles = true;
     lateWatch = armLateSubtitleWatch(payload, planMessage);
   }
+  let handoffCandidate = null;
   if (handoff) {
     if (!handoff.current()) return { ok: false, code: "LAUNCH_SUPERSEDED" };
     const candidate = planMessage.intent.candidates.find((item) => item.url === handoff.src) ||
       planMessage.intent.candidates.find((item) => item.frameId === handoff.frameId);
-    if (!candidate) return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected frame changed." };
-    bindHandoffSource(planMessage, handoff, candidate.url);
+    if (!candidate) {
+      handoff.release("cancel");
+      return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected frame changed." };
+    }
+    // Any launch that does not use the MSE relay owns the browser element.
+    // Pause (or unmute then pause) before the host spawns its player.
+    holdPageHandoff(handoff, { event: "planned", primary: planMessage.intent.candidates[0] }, true);
+    handoffCandidate = candidate;
   }
+  // A launch with no handoff (no live sample, a stale arm) still replaces this
+  // tab's playback, so the page is paused here instead of left playing behind
+  // mpv for the whole plan.
+  const ownsTab = launchOptions.takeOverTab !== false && mayPausePage(handoff, launchOptions);
+  let pauseReason = await pausePageForLaunch(payload.tabId, handoff, launchOptions);
+  // A hold refused while the pause was running still paused the tab, so that
+  // launch continues; only a handoff released by someone else is superseded.
+  if (handoff && handoff.pagePaused === true) pauseReason = "tab-paused";
+  setLaunchHandoff({ pause: pauseReason, ownsTab });
+  bgLog("launch pause=" + pauseReason + " tab=" + String(payload.tabId) + " handoff=" + Boolean(handoff));
+  // Waiting out the hold means a refusal can land before the port exists, so the
+  // end-of-stream teardown that used to catch it never opens. The frame is gone
+  // either way: a refused hold has already paused the tab, and there is no owner
+  // left to hand the player to.
+  if (handoff && !handoff.current()) {
+    return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected frame changed." };
+  }
+  // Bind after the pause outcome is known: an acknowledged hold tells the host
+  // to reveal at the first ready frame instead of aligning to a stopped page.
+  if (handoff && handoffCandidate) bindHandoffSource(planMessage, handoff, handoffCandidate.url);
   const outcome = await openLaunchPort(planMessage, payload, null, lateWatch, handoff);
   if (handoff) {
     if (!outcome?.result?.ok) handoff.release("cancel");
@@ -5692,7 +5936,7 @@ async function injectOpenTabs() {
   try {
     const tabs = await chrome.tabs.query({});
     await Promise.allSettled(tabs.filter(tab => Number.isInteger(tab.id)).map(tab => {
-      if (tab.active) void maybePrewarmYoutubeUrl(tab.url);
+      if (tab.active) void maybePrewarmPageUrl(tab.id, tab.url);
       return injectTabContentScripts(tab.id);
     }));
   } catch { /* browser startup may not have tabs available yet */ }
@@ -5737,6 +5981,10 @@ async function launch(tab, url, action, extra) {
   await sessionRestorePromise;
   if (tab && Number.isInteger(tab.id)) flushPersist(tab.id);
   const settings = chrome.storage.sync.get(["extension", "autoPlay"]);
+  // Auto-Play off leaves the page playing by design, so the pre-launch pause
+  // needs the setting even when no handoff was armed for this click.
+  const autoPlayEnabled = Promise.resolve(settings)
+    .then((config) => !config || config.autoPlay !== false).catch(() => true);
   // Prime the exact selected URL alongside frame discovery. Other candidates
   // share the same in-flight lookup in cookiesForUrl.
   if (extra?.candidate?.url) void cookiesForUrl(extra.candidate.url).catch(() => {});
@@ -5904,7 +6152,10 @@ async function launch(tab, url, action, extra) {
   let result = null;
 
   if (payload.action === "play") {
-    try { result = await launchPlanDispatch(payload, owner); }
+    try {
+      result = await launchPlanDispatch(payload, owner,
+        { autoPlay: await autoPlayEnabled, takeOverTab: !independentLink });
+    }
     finally { if (owner?.current()) owner.release("cancel"); }
   } else if (payload.action === "queue") {
     // The plan path always starts playback, so queueing keeps the thin host.
@@ -5986,15 +6237,19 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   audioRecoveryInFlight.forEach((_, key) => {
     if (key.startsWith(tabId + "|")) audioRecoveryInFlight.delete(key);
   });
+  // The tab is gone, so its speculative worker has no consumer. Cancel it
+  // without invalidating a cache entry another tab may still use.
+  void cancelPrewarmForTab(tabId);
 });
 
-const prewarmedYoutubeVideos = new Map();
-const YOUTUBE_PREWARM_REFRESH_MS = 5 * 60 * 1000;
-
-chrome.tabs.onActivated?.addListener(({ tabId }) => {
-  void chrome.tabs.get(tabId).then((tab) => maybePrewarmYoutubeUrl(tab?.url)).catch(() => {});
-});
-const prewarmYoutubeInFlight = new Set();
+const PREWARM_REFRESH_MS = 5 * 60 * 1000;
+const PREWARM_MAX_PAGES = 200;
+const PREWARM_URLS_PER_TAB = 6;
+const prewarmedPages = new Map();
+const prewarmPagesInFlight = new Set();
+const prewarmPageTokens = new Map();
+const prewarmUrlsByTab = new Map();
+const prewarmCancelByTab = new Map();
 
 function youtubeVideoIdFromUrl(value) {
   try {
@@ -6007,30 +6262,149 @@ function youtubeVideoIdFromUrl(value) {
   }
 }
 
-async function maybePrewarmYoutubeUrl(url) {
-  const videoId = youtubeVideoIdFromUrl(url);
-  if (!videoId || (prewarmedYoutubeVideos.get(videoId) || 0) > Date.now() || prewarmYoutubeInFlight.has(videoId)) {
-    return { ok: true, skipped: true };
-  }
-  prewarmYoutubeInFlight.add(videoId);
+// The extension only needs a stable local key; the host hashes the same shape
+// into its cache file name. Fragments and campaign parameters never identify
+// different media.
+function normalizePrewarmPageUrl(value) {
+  const videoId = youtubeVideoIdFromUrl(value);
+  if (videoId) return "youtube:" + videoId;
   try {
-
-    prewarmedYoutubeVideos.delete(videoId);
-    prewarmedYoutubeVideos.set(videoId, Date.now() + YOUTUBE_PREWARM_REFRESH_MS);
-    if (prewarmedYoutubeVideos.size > 200) {
-      const oldest = prewarmedYoutubeVideos.keys().next().value;
-      prewarmedYoutubeVideos.delete(oldest);
+    const url = new URL(value);
+    if (!/^https?:$/i.test(url.protocol)) return "";
+    url.hash = "";
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(?:utm_.+|fbclid|gclid|igshid|si|feature|pp|ref|ref_src)$/i.test(key)) url.searchParams.delete(key);
     }
-    bgLog("thin prewarm youtube videoId=" + videoId);
-    const res = await nativeSend({ action: "prewarm", url, videoId });
+    url.hostname = url.hostname.toLowerCase().replace(/^www\./, "");
+    url.searchParams.sort();
+    return url.toString();
+  } catch {
+    return "";
+  }
+}
+
+const PREWARM_PAGE_PATTERNS = [
+  ["vimeo.com", /^\/(?:\d+|channels\/[^/]+\/\d+|groups\/[^/]+\/videos\/\d+|showcase\/\d+\/video\/\d+)(?:\/|$)/i],
+  ["twitch.tv", /^\/(?:videos\/\d+|[\w-]+\/(?:video\/\d+|clip\/[\w-]+)|clip\/[\w-]+)(?:\/|$)/i],
+  ["reddit.com", /^\/r\/[^/]+\/comments\/[\w-]+/i],
+  ["x.com", /^\/[^/]+\/status(?:es)?\/\d+/i],
+  ["twitter.com", /^\/[^/]+\/status(?:es)?\/\d+/i],
+  ["tiktok.com", /^\/(?:@[^/]+\/video\/\d+|v\/\d+|embed\/\d+)(?:\/|$)/i],
+  ["instagram.com", /^\/(?:p|reel|reels|tv)\/[\w-]+/i],
+  ["dailymotion.com", /^\/video\/[\w-]+/i],
+  ["bilibili.com", /^\/video\/(?:bv[\w]+|av\d+)/i],
+  ["soundcloud.com", /^\/[\w-]+\/[\w-]+/i],
+  ["nicovideo.jp", /^\/watch\/(?:sm|nm|so)?\d+/i],
+  ["niconico.jp", /^\/watch\/(?:sm|nm|so)?\d+/i],
+];
+
+// A watch page is the only thing worth extracting ahead of a click. Channel,
+// search, home and feed URLs stay cold so a normal browsing tab never spawns
+// yt-dlp.
+function prewarmPageUrl(value) {
+  const raw = String(value || "").trim();
+  if (!raw || !isYtdlPage(raw)) return "";
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "";
+  }
+  if (!/^https?:$/i.test(url.protocol) || youtubeVideoIdFromUrl(raw)) return raw;
+  const host = url.hostname.replace(/^www\./, "").toLowerCase();
+  if (host === "vm.tiktok.com" || host === "vt.tiktok.com" || host === "dai.ly") {
+    return url.pathname.replace(/\/+$/, "") ? raw : "";
+  }
+  const path = url.pathname.replace(/\/+$/, "");
+  if (!path || path === "/") return "";
+  if (host === "soundcloud.com" && /^\/(?:discover|stream|you|charts|upload|search|tags)(?:\/|$)/i.test(path)) {
+    return "";
+  }
+  for (const [suffix, pattern] of PREWARM_PAGE_PATTERNS) {
+    if ((host === suffix || host.endsWith("." + suffix)) && pattern.test(path)) return raw;
+  }
+  return "";
+}
+
+function prewarmUrlSharedByOtherTab(tabId, url) {
+  for (const [otherTabId, urls] of prewarmUrlsByTab) {
+    if (otherTabId !== tabId && urls.has(url)) return true;
+  }
+  return false;
+}
+
+function cancelPrewarmForTab(tabId, { invalidate = false } = {}) {
+  const urls = prewarmUrlsByTab.get(tabId);
+  prewarmUrlsByTab.delete(tabId);
+  const previous = prewarmCancelByTab.get(tabId) || Promise.resolve();
+  const next = previous.catch(() => null).then(async () => {
+    for (const url of urls || []) {
+      // Another tab still shows this page: its worker and its completed entry
+      // belong to that tab now, so closing this one kills neither.
+      if (prewarmUrlSharedByOtherTab(tabId, url)) continue;
+      const key = normalizePrewarmPageUrl(url);
+      if (key) {
+        prewarmedPages.delete(key);
+        prewarmPagesInFlight.delete(key);
+        prewarmPageTokens.delete(key);
+      }
+      await nativeSend({ action: "cancelPrewarm", url, ...(invalidate ? { invalidate: true } : {}) });
+    }
+  });
+  prewarmCancelByTab.set(tabId, next);
+  void next.finally(() => {
+    if (prewarmCancelByTab.get(tabId) === next) prewarmCancelByTab.delete(tabId);
+  });
+  return next;
+}
+
+async function maybePrewarmPageUrl(tabId, url, { force = false } = {}) {
+  const page = prewarmPageUrl(url);
+  if (!page) return { ok: true, skipped: true, reason: "not_media_page" };
+  const key = normalizePrewarmPageUrl(page);
+  if (!key) return { ok: true, skipped: true, reason: "not_media_page" };
+  const owned = Number.isInteger(tabId) && tabId >= 0;
+  if (owned) {
+    const pendingCancel = prewarmCancelByTab.get(tabId);
+    if (pendingCancel) await pendingCancel.catch(() => null);
+    // Record the page before the dedupe return: closing this tab must not
+    // cancel a worker another tab is still showing the same page for.
+    let urls = prewarmUrlsByTab.get(tabId);
+    if (!urls) prewarmUrlsByTab.set(tabId, urls = new Set());
+    urls.add(page);
+    while (urls.size > PREWARM_URLS_PER_TAB) urls.delete(urls.values().next().value);
+  }
+  if (!force && (prewarmPagesInFlight.has(key) || (prewarmedPages.get(key) || 0) > Date.now())) {
+    return { ok: true, skipped: true, reason: "already_warm" };
+  }
+  const token = {};
+  prewarmPageTokens.set(key, token);
+  prewarmPagesInFlight.add(key);
+  prewarmedPages.delete(key);
+  prewarmedPages.set(key, Date.now() + PREWARM_REFRESH_MS);
+  while (prewarmedPages.size > PREWARM_MAX_PAGES) {
+    prewarmedPages.delete(prewarmedPages.keys().next().value);
+  }
+  const videoId = youtubeVideoIdFromUrl(page);
+  bgLog("thin prewarm page=" + (videoId || key.slice(0, 10)));
+  try {
+    const res = await nativeSend({ action: "prewarm", url: page, ...(videoId ? { videoId } : {}) });
+    if ((!res || !res.ok) && prewarmPageTokens.get(key) === token) prewarmedPages.delete(key);
     if (!res || !res.ok) {
-      bgLog("thin prewarm failed videoId=" + videoId + " error=" + String((res && res.error) || "unknown"));
+      bgLog("thin prewarm failed key=" + key.slice(0, 10) + " error=" + String((res && res.error) || "unknown"));
     }
     return res;
   } finally {
-    prewarmYoutubeInFlight.delete(videoId);
+    if (prewarmPageTokens.get(key) === token) {
+      prewarmPageTokens.delete(key);
+      prewarmPagesInFlight.delete(key);
+    }
   }
 }
+
+chrome.tabs.onActivated?.addListener(({ tabId }) => {
+  void chrome.tabs.get(tabId).then((tab) => maybePrewarmPageUrl(tabId, tab?.url)).catch(() => {});
+});
 
 // A reload (F5 / location.reload) reports status "loading" for the URL the tab
 // already shows. It starts a new document, exactly like a cross-origin hop.
@@ -6070,7 +6444,7 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   }
   const tabUrl = (change && change.url) || (tab && tab.url) || "";
   if (tabUrl) {
-    void maybePrewarmYoutubeUrl(tabUrl);
+    void maybePrewarmPageUrl(tabId, tabUrl);
   }
   if (change.title) {
     const s = getState(tabId);

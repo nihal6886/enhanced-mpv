@@ -105,6 +105,48 @@ function extractVideoId(input) {
   return sanitizeVideoId(raw);
 }
 
+// The prewarm cache must also cover extractor sites that have no video id in
+// their URL (Vimeo, Twitch, Reddit, ...). One URL, one key: strip only
+// fragments and campaign parameters that never identify different media.
+const PREWARM_DROP_PARAM_RE =
+  /^(?:utm_.+|fbclid|gclid|igshid|si|feature|pp|ref|ref_src)$/i;
+
+function normalizePrewarmUrl(input) {
+  const raw = String(input || "").trim();
+  if (!raw) return "";
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return raw;
+  }
+  if (!/^https?:$/i.test(parsed.protocol)) return "";
+  parsed.hash = "";
+  const drop = [];
+  for (const key of parsed.searchParams.keys()) {
+    if (PREWARM_DROP_PARAM_RE.test(key)) drop.push(key);
+  }
+  for (const key of drop) parsed.searchParams.delete(key);
+  parsed.hostname = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  parsed.searchParams.sort();
+  return parsed.toString();
+}
+
+// YouTube keeps its video id so the existing cache files and canonical page
+// URLs stay valid. Every other supported extractor page gets a stable hashed
+// key. Direct media URLs are never prewarm pages.
+function prewarmKey(input) {
+  const raw = String(input || "").trim();
+  if (!raw) return null;
+  const videoId = extractVideoId(raw);
+  if (videoId) return videoId;
+  if (!/^https?:\/\//i.test(raw) || !isSafeUrl(raw) || !ytdlSupported(raw)) return null;
+  if (DIRECT_STREAM_RE.test(raw)) return null;
+  const normalized = normalizePrewarmUrl(raw);
+  if (!normalized) return null;
+  return "u_" + crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 40);
+}
+
 function canonicalYouTubeUrl(input, videoId) {
   if (input && /^https?:\/\//i.test(String(input)) && isSafeUrl(input)) {
     return String(input).trim();
@@ -864,6 +906,19 @@ async function waitForInFlight(videoId, waitMs = IN_FLIGHT_WAIT_MS, options = {}
   return readEntry(videoId, options);
 }
 
+// A click that finds a running prewarm joins its lock instead of starting a
+// second extraction. The wait is bounded so a slow extractor cannot hold the
+// launch; callers fall back to the page URL (and a fresh yt-dlp) on timeout.
+async function waitForPrewarmEntry(input, options = {}) {
+  const key = prewarmKey(input);
+  if (!key) return null;
+  const entry = readEntry(key, options);
+  if (entry) return entry;
+  if (!hasActiveLock(key, options)) return null;
+  const waitMs = Number.isFinite(options.inFlightWaitMs) ? options.inFlightWaitMs : IN_FLIGHT_WAIT_MS;
+  return waitForInFlight(key, waitMs, options);
+}
+
 function killProcessTree(child, platform = process.platform) {
   if (!child) return;
   if (platform === "win32" && child.pid) {
@@ -882,6 +937,66 @@ function killProcessTree(child, platform = process.platform) {
   } catch {
     // process already exited
   }
+}
+
+function terminatePid(pid, platform = process.platform) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  // Windows needs taskkill /T so a detached worker's yt-dlp grandchild dies
+  // with it; SIGKILL alone only ends the worker.
+  let killed = false;
+  if (platform === "win32") {
+    try {
+      const result = spawnSync("taskkill", ["/T", "/F", "/PID", String(num)], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 3000,
+      });
+      killed = Boolean(result && result.status === 0);
+    } catch {
+      // fall through to process.kill
+    }
+  }
+  try {
+    process.kill(num, "SIGKILL");
+    return true;
+  } catch {
+    // taskkill already ended it: the pid is gone, which is the goal.
+    return killed;
+  }
+}
+
+// Navigation or tab close makes a speculative extraction worthless. Kill the
+// worker and its yt-dlp child, then release the lock so a new page can start
+// without waiting out LOCK_STALE_MS. A completed entry is left alone: another
+// tab may still use it and it is bounded by its own expiry.
+function cancelPrewarm(input, options = {}) {
+  const key = prewarmKey(input);
+  if (!key) return { ok: true, error: null, code: "OK", cancelled: false, command: [] };
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  const lock = readLock(key, { ...options, cacheDir });
+  const invalidated = options.invalidate === true ? deleteEntry(key, { ...options, cacheDir }) : false;
+  if (!lock) {
+    return { ok: true, error: null, code: "OK", cancelled: false, invalidated, command: [] };
+  }
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const staleMs = Number.isFinite(options.lockStaleMs) ? options.lockStaleMs : LOCK_STALE_MS;
+  if (isLockStale(lock, now, staleMs, options.pidAliveFn || isPidAlive)) {
+    releaseLock(key, { ...options, cacheDir });
+    return { ok: true, error: null, code: "OK", cancelled: false, invalidated, command: [] };
+  }
+  const killPid = options.killPid || ((pid) => terminatePid(pid, options.platform));
+  let killed = 0;
+  for (const pid of [lock.ytdlpPid, lock.pid]) {
+    if (!pid) continue;
+    try {
+      if (killPid(pid) === true) killed += 1;
+    } catch {
+      // A process that already exited is not a failure.
+    }
+  }
+  releaseLock(key, { ...options, cacheDir });
+  return { ok: true, error: null, code: "OK", cancelled: true, killed, invalidated, command: [] };
 }
 
 function runSingleYtDlp(pageUrl, rawArgs, options = {}) {
@@ -1014,12 +1129,14 @@ function workerCommandArgs(videoId, pageUrl, cacheDir) {
 }
 
 async function prewarm(urlOrId, options = {}) {
-  const videoId = extractVideoId(urlOrId);
-  if (!videoId) {
-    return { ok: true, error: null, code: "OK", skipped: true, reason: "not_youtube", command: [] };
+  const raw = String(urlOrId || "").trim();
+  const videoId = extractVideoId(raw);
+  const cacheKey = prewarmKey(raw);
+  if (!cacheKey) {
+    return { ok: true, error: null, code: "OK", skipped: true, reason: "not_eligible", command: [] };
   }
   const cacheDir = options.cacheDir || defaultCacheDir();
-  const existing = readEntry(videoId, { ...options, cacheDir });
+  const existing = readEntry(cacheKey, { ...options, cacheDir });
   if (existing) {
     return {
       ok: true,
@@ -1027,15 +1144,16 @@ async function prewarm(urlOrId, options = {}) {
       code: "OK",
       cached: true,
       alreadyWarm: true,
-      videoId,
+      ...(videoId ? { videoId } : {}),
+      cacheKey,
       expiresAt: existing.expiresAt,
       command: [],
     };
   }
 
-  const pageUrl = canonicalYouTubeUrl(urlOrId, videoId);
+  const pageUrl = canonicalYouTubeUrl(raw, videoId || cacheKey);
   const startedAt = Date.now();
-  const lock = acquireLock(videoId, { state: "starting", pageUrl }, { ...options, cacheDir, now: startedAt });
+  const lock = acquireLock(cacheKey, { state: "starting", pageUrl }, { ...options, cacheDir, now: startedAt });
   if (!lock.acquired) {
     return {
       ok: true,
@@ -1043,42 +1161,44 @@ async function prewarm(urlOrId, options = {}) {
       code: "OK",
       inFlight: true,
       deduped: true,
-      videoId,
+      ...(videoId ? { videoId } : {}),
+      cacheKey,
       command: [],
     };
   }
 
   if (typeof options.resolveFn === "function") {
     try {
-      const resolved = await options.resolveFn(pageUrl, videoId);
+      const resolved = await options.resolveFn(pageUrl, cacheKey);
       if (resolved && isSafeUrl(resolved.videoUrl)) {
-        const saved = writeEntry(videoId, { ...resolved, pageUrl }, { ...options, cacheDir });
+        const saved = writeEntry(cacheKey, { ...resolved, pageUrl }, { ...options, cacheDir });
         return {
           ok: true,
           error: null,
           code: "OK",
           cached: true,
-          videoId,
+          ...(videoId ? { videoId } : {}),
+          cacheKey,
           expiresAt: saved.expiresAt,
           command: [],
         };
       }
-      return { ok: false, error: "prewarm resolve returned no URL", code: "RESOLVE_FAILED", videoId, command: [] };
+      return { ok: false, error: "prewarm resolve returned no URL", code: "RESOLVE_FAILED", cacheKey, command: [] };
     } finally {
-      releaseLock(videoId, { cacheDir });
+      releaseLock(cacheKey, { cacheDir });
     }
   }
 
   const spawnFn = options.spawn || spawn;
   try {
-    const child = spawnFn(process.execPath, workerCommandArgs(videoId, pageUrl, cacheDir), {
+    const child = spawnFn(process.execPath, workerCommandArgs(cacheKey, pageUrl, cacheDir), {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
       env: process.env,
     });
-    updateLock(videoId, {
-      videoId,
+    updateLock(cacheKey, {
+      videoId: cacheKey,
       pageUrl,
       startedAt,
       state: "running",
@@ -1093,17 +1213,18 @@ async function prewarm(urlOrId, options = {}) {
       code: "OK",
       started: true,
       inFlight: true,
-      videoId,
+      ...(videoId ? { videoId } : {}),
+      cacheKey,
       workerPid: child.pid || null,
       command: [],
     };
   } catch (err) {
-    releaseLock(videoId, { cacheDir });
+    releaseLock(cacheKey, { cacheDir });
     return {
       ok: false,
       error: String((err && err.message) || err),
       code: "PREWARM_FAILED",
-      videoId,
+      cacheKey,
       command: [],
     };
   }
@@ -1112,6 +1233,7 @@ async function prewarm(urlOrId, options = {}) {
 async function resolveLaunchSource(msg, options = {}) {
   const pageUrl = msg && msg.url ? String(msg.url).trim() : "";
   const videoId = extractVideoId(pageUrl);
+  const cacheKey = prewarmKey(pageUrl);
   const cacheDir = options.cacheDir || defaultCacheDir();
   const candidates = Array.isArray(msg?.candidates) ? msg.candidates : [];
   const matching = candidates.find((candidate) => candidate?.url === pageUrl) ||
@@ -1119,10 +1241,11 @@ async function resolveLaunchSource(msg, options = {}) {
   const currentTitle = mediaDisplayTitle(matching?.title);
   const fallbackTitle = mediaDisplayTitle(msg?.title);
 
-  if (!videoId) {
+  if (!cacheKey) {
     const isDirect = DIRECT_STREAM_RE.test(pageUrl) || !ytdlSupported(pageUrl);
     return {
       videoId: null,
+      cacheKey: null,
       playUrl: pageUrl,
       audioUrl: msg && isSafeUrl(msg.audioUrl) ? msg.audioUrl : null,
       headersPayload: msg || {},
@@ -1136,9 +1259,10 @@ async function resolveLaunchSource(msg, options = {}) {
 
   const failedStatus = msg && (msg.failedStatus ?? msg.httpStatus);
   if (shouldInvalidateStatus(failedStatus) || (msg && msg.forceRefresh === true)) {
-    deleteEntry(videoId, { ...options, cacheDir });
+    deleteEntry(cacheKey, { ...options, cacheDir });
     return {
       videoId,
+      cacheKey,
       playUrl: pageUrl,
       audioUrl: null,
       headersPayload: {},
@@ -1151,26 +1275,27 @@ async function resolveLaunchSource(msg, options = {}) {
     };
   }
 
-  let entry = readEntry(videoId, { ...options, cacheDir });
+  let entry = readEntry(cacheKey, { ...options, cacheDir });
   let inFlightWaited = false;
-  if (!entry && hasActiveLock(videoId, { ...options, cacheDir })) {
+  if (!entry && hasActiveLock(cacheKey, { ...options, cacheDir })) {
     inFlightWaited = true;
     const waitMs = Number.isFinite(options.inFlightWaitMs) ? options.inFlightWaitMs : IN_FLIGHT_WAIT_MS;
-    entry = await waitForInFlight(videoId, waitMs, { ...options, cacheDir });
+    entry = await waitForInFlight(cacheKey, waitMs, { ...options, cacheDir });
   }
 
   if (entry) {
     const cachedSubtitles = sanitizeSubtitleTracks(entry.subtitles);
-    if (cachedSubtitles.length) {
-      // Fast path: the prewarmed direct media URL plus the caption tracks that
-      // same dump captured. No yt-dlp at click time, and English subtitles stay
-      // automatic because the host materializes these URLs as sidecar files.
+    // Fast path: the prewarmed direct media URL plus any caption tracks the
+    // same dump captured, so no yt-dlp runs at click time. Browser-captured
+    // subtitles are added independently by launchThin.
+    if (!videoId || cachedSubtitles.length) {
       return {
         videoId,
+        cacheKey,
         playUrl: entry.videoUrl,
         audioUrl: entry.audioUrl || null,
         headersPayload: entry.headers ? { headers: entry.headers } : {},
-        subtitles: cachedSubtitles,
+        ...(cachedSubtitles.length ? { subtitles: cachedSubtitles } : {}),
         title: currentTitle || mediaDisplayTitle(entry.title) || fallbackTitle,
         duration: Number(msg && msg.duration) || Number(entry.duration) || 0,
         useYtdl: false,
@@ -1178,14 +1303,14 @@ async function resolveLaunchSource(msg, options = {}) {
         inFlightWaited,
       };
     }
-    // A cached entry holds a direct googlevideo.com media URL, which carries no
-    // captionTracks. Launching it with --ytdl=no is why a prewarmed YouTube
-    // click opened with zero subtitle tracks. Hand yt-dlp the watch page
-    // instead so the caption-capable clients resolve subtitles with the media.
-    // Only entries without cached caption URLs (written before this field
-    // existed) pay that extraction.
+    // A cached YouTube entry holds a direct googlevideo.com media URL, which
+    // carries no captionTracks. Hand yt-dlp the watch page instead so the
+    // caption-capable clients resolve subtitles with the media. Non-YouTube
+    // extractors keep the direct URL because a second extraction would defeat
+    // the prewarm and their browser captions travel separately.
     return {
       videoId,
+      cacheKey,
       playUrl: pageUrl,
       audioUrl: null,
       headersPayload: {},
@@ -1197,9 +1322,10 @@ async function resolveLaunchSource(msg, options = {}) {
     };
   }
 
-  deleteEntry(videoId, { ...options, cacheDir });
+  deleteEntry(cacheKey, { ...options, cacheDir });
   return {
     videoId,
+    cacheKey,
     playUrl: pageUrl,
     audioUrl: null,
     headersPayload: {},
@@ -1274,6 +1400,8 @@ module.exports = {
   resolveYtDlpBinary,
   sanitizeVideoId,
   extractVideoId,
+  normalizePrewarmUrl,
+  prewarmKey,
   canonicalYouTubeUrl,
   entryPath,
   lockPath,
@@ -1301,9 +1429,13 @@ module.exports = {
   readLock,
   isLockStale,
   acquireLock,
+  updateLock,
   releaseLock,
   hasActiveLock,
   waitForInFlight,
+  waitForPrewarmEntry,
+  terminatePid,
+  cancelPrewarm,
   resolveWithYtDlp,
   prewarm,
   readJsonSafe,
