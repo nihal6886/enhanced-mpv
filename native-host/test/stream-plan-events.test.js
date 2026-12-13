@@ -2908,6 +2908,52 @@ test("the explicitly picked subtitle wins over the configured language after sub
   assert.ok(calls.some(([op, key, id]) => op === "set_property" && key === "sid" && id === 2));
 });
 
+// Live Brave lost every YouTube caption of a launch on 429s. The same signed
+// /api/timedtext URL answered 429 then 200 then 429 within 1.5 s, so a burst of
+// three tracks made its own throttling worse.
+test("fetches YouTube timedtext tracks one at a time", async () => {
+  const subs = ["en", "en-US", "en-GB"].map((language) => ({
+    url: "https://www.youtube.com/api/timedtext?lang=" + language + "&v=abcdefghijk&fmt=vtt",
+    language,
+  }));
+  let inFlight = 0;
+  let peak = 0;
+  const order = [];
+  const attached = await attachPlannedSubtitles({}, subs, "test", {
+    materializeSubtitles: async ({ subtitles }) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      order.push(subtitles[0].language);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight -= 1;
+      return ["web-" + subtitles[0].language + ".srt"];
+    },
+    sendIpc: async () => ({ error: "success", data: [] }),
+  });
+  assert.equal(peak, 1, "YouTube captions are fetched sequentially");
+  assert.equal(order.length, 3);
+  assert.equal(attached.length, 3);
+});
+
+test("fetches independent sidecars concurrently", async () => {
+  const subs = ["en", "en-US", "en-GB"].map((language) => ({
+    url: "https://subs.test/" + language + ".srt", language,
+  }));
+  let inFlight = 0;
+  let peak = 0;
+  await attachPlannedSubtitles({}, subs, "test", {
+    materializeSubtitles: async ({ subtitles }) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight -= 1;
+      return ["web-" + subtitles[0].language + ".srt"];
+    },
+    sendIpc: async () => ({ error: "success", data: [] }),
+  });
+  assert.ok(peak > 1, "plain sidecars keep the pooled fetch");
+});
+
 test("a failed planned subtitle download reports its bounded reason and uses the track headers", async () => {
   const log = [];
   let names;

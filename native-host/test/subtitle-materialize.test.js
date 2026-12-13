@@ -68,10 +68,96 @@ describe("materializeSubtitles", () => {
           { url: base + "/throttled.vtt", language: "en-en" },
           { url: base + "/ok.vtt", language: "en" },
         ],
-      });
+      }, { retryDelaysMs: [0, 0, 0] });
       assert.equal(files.length, 1, "only the real caption becomes a sidecar");
       assert.ok(fs.statSync(files[0]).size > 0);
       assert.match(fs.readFileSync(files[0], "utf8"), /hello/);
+    } finally {
+      for (const file of files) fs.rmSync(file, { force: true });
+      server.close();
+    }
+  });
+
+  // Measured on live Brave: one YouTube /api/timedtext URL answered 429, then 200
+  // with 1335 cues, then 429 again within 1.5 s. A single attempt dropped every
+  // caption of the launch, so a throttled or cue-less reply gets another chance.
+  it("retries a throttled reply and keeps the caption", async () => {
+    const hits = new Map();
+    const server = await serve((req, res) => {
+      const seen = (hits.get(req.url) || 0) + 1;
+      hits.set(req.url, seen);
+      if (seen === 1) { res.statusCode = 429; res.end("slow down"); return; }
+      res.statusCode = 200;
+      res.end("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhello after retry\n");
+    });
+    const base = "http://127.0.0.1:" + server.address().port;
+    const reasons = [];
+    let files = [];
+    try {
+      files = await materializeSubtitles({
+        subtitles: [{ url: base + "/throttled-once.vtt", language: "en" }],
+        onSkip: (reason) => reasons.push(reason),
+      });
+      assert.equal(hits.get("/throttled-once.vtt"), 2, "the throttled track is fetched twice");
+      assert.deepEqual(reasons, [], "a recovered track is not reported as skipped");
+      assert.equal(files.length, 1);
+      assert.match(fs.readFileSync(files[0], "utf8"), /hello after retry/);
+    } finally {
+      for (const file of files) fs.rmSync(file, { force: true });
+      server.close();
+    }
+  });
+
+  it("retries an empty 200 and stops after the bounded attempts", async () => {
+    const hits = new Map();
+    const server = await serve((req, res) => {
+      const seen = (hits.get(req.url) || 0) + 1;
+      hits.set(req.url, seen);
+      if (req.url.startsWith("/empty-always")) { res.statusCode = 200; res.end(""); return; }
+      if (req.url.startsWith("/empty-once") && seen === 1) { res.statusCode = 200; res.end(""); return; }
+      res.statusCode = 200;
+      res.end("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nlate cues\n");
+    });
+    const base = "http://127.0.0.1:" + server.address().port;
+    const reasons = [];
+    let files = [];
+    try {
+      files = await materializeSubtitles({
+        subtitles: [
+          { url: base + "/empty-once.vtt", language: "en" },
+          { url: base + "/empty-always.vtt", language: "en-gb" },
+        ],
+        onSkip: (reason) => reasons.push(reason),
+      }, { retryDelaysMs: [0, 0, 0] });
+      assert.equal(hits.get("/empty-once.vtt"), 2, "the cue-less 200 is retried");
+      assert.equal(hits.get("/empty-always.vtt"), 4, "retries are bounded");
+      assert.equal(files.length, 1);
+      assert.deepEqual(reasons, ["empty"]);
+    } finally {
+      for (const file of files) fs.rmSync(file, { force: true });
+      server.close();
+    }
+  });
+
+  // A second click on the same page carries the same signed URLs, and YouTube
+  // kept answering 429 for them. A caption that already materialized in this
+  // session must not cost another request.
+  it("reuses a caption that already materialized in this session", async () => {
+    const name = "/once-" + randomUUID() + ".vtt";
+    let requests = 0;
+    const server = await serve((_req, res) => {
+      requests += 1;
+      res.statusCode = 200;
+      res.end("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\ncached hello\n");
+    });
+    const url = "http://127.0.0.1:" + server.address().port + name;
+    const files = [];
+    try {
+      files.push(...await materializeSubtitles({ subtitles: [{ url, language: "en" }] }));
+      files.push(...await materializeSubtitles({ subtitles: [{ url, language: "en" }] }));
+      assert.equal(requests, 1, "the second launch reuses the converted cues");
+      assert.equal(files.length, 2);
+      for (const file of files) assert.match(fs.readFileSync(file, "utf8"), /cached hello/);
     } finally {
       for (const file of files) fs.rmSync(file, { force: true });
       server.close();
@@ -96,7 +182,7 @@ describe("materializeSubtitles", () => {
           { url: base + "/ok.vtt", language: "en" },
         ],
         onSkip: (reason) => reasons.push(reason),
-      });
+      }, { retryDelaysMs: [0, 0, 0] });
       assert.equal(files.length, 1);
       assert.ok(reasons.includes("empty"), "an empty 200 must report empty");
       assert.ok(reasons.includes("http-status 429"), "a 429 must report its status");
@@ -122,7 +208,7 @@ describe("materializeSubtitles", () => {
           { url: base + "/ok.vtt", language: "en" },
         ],
         onSkip: () => { throw new Error("the log callback must not matter"); },
-      });
+      }, { retryDelaysMs: [0, 0, 0] });
       assert.equal(files.length, 1, "the real caption must still materialize");
       assert.ok(fs.statSync(files[0]).size > 0);
     } finally {
@@ -146,7 +232,7 @@ describe("materializeSubtitles", () => {
         }],
         headers: ["Cookie: a=b"],
         onSkip: (reason) => reasons.push(reason),
-      });
+      }, { retryDelaysMs: [0, 0, 0] });
       assert.deepEqual(reasons, ["http-status 429"]);
       for (const reason of reasons) {
         assert.ok(!reason.includes("SECRET123"));
@@ -193,7 +279,7 @@ describe("materializeSubtitles", () => {
           { url: base + "/cue.vtt", language: "en-au" },
           { url: base + "/cue.srt", language: "en-ca" },
         ],
-      });
+      }, { retryDelaysMs: [0, 0, 0] });
       assert.equal(files.length, 2, "only the two real cues become sidecars");
       for (const file of files) assert.ok(fs.statSync(file).size > 0);
       const texts = files.map((file) => fs.readFileSync(file, "utf8"));

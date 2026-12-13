@@ -1221,6 +1221,19 @@ function subtitleRank(sub, preferred) {
   return 2;
 }
 
+// YouTube signs every caption rendition on /api/timedtext and throttles a burst
+// from one IP, so a page's tracks are fetched one at a time; a broadcast burst
+// would also throttle the split-audio and manifest requests of the same launch.
+function isYoutubeTimedtextUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return /(^|\.)youtube(?:-nocookie)?\.com$/i.test(parsed.hostname) &&
+      parsed.pathname === "/api/timedtext";
+  } catch {
+    return false;
+  }
+}
+
 async function preparePlannedSubtitles(msg, subs, deps = {}) {
   if (!Array.isArray(subs) || !subs.length) return [];
   const materialize = deps.materializeSubtitles || materializeSubtitles;
@@ -1230,7 +1243,8 @@ async function preparePlannedSubtitles(msg, subs, deps = {}) {
     .slice()
     .sort((a, b) => subtitleRank(a, preferred) - subtitleRank(b, preferred))
     .slice(0, MAX_MATERIALIZE_SUBTITLES);
-  const materialized = await mapPool(candidates, 4, async (sub) => {
+  const sequential = candidates.some((sub) => isYoutubeTimedtextUrl(sub.url));
+  const materialized = await mapPool(candidates, sequential ? 1 : 4, async (sub) => {
     const files = await materialize({
       subtitles: [sub],
       requestCues: sub.selected ? deps.requestCues : undefined,
