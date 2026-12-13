@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.8.0 — 2026-12-13
+
+### Added
+
+- **Frame-owned browser handoff and `Ctrl+Alt+B` return:** Browser-to-mpv launches bind to the originating frame and `<video>` element (`playback-handoff.lua`, `handoff-session.js`), transfer playback rate, position, and mute state once moving video is verified, and return playback to the browser element via `Ctrl+Alt+B` (restoring mpv if browser playback is refused).
+- **Direct reveal for live handoffs:** Live frame-owned handoffs reveal synchronized video directly in mpv while keeping the Paper & Ink loader active for paused, cold, and subsequent playlist entries.
+- **Live-frame caption recovery and late-subtitle capture:** Captures late subtitles arriving after launch, recovers readable frame cues (`recoverCaption`) when native sidecar downloads fail, and surfaces unavailable subtitle state clearly.
+- **HiDPI window fit (`window-fit.lua`):** Observes decoded `video-out-params` and `osd-dimensions` to scale the mpv window accurately across native and fractional display scaling while deferring maximized/fullscreen windows and yielding to manual resizes.
+
+### Changed & Fixed
+
+- **Pipelined startup and instant relay classification:** Extracted `probe-race.js`, `mse-relay.js`, `audio-relays.js`, and `relay-window.js`, and added instant byte-level HLS/binary classification (`sendRelayBody`) alongside pipelined startup to cut pre-frame latency.
+- **Pre-first-frame HTTP 403 failover and prompt media yielding:** Fails over pre-first-frame HTTP 403/401/404 errors through page extraction and `yt-dlp`, pauses the browser element promptly during page extraction, and keeps offset MSE producers muted and feeding data across transfers.
+- **POSIX/XDG parity:** Unified `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` path handling across `scripts/install.sh`, `native-host/doctor.js`, `native-host/registration.js`, and `native-host/resolve-cache.js`.
+- **Paper & Ink popup refinements:** Refined the Media Capture Deck layout and synced generated design tokens across `browser-extension/popup.html`, with `848/848` passing unit tests.
+
 ## 1.7.3 — 2026-12-09
 
 - Discounted Thompson sampling credits each attempted playback strategy, including the fallback that renders the first frame.
