@@ -461,12 +461,19 @@ function isYoutubeTab(tab) {
 async function collectPlaybackFrame() {
   const finite = (n) => { const v = Number(n); return Number.isFinite(v) ? v : 0; };
   const deep = (root, out) => {
+    let nodes;
     try {
-      for (const el of root.querySelectorAll("*")) {
+      nodes = root.querySelectorAll("*");
+    } catch {
+      return out;
+    }
+    // One hostile node must not hide the rest of the frame.
+    for (const el of nodes) {
+      try {
         if (el instanceof HTMLVideoElement) out.push(el);
         if (el.shadowRoot) deep(el.shadowRoot, out);
-      }
-    } catch { /* ignore */ }
+      } catch { /* skip this node */ }
+    }
     return out;
   };
   let videos = [];

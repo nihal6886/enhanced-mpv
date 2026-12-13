@@ -626,12 +626,17 @@
       return;
     }
     if (req.op === "pause") {
+      // keepSrc is the live MSE relay feeder: pausing it would stop the bytes mpv
+      // is reading, so a tab-wide quiet leaves exactly that element playing.
+      const keepSrc = String(req.keepSrc || "");
       let paused = 0;
       for (const el of media) {
         if (req.hookId != null && ids.get(el) !== req.hookId) continue;
+        if (keepSrc && (el.currentSrc || el.src) === keepSrc) continue;
         try { el.pause(); paused++; } catch { /* ignore */ }
       }
-      respond({ id: req.id, paused });
+      respond({ id: req.id, paused, known: media.length });
+      return;
     }
   });
 

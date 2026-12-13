@@ -448,19 +448,42 @@ document.addEventListener("__empv_mse_chunk", (event) => {
   }
 });
 
+// chrome.dom.openOrClosedShadowRoot only accepts HTML elements: asking it about
+// an <svg> or <math> node throws ("Error in invocation of
+// dom.openOrClosedShadowRoot(HTMLElement element)"). One inline icon therefore
+// used to abort the whole walk below, which is why every video disappeared on a
+// page built from SVG icons (YouTube) while the MAIN-world hook still saw it.
+function shadowRootOf(el, includeClosed) {
+  try {
+    if (el.shadowRoot) return el.shadowRoot;
+    if (!includeClosed) return null;
+    if (typeof HTMLElement !== "undefined" && !(el instanceof HTMLElement)) return null;
+    return globalThis.chrome?.dom?.openOrClosedShadowRoot?.(el) || el.openOrClosedShadowRoot || null;
+  } catch {
+    return null;
+  }
+}
+
 // Every <video> in the document and in open shadow roots (closed roots are
-// covered by the MAIN-world hook).
+// covered by the MAIN-world hook). Each element is isolated so one hostile node
+// cannot hide the rest of the page.
 function deepVideos(root, out, includeClosed = false) {
   const list = out || [];
   const scope = root || document;
+  let nodes;
   try {
-    for (const el of scope.querySelectorAll("*")) {
-      if (el instanceof HTMLVideoElement) list.push(el);
-      const shadow = el.shadowRoot || (includeClosed && (globalThis.chrome?.dom?.openOrClosedShadowRoot?.(el) || el.openOrClosedShadowRoot));
-      if (shadow) deepVideos(shadow, list, includeClosed);
-    }
+    nodes = scope.querySelectorAll("*");
   } catch {
-    // ignore inaccessible roots
+    return list;
+  }
+  for (const el of nodes) {
+    try {
+      if (el instanceof HTMLVideoElement) list.push(el);
+      const shadow = shadowRootOf(el, includeClosed);
+      if (shadow) deepVideos(shadow, list, includeClosed);
+    } catch {
+      // ignore this node only
+    }
   }
   return list;
 }
@@ -563,12 +586,18 @@ async function requestPlayerGraphs() {
 let lateSubtitleCapture = null;
 
 function deepSubtitleTracks(root = document, out = []) {
+  let nodes;
   try {
-    for (const el of root.querySelectorAll("*")) {
+    nodes = root.querySelectorAll("*");
+  } catch {
+    return out;
+  }
+  for (const el of nodes) {
+    try {
       if (el instanceof HTMLTrackElement) out.push(el);
       if (el.shadowRoot) deepSubtitleTracks(el.shadowRoot, out);
-    }
-  } catch { /* closed or restricted roots are covered by the MAIN-world player hook */ }
+    } catch { /* closed or restricted roots are covered by the MAIN-world player hook */ }
+  }
   return out;
 }
 
@@ -1094,13 +1123,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg.type === "quietOtherMedia") {
-    // Broadcast only in the launching tab. A live MSE relay needs its muted feeder.
-    for (const v of deepVideos(undefined, [], true)) {
-      if (!v.paused && v !== relayFeeder?.v) v.pause();
-    }
-    for (const audio of document.querySelectorAll("audio")) if (!audio.paused) audio.pause();
-    sendResponse({ ok: true });
-    return false;
+    // The launching frame reports what it really stopped. A closed-shadow or
+    // hook-only player (YouTube) is invisible to deepVideos, so the MAIN-world
+    // hook pauses the elements this world cannot reach, and a live MSE relay
+    // feeder keeps streaming because it is the bytes mpv is reading.
+    (async () => {
+      const feeder = relayFeeder && relayFeeder.feeding ? relayFeeder.v : null;
+      const feederSrc = feeder ? (feeder.currentSrc || feeder.src || "") : "";
+      let paused = 0;
+      let known = 0;
+      for (const v of deepVideos(undefined, [], true)) {
+        if (v === feeder) continue;
+        known++;
+        if (!v.paused) { try { v.pause(); paused++; } catch { /* torn down */ } }
+      }
+      for (const audio of document.querySelectorAll("audio")) {
+        if (audio === feeder) continue;
+        known++;
+        if (!audio.paused) { try { audio.pause(); paused++; } catch { /* torn down */ } }
+      }
+      const hook = await hookRequest("pause", feederSrc ? { keepSrc: feederSrc } : {});
+      const hookKnown = Number(hook?.known) || 0;
+      const handled = hookKnown > 0 || known > 0;
+      try {
+        sendResponse({ ok: true, paused: paused + (Number(hook?.paused) || 0), known: known + hookKnown, handled });
+      } catch { /* the caller closed the channel */ }
+    })();
+    return true;
   }
   if (msg.type === "pauseVideos") {
     pauseAllMedia().then(() => sendResponse({ ok: true }));

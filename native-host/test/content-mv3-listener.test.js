@@ -34,6 +34,60 @@ test("every async branch keeps the channel open with a synchronous return true",
   assert.ok(scan.indexOf("return true;") > scan.indexOf("(async () => {"));
   assert.match(body, /pauseVideos[\s\S]{0,200}return true;/);
   assert.match(body, /getVideoState[\s\S]{0,200}return true;/);
+  assert.match(body, /quietOtherMedia[\s\S]{0,2000}return true;/,
+    "quietOtherMedia answers after the MAIN-world pause, so it must hold the channel open");
+});
+
+test("one SVG icon cannot hide every video from the shadow walk", () => {
+  // chrome.dom.openOrClosedShadowRoot throws for anything that is not an HTML
+  // element. The walk kept a single try/catch around the whole loop, so the
+  // first inline <svg> (YouTube is built from them) emptied the list while the
+  // MAIN-world hook still saw the playing video. Per-node isolation keeps it.
+  class Video extends EventTarget {}
+  const video = new Video();
+  const icon = { nodeName: "svg" };
+  const document = { querySelectorAll: () => [icon, video] };
+  const context = {
+    document,
+    HTMLVideoElement: Video,
+    HTMLElement: Object,
+    chrome: { dom: { openOrClosedShadowRoot(el) {
+      if (!(el instanceof Video)) throw new Error("Error in invocation of dom.openOrClosedShadowRoot(HTMLElement element)");
+      return null;
+    } } },
+  };
+  require("node:vm").runInNewContext(
+    source.slice(source.indexOf("function shadowRootOf"), source.indexOf("function elementArea")), context);
+  assert.deepEqual(context.deepVideos(undefined, [], false), [video]);
+  assert.deepEqual(context.deepVideos(undefined, [], true), [video],
+    "the closed-root pass must survive the same refusal");
+});
+
+test("a tab-wide quiet pauses through the hook and keeps the relay feeder playing", async () => {
+  class Video extends EventTarget {}
+  const player = Object.assign(new Video(), { currentSrc: "blob:https://page.test/player", paused: false,
+    pause() { this.paused = true; } });
+  const feeder = Object.assign(new Video(), { currentSrc: "blob:https://page.test/feed", paused: false, muted: true,
+    pause() { this.paused = true; } });
+  const calls = [];
+  const context = {
+    chrome: { runtime: { onMessage: { addListener(fn) { context.listener = fn; } } } },
+    deepVideos: () => [player, feeder],
+    pageFeeder: feeder,
+    document: { querySelectorAll: () => [] },
+    hookRequest: async (op, extra) => { calls.push({ op, extra }); return { paused: 1, known: 2 }; },
+  };
+  require("node:vm").runInNewContext("let relayFeeder = null; function releaseFeeder() {}\n" + listenerBody() +
+    "\nrelayFeeder = { feeding: true, v: globalThis.pageFeeder };\n", context);
+  let resolve;
+  const reply = new Promise((done) => { resolve = done; });
+  assert.equal(context.listener({ type: "quietOtherMedia" }, {}, resolve), true,
+    "an async sendResponse needs a synchronous return true");
+  assert.deepEqual({ ...(await reply) }, { ok: true, paused: 2, known: 3, handled: true });
+  assert.equal(player.paused, true);
+  assert.equal(feeder.paused, false, "the relay feeder is the stream mpv is reading");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ op: "pause", extra: { keepSrc: "blob:https://page.test/feed" } }],
+    "only the hook can reach a closed-shadow player");
 });
 
 test("starting and stopping an MSE reader leaves the live producer running", async () => {

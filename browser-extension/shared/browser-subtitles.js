@@ -16,10 +16,15 @@ async function readBrowserSubtitle(src, match = {}) {
       const root = roots.pop();
       if (root !== document) el = lookup(root);
       if (el) break;
+      // chrome.dom refuses anything that is not an HTMLElement, so one inline
+      // <svg> used to abort this walk and lose the page's captions with it.
       for (const node of root.querySelectorAll("*")) {
-        if (node.textTracks) players.add(node);
-        const shadow = node.shadowRoot || globalThis.chrome?.dom?.openOrClosedShadowRoot?.(node) || node.openOrClosedShadowRoot;
-        if (shadow) roots.push(shadow);
+        try {
+          if (node.textTracks) players.add(node);
+          const shadow = node.shadowRoot || (node instanceof HTMLElement &&
+            (globalThis.chrome?.dom?.openOrClosedShadowRoot?.(node) || node.openOrClosedShadowRoot));
+          if (shadow) roots.push(shadow);
+        } catch { /* skip this node, keep the walk */ }
       }
     }
   }

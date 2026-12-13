@@ -277,6 +277,49 @@ it("pauses a playing tab before a non-relay launch that carries no handoff", asy
   await pending;
 });
 
+// Live Brave: tabs.sendMessage without a frameId answers with the first frame
+// that replies, so a subframe ack skipped the executeScript fallback while the
+// YouTube player in frame 0 kept streaming behind mpv.
+it("pauses frame 0 itself instead of trusting a subframe acknowledgment", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const targets = [];
+  h.bg.chrome.tabs.sendMessage = async (_tab, msg, target) => {
+    if (msg.type !== "quietOtherMedia") return null;
+    targets.push(target);
+    // Only the subframe broadcast answers here.
+    return target ? { ok: true, handled: false, paused: 0 } : { ok: true, handled: true, paused: 1 };
+  };
+  let injected = 0;
+  h.bg.chrome.scripting.executeScript = async () => { injected++; return []; };
+  assert.equal(await h.bg.quietOtherMedia(42), false);
+  assert.deepEqual({ ...targets[0] }, { frameId: 0 }, "frame 0 is asked first and on its own");
+  assert.equal(injected, 1, "a subframe ack cannot stand in for the launching frame");
+});
+
+it("stops at an acknowledged frame 0 and only then quiets sibling frames", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const targets = [];
+  h.bg.chrome.tabs.sendMessage = async (_tab, msg, target) => {
+    if (msg.type !== "quietOtherMedia") return null;
+    targets.push(target);
+    return { ok: true, handled: true, paused: 1 };
+  };
+  let injected = 0;
+  h.bg.chrome.scripting.executeScript = async () => { injected++; return []; };
+  assert.equal(await h.bg.quietOtherMedia(42), true);
+  assert.equal(injected, 0, "an acknowledged pause needs no DOM injection");
+  assert.deepEqual(JSON.parse(JSON.stringify(targets)), [{ frameId: 0 }, null],
+    "sibling frames are quieted without deciding the outcome");
+});
+
+it("ignores a quiet request for a tab that no longer exists", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  let sent = 0;
+  h.bg.chrome.tabs.sendMessage = async () => { sent++; return { ok: true, handled: true }; };
+  assert.equal(await h.bg.quietOtherMedia(-1), false);
+  assert.equal(sent, 0);
+});
+
 it("leaves the page playing when Auto-Play is off", async () => {
   const h = createBackgroundHarness({ launchEvents: () => [] });
   const payload = {
@@ -2788,6 +2831,7 @@ describe("frame-owned launches from capture to native commit", () => {
       const ops = [];
       h.bg.chrome.tabs.sendMessage = async (_, msg, target) => {
         if (msg.type === "getVideoState") return { videos: target.frameId === frameId ? [player] : [] };
+        if (msg.type !== "playbackHandoff") return null;
         assert.equal(target.frameId, frameId);
         ops.push(msg.op);
         return { ok: true, paused: msg.op === "sample" || msg.op === "hold", position: 4, duration: null, rate: 1 };
@@ -2869,6 +2913,7 @@ describe("frame-owned launches from capture to native commit", () => {
         script.runInNewContext({
           performance, location: { href: page.url }, window: new EventTarget(), AbortController, HTMLVideoElement: Video,
           MutationObserver: class { observe() {} }, setInterval() {}, setTimeout, clearTimeout,
+          hookRequest: async () => null,
           document: Object.assign(new EventTarget(), { querySelectorAll: (sel) => sel === "audio" ? [audio] : [v, peer] }),
           chrome: { runtime: { onMessage: { addListener: (fn) => { receive = fn; } } } },
         });
@@ -2877,7 +2922,9 @@ describe("frame-owned launches from capture to native commit", () => {
           assert.equal(id, tab.id);
           if (msg.type === "getVideoState") return null;
           if (mode === "injected" && msg.op === "arm") throw new Error("Script not registered");
-          if (msg.type !== "quietOtherMedia") assert.equal(target.frameId, frameId);
+          // A tab-wide pause always addresses the launching frame first: a
+          // subframe ack used to swallow frame 0's pause.
+          assert.equal(target.frameId, msg.type === "quietOtherMedia" ? 0 : frameId);
           return new Promise((resolve) => receive(msg, {}, resolve));
         };
         h.bg.chrome.scripting.executeScript = async () => [{ result: cues }];

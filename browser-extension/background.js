@@ -5195,11 +5195,29 @@ function beginHandoff(tabId, frameId, src) {
   return owner;
 }
 
-// tabs.sendMessage without frameId reaches every content frame in this tab.
+// tabs.sendMessage without a frameId resolves with the FIRST frame that answers,
+// so any subframe ack used to swallow frame 0's pause and the player kept
+// streaming behind mpv (a YouTube player lives in frame 0 only). Ask frame 0 and
+// judge the outcome on its answer alone; sibling frames are quieted afterwards.
 async function quietOtherMedia(tabId) {
-  try {
-    if ((await chrome.tabs.sendMessage(tabId, { type: "quietOtherMedia" }))?.ok) return;
-  } catch { /* A tab can predate the current content script. */ }
+  if (!Number.isInteger(tabId) || tabId < 0) return false;
+  const quiet = async (target) => {
+    try {
+      return await chrome.tabs.sendMessage(tabId, { type: "quietOtherMedia" }, target);
+    } catch {
+      // A tab can predate the current content script, or the frame is gone.
+      return null;
+    }
+  };
+  const launching = await quiet({ frameId: 0 });
+  const handled = Boolean(launching && launching.ok === true &&
+    (launching.handled === true || Number(launching.paused) > 0));
+  if (handled) {
+    // A subframe player (an embedded trailer or a floating preview) goes quiet
+    // too, but its answer never decides whether frame 0 stopped.
+    void quiet(undefined);
+    return true;
+  }
   try {
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
@@ -5208,6 +5226,7 @@ async function quietOtherMedia(tabId) {
       },
     });
   } catch { /* Restricted frames cannot be controlled. */ }
+  return false;
 }
 
 // Opens the connectNative launch port and resolves as soon as playback has
