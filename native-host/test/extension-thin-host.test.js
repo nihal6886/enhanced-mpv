@@ -259,6 +259,118 @@ it("plans an independent link without taking over unrelated playback in its tab"
   assert.equal(h.sessionStore.launchStatus.firstFrameMs, null);
 });
 
+it("defaults to a ready capture in the playing frame and retains explicit page extraction", async () => {
+  for (const kind of ["youtube-extracted", "hls-master", "dash", "mp4"]) {
+    const h = createBackgroundHarness();
+    const youtube = kind === "youtube-extracted";
+    const tab = { id: 42, url: youtube ? "https://youtu.be/abcdefghijk" : "https://vimeo.com/123" };
+    const url = youtube ? "https://video.googlevideo.com/videoplayback" : "https://media.test/movie";
+    const state = h.bg.getState(tab.id);
+    const player = { frameId: 0, src: "blob:https://media.test/movie", paused: true };
+    state.nowPlaying = player;
+    state.videos = [
+      { url: "https://media.test/peer.mp4", frameId: 7, score: 8000, kind: "mp4" },
+      { url, type: kind, kind, frameId: 0, score: 1204.6645, time: Date.now() },
+    ];
+    const [first, , page] = h.bg.viewState(tab.id, tab.url).videos;
+    assert.equal(first.url, url);
+    assert.equal(page.type, "ytdlp");
+    const payload = await h.bg.buildPayload(tab, tab.url, { action: "play", player });
+    assert.equal(payload.url, url);
+    await h.bg.launchPlanDispatch(payload);
+    const wire = h.ports[0].posted[0];
+    assert.equal(wire.ladder, undefined);
+    const { intent } = validateLaunchPlan(wire);
+    assert.equal(intent.candidates[0].kind, kind);
+    if (youtube) {
+      const plan = await buildPlan(intent, {}, { probe: () => assert.fail("redundant media probe") });
+      assert.equal(plan.primary.url, url);
+      assert.equal(plan.fallbacks.at(-1).kind, "page");
+    }
+    const explicit = await h.bg.buildPayload(tab, tab.url, { action: "play", player, candidate: page });
+    await h.bg.launchPlanDispatch(explicit);
+    assert.equal(h.ports[1].posted[0].ladder[0].kind, "page");
+  }
+});
+
+it("classifies same-site media independently of page extractor support", async () => {
+  const h = createBackgroundHarness();
+  const tab = { id: 42, url: "https://vimeo.com/123" };
+  const media = "https://video.vimeo.com/movie.mp4";
+  h.bg.addVideo(tab.id, media, { frameId: 0 });
+  const view = h.bg.viewState(tab.id, tab.url);
+  assert.equal(view.videos[0].kind, "progressive");
+  assert.equal((await h.bg.buildPayload(tab, tab.url)).url, media);
+});
+
+it("rechecks automatic Play after a late YouTube capture and sends split audio and active captions together", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://youtu.be/abcdefghijk" };
+  const player = { src: "blob:https://player.test/video", frameId: 0, paused: false, duration: 80, currentTime: 7 };
+  const page = h.bg.viewState(tab.id, tab.url).videos[0];
+  const video = "https://video.googlevideo.com/videoplayback";
+  const audio = "https://audio.googlevideo.com/videoplayback";
+  const caption = "https://media.test/en.vtt";
+  h.bg.addVideo(tab.id, video, { frameId: 0, type: "youtube-extracted", isVideoOnly: true, height: 720 });
+  h.bg.addAudioStream(tab.id, audio, { frameId: 7, source: "youtube-extracted" });
+  assert.equal(h.bg.viewState(tab.id, tab.url).videos[0].type, "ytdlp");
+  h.bg.addAudioStream(tab.id, audio, { frameId: 0, source: "youtube-extracted" });
+  h.bg.addSub(tab.id, caption, { frameId: 0, language: "en", kind: "captions" });
+  h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, src: player.src, position: 7, duration: 80,
+    caption: { url: caption, language: "en" } });
+  const run = h.bg.launch(tab, tab.url, "play", { automaticVideo: true, candidate: page, sampledTabId: tab.id, player });
+  await new Promise(setImmediate);
+  const port = h.ports[0];
+  const wire = port.posted[0];
+  const { intent } = validateLaunchPlan(wire);
+  assert.equal(wire.handoffSource, video);
+  assert.equal(wire.ladder, undefined);
+  const plan = await buildPlan(intent, {}, { probe: () => assert.fail("redundant media probe") });
+  assert.equal(plan.primary.kind, "youtube-extracted");
+  assert.equal(plan.audioFiles[0].url, audio);
+  assert.equal(plan.subs[0].url, caption);
+  assert.equal(plan.subs[0].selected, true);
+  port.emit({ event: "failed", launchId: "test" });
+  await run;
+});
+
+it("holds only the owned element at page planning or page failover and rolls back before first frame", async () => {
+  for (const fallback of [false, true]) {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const ops = [];
+    let paused = false;
+    h.bg.chrome.tabs.sendMessage = async (_tab, msg, target) => {
+      assert.equal(target.frameId, 3);
+      ops.push(msg.op);
+      paused = msg.op === "hold";
+      return { ok: true, paused, position: 42 };
+    };
+    const owner = h.bg.beginHandoff(42, 3, "blob:https://player.test/movie");
+    const out = h.bg.openLaunchPort({ intent: { tabId: 42 } }, null, null, null, owner);
+    const port = h.ports[0];
+    const launchId = "slow-page";
+    port.emit({ event: "planned", launchId, primary: { kind: fallback ? "mp4" : "page" } });
+    assert.equal(paused, !fallback);
+    if (fallback) port.emit({ event: "failover", launchId, handoffEligible: true, pageFallback: true });
+    port.emit({ event: "started", launchId });
+    assert.equal(paused, true);
+    assert.deepEqual(ops, ["hold"]);
+    if (fallback) {
+      owner.release("cancel");
+      assert.equal((await out).result.code, "HANDOFF_CANCELLED");
+      assert.equal(paused, false);
+    } else {
+      port.emit({ event: "first-frame", launchId, ms: 9836 });
+      port.emit({ event: "handoff", launchId, stage: "position", position: 42, advancing: true });
+      await new Promise(setImmediate);
+      assert.equal(port.posted.at(-1).op, "loader");
+      assert.deepEqual(ops, ["hold"]);
+      port.emit({ event: "handoff", launchId, stage: "committed" });
+      assert.equal((await out).result.ok, true);
+    }
+  }
+});
+
 it("uses a supervised page rung for a frame-owned extractor launch", async () => {
   const h = createBackgroundHarness({ launchEvents: () => [] });
   const pageUrl = "https://player.test/watch";

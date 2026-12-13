@@ -118,8 +118,9 @@ async function main() {
   // Drive the production worker's decision instead of copying its timing
   // thresholds into this benchmark. Only the transport is substituted.
   const worker = fs.readFileSync(path.join(root, "browser-extension/background.js"), "utf8");
-  const sampleHandoff = require("node:vm").runInNewContext(
-    worker.slice(worker.indexOf("async function sampleHandoff("), worker.indexOf("function beginHandoff(")) + "\nsampleHandoff");
+  const { holdPageHandoff, sampleHandoff } = require("node:vm").runInNewContext(
+    worker.slice(worker.indexOf("function holdPageHandoff("), worker.indexOf("function beginHandoff(")) +
+    "\n({ holdPageHandoff, sampleHandoff })");
   const liveCaption = route === "page" || route === "loader" || route === "drift" || route === "recovery";
   const pageUrl = fixture.appOrigin + "/roundtrip.html";
   const child = spawn(browser, ["--headless", "--remote-debugging-pipe", "--no-first-run", "--disable-background-networking",
@@ -215,7 +216,15 @@ async function main() {
       assert.fail("Selected caption missing");
     }
     async function receive(event) {
-      if (event.event === "planned") measured.planMs = elapsed();
+      if (event.event === "planned") {
+        measured.planMs = elapsed();
+        holdPageHandoff(owner, event);
+        if (owner.pageHold) {
+          assert.equal((await owner.pageHold).paused, true);
+          measured.pauseMs = elapsed();
+        }
+      }
+      assert.notEqual(event.event, "caption-unavailable");
       if (event.event === "started") measured.startedMs = elapsed();
       if (event.event === "first-frame") measured.frameMs = elapsed();
       if ((route === "failover" || stalled) && event.event === "failover") {
@@ -242,7 +251,7 @@ async function main() {
       if (event.stage === "position" || event.stage === "unlocked") {
         measured.motionMs ??= elapsed();
         if (event.stage === "position") assert.equal(event.advancing, true);
-        if (!owner.committing) assert.equal(await evaluate("!v.paused && !v.muted"), true);
+        if (!owner.committing) assert.equal(await evaluate("!v.paused && !v.muted"), route !== "page");
         let sent;
         const report = route === "drift" ? { ...event, advancing: false } : event;
         await sampleHandoff(owner, report, (op, data) => {
@@ -302,6 +311,10 @@ async function main() {
       await Promise.all(operations);
       if (failure) throw failure;
       assert.ok(Number.isFinite(measured.returnFrameMs));
+      if (route === "page") {
+        assert.ok(measured.pauseMs < measured.frameMs && measured.pauseMs < 300);
+        assert.ok(measured.loader && measured.selectedCaption);
+      }
       if (route === "failover") assert.equal(measured.sameSourceFailover, true);
       if (route === "loader" || route === "drift") assert.ok(measured.loader && measured.selectedCaption);
       console.log(JSON.stringify({ route, ...measured }));

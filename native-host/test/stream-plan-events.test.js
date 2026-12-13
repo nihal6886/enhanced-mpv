@@ -1236,6 +1236,102 @@ describe("launchPlanned ladder", () => {
     }
   });
 
+  it("keeps the owning frame eligible for an automatic extractor fallback", async () => {
+    const pageUrl = "https://youtu.be/abcdefghijk";
+    const url = "https://video.googlevideo.com/videoplayback";
+    const child = new FakeChild();
+    const events = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: url,
+      intent: { pageUrl, candidates: [{ url, kind: "youtube-extracted", frameId: 0 }] },
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+      planOptions: { probe: () => assert.fail("already extracted") },
+    });
+    try {
+      await until(() => events.some((event) => event.event === "started"));
+      child.stdout.emit("data", Buffer.from("ENHANCED_EVENT " +
+        JSON.stringify({ event: "failover", from: 0, to: 1 }) + "\n"));
+      const event = events.find((item) => item.event === "failover");
+      assert.equal(event.handoffEligible, true);
+      assert.equal(event.pageFallback, true);
+    } finally {
+      child.emit("exit", 0);
+      await pending;
+    }
+  });
+
+  it("uses a completed prewarm for its page only and keeps the extractor as fallback", async () => {
+    const pageUrl = "https://youtu.be/abcdefghijk";
+    const media = "https://video.googlevideo.com/videoplayback";
+    const page = { kind: "page", url: pageUrl, frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+      readPrewarm: (id) => {
+        assert.equal(id, "abcdefghijk");
+        return { videoUrl: media };
+      },
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    child.emit("exit", 0);
+    await pending;
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.url, media);
+    assert.equal(planned.primary.kind, "youtube-extracted");
+    assert.equal(planned.fallbackCount, 1);
+  });
+
+  it("checks the loaded page or extracted stream before reporting missing browser captions", async () => {
+    for (const kind of ["page", "youtube-extracted"]) {
+      const child = new FakeChild();
+      const events = [];
+      const calls = [];
+      const pageUrl = "https://youtu.be/abcdefghijk";
+      const url = kind === "page" ? pageUrl : "https://video.googlevideo.com/videoplayback";
+      const track = { selected: true, url: "https://media.test/live.vtt", language: "en", label: "Live" };
+      let loaded = false;
+      const pending = launchPlanned({
+        intent: { pageUrl, candidates: [{ url, kind }], tracks: [track], requestSelectedCues: true },
+        ladder: [{ url, kind }],
+      }, (event) => {
+        events.push(event.event);
+        if (event.event === "caption-request") {
+          void require("../index").handle({ action: "browserCaptionReply", launchId: event.launchId,
+            inlineVtt: kind === "page" ? "" : "WEBVTT\n\n00:00.000 --> 00:02.000\nHello\n" });
+        }
+      }, {
+        config: {}, findMpv: () => "mpv", spawn: () => child,
+        fileLoadedWaitMs: 1000, fileLoadedPollMs: 10, ipcWaitMs: 50,
+        materializeSubtitles: async ({ subtitles }) => subtitles[0].inlineVtt ? ["live.srt"] : [],
+        sendIpc: async (command) => {
+          calls.push(command);
+          if (command[1] === "playlist") return playlistReply([url], loaded ? 0 : -1);
+          if (command[1] === "idle-active") return { error: "success", data: !loaded };
+          if (command[1] === "track-list") return { error: "success", data: [{ type: "sub", lang: "en", id: 3 }] };
+          return { error: "success", data: 0 };
+        },
+      });
+      try {
+        await until(() => calls.some((cmd) => cmd[1] === "idle-active"));
+        assert.ok(!events.includes("caption-unavailable"));
+        assert.ok(!events.includes("caption-request"));
+        loaded = true;
+        await until(() => calls.some((cmd) => kind === "page" ? cmd[0] === "set_property" && cmd[1] === "sid" :
+          cmd[0] === "sub-add" && cmd[1] === "live.srt"));
+        assert.equal(events.filter((event) => event === "caption-request").length, 1);
+        assert.ok(!events.includes("caption-unavailable"));
+      } finally {
+        child.emit("exit", 0);
+        await pending;
+      }
+    }
+  });
+
   it("waits for file-loaded before sub-add so the track can be selected", async () => {
     const child = new FakeChild();
     const calls = [];

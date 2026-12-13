@@ -1236,7 +1236,6 @@ async function preparePlannedSubtitles(msg, subs, deps = {}) {
         (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=" + (safe ? reason : "unavailable"));
       },
     });
-    if (sub.selected && !files?.length) deps.onSelectedUnavailable?.();
     return (Array.isArray(files) ? files : []).map((file) => {
       let lang = String(sub.language || "").trim();
       if (!lang || lang.toLowerCase() === "und") lang = detectSubtitleLanguage(file);
@@ -1257,7 +1256,36 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
     // The planned path starts this promise before the spawn; reuse it instead
     // of materializing every sidecar a second time after file-loaded.
     const prepared = deps.preparedSubsPromise || preparePlannedSubtitles(msg, subs, deps);
-    const pending = (await prepared)
+    let files = await prepared;
+    const selected = subs.find((sub) => sub.selected);
+    // Only a loaded, still-owned file can tell us whether the page extractor
+    // supplied the checked track. Give the frame its one fresh read here too.
+    if (selected && deps.recoverCaption && !files.some((item) => item.sub.selected)) {
+      if (deps.canAttach && !await deps.canAttach()) return [];
+      const recovered = await deps.recoverCaption();
+      if (deps.canAttach && !await deps.canAttach()) return [];
+      if (recovered.length) {
+        files = [...recovered, ...files];
+      } else {
+        const lang = String(selected.language || "").toLowerCase();
+        const matchesLanguage = (language) => lang && lang !== "und" && language?.toLowerCase() === lang;
+        const listing = await ipcSend(["get_property", "track-list"], target, 700);
+        const tracks = Array.isArray(listing?.data) ? listing.data : [];
+        const match = tracks.find((track) => track.type === "sub" &&
+          ((selected.label && track.title === selected.label) ||
+           matchesLanguage(track.lang)));
+        if (deps.canAttach && !await deps.canAttach()) return [];
+        if (match) {
+          if (!match.selected) await ipcSend(["set_property", "sid", match.id], target, 500);
+          return [];
+        }
+        const alternate = files.find((item) => matchesLanguage(item.sub.language));
+        if (alternate) {
+          files = files.map((item) => item === alternate ? { ...item, sub: { ...item.sub, selected: true } } : item);
+        } else deps.onSelectedUnavailable?.();
+      }
+    }
+    const pending = files
       .filter((item) => item && item.file && item.sub)
       .slice()
       .sort((a, b) => subtitleRank(a.sub, preferred) - subtitleRank(b.sub, preferred))
@@ -1643,7 +1671,7 @@ async function superviseStandbyPlayback(options) {
     }
   };
   const expected = { index: 0, url: plan.primary.url, previousIds: options.previousIds };
-  const attachDeps = { sendIpc: (command) => ipcSend(command), ipcSession: session };
+  const attachDeps = { ...options.captionRecovery, sendIpc: (command) => ipcSend(command), ipcSession: session };
   attachDeps.canAttach = loadStillCurrent(standby.pipe, expected, attachDeps);
   if (preparedSubsPromise) attachDeps.preparedSubsPromise = preparedSubsPromise;
   if (subtitleLangs !== undefined) attachDeps.subtitleLangs = subtitleLangs;
@@ -1656,7 +1684,7 @@ async function superviseStandbyPlayback(options) {
   const needsAttachments = (planEntryStartSeconds(plan.primary) > 0 && isHlsEntry(plan.primary)) ||
     Boolean(plan.subs?.length || audioFiles.length);
   try {
-    const waitMs = deps.fileLoadedWaitMs ?? 1500;
+    const waitMs = deps.fileLoadedWaitMs ?? (plan.primary.kind === "page" ? PLAN_NO_FRAME_TIMEOUT_MS : 1500);
     const loaded = needsAttachments && options.previousIds &&
       (typeof session.waitForFileLoadedEvent === "function"
         ? await session.waitForFileLoadedEvent(waitMs, expected)
@@ -1852,6 +1880,30 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
   await Promise.race([exited || Promise.resolve(), sleep(waitMs)]);
 }
 
+// Only consume an already completed prewarm for this exact page. Never wait
+// on another extractor or bypass the normal plan URL and header checks.
+function prewarmedPage(msg, validated, deps) {
+  const page = validated.ladder[0];
+  if (!msg.usePrewarm || msg.selectedAudioTrack || validated.ladder.length !== 1 ||
+      page.kind !== "page" || page.url !== validated.intent.pageUrl) return null;
+  const id = resolveCache.extractVideoId(page.url);
+  if (!id) return null;
+  try {
+    const cached = (deps.readPrewarm || resolveCache.readEntry)(id);
+    if (!cached) return null;
+    const headers = cached.headers || {};
+    const checked = validateLaunchPlan({ ladder: [{
+      url: cached.videoUrl, sourceUrl: page.url, kind: "youtube-extracted", headers, start: page.start,
+      audioFiles: cached.audioUrl ? [{ url: cached.audioUrl, headers }] : [],
+      subs: msg.subtitlesDisabled ? [] : cached.subtitles,
+    }] });
+    const direct = checked.ladder?.[0];
+    if (!direct || (cached.audioUrl && !direct.audioFiles.length)) return null;
+    if (validated.intent.subs.length || validated.intent.pendingCaption) direct.subs = validated.intent.subs;
+    return direct;
+  } catch { return null; }
+}
+
 async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const startedAt = Date.now();
   const strategy = deps.originStrategy === false ? null : (deps.originStrategy || null);
@@ -1902,10 +1954,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   let plan = null;
   let planSource = "probe";
   if (validated.ladder.length) {
-    const primary = validated.ladder[0];
-    plan = { primary, fallbacks: validated.ladder.slice(1), reasons: [],
+    const warm = prewarmedPage(msg, validated, deps);
+    const primary = warm || validated.ladder[0];
+    const fallbacks = warm ? (cfg.pageRung === false ? [] : validated.ladder) : validated.ladder.slice(1);
+    plan = { primary, fallbacks, reasons: [],
       subs: primary.subs.length ? primary.subs : validated.intent.subs, audioFiles: primary.audioFiles };
-    planSource = "ladder";
+    planSource = warm ? "prewarm" : "ladder";
   } else {
     // Warm cache only supplies probe results; buildPlan is the sole planner.
     const prepared = prepareCache.preparedResults(validated.intent, validated.prefs, deps.prepareOptions || {});
@@ -1923,6 +1977,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       ...(deps.planOptions || {}),
       prepared,
     });
+    // A rejected direct probe still has the selected frame's extractor.
+    const { pageUrl, candidates, currentTime, subs } = validated.intent;
+    if (!plan?.primary && plan?.reasons?.includes("No playable stream") && requirePlan &&
+        cfg.pageRung !== false && pageUrl && ytdlSupported(pageUrl) && !msg.handoffFeeder &&
+        (!handoff || candidates[0]?.url === msg.handoffSource)) {
+      plan = { primary: { url: pageUrl, sourceUrl: candidates[0].url, kind: "page", start: currentTime,
+        headers: {}, audioFiles: [], subs }, fallbacks: [], subs, reasons: ["Capture unavailable"] };
+    }
     if (plan && Array.isArray(plan.probes) && plan.probes.some((result) => result && result.probeSkipped)) {
       planSource = "signed";
     }
@@ -2074,11 +2136,20 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     plan.subs = [selected, ...(plan.subs || []).filter((sub) => sub.url !== selected.url)];
   }
   let cueRead;
+  const captionRecovery = selected ? {
+    recoverCaption: () => (cueRead ||= (async () => {
+      if (!validated.intent.requestSelectedCues) return [];
+      const inlineVtt = await requestSelectedCues(plannedId, send);
+      if (!inlineVtt) return [];
+      // Materialize locally without fetching a failed external URL again.
+      const track = { ...selected, url: "blob:empv-recovered", inlineVtt };
+      return preparePlannedSubtitles(msg, [track], deps);
+    })().catch(() => [])),
+    onSelectedUnavailable: () => send("caption-unavailable"),
+  } : {};
   const preparedSubsPromise = Array.isArray(plan.subs) && plan.subs.length
     ? preparePlannedSubtitles(msg, plan.subs, {
       materializeSubtitles: deps.materializeSubtitles,
-      onSelectedUnavailable: () => send("caption-unavailable"),
-      requestCues: validated.intent.requestSelectedCues ? () => (cueRead ||= requestSelectedCues(plannedId, send)) : undefined,
       appendLaunchLog: deps.appendLaunchLog,
       subtitleLangs: cfg.subtitleLangs,
     }).catch(() => [])
@@ -2204,7 +2275,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const ladderEntries = [plan.primary, ...plan.fallbacks].filter((rung) => rung && rung.url);
   const handoffRungs = new Set([0]);
   if (handoff) ladderEntries.forEach((rung, index) => {
-    if ([rung.url, rung.sourceUrl, rung.effectiveUrl].includes(msg.handoffSource)) handoffRungs.add(index);
+    // Only a host-planned fallback to the owning page may change URL.
+    const pageFallback = !feeder && !validated.ladder.length && rung.kind === "page" &&
+      rung.url === validated.intent.pageUrl && ytdlSupported(rung.url);
+    if (pageFallback || [rung.url, rung.sourceUrl, rung.effectiveUrl].includes(msg.handoffSource)) handoffRungs.add(index);
   });
   const rungs = ladderEntries
     .map((rung, index) => ({
@@ -2330,7 +2404,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
           session: reused.session, standby, plan, msg, deps, startedAt, send,
           previousIds: reused.previousIds,
           audioFiles: standbyAudioFiles,
-          preparedSubsPromise,
+          preparedSubsPromise, captionRecovery,
           subtitleLangs: cfg.subtitleLangs,
           onRungChange: (index) => { if (index > 0) cancelLateSubtitleSession(plannedId); },
         });
@@ -2636,6 +2710,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     send("failover", {
       from, to, reason: reason || "error", position: position || 0,
       ...(handoff && handoffRungs.has(toIndex) ? { handoffEligible: true } : {}),
+      ...(ladderEntries[toIndex]?.kind === "page" ? { pageFallback: true } : {}),
       ...(firstFrameMs === null ? { stderrTail: stderrTail() } : {}),
     });
   };
@@ -2723,7 +2798,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     }
     return plannedSessionPromise;
   };
-  const attachBase = { ...deps, subtitleLangs: cfg.subtitleLangs };
+  const attachBase = { ...deps, ...captionRecovery, subtitleLangs: cfg.subtitleLangs };
   if (preparedSubsPromise) attachBase.preparedSubsPromise = preparedSubsPromise;
   const attachDepsForSession = async () => {
     const session = await getPlannedSession();
@@ -2743,7 +2818,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     const attachDeps = await attachDepsForSession();
     if (!isCurrent()) return null;
     const expected = { index, url: ladderEntries[index].url };
-    const waitMs = deps.fileLoadedWaitMs ?? timeout;
+    const waitMs = deps.fileLoadedWaitMs ?? (ladderEntries[index].kind === "page" ? PLAN_NO_FRAME_TIMEOUT_MS : timeout);
     const loaded = attachDeps.ipcSession
       ? await attachDeps.ipcSession.waitForFileLoadedEvent(waitMs, expected)
       : await waitForPlanFileLoaded(ipcPipe,

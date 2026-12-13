@@ -115,7 +115,8 @@ function renderList(el, items, empty, radioName) {
     return;
   }
   const checked = el.querySelector('input[type="radio"]:checked');
-  const keep = manualSelection.has(el) || Number(checked?.value) > 0 || !items[0]?.active && !(items[0]?.preferred >= 0);
+  const keep = manualSelection.has(el) || Number(checked?.value) > 0 ||
+    (radioName === "sub-stream" && !items[0]?.active && !(items[0]?.preferred >= 0));
   const selectedIndex = keep ? Math.max(0, findStreamIndex(items, checked && previous[checked.value])) : 0;
   const focused = document.activeElement;
   const controls = ['input[type="radio"]', ".copy-url"];
@@ -612,7 +613,8 @@ async function selectedStream(tabOverride = null) {
   const radio = document.querySelector("input[name=video-stream]:checked") || document.querySelector("input[name=stream]:checked");
   const idx = radio ? Number(radio.value) : 0;
   const candidate = state && state.videos && state.videos[idx] || null;
-  return { url: candidate ? candidate.url : tab.url, candidate };
+  return { url: candidate ? candidate.url : tab.url, candidate,
+    automatic: idx === 0 && !manualSelection.has($("videos")) };
 }
 
 async function selectedYoutubeAudioTrack(tabId) {
@@ -764,6 +766,7 @@ async function go(action, explicitUrl, forcePageUrl = false) {
       type: "launch",
       url: selection.url,
       candidate: forcePageUrl ? null : selection.candidate,
+      automaticVideo: action === "play" && !forcePageUrl && selection.automatic === true,
       action,
       sampledTabId: tab?.id,
       player: playback.player,

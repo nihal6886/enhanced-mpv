@@ -1441,7 +1441,7 @@ function fallbackManifestResult(intent) {
 // (FebBox-style shares) never get one. pageRung=false is the user's opt-out.
 function pushPageRung(entries, intent, primary) {
   const pageUrl = String(intent.pageUrl || "");
-  if (!pageUrl || !ytdlSupported(pageUrl) || !isSafeUrl(pageUrl)) return;
+  if (!pageUrl || !ytdlSupported(pageUrl) || !isSafePlanUrl(pageUrl)) return;
   if (entries.length >= MAX_LADDER_RUNGS) return;
   if (entries.some((entry) => entry.url === pageUrl)) return;
   const title = mediaDisplayTitle(intent.candidates?.find((candidate) => candidate?.url === pageUrl)?.title) ||
@@ -1451,9 +1451,7 @@ function pushPageRung(entries, intent, primary) {
     url: pageUrl,
     sourceUrl: pageUrl,
     kind: "page",
-    // yt-dlp resolves the page, but the CDN requests it makes still want the
-    // page's Referer/Origin/UA, so the primary's captured map is inherited.
-    headers: primary.headers,
+    headers: headersForUrl(primary.headers, primary.url, pageUrl),
     start: primary.start,
     subs: [],
     audioFiles: [],
@@ -1485,6 +1483,13 @@ function signedManifestResult(candidate) {
 // HLS keeps probing: synthesizeMaster and the variant pick read the
 // playlist text, which only a fetch can supply.
 function isLiveDirectCandidate(candidate) {
+  // Player-response URLs already identify a concrete media format. A probe
+  // can spend the signed URL before mpv opens it.
+  if (candidate?.kind === "youtube-extracted" && isSafePlanUrl(candidate.url)) {
+    const url = new URL(candidate.url);
+    return /(^|\.)googlevideo\.com$/i.test(url.hostname) && url.pathname === "/videoplayback" &&
+      (!candidate.isVideoOnly || isSafePlanUrl(candidate.audioUrl));
+  }
   if (!candidate || candidate.liveBoosted !== true || candidate.verified !== true) return false;
   const kind = String(candidate.kind || "");
   if (/^(?:hls|hls-master|hls-media|hls-video-only)$/i.test(kind)) return false;
@@ -1542,6 +1547,7 @@ function applyOriginStrategy(entries, strategy, intent, options = {}) {
     const rank = new Map(ranked.map((arm, index) => [String(arm), index]));
     const unranked = ranked.length + 1;
     const byRank = (a, b) => {
+      if (a.kind === "page" || b.kind === "page") return Number(a.kind === "page") - Number(b.kind === "page");
       const aRank = rank.has(armForEntry(a)) ? rank.get(armForEntry(a)) : unranked;
       const bRank = rank.has(armForEntry(b)) ? rank.get(armForEntry(b)) : unranked;
       return aRank - bRank;
