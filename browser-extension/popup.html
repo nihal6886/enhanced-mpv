@@ -115,6 +115,8 @@
 
     html,
     body {
+      --empv-surface-subtle: #F3F6F5;
+      --empv-accent-tint: rgba(188, 230, 92, 0.24);
       margin: 0;
       padding: 0;
       width: 400px;
@@ -123,9 +125,19 @@
       color: var(--empv-ink-primary);
       font-family: var(--ui-font);
       font-size: 12px;
-      line-height: 1.4;
+      font-weight: 400;
+      line-height: 1.45;
+      letter-spacing: -0.005em;
+      font-optical-sizing: auto;
+      text-rendering: optimizeLegibility;
       -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
       overflow-x: hidden;
+    }
+
+    strong,
+    b {
+      font-weight: 500;
     }
 
     #geminiBgCanvas {
@@ -138,53 +150,73 @@
       color: var(--empv-ink-primary);
     }
 
-    /* Clean Editorial Header */
+    /* ==========================================================================
+       1. UNIFIED TOP COMMAND BAR (Identity + Native Host Status)
+       ========================================================================== */
     .titlebar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 5px 12px;
-      background: var(--empv-canvas);
-      border-bottom: 1.5px solid var(--empv-ink-primary);
+      gap: 8px;
+      height: 36px;
+      padding: 0 12px;
+      background: var(--empv-bg-card);
+      border-bottom: 1.25px solid var(--empv-outline);
     }
 
     .window-title {
       display: flex;
       align-items: center;
-      gap: 7px;
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.06em;
+      gap: 8px;
+      min-width: 0;
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: 0.03em;
       text-transform: uppercase;
       color: var(--empv-ink-primary);
+    }
+
+    #platformStatus {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .folder-glyph {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      padding: 1px 6px;
+      flex: 0 0 auto;
+      padding: 2px 6px;
       border-radius: 4px;
-      border: 1.5px solid var(--empv-ink-primary);
+      border: 1.25px solid var(--empv-outline);
       background: var(--empv-accent-vivid);
       color: var(--empv-ink-primary);
       font-family: var(--term-font);
-      font-size: 9px;
-      font-weight: 800;
-      letter-spacing: 0.04em;
+      font-size: 10px;
+      font-weight: 500;
+      letter-spacing: 0.03em;
       cursor: pointer;
       user-select: none;
-      transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
+      box-shadow: 1px 1px 0 var(--empv-outline);
+      transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 120ms ease;
     }
 
     .folder-glyph:hover {
-      transform: scale(1.04);
+      transform: translate(-0.5px, -0.5px);
+      box-shadow: 1.5px 1.5px 0 var(--empv-outline);
+    }
+
+    .folder-glyph:active {
+      transform: translate(1px, 1px);
+      box-shadow: none;
     }
 
     .sticker-sprite-pop {
       display: inline-block;
-      height: 22px;
+      height: 20px;
       width: auto;
+      flex: 0 0 auto;
       vertical-align: middle;
       background: transparent;
       transform: rotate(4deg);
@@ -201,48 +233,137 @@
       100% { transform: scale(1) rotate(4deg); opacity: 1; }
     }
 
-    .tty-dims {
+    /* Integrated Native Host Link Controls inside Titlebar */
+    .link-footer {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      flex: 0 0 auto;
+    }
+
+    #linkExtension {
+      flex: 0 0 auto;
+      height: 23px;
+      padding: 0 8px;
+      font-size: 10.5px;
+      font-weight: 500;
+      background: var(--empv-bg-card);
+      border-color: var(--empv-outline);
+    }
+
+    #linkExtension[hidden] {
+      display: none;
+    }
+
+    #linkStatus {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 23px;
+      max-width: 148px;
+      padding: 0 8px;
+      border-radius: 4px;
+      background: var(--empv-sticker-cream);
+      border: 1.25px solid var(--empv-outline);
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 10px;
-      font-weight: 700;
+      font-weight: 500;
       color: var(--empv-ink-primary);
-      padding: 1px 6px;
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 4px;
-      background: var(--empv-sticker-cream);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
+    #linkStatus:has(.dot.connected) {
+      background: var(--empv-accent-vivid);
+      color: var(--empv-ink-primary);
+    }
+
+    #linkStatus.muted {
+      color: var(--empv-text-secondary);
+    }
+
+    #linkText {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: var(--empv-muted);
+      flex: 0 0 auto;
+    }
+
+    .dot.connected {
+      background: var(--empv-ink-primary);
+    }
+
+    .dot.offline {
+      background: var(--empv-danger);
+      border: 1px solid var(--empv-outline);
+    }
+
+    /* ==========================================================================
+       2. MAIN WORKSPACE STACK
+       ========================================================================== */
     .terminal-body {
-      padding: 10px;
+      --row: 29px;
+      --list: calc(4 * var(--row) + 9px);
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 9px;
+      padding: 10px 12px 12px;
     }
 
-    /* Probe / Telemetry Status Box */
-    .term-header {
+    .terminal-body:has(.feedback > :not([hidden])) {
+      --row: 26px;
+      gap: 7px;
+      padding: 8px 12px 10px;
+    }
+
+    .muted {
+      color: var(--empv-text-secondary);
+    }
+
+    /* ==========================================================================
+       3. UNIFIED MEDIA CAPTURE DECK (Probe + Video Streams + Subtitles)
+       ========================================================================== */
+    .capture-deck {
       background: var(--empv-bg-card);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
-      padding: 8px 12px;
+      border: 1.25px solid var(--empv-outline);
+      border-radius: 8px;
+      box-shadow: 1.5px 1.5px 0 var(--empv-outline);
+      overflow: hidden;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+    }
+
+    /* Deck Header: Active Tab Probe */
+    .term-header {
+      background: var(--empv-surface-subtle);
+      border-bottom: 1.25px solid var(--empv-outline);
+      padding: 7px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
     }
 
     .header-top {
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
+      align-items: center;
       gap: 8px;
     }
 
     .header-left {
       display: flex;
-      flex-direction: column;
-      gap: 4px;
+      align-items: center;
+      gap: 7px;
       min-width: 0;
     }
 
@@ -253,80 +374,14 @@
       flex: 0 0 auto;
     }
 
-    .login-banner {
-      font-family: var(--term-font);
-      font-variant-numeric: tabular-nums;
-      font-size: 9px;
-      font-weight: 600;
-      line-height: 1.15;
-      color: var(--empv-text-secondary);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-
-    .ready-pill {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      height: 18px;
-      padding: 0 6px;
-      border-radius: 4px;
-      border: 1.5px solid var(--empv-ink-primary);
-      background: var(--empv-accent-vivid);
-      color: var(--empv-ink-primary);
-      font-family: var(--term-font);
-      font-size: 9.5px;
-      font-weight: 800;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-    }
-
     .eyebrow {
       font-family: var(--term-font);
-      font-size: 9px;
-      font-weight: 600;
-      line-height: 1.15;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--empv-text-secondary);
-    }
-
-    #count.badge {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-width: 22px;
-      height: 18px;
-      padding: 0 6px;
-      border-radius: 4px;
-      border: 1.5px solid var(--empv-ink-primary);
-      background: var(--empv-sticker-pink);
-      color: var(--empv-ink-primary);
-      font-family: var(--term-font);
-      font-variant-numeric: tabular-nums;
-      font-size: 10.5px;
-      font-weight: 800;
-    }
-
-    .terminal-body:has(#videos input) #count.badge {
-      background: var(--empv-accent-vivid);
-      color: var(--empv-ink-primary);
-    }
-
-    .title-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .title-row h1 {
-      margin: 0;
-      font-size: 13px;
-      font-weight: 700;
+      font-size: 10px;
+      font-weight: 500;
       line-height: 1.2;
-      letter-spacing: -0.01em;
-      color: var(--empv-ink-primary);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--empv-text-secondary);
     }
 
     .signal-bars {
@@ -343,77 +398,114 @@
       background: var(--empv-ink-primary);
       border-radius: 1px;
       transform-origin: bottom center;
-      animation: signalPulse 1.2s ease-in-out infinite;
+      animation: signalPulse 1.4s ease-in-out infinite;
     }
 
-    .signal-bars i:nth-child(1) { transform: scaleY(0.4); opacity: 0.45; animation-delay: 0s; }
-    .signal-bars i:nth-child(2) { transform: scaleY(0.7); opacity: 0.7; animation-delay: 0.2s; }
-    .signal-bars i:nth-child(3) { transform: scaleY(0.5); opacity: 0.55; animation-delay: 0.4s; }
-    .signal-bars i:nth-child(4) { transform: scaleY(1); opacity: 1; animation-delay: 0.6s; }
+    .signal-bars i:nth-child(1) { transform: scaleY(0.4); opacity: 0.4; animation-delay: 0s; }
+    .signal-bars i:nth-child(2) { transform: scaleY(0.7); opacity: 0.65; animation-delay: 0.2s; }
+    .signal-bars i:nth-child(3) { transform: scaleY(0.5); opacity: 0.5; animation-delay: 0.4s; }
+    .signal-bars i:nth-child(4) { transform: scaleY(1); opacity: 0.9; animation-delay: 0.6s; }
 
     @keyframes signalPulse {
-      0%, 100% { transform: scaleY(0.35); opacity: 0.45; }
-      50% { transform: scaleY(1); opacity: 1; }
+      0%, 100% { transform: scaleY(0.35); opacity: 0.4; }
+      50% { transform: scaleY(1); opacity: 0.9; }
     }
 
-    .muted {
-      color: var(--empv-text-secondary);
+    #count.badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 22px;
+      height: 18px;
+      padding: 0 6px;
+      border-radius: 4px;
+      border: 1.25px solid var(--empv-outline);
+      background: var(--empv-sticker-pink);
+      color: var(--empv-ink-primary);
+      font-family: var(--term-font);
+      font-variant-numeric: tabular-nums;
+      font-size: 10px;
+      font-weight: 500;
+      transition: background-color 150ms ease;
+    }
+
+    .terminal-body:has(#videos input) #count.badge {
+      background: var(--empv-accent-vivid);
     }
 
     #pageTitle {
       display: block;
+      width: 100%;
       height: auto;
-      min-height: 24px;
-      max-width: 100%;
+      min-height: 0;
       margin: 0;
-      padding: 0;
+      padding: 5px 0 0;
       border: 0;
+      border-top: 1px dashed var(--empv-border);
+      border-radius: 0;
       background: transparent;
+      box-shadow: none;
+      transform: none;
       text-align: left;
       cursor: pointer;
-      font-size: 11px;
-      font-weight: 600;
-      line-height: 1.25;
+      font-size: 11.5px;
+      font-weight: 400;
+      line-height: 1.35;
       color: var(--empv-ink-primary);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
+    #pageTitle:hover {
+      background: transparent;
+      box-shadow: none;
+      transform: none;
+      color: var(--empv-accent-bright);
+    }
+
     #pageTitle[hidden] {
-      display: block;
-      visibility: hidden;
+      display: none;
     }
 
     #pageTitle[aria-expanded="true"] {
       white-space: normal;
       overflow-wrap: anywhere;
+      max-height: 46px;
+      overflow-y: auto;
     }
 
     #pageTitle.muted {
       color: var(--empv-text-secondary);
-      font-weight: 500;
+      font-weight: 400;
     }
 
-    /* Stream & Subtitle Cards */
+    /* Deck Sections: Video Streams & Subtitle Tracks */
     .card {
       margin: 0;
       background: var(--empv-bg-card);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
       padding: 8px 12px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .card + .card {
+      border-top: 1px solid var(--empv-border);
     }
 
     .card strong {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      height: 19px;
+      flex: none;
       font-size: 10.5px;
-      font-weight: 700;
+      font-weight: 500;
       text-transform: uppercase;
       letter-spacing: 0.05em;
       color: var(--empv-ink-primary);
@@ -423,11 +515,11 @@
       content: "HLS · DASH · MP4";
       font-family: var(--term-font);
       font-size: 9px;
-      font-weight: 800;
+      font-weight: 500;
       letter-spacing: 0.04em;
       color: var(--empv-ink-primary);
       padding: 1px 6px;
-      border: 1.5px solid var(--empv-ink-primary);
+      border: 1.25px solid var(--empv-outline);
       border-radius: 4px;
       background: var(--empv-info);
     }
@@ -437,12 +529,12 @@
       background: var(--empv-warning);
     }
 
+    /* Stream & Subtitle Lists */
     #videos.list,
     #subs.list {
       display: flex;
       flex-direction: column;
-      gap: 2px;
-      box-sizing: border-box;
+      gap: 3px;
       max-height: var(--list);
       flex: none;
       scrollbar-gutter: stable;
@@ -451,15 +543,17 @@
       scrollbar-width: thin;
       scrollbar-color: var(--empv-dim) transparent;
     }
-    /* Animate the scroll limit, keeping shorter lists at their intrinsic height. */
-    .list:not(:has(> :nth-child(4))) { --list: calc(3 * var(--row) + 4px); }
-    .list:not(:has(> :nth-child(3))) { --list: calc(2 * var(--row) + 2px); }
+
+    .list:not(:has(> :nth-child(4))) { --list: calc(3 * var(--row) + 6px); }
+    .list:not(:has(> :nth-child(3))) { --list: calc(2 * var(--row) + 3px); }
     .list:not(:has(> :nth-child(2))) { --list: var(--row); }
-    .list.muted { --list: 44px; }
+    .list.muted { --list: 40px; }
+
     @media (prefers-reduced-motion: no-preference) {
       .list { transition: max-height 150ms ease-out; }
     }
 
+    /* Empty State Wells */
     #videos.list.muted,
     #subs.list.muted {
       position: relative;
@@ -467,26 +561,26 @@
       flex-direction: row;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
-      min-height: 44px;
+      gap: 8px;
+      min-height: 40px;
       overflow: clip;
       scrollbar-gutter: auto;
-      padding: 1px 8px 1px 12px;
+      padding: 2px 8px 2px 10px;
       background: var(--empv-sticker-cream);
       border: 1px dashed var(--empv-muted);
-      border-radius: 4px;
-      color: var(--empv-ink-primary);
+      border-radius: 5px;
+      color: var(--empv-text-secondary);
       font-size: 11.5px;
-      font-weight: 600;
+      font-weight: 400;
     }
 
     #videos.list.muted::after,
     #subs.list.muted::after {
       content: "";
       flex: 0 0 auto;
-      width: 38px;
-      height: 38px;
-      filter: contrast(1.12) drop-shadow(1px 1px 0 var(--empv-ink-primary));
+      width: 34px;
+      height: 34px;
+      filter: contrast(1.08) drop-shadow(1px 1px 0 var(--empv-outline));
       background-image: var(--empv-sticker-05-url, none);
       background-position: center;
       background-size: contain;
@@ -505,21 +599,27 @@
 
     #videos.list.muted:hover::after,
     #subs.list.muted:hover::after {
-      transform: scale(1.12) rotate(0deg);
+      transform: scale(1.1) rotate(0deg);
     }
 
+    /* Individual Stream / Subtitle Rows */
     #videos.list > label,
     #subs.list > label,
     #videos.list > div,
-    #subs.list > div {
+    #subs.list > div,
+    #videos.list > .stream-row,
+    #subs.list > .stream-row {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 8px 10px;
+      justify-content: flex-start;
+      gap: 7px;
+      height: var(--row);
+      flex: 0 0 auto;
+      padding: 0 8px;
       margin: 0;
       border: 1px solid var(--empv-border);
-      border-radius: 4px;
-      background: var(--empv-bg-card);
+      border-radius: 5px;
+      background: var(--empv-surface-subtle);
       color: var(--empv-ink-primary);
       cursor: pointer;
       transition: background-color 120ms ease, border-color 120ms ease;
@@ -528,7 +628,9 @@
     #videos.list > label:hover,
     #subs.list > label:hover,
     #videos.list > div:hover,
-    #subs.list > div:hover {
+    #subs.list > div:hover,
+    #videos.list > .stream-row:hover,
+    #subs.list > .stream-row:hover {
       background: var(--empv-surface-row);
       border-color: var(--empv-muted);
     }
@@ -536,46 +638,47 @@
     #videos.list > label:has(input:checked),
     #subs.list > label:has(input:checked),
     #videos.list > div:has(input:checked),
-    #subs.list > div:has(input:checked) {
-      background: var(--empv-surface-row);
-      border-color: var(--empv-ink-primary);
+    #subs.list > div:has(input:checked),
+    #videos.list > .stream-row:has(input:checked),
+    #subs.list > .stream-row:has(input:checked) {
+      background: var(--empv-accent-tint);
+      border: 1.25px solid var(--empv-outline);
       color: var(--empv-ink-primary);
     }
 
     input[type="radio"] {
       appearance: none;
       -webkit-appearance: none;
-      width: 16px;
-      height: 16px;
-      min-width: 16px;
-      min-height: 16px;
-      flex: 0 0 16px;
+      width: 14px;
+      height: 14px;
+      min-width: 14px;
+      min-height: 14px;
+      flex: 0 0 14px;
       aspect-ratio: 1 / 1;
       padding: 0;
       margin: 0;
       border-radius: 50%;
-      border: 1.5px solid var(--empv-ink-primary);
+      border: 1.25px solid var(--empv-outline);
       background: var(--empv-bg-card);
       position: relative;
       cursor: pointer;
     }
 
-    input[type="radio"]:checked::after {
+    input[type="radio"]::after {
       content: "";
       position: absolute;
       top: 50%;
       left: 50%;
-      width: 8px;
-      height: 8px;
-      transform: translate(-50%, -50%);
+      width: 6px;
+      height: 6px;
+      transform: translate(-50%, -50%) scale(0);
       border-radius: 50%;
       background: var(--empv-ink-primary);
+      transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
     }
 
-    #videos.list > .stream-row,
-    #subs.list > .stream-row {
-      flex: 0 0 auto;
-      justify-content: flex-start;
+    input[type="radio"]:checked::after {
+      transform: translate(-50%, -50%) scale(1);
     }
 
     #videos.list .stream-text,
@@ -586,24 +689,34 @@
       text-overflow: ellipsis;
       white-space: nowrap;
       font-size: 11.5px;
-      font-weight: 500;
+      font-weight: 400;
       color: var(--empv-ink-primary);
     }
 
     #videos.list .stream-row.primary .stream-text,
     #subs.list .stream-row.primary .stream-text {
-      font-weight: 700;
+      font-weight: 500;
+    }
+
+    .stream-row .small {
+      max-width: 26%;
+      font-size: 10px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
 
     #videos.list .quality,
     #subs.list .quality {
       flex: 0 0 auto;
+      max-width: 68%;
       display: inline-flex;
       align-items: center;
       gap: 4px;
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 10px;
+      font-weight: 400;
       color: var(--empv-text-secondary);
       white-space: nowrap;
     }
@@ -615,21 +728,23 @@
       border-radius: 3px;
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
-      font-size: 9.5px;
-      font-weight: 700;
+      font-size: 9px;
+      font-weight: 500;
       text-transform: uppercase;
       letter-spacing: 0.03em;
-      border: 1px solid var(--empv-ink-primary);
+      border: 1px solid var(--empv-outline);
       background: var(--empv-bg-card);
       color: var(--empv-ink-primary);
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .quality-tag.audio-video,
     .quality-tag.shadow-ready,
     .quality-tag.launching {
       background: var(--empv-ink-primary);
-      color: var(--empv-canvas);
+      color: var(--empv-bg-card);
       border-color: var(--empv-ink-primary);
     }
 
@@ -645,143 +760,61 @@
     .quality-tag.failover {
       background: var(--empv-danger);
       color: var(--empv-ink-primary);
-      border-color: var(--empv-ink-primary);
+      border-color: var(--empv-outline);
     }
 
     .copy-url {
-      width: 26px;
-      height: 26px;
-      flex: 0 0 26px;
+      width: 22px;
+      height: 20px;
+      flex: 0 0 22px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       padding: 0;
       font-family: var(--term-font);
       font-size: 9.5px;
-      font-weight: 600;
+      font-weight: 500;
       background: var(--empv-bg-card);
       color: var(--empv-ink-primary);
       border: 1px solid var(--empv-border);
       border-radius: 4px;
+      box-shadow: none;
+      transform: none;
       cursor: pointer;
+    }
+
+    .copy-url[hidden] {
+      display: none;
     }
 
     .copy-url:hover {
       background: var(--empv-surface-row);
-      border-color: var(--empv-ink-primary);
+      border-color: var(--empv-outline);
+      box-shadow: none;
+      transform: none;
     }
 
     .copy-url.copied {
-      background: var(--empv-ink-primary);
-      color: var(--empv-canvas);
-      border-color: var(--empv-ink-primary);
-    }
-
-    /* Error Box */
-    #errorBox.error {
-      margin: 0;
-      background: var(--empv-danger);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
-      padding: 7px 9px;
+      background: var(--empv-accent-vivid);
       color: var(--empv-ink-primary);
-      font-size: 11px;
+      border-color: var(--empv-outline);
     }
 
-    #errorBox[hidden] {
-      display: none;
-    }
-
-    #errorText {
-      font-weight: 700;
-      word-break: break-word;
-    }
-
-    #copyCmd {
-      padding: 4px 8px;
-      font-size: 10.5px;
-      background: var(--empv-sticker-cream);
-      color: var(--empv-ink-primary);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 4px;
-    }
-
-    #copyCmd:hover {
-      background: var(--empv-warning);
-      color: var(--empv-ink-primary);
-    }
-
-    /* Launch Progress Pipeline */
-    .launch-progress {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
-      background: var(--empv-bg-card);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
-      padding: 6px 8px;
-    }
-
-    .launch-progress[hidden] {
-      display: none;
-    }
-
-    .progress-step {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 10px;
-      color: var(--empv-ink-primary);
-    }
-
-    .progress-step .step-icon {
-      flex: 0 0 auto;
-      width: 15px;
-      height: 15px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 3px;
-      border: 1px solid var(--empv-border);
-      font-family: var(--term-font);
-      font-variant-numeric: tabular-nums;
-      font-size: 9px;
-      font-weight: 700;
-      background: var(--empv-canvas);
-      color: var(--empv-text-secondary);
-    }
-
-    .progress-step.active {
-      color: var(--empv-ink-primary);
-      font-weight: 600;
-    }
-
-    .progress-step.active .step-icon,
-    .progress-step.done .step-icon {
-      background: var(--empv-ink-primary);
-      color: var(--empv-canvas);
-      border-color: var(--empv-ink-primary);
-    }
-
-    .progress-step.done {
-      color: var(--empv-ink-primary);
-    }
-
-    /* Live Launch Status & Telemetry */
-    .launch-status {
-      background: var(--empv-bg-card);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
-      padding: 7px 9px;
+    /* ==========================================================================
+       4. CONTEXTUAL FEEDBACK & TELEMETRY (Collapses cleanly when idle)
+       ========================================================================== */
+    .feedback {
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 6px;
     }
 
-    .launch-status[hidden] {
+    .feedback:not(:has(> :not([hidden]))) {
+      display: none;
+    }
+
+    .feedback:has(#launchStatus:not([hidden])) #launchProgress,
+    .feedback:has(#errorBox:not([hidden])) > :not(#errorBox) {
       display: none;
     }
 
@@ -794,9 +827,129 @@
       white-space: nowrap;
     }
 
+    /* Error Banner */
+    #errorBox.error {
+      margin: 0;
+      background: var(--empv-danger);
+      border: 1.25px solid var(--empv-outline);
+      border-radius: 8px;
+      box-shadow: 1.5px 1.5px 0 var(--empv-outline);
+      padding: 8px 11px;
+      color: var(--empv-ink-primary);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    #errorBox[hidden] {
+      display: none;
+    }
+
+    #errorText {
+      font-weight: 500;
+      line-height: 1.35;
+      max-height: 54px;
+      overflow-y: auto;
+      word-break: break-word;
+    }
+
+    #copyCmd {
+      padding: 0 9px;
+      height: 25px;
+      font-size: 11px;
+      background: var(--empv-sticker-cream);
+      color: var(--empv-ink-primary);
+      border: 1.25px solid var(--empv-outline);
+      border-radius: 5px;
+    }
+
+    #copyCmd:hover {
+      background: var(--empv-warning);
+    }
+
+    /* 3-Step Launch Progress Pipeline */
+    .launch-progress {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      background: var(--empv-bg-card);
+      border: 1.25px solid var(--empv-outline);
+      border-radius: 8px;
+      box-shadow: 1.5px 1.5px 0 var(--empv-outline);
+      padding: 7px 10px;
+    }
+
+    .launch-progress[hidden] {
+      display: none;
+    }
+
+    .progress-step {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 10.5px;
+      font-weight: 400;
+      line-height: 1.25;
+      color: var(--empv-text-secondary);
+    }
+
+    .progress-step .step-icon {
+      flex: 0 0 auto;
+      width: 16px;
+      height: 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 4px;
+      border: 1px solid var(--empv-border);
+      font-family: var(--term-font);
+      font-variant-numeric: tabular-nums;
+      font-size: 9.5px;
+      font-weight: 500;
+      background: var(--empv-surface-subtle);
+      color: var(--empv-text-secondary);
+    }
+
+    .progress-step.active {
+      color: var(--empv-ink-primary);
+      font-weight: 500;
+    }
+
+    .progress-step.active .step-icon {
+      background: var(--empv-accent-vivid);
+      color: var(--empv-ink-primary);
+      border-color: var(--empv-outline);
+    }
+
+    .progress-step.done .step-icon {
+      background: var(--empv-ink-primary);
+      color: var(--empv-bg-card);
+      border-color: var(--empv-ink-primary);
+    }
+
+    .progress-step.done {
+      color: var(--empv-ink-primary);
+    }
+
+    /* Live Launch Status & Telemetry */
+    .launch-status {
+      background: var(--empv-bg-card);
+      border: 1.25px solid var(--empv-outline);
+      border-radius: 8px;
+      box-shadow: 1.5px 1.5px 0 var(--empv-outline);
+      padding: 7px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .launch-status[hidden] {
+      display: none;
+    }
+
     .launch-status.failed {
       background: var(--empv-danger);
-      border-color: var(--empv-ink-primary);
     }
 
     .launch-status-line {
@@ -806,8 +959,8 @@
     }
 
     .launch-status-dot {
-      width: 7px;
-      height: 7px;
+      width: 7.5px;
+      height: 7.5px;
       border-radius: 50%;
       background: var(--empv-muted);
       flex: 0 0 auto;
@@ -815,7 +968,7 @@
 
     .launch-status.live .launch-status-dot {
       background: var(--empv-accent-vivid);
-      border: 1px solid var(--empv-ink-primary);
+      border: 1.25px solid var(--empv-outline);
     }
 
     .launch-status.failed .launch-status-dot {
@@ -823,18 +976,36 @@
     }
 
     .launch-status-text {
-      font-size: 11px;
-      font-weight: 700;
+      font-size: 11.5px;
+      font-weight: 500;
       color: var(--empv-ink-primary);
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
 
-    .launch-status.failed .launch-status-text {
+    #returnHint {
+      flex: none;
+      font-size: 10.5px;
+      color: var(--empv-text-secondary);
+    }
+
+    #returnHint kbd {
+      display: inline-block;
+      padding: 0 4px;
+      font-family: var(--term-font);
+      font-size: 9.5px;
+      font-weight: 500;
       color: var(--empv-ink-primary);
+      background: var(--empv-surface-subtle);
+      border: 1px solid var(--empv-outline);
+      border-bottom-width: 1.5px;
+      border-radius: 3px;
     }
 
     .perfect-stamp-img {
       margin-left: auto;
-      height: 22px;
+      height: 20px;
       width: auto;
       background: transparent;
       transform: rotate(-3deg);
@@ -847,25 +1018,45 @@
 
     .telemetry-strip {
       display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 3px 7px;
+      border-radius: 5px;
+      background: var(--empv-surface-subtle);
+      border: 1px solid var(--empv-border);
       font-family: var(--term-font);
       font-variant-numeric: tabular-nums;
       font-size: 10px;
+      font-weight: 400;
       color: var(--empv-text-secondary);
+    }
+
+    .telemetry-strip span {
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
 
     .telemetry-strip b {
       color: var(--empv-ink-primary);
-      font-weight: 700;
+      font-weight: 500;
     }
 
-    /* Toggle Switches */
+    /* ==========================================================================
+       5. UNIFIED CONTROL CONSOLE (Aligned Toggles + Action Hierarchy)
+       ========================================================================== */
+    .control-console {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
     .toggles-group {
       background: var(--empv-bg-card);
-      border: 1.5px solid var(--empv-ink-primary);
-      border-radius: 6px;
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
+      border: 1.25px solid var(--empv-outline);
+      border-radius: 8px;
+      box-shadow: 1.5px 1.5px 0 var(--empv-outline);
       overflow: hidden;
     }
 
@@ -874,25 +1065,41 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 8px 12px;
-      min-height: 42px;
+      padding: 6px 12px;
+      min-height: 34px;
       margin: 0;
       font-size: 11.5px;
-      font-weight: 500;
+      font-weight: 400;
+      line-height: 1.35;
       color: var(--empv-ink-primary);
       cursor: pointer;
+      user-select: none;
+      transition: background-color 120ms ease;
+    }
+
+    .intercept-row > span {
+      flex: 1 1 auto;
+      min-width: 0;
     }
 
     .intercept-row + .intercept-row {
       border-top: 1px solid var(--empv-border);
     }
 
-    .subtitle-toggle-row {
-      margin: 0 -12px -8px;
-      border-top: 1px solid var(--empv-border);
+    .intercept-row:hover {
+      background: var(--empv-surface-row);
     }
 
-    .intercept-row:hover {
+    /* Integrated Subtitle Toggle Sub-Bar (Flush alignment with .toggles-group) */
+    .intercept-row.subtitle-toggle-row {
+      margin: 2px -12px -8px;
+      padding: 6px 12px;
+      min-height: 33px;
+      border-top: 1px solid var(--empv-border);
+      background: var(--empv-surface-subtle);
+    }
+
+    .intercept-row.subtitle-toggle-row:hover {
       background: var(--empv-surface-row);
     }
 
@@ -902,14 +1109,14 @@
       box-sizing: border-box;
       position: relative;
       display: inline-block;
-      flex: 0 0 40px;
-      width: 40px;
-      height: 22px;
+      flex: 0 0 36px;
+      width: 36px;
+      height: 20px;
       padding: 0;
       margin: 0;
       border-radius: 999px;
       background: var(--empv-border);
-      border: 1.5px solid var(--empv-ink-primary);
+      border: 1.25px solid var(--empv-outline);
       cursor: pointer;
       transition: background-color 140ms ease, border-color 140ms ease;
     }
@@ -918,30 +1125,37 @@
       content: "";
       position: absolute;
       top: 50%;
-      left: 3px;
-      width: 14px;
-      height: 14px;
+      left: 2px;
+      width: 13px;
+      height: 13px;
       border-radius: 50%;
       background: var(--empv-bg-card);
+      border: 1px solid var(--empv-outline);
       transform: translateY(-50%);
       transition: left 140ms ease, background-color 140ms ease;
     }
 
     input[type="checkbox"]:checked {
       background: var(--empv-accent-vivid);
-      border-color: var(--empv-ink-primary);
+      border-color: var(--empv-outline);
     }
 
     input[type="checkbox"]:checked::before {
-      left: calc(100% - 17px);
+      left: calc(100% - 15.5px);
       background: var(--empv-ink-primary);
     }
 
-    /* Actions & Buttons */
+    /* Action Buttons & Thin Tactile Shadows */
+    .action-deck {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
     .row {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
     }
 
     .row > button {
@@ -952,324 +1166,238 @@
     .secondary-actions {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 4px;
+      gap: 6px;
     }
 
     .primary-actions button.primary {
       grid-column: 1 / -1;
-      height: 29px;
-      font-size: 12px;
+      height: 36px;
+      font-size: 12.5px;
     }
 
     button {
-      height: 24px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 30px;
       padding: 0 10px;
-      border-radius: 5px;
-      border: 1.5px solid var(--empv-ink-primary);
+      border-radius: 6px;
+      border: 1.25px solid var(--empv-outline);
       background: var(--empv-bg-card);
       color: var(--empv-ink-primary);
       font-family: var(--ui-font);
-      font-size: 11px;
-      font-weight: 600;
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: 0.005em;
       cursor: pointer;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+      box-shadow: 1px 1px 0 var(--empv-outline);
+      transition: transform 120ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+    }
+
+    button svg {
+      flex: 0 0 auto;
     }
 
     button:hover {
       background: var(--empv-surface-row);
+      transform: translate(-0.5px, -0.5px);
+      box-shadow: 1.5px 1.5px 0 var(--empv-outline);
     }
 
     button:active {
       background: var(--empv-border);
+      transform: translate(1px, 1px);
+      box-shadow: none;
     }
 
     button:focus-visible,
     input:focus-visible {
-      outline: 2px solid var(--empv-ink-primary);
-      outline-offset: 1px;
+      outline: 2px solid var(--empv-outline);
+      outline-offset: 2px;
     }
 
     button.primary {
       background: var(--empv-ink-primary);
-      color: var(--empv-canvas);
-      border: 1.5px solid var(--empv-ink-primary);
-      box-shadow: 2px 2px 0 var(--empv-accent-vivid);
-      font-weight: 700;
-      letter-spacing: 0.01em;
-      transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+      color: var(--empv-bg-card);
+      border: 1.25px solid var(--empv-ink-primary);
+      box-shadow: 1.5px 1.5px 0 var(--empv-accent-vivid);
+      font-weight: 500;
+      letter-spacing: 0.015em;
     }
 
     button.primary:hover {
       background: var(--empv-accent-vivid);
       color: var(--empv-ink-primary);
-      border-color: var(--empv-ink-primary);
-      box-shadow: 2px 2px 0 var(--empv-ink-primary);
-      transform: translate(-1px, -1px);
+      border-color: var(--empv-outline);
+      box-shadow: 1.5px 1.5px 0 var(--empv-outline);
+      transform: translate(-0.5px, -0.5px);
     }
 
+    button.primary:active {
+      transform: translate(1.5px, 1.5px);
+      box-shadow: none;
+    }
+
+    /* Utility & Diagnostic Actions (Lower visual weight) */
     #fallback,
-    #copyDiagnostics,
-    #linkExtension {
-      border-color: var(--empv-ink-primary);
-      background: var(--empv-bg-card);
-      color: var(--empv-ink-primary);
+    #copyDiagnostics {
+      height: 27px;
+      font-size: 11px;
+      font-weight: 400;
+      background: var(--empv-surface-subtle);
+      border-color: var(--empv-muted);
+      color: var(--empv-text-secondary);
+      box-shadow: none;
     }
 
     #fallback:hover,
-    #copyDiagnostics:hover,
-    #linkExtension:hover {
-      border-color: var(--empv-ink-primary);
-      background: var(--empv-surface-row);
-    }
-
-    .link-footer {
-      justify-content: space-between;
-      padding-top: 0;
-    }
-
-    #linkExtension {
-      flex: 0 0 auto;
-      height: 24px;
-      padding: 0 9px;
-    }
-
-    #linkExtension[hidden] {
-      display: none;
-    }
-
-    #linkStatus {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-family: var(--term-font);
-      font-variant-numeric: tabular-nums;
-      font-size: 10px;
-      font-weight: 800;
+    #copyDiagnostics:hover {
+      border-color: var(--empv-outline);
       color: var(--empv-ink-primary);
-      padding: 1px 8px;
-      border-radius: 4px;
-      background: var(--empv-sticker-cream);
-      border: 1.5px solid var(--empv-ink-primary);
+      background: var(--empv-bg-card);
+      box-shadow: 1px 1px 0 var(--empv-outline);
     }
 
-    #linkStatus:has(.dot.connected) {
-      background: var(--empv-accent-vivid);
-      color: var(--empv-ink-primary);
-      border-color: var(--empv-ink-primary);
+    #fallback:active,
+    #copyDiagnostics:active {
+      transform: translate(1px, 1px);
+      box-shadow: none;
     }
-
-    #linkStatus.muted {
-      color: var(--empv-text-secondary);
-    }
-
-    .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--empv-muted);
-      flex: 0 0 auto;
-    }
-
-    .dot.connected {
-      background: var(--empv-ink-primary);
-    }
-
-    .dot.offline {
-      background: var(--empv-danger);
-      border: 1px solid var(--empv-ink-primary);
-    }
-
-    .shell-footer {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding-top: 3px;
-      border-top: 1px solid var(--empv-ink-primary);
-      font-family: var(--term-font);
-      font-variant-numeric: tabular-nums;
-      font-size: 9.5px;
-      line-height: 1.2;
-      color: var(--empv-text-secondary);
-    }
-
-    .status-prompt {
-      font-weight: 700;
-      color: var(--empv-ink-primary);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-    /* Each picker grows to four rows. Trade row padding for feedback. */
-    .titlebar { height: 26px; }
-    .terminal-body {
-      --row: 24px;
-      --list: calc(4 * var(--row) + 6px);
-      --feedback: 38px;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: 44px auto auto var(--feedback) 52px 57px 24px 24px;
-      padding: 1px 10px 2px;
-      gap: 4px;
-    }
-    .terminal-body:not(:has(.feedback > div:not([hidden]))) { --row: 28px; --feedback: 0px; }
-    .term-header, .card { gap: 2px; padding: 2px 12px; min-width: 0; }
-    .card:not(:has(.stream-row:nth-child(3))) { gap: 5px; padding-block: 6px; }
-    .terminal-body:not(:has(.stream-row:nth-child(3))) {
-      grid-template-rows: 52px auto auto var(--feedback) 58px 57px 26px 26px;
-      padding-block: 7px;
-      gap: 7px;
-    }
-    .terminal-body:not(:has(.stream-row:nth-child(3))) .term-header { padding-block: 6px; }
-    .terminal-body:not(:has(.stream-row:nth-child(3))) .toggles-group .intercept-row { min-height: 27px; }
-    .header-top { align-items: center; }
-    .title-row { position: absolute; margin: 4px 0 0 100px; }
-    #pageTitle { min-height: 16px; }
-    #pageTitle[aria-expanded="true"] { overflow-y: auto; }
-    .card strong { height: 18px; flex: none; }
-    #videos.list > .stream-row, #subs.list > .stream-row {
-      height: var(--row);
-      padding: 0 6px;
-      gap: 6px;
-    }
-    .copy-url { height: 20px; }
-    .copy-url[hidden] { display: none; }
-    .stream-row .small, .quality-tag, .launch-status-text, .telemetry-strip span {
-      overflow: hidden;
-      white-space: nowrap;
-      text-overflow: ellipsis;
-    }
-    .stream-row .small { max-width: 25%; font-size: 10px; }
-    #videos.list .quality, #subs.list .quality { max-width: 68%; }
-    .intercept-row { min-height: 24px; padding: 0 12px; }
-    .subtitle-toggle-row { margin-bottom: -2px; }
-    .feedback { position: relative; }
-    .feedback > div { position: absolute; inset: 0; padding: 1px 8px; gap: 0; }
-    .feedback:has(#launchStatus:not([hidden])) #launchProgress,
-    .feedback:has(#errorBox:not([hidden])) > :not(#errorBox) { display: none; }
-    .progress-step { line-height: 1.15; }
-    .perfect-stamp-img { height: 18px; }
-    #returnHint { flex: none; font-size: 10px; }
-    .telemetry-strip { flex-wrap: nowrap; }
-    #errorBox.error:not([hidden]) { display: flex; align-items: center; padding: 2px 8px; gap: 6px; }
-    #errorText { max-height: 28px; overflow: auto; flex: 1; }
   </style>
 </head>
 <body>
   <canvas id="geminiBgCanvas" aria-hidden="true"></canvas>
 
   <main class="terminal-window">
+    <!-- Unified Top Command Bar -->
     <div class="titlebar">
       <div class="window-title">
         <span id="emBadge" class="folder-glyph" title="Click for sticker!" aria-hidden="true">EM</span>
         <span id="platformStatus">Enhanced MPV</span>
         <img id="stickerPop" class="sticker-sprite-pop" data-src="icons/stickers/sticker-04.png" alt="" hidden aria-hidden="true" />
       </div>
-    </div>
-
-    <div class="terminal-body">
-      <header class="term-header">
-        <div class="header-top">
-          <div class="header-left">
-            <div class="eyebrow">active tab probe</div>
-          </div>
-          <div class="header-right">
-            <span id="count" class="badge">0</span>
-          </div>
-        </div>
-        <div class="title-row">
-          <div class="signal-bars" aria-hidden="true" title="Stream sniffer active">
-            <i></i><i></i><i></i><i></i>
-          </div>
-        </div>
-        <button type="button" class="muted" id="pageTitle" aria-expanded="false" hidden></button>
-      </header>
-
-      <div class="card">
-        <strong id="videoStreamsLabel">Video streams</strong>
-        <div id="videos" class="list muted" role="group" aria-labelledby="videoStreamsLabel">None yet - play the page video once.</div>
-      </div>
-
-      <div class="card">
-        <strong id="subtitleTracksLabel">Subtitle tracks</strong>
-        <div id="subs" class="list muted" role="group" aria-labelledby="subtitleTracksLabel">None captured.</div>
-        <label class="intercept-row subtitle-toggle-row">
-          <span>Include browser subtitles</span>
-          <input id="includeSubtitles" type="checkbox" checked />
-        </label>
-      </div>
-
-      <div id="launchAnnouncement" class="visually-hidden" role="status" aria-atomic="true"></div>
-      <section class="feedback">
-      <div id="errorBox" class="error" hidden>
-        <div id="errorText" tabindex="0"></div>
-        <div class="row">
-          <button id="copyCmd" type="button">Copy mpv CLI command</button>
-        </div>
-      </div>
-
-      <!-- Launch Progress Pipeline (hidden by default) -->
-      <div id="launchProgress" class="launch-progress" hidden>
-        <div class="progress-step" data-step="1">
-          <span class="step-icon">1</span>
-          <span id="firstLaunchStep" class="step-label">Reading playback position</span>
-        </div>
-        <div class="progress-step" data-step="2">
-          <span class="step-icon">2</span>
-          <span class="step-label">Handing off to native host</span>
-        </div>
-        <div class="progress-step" data-step="3">
-          <span class="step-icon">3</span>
-          <span class="step-label">Opening Enhanced MPV...</span>
-        </div>
-      </div>
-
-      <!-- Live launch status from native-host events (hidden until a launch) -->
-      <div id="launchStatus" class="launch-status" hidden>
-        <div class="launch-status-line">
-          <span class="launch-status-dot" aria-hidden="true"></span>
-          <span id="launchStatusText" class="launch-status-text"></span>
-          <span id="returnHint" hidden>Return <kbd>Ctrl+Alt+B</kbd></span>
-          <img id="perfectStamp" class="perfect-stamp-img" data-src="icons/stickers/sticker-04.png" alt="Perfect" hidden aria-hidden="true" />
-        </div>
-        <div class="telemetry-strip">
-          <span>plan <b id="telPlan">–</b></span>
-          <span>first frame <b id="telFirstFrame">–</b></span>
-          <span>failover <b id="telFailover">–</b></span>
-          <span>quality <b id="telQuality">–</b></span>
-        </div>
-      </div>
-
-      </section>
-
-      <div class="toggles-group">
-        <label class="intercept-row">
-          <span>Auto-intercept video pages</span>
-          <input type="checkbox" id="autoIntercept" />
-        </label>
-
-        <label class="intercept-row">
-          <span>Auto-Play in MPV (pause browser video)</span>
-          <input type="checkbox" id="autoPlay" checked />
-        </label>
-      </div>
-
-      <div class="row primary-actions">
-        <button class="primary" id="play" type="button">Launch in Enhanced MPV</button>
-        <button id="queue" type="button">Queue in MPV</button>
-        <button id="options" type="button">Settings</button>
-      </div>
-
-      <div class="row secondary-actions">
-        <button id="fallback" type="button">Fallback via yt-dlp</button>
-        <button id="copyDiagnostics" type="button">Copy diagnostics</button>
-      </div>
-
-      <div class="row link-footer">
+      <div class="link-footer">
         <button id="linkExtension" type="button">Link Extension</button>
         <span id="linkStatus" class="muted"><span id="linkDot" class="dot"></span><span id="linkText"></span></span>
       </div>
+    </div>
+
+    <div class="terminal-body">
+      <!-- Unified Media Capture Deck -->
+      <section class="capture-deck" aria-label="Media stream capture">
+        <header class="term-header">
+          <div class="header-top">
+            <div class="header-left">
+              <div class="eyebrow">Active tab probe</div>
+              <div class="signal-bars" aria-hidden="true" title="Stream sniffer active">
+                <i></i><i></i><i></i><i></i>
+              </div>
+            </div>
+            <div class="header-right">
+              <span id="count" class="badge">0</span>
+            </div>
+          </div>
+          <button type="button" class="muted" id="pageTitle" aria-expanded="false" hidden></button>
+        </header>
+
+        <div class="card">
+          <strong id="videoStreamsLabel">Video streams</strong>
+          <div id="videos" class="list muted" role="group" aria-labelledby="videoStreamsLabel">None yet - play the page video once.</div>
+        </div>
+
+        <div class="card">
+          <strong id="subtitleTracksLabel">Subtitle tracks</strong>
+          <div id="subs" class="list muted" role="group" aria-labelledby="subtitleTracksLabel">None captured.</div>
+          <label class="intercept-row subtitle-toggle-row">
+            <span>Include browser subtitles</span>
+            <input id="includeSubtitles" type="checkbox" checked />
+          </label>
+        </div>
+      </section>
+
+      <!-- Contextual Launch Feedback & Live Telemetry -->
+      <div id="launchAnnouncement" class="visually-hidden" role="status" aria-atomic="true"></div>
+      <section class="feedback">
+        <div id="errorBox" class="error" hidden>
+          <div id="errorText" tabindex="0"></div>
+          <div class="row">
+            <button id="copyCmd" type="button">Copy mpv CLI command</button>
+          </div>
+        </div>
+
+        <!-- Launch Progress Pipeline (hidden by default) -->
+        <div id="launchProgress" class="launch-progress" hidden>
+          <div class="progress-step" data-step="1">
+            <span class="step-icon">1</span>
+            <span id="firstLaunchStep" class="step-label">Reading playback position</span>
+          </div>
+          <div class="progress-step" data-step="2">
+            <span class="step-icon">2</span>
+            <span id="launchSecondStep" class="step-label">Handing off to native host</span>
+          </div>
+          <div class="progress-step" data-step="3">
+            <span class="step-icon">3</span>
+            <span id="launchThirdStep" class="step-label">Opening Enhanced MPV...</span>
+          </div>
+        </div>
+
+        <!-- Live launch status from native-host events (hidden until a launch) -->
+        <div id="launchStatus" class="launch-status" hidden>
+          <div class="launch-status-line">
+            <span class="launch-status-dot" aria-hidden="true"></span>
+            <span id="launchStatusText" class="launch-status-text"></span>
+            <span id="returnHint" hidden>Return <kbd>Ctrl+Alt+B</kbd></span>
+            <img id="perfectStamp" class="perfect-stamp-img" data-src="icons/stickers/sticker-04.png" alt="Perfect" hidden aria-hidden="true" />
+          </div>
+          <div class="telemetry-strip">
+            <span>plan <b id="telPlan">–</b></span>
+            <span>first frame <b id="telFirstFrame">–</b></span>
+            <span>failover <b id="telFailover">–</b></span>
+            <span>quality <b id="telQuality">–</b></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Unified Playback & Action Console -->
+      <section class="control-console" aria-label="Playback controls">
+        <div class="toggles-group">
+          <label class="intercept-row">
+            <span>Auto-intercept video pages</span>
+            <input type="checkbox" id="autoIntercept" />
+          </label>
+
+          <label class="intercept-row">
+            <span>Auto-Play in MPV (pause browser video)</span>
+            <input type="checkbox" id="autoPlay" checked />
+          </label>
+        </div>
+
+        <div class="action-deck">
+          <div class="row primary-actions">
+            <button class="primary" id="play" type="button">
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><path d="M2.5 1.75L10.25 6L2.5 10.25V1.75Z"/></svg>
+              Launch in Enhanced MPV
+            </button>
+            <button id="queue" type="button">
+              <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 4h7M2 7h7M2 10h4M10.5 8v4M8.5 10h4"/></svg>
+              Queue in MPV
+            </button>
+            <button id="options" type="button">
+              <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 4.5h10M2 9.5h10"/><circle cx="5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="9" cy="9.5" r="1.4" fill="currentColor"/></svg>
+              Settings
+            </button>
+          </div>
+
+          <div class="row secondary-actions">
+            <button id="fallback" type="button">Fallback via yt-dlp</button>
+            <button id="copyDiagnostics" type="button">Copy diagnostics</button>
+          </div>
+        </div>
+      </section>
     </div>
   </main>
 

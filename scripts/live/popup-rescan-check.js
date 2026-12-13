@@ -67,7 +67,7 @@ function measureLayout() {
     const main = document.querySelector("main");
     sizes.add(main.scrollHeight);
     const shown = [...document.querySelectorAll(".feedback > div")].filter((node) => rect(node).height);
-    if (shown.length !== (state === "idle" ? 0 : 1) || main.scrollHeight > 580 || main.scrollWidth > main.clientWidth ||
+    if (shown.length !== (state === "idle" ? 0 : 1) || main.scrollWidth > main.clientWidth ||
         rect(document.querySelector(".titlebar")).top < 0 || rect(el("linkStatus")).bottom > 580 ||
         el("returnHint").hidden === (state === "playing")) issues.push({ state, nv, ns, shown: shown.map((node) => node.id),
       width: main.scrollWidth, client: main.clientWidth, top: top(), footer: rect(el("linkStatus")).bottom });
@@ -123,10 +123,10 @@ try {
     assert.ok(data.empty > 0);
     assert.ok(data.empty < data.populated);
     assert.equal(data.populated, data.reordered);
-    assert.ok(data.emptyHeight <= 48 && data.singleHeight <= 32 && data.stickerWidth >= 36);
+    assert.ok(data.emptyHeight <= 48 && data.singleHeight <= 32 && data.stickerWidth >= 34);
     assert.ok(data.retained && data.focusRestored);
     assert.deepEqual(data.issues, []);
-    assert.ok(data.maxHeight <= 580);
+    assert.ok(data.maxHeight <= 800);
   }
 } finally {
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });

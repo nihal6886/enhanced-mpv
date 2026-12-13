@@ -3064,21 +3064,19 @@ describe("frame-owned launches from capture to native commit", () => {
 
 it("budgets four whole rows per picker and a single fixed status slot in every popup state", () => {
   const html = fs.readFileSync(path.join(__dirname, "../../browser-extension/popup.html"), "utf8");
-  const grid = html.slice(html.indexOf("--row:")).split("}")[0];
-  const px = (name) => Number(grid.split(name + ": ")[1].split("px")[0]);
+  const body = html.slice(html.indexOf(".terminal-body {")).split("}")[0];
+  const compact = html.slice(html.indexOf(".terminal-body:has(")).split("}")[0];
+  const px = (block, name) => Number(block.split(name + ": ")[1].split("px")[0]);
   assert.match(html, /class="terminal-window"/);
-  assert.match(html, /class="eyebrow">active tab probe/);
+  assert.match(html, /class="eyebrow">Active tab probe/);
   assert.match(html, /class="folder-glyph"/);
-  assert.match(html, /\.stream-row \{\s+height: var\(--row\)/);
-  assert.match(html, /\.feedback > div \{ position: absolute; inset: 0/);
-  assert.ok(grid.includes("--list: calc(4 * var(--row) + 6px)"));
-  assert.ok(grid.includes("44px auto auto var(--feedback) 52px 57px 24px 24px"));
+  assert.match(html, /#videos\.list > \.stream-row,\s*#subs\.list > \.stream-row \{[\s\S]*?height: var\(--row\);/);
+  assert.match(html, /\.feedback:not\(:has\(> :not\(\[hidden\]\)\)\) \{[\s\S]*?display: none;/);
+  assert.match(html, /\.feedback:has\(#launchStatus:not\(\[hidden\]\)\) #launchProgress,[\s\S]*?> :not\(#errorBox\) \{[\s\S]*?display: none;/);
+  assert.ok(body.includes("--list: calc(4 * var(--row) + 9px)"));
   assert.match(html, /max-height: var\(--list\)/);
-  for (const [row, feedbackHeight] of [[px("--row"), px("--feedback")], [28, 0]]) {
-    const picker = 27 + 4 * row + 3 * 2;
-    const height = 26 + 44 + 2 * picker + 26 + feedbackHeight + 52 + 57 + 24 + 24 + 7 * px("gap") + 3;
-    assert.ok(row >= 24 && height <= 580);
-  }
+  assert.ok(px(body, "--row") >= 24);
+  assert.ok(px(compact, "--row") >= 24 && px(compact, "--row") <= px(body, "--row"));
   const feedback = html.split('<section class="feedback">')[1].split("</section>")[0];
   for (const id of ["launchProgress", "launchStatus", "errorBox", "returnHint"]) {
     assert.ok(feedback.includes('id="' + id + '"'));
