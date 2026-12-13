@@ -24,17 +24,64 @@ SOFTWARE.
 Third-party components
 ================================================================================
 
-This repository contains only configuration and glue code (Lua, mpv.conf, and a
-Node.js Native Messaging host). It does NOT vendor or redistribute the following
-projects. They are downloaded dynamically at install time from their official
-release pages, and each remains governed by its own upstream license:
+Enhanced MPV itself is MIT, above. The repository does bundle third-party
+scripts, shaders and a font, and the installers also fetch third-party binaries.
+Each component stays under its own upstream license; where a bundled file keeps
+its upstream license header, that header and the upstream license text are
+authoritative over this summary.
 
-  - mpv             https://mpv.io / https://github.com/mpv-player/mpv
-  - uosc            https://github.com/tomasklaen/uosc
-  - thumbfast       https://github.com/po5/thumbfast
-  - mpv-sub-select  https://github.com/CogentRedTester/mpv-sub-select
+Bundled in this repository (shipped with the installer and the extension):
 
-Because these are fetched on demand, no third-party binaries or scripts are
-shipped in this repository, and no third-party license text is bundled here.
-Each project's own license (as published in its upstream repository) is the
-authoritative and controlling license for that project.
+  - ModernZ v0.3.3        mpv-config/scripts/modernz.lua
+                          LGPL-2.1-or-later. A derivative of mpv's osc.lua,
+                          mpv-osc-modern by maoiscat, and ModernX by cyl0 and
+                          dexeonify; the header keeps that notice.
+                          https://github.com/Samillion/ModernZ
+
+  - modernz-icons.ttf     mpv-config/fonts/modernz-icons.ttf
+                          Published inside ModernZ, so ModernZ's
+                          LGPL-2.1-or-later applies. The font file carries no
+                          separate license record of its own.
+
+  - thumbfast             mpv-config/scripts/thumbfast.lua
+                          MPL-2.0, file header kept.
+                          https://github.com/po5/thumbfast
+
+  - mpv-sub-select        mpv-config/scripts/sub-select.lua
+                          mpv-config/script-opts/sub-select.json
+                          MIT.
+                          https://github.com/CogentRedTester/mpv-sub-select
+
+  - Anime4K v4.0 shaders  mpv-config/shaders/Anime4K_*.glsl (four files)
+                          MIT, Copyright (c) 2019-2021 bloc97, with Enhanced MPV
+                          modifications noted in each file header.
+                          https://github.com/bloc97/Anime4K
+
+Downloaded at install time from official releases, never bundled here:
+
+  - mpv                   GPL-2.0-or-later, with parts under LGPL-2.1-or-later.
+                          https://github.com/mpv-player/mpv
+                          Windows builds: download from
+                          https://github.com/shinchiro/mpv-winbuild-cmake with a
+                          https://github.com/zhongfly/mpv-winbuild fallback.
+  - yt-dlp                Unlicense (public domain).
+                          https://github.com/yt-dlp/yt-dlp
+  - FFmpeg (optional)     LGPL-2.1-or-later or GPL-3.0-or-later depending on the
+                          build; installed through the Gyan.FFmpeg.Essentials
+                          winget package when -WithFfmpeg is passed.
+                          https://ffmpeg.org
+  - 7-Zip 7za (Windows)   LGPL-2.1-or-later, with the unRAR restriction on its
+                          RAR code. Fetched into a temp folder only to unpack
+                          mpv.7z.
+                          https://www.7-zip.org
+  - rcedit v2.0.0         MIT. Build and install helper that stamps the player
+                          icon onto a copy of mpv.
+                          https://github.com/electron/rcedit
+
+scripts/install.sh re-downloads ModernZ, its font, thumbfast and mpv-sub-select
+on Linux and macOS only when the bundled copy is missing. Development
+dependencies (eslint and its plugins) are installed with npm for the test suite
+and are not redistributed.
+
+uosc is not used, bundled or downloaded. The on-screen controls come from
+ModernZ, and the menus are drawn by player-menus.lua.

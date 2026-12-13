@@ -180,7 +180,11 @@ In the repo: [`CHANGELOG.md`](CHANGELOG.md) for every release, and [`docs/`](doc
 
 ## Credits and palette
 
-MIT, see [LICENSE](LICENSE). This repo vendors configuration, glue and the Anime4K shader files. [mpv](https://mpv.io), [ModernZ](https://github.com/Samillion/ModernZ), [thumbfast](https://github.com/po5/thumbfast), [mpv-sub-select](https://github.com/CogentRedTester/mpv-sub-select), [Anime4K](https://github.com/bloc97/Anime4K) and [yt-dlp](https://github.com/yt-dlp/yt-dlp) keep their own upstream licenses.
+MIT, see [LICENSE](LICENSE), which also lists every third-party component and its license.
+
+Bundled here, with upstream license headers kept: [ModernZ](https://github.com/Samillion/ModernZ) v0.3.3 and its `modernz-icons.ttf` (LGPL-2.1-or-later), [thumbfast](https://github.com/po5/thumbfast) (MPL-2.0), [mpv-sub-select](https://github.com/CogentRedTester/mpv-sub-select) (MIT) and the [Anime4K](https://github.com/bloc97/Anime4K) v4.0 shaders (MIT).
+
+Downloaded from official releases at install time, never bundled: [mpv](https://mpv.io) (GPL-2.0-or-later, with parts under LGPL-2.1-or-later, from [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake)), [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense), and the optional FFmpeg (LGPL/GPL per build), 7-Zip `7za` (LGPL-2.1-or-later) and [rcedit](https://github.com/electron/rcedit) (MIT) helpers. uosc is not used.
 
 Every surface draws from one file, [`shared/tokens.json`](shared/tokens.json), and CI fails if the generated CSS, Lua, HTML and installer values drift.
 

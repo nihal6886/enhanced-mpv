@@ -163,7 +163,7 @@ copy_our_config() {
     echo "Warning: mpv-config/assets missing - run: node scripts/build-sticker-assets.js"
   fi
   for f in "$ROOT"/mpv-config/script-opts/*; do
-    [[ "$(basename "$f")" == "uosc.conf" ]] || cp -f "$f" "$MPV_DIR/script-opts/"
+    cp -f "$f" "$MPV_DIR/script-opts/"
   done
   # Custom player icon used by window-icon.lua (same as install.ps1 / setup.iss).
   cp -f "$ROOT/assets/enhanced-mpv.ico" "$MPV_DIR/enhanced-mpv.ico"
