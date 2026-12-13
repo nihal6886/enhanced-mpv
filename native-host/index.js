@@ -130,6 +130,10 @@ async function handle(msg, deps = {}) {
       return { ok: true, cancelled: cancelLateSubtitleSession(msg), lateSubtitleReply: true };
     case "prewarm":
       return resolveCache.prewarm(msg.url || msg.videoId, msg);
+    case "cancelPrewarm":
+      // Only an explicit flag comes from the extension: the resolver picks its
+      // own cache directory and process-kill helpers.
+      return resolveCache.cancelPrewarm(msg.url || msg.videoId, { invalidate: msg.invalidate === true });
     case "prepare":
       return prepareStreams(msg, deps);
     case "invalidatePrepare": {
@@ -1880,21 +1884,30 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
   await Promise.race([exited || Promise.resolve(), sleep(waitMs)]);
 }
 
-// Only consume an already completed prewarm for this exact page. Never wait
-// on another extractor or bypass the normal plan URL and header checks.
-function prewarmedPage(msg, validated, deps) {
+// Only consume a completed prewarm, or join one already in flight, for this
+// exact page. The wait is bounded: a slow extractor must not hold the launch,
+// and the normal page plan (with its own yt-dlp) takes over on timeout.
+async function prewarmedPage(msg, validated, deps) {
   const page = validated.ladder[0];
   if (!msg.usePrewarm || (msg.selectedAudioTrack && msg.selectedAudioTrack.isDefault !== true) ||
       validated.ladder.length !== 1 ||
       page.kind !== "page" || page.url !== validated.intent.pageUrl) return null;
-  const id = resolveCache.extractVideoId(page.url);
-  if (!id) return null;
+  const cacheKey = resolveCache.prewarmKey(page.url);
+  if (!cacheKey) return null;
   try {
-    const cached = (deps.readPrewarm || resolveCache.readEntry)(id);
-    if (!cached) return null;
+    const read = deps.readPrewarm || resolveCache.readEntry;
+    const cacheOptions = deps.cacheOptions || {};
+    let cached = read(cacheKey, cacheOptions);
+    if (!cached) {
+      const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
+      if (wait) cached = await wait(page.url, { ...cacheOptions, inFlightWaitMs: 2000 });
+      if (!cached) return null;
+    }
     const headers = cached.headers || {};
+    const videoId = resolveCache.extractVideoId(page.url);
     const checked = validateLaunchPlan({ ladder: [{
-      url: cached.videoUrl, sourceUrl: page.url, kind: "youtube-extracted", headers, start: page.start,
+      url: cached.videoUrl, sourceUrl: page.url,
+      kind: videoId ? "youtube-extracted" : "extracted", headers, start: page.start,
       audioFiles: cached.audioUrl ? [{ url: cached.audioUrl, headers: cached.audioHeaders || headers }] : [],
       subs: msg.subtitlesDisabled ? [] : cached.subtitles,
     }] });
@@ -1956,7 +1969,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let plan = null;
   let planSource = "probe";
   if (validated.ladder.length) {
-    const warm = prewarmedPage(msg, validated, deps);
+    const warm = await prewarmedPage(msg, validated, deps);
     const primary = warm || validated.ladder[0];
     const fallbacks = warm ? (cfg.pageRung === false ? [] : validated.ladder) : validated.ladder.slice(1);
     plan = { primary, fallbacks, reasons: [],
@@ -2323,6 +2336,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     const pageUrl = validated.intent.pageUrl;
     if (recovery || cfg.pageRung === false || msg.handoffFeeder || handoffCancelled ||
         deps.isLaunchDisconnected?.() || !pageUrl || plan.primary.url === pageUrl || plan.primary.kind === "page") return null;
+    // A signed prewarm URL that answered 403 can never be reused. Drop the
+    // entry so the next click extracts a fresh URL instead of replaying it.
+    if (firstFailedRung && resolveCache.shouldInvalidateStatus(firstFailedRung.httpStatus)) {
+      const staleKey = resolveCache.prewarmKey(pageUrl);
+      if (staleKey) resolveCache.deleteEntry(staleKey, deps.cacheOptions || {});
+    }
     const pageIndex = ladderEntries.findIndex((rung) => rung.kind === "page" && rung.url === pageUrl);
     const priorPage = rungs[pageIndex];
     // The controller announces a transition before the demuxer opens the page.

@@ -251,7 +251,9 @@ async function main() {
       if (event.stage === "position" || event.stage === "unlocked") {
         measured.motionMs ??= elapsed();
         if (event.stage === "position") assert.equal(event.advancing, true);
-        if (!owner.committing) assert.equal(await evaluate("!v.paused && !v.muted"), route !== "page");
+        // Universal pause invariant: every non-relay launch owns the element before the host
+        // spawns, so the browser is already paused here. A relay feeder keeps playing muted.
+        if (!owner.committing) assert.equal(await evaluate(relay ? "!v.paused" : "v.paused"), true);
         let sent;
         const report = route === "drift" ? { ...event, advancing: false } : event;
         await sampleHandoff(owner, report, (op, data) => {

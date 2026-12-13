@@ -16,8 +16,9 @@ let handoffOwner = null;
 let returnOwner = null;
 
 function releaseFeeder(owner) {
-  if (!owner || relayFeeder !== owner) return;
-  relayFeeder = null;
+  if (!owner) return;
+  if (relayFeeder === owner) relayFeeder = null;
+  owner.feeding = false;
   if (owner.muteOwned && (owner.v.currentSrc || owner.v.src) === owner.src && owner.v.muted) owner.v.muted = owner.muted;
 }
 
@@ -30,10 +31,11 @@ async function returnPlayback(msg) {
   const owner = returnOwner;
   if (!owner || owner.id !== msg.id || owner.returning || owner.interrupted || !Number.isFinite(msg.position)) return { ok: false };
   const v = owner.v;
+  const feeder = owner.feeding === true;
   const current = () => returnOwner === owner && v.isConnected &&
     (v.currentSrc || v.src) === owner.src && location.href === owner.href;
   if (!current() || v.mediaKeys || v.ended || v.seeking || v.volume !== owner.volume ||
-      (owner.feeding ? !v.muted : !v.paused || v.muted !== owner.muted || v.currentTime !== owner.stop)) return { ok: false };
+      (!feeder && (!v.paused || v.muted !== owner.muted || v.currentTime !== owner.stop))) return { ok: false };
   const target = msg.position;
   if (target < 0 || !Array.from({ length: v.seekable.length }, (_, i) =>
     target >= v.seekable.start(i) && target <= v.seekable.end(i)).some(Boolean)) return { ok: false };
@@ -42,6 +44,10 @@ async function returnPlayback(msg) {
   let timer;
   try {
     if (Number.isFinite(msg.rate) && msg.rate > 0 && msg.rate <= 16) v.playbackRate = msg.rate;
+    // A muted MSE feeder kept playing after commit. Returning ownership means
+    // unmuting and seeking the live element, not expecting it to sit at the
+    // position where the relay muted it.
+    if (feeder) releaseFeeder(owner);
     v.currentTime = target;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("Browser playback timed out")), 4000);
@@ -49,12 +55,17 @@ async function returnPlayback(msg) {
     await Promise.race([v.play(), deadline]);
     if (!current()) return { ok: false };
     if (v.paused || v.ended || Math.abs(v.currentTime - target) > 0.45) throw new Error("Browser position changed");
-    if (owner.feeding) releaseFeeder(owner);
     forgetReturn();
     return { ok: true };
   } catch {
     if (current()) v.playbackRate = owner.rate;
-    if (current() && !owner.feeding) {
+    if (current() && feeder) {
+      // The player still owns the page: put the feeder back the way it was.
+      relayFeeder = owner;
+      owner.feeding = true;
+      if (!v.muted) { owner.muteOwned = true; v.muted = true; }
+      void v.play().catch(() => {});
+    } else if (current()) {
       v.pause();
       v.currentTime = before;
       owner.stop = before;
@@ -92,10 +103,11 @@ function handoffMessage(msg) {
         if (event === "volumechange" && owner.feeding && !v.muted) owner.muteOwned = false;
         if (owner.returning) return;
         // A real browser seek while the frame still owns playback moves
-        // the target. Never rebase an already paused or muted transfer.
+        // the target. A held launch paused the element already, so a seek
+        // now belongs to the page's own player, not the user rebasing.
         if (event === "seeking" && v.seeking && handoffOwner === owner &&
-            !owner.paused && !owner.feeding && !owner.interrupted) {
-          owner.rebasing = true;
+            !owner.feeding && !owner.interrupted) {
+          owner.rebasing = !owner.paused;
           return;
         }
         if (event === "volumechange" && owner.feeding && v.muted && v.volume === owner.volume) return;
@@ -128,6 +140,24 @@ function handoffMessage(msg) {
   }
   const hold = msg.op === "hold" || msg.op === "holdFeeder";
   const feeder = msg.op === "sampleFeeder" || msg.op === "holdFeeder";
+  // A relay feeder that fails over to a page or a direct stream must stop
+  // playing bytes the browser no longer relays: unmute, then pause the same
+  // element. Setting owner.stop keeps Ctrl+Alt+B reversible from this state.
+  if (hold && owner.feeding) {
+    releaseFeeder(owner);
+    owner.paused = true;
+    try { v.pause(); } catch { /* the element may be torn down */ }
+    if (!v.paused) {
+      owner.paused = false;
+      owner.muteOwned = !v.muted;
+      relayFeeder = owner;
+      owner.feeding = true;
+      v.muted = true;
+      return { ok: false };
+    }
+    owner.stop = v.currentTime;
+    return { ok: true, paused: true, position: v.currentTime, muted: owner.muted || v.volume === 0, volume: v.volume };
+  }
   if (!hold && (msg.op !== "sample" && !feeder || !Number.isFinite(msg.position))) return { ok: false };
   if (!hold && owner.rebasing && !owner.interrupted && same && !v.paused && !v.ended) {
     return { ok: true, paused: false, position: v.currentTime };
@@ -141,6 +171,13 @@ function handoffMessage(msg) {
   // bound for slow seeks and sources which cannot accurately seek.
   const correctable = feeder || (v.seekable?.length > 0 && Number.isFinite(v.duration));
   const tolerance = correctable && owner.samples++ === 0 ? 0.06 : 0.24;
+  // A held launch paused this element before the host started. Sampling can
+  // commit only when the paused position matches the native one; a mismatched
+  // clock keeps the loader (and never resumes the browser element).
+  if (owner.paused && !feeder) {
+    const aligned = v.paused && !v.seeking && Math.abs(msg.position - v.currentTime) <= tolerance;
+    return { ok: true, paused: aligned, position: v.currentTime, muted: owner.muted || v.volume === 0, volume: v.volume };
+  }
   if (!owner.paused && !owner.feeding && (hold || (!v.seeking && Math.abs(msg.position - v.currentTime) <= tolerance))) {
     if (feeder) {
       owner.feeding = true;

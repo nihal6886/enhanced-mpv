@@ -15,6 +15,10 @@ const {
   defaultCacheDir,
   sanitizeVideoId,
   extractVideoId,
+  normalizePrewarmUrl,
+  prewarmKey,
+  waitForPrewarmEntry,
+  cancelPrewarm,
   extractUrlExpiryMs,
   computeExpiresAt,
   isEntryValid,
@@ -33,6 +37,7 @@ const {
   writeEntry,
   deleteEntry,
   acquireLock,
+  updateLock,
   releaseLock,
   hasActiveLock,
   prewarm,
@@ -254,6 +259,86 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
 
     assert.equal(deleteEntry("vid2", { cacheDir }), true);
     assert.equal(readEntry("vid2", { cacheDir, now }), null);
+  });
+
+  it("keys extractor pages without colliding and rejects direct media", () => {
+    assert.equal(prewarmKey("https://www.youtube.com/watch?v=jNQXAC9IVRw"), "jNQXAC9IVRw");
+    const key = prewarmKey("https://vimeo.com/123456?utm_source=feed#t=4");
+    assert.match(key, /^u_[a-f0-9]{40}$/);
+    assert.equal(key, prewarmKey("https://www.vimeo.com/123456"));
+    assert.notEqual(key, prewarmKey("https://vimeo.com/654321"));
+    assert.equal(prewarmKey("https://media.test/movie.m3u8"), null);
+    assert.equal(prewarmKey("https://example.com/watch"), null);
+    assert.equal(prewarmKey("https://youtu.be/jNQXAC9IVRw"), "jNQXAC9IVRw");
+    // A hashed key must stay a valid cache file name for sanitizeVideoId.
+    assert.equal(sanitizeVideoId(key), key);
+    assert.equal(normalizePrewarmUrl("https://www.Vimeo.com/123456?b=2&utm_x=1&a=1#top"),
+      "https://vimeo.com/123456?a=1&b=2");
+  });
+
+  it("joins an in-flight generic prewarm instead of extracting twice", async () => {
+    const pageUrl = "https://vimeo.com/123456";
+    const key = prewarmKey(pageUrl);
+    acquireLock(key, { state: "running", pid: process.pid, startedAt: Date.now() }, { cacheDir });
+    let spawnCalls = 0;
+    const second = await prewarm(pageUrl, {
+      cacheDir,
+      spawn: () => { spawnCalls += 1; return { pid: 1, unref() {} }; },
+    });
+    assert.equal(second.deduped, true);
+    assert.equal(spawnCalls, 0);
+    const joined = waitForPrewarmEntry(pageUrl, { cacheDir, inFlightWaitMs: 2000 });
+    writeEntry(key, { videoUrl: "https://cdn.test/vimeo-123.mp4" }, { cacheDir });
+    releaseLock(key, { cacheDir });
+    const entry = await joined;
+    assert.equal(entry.videoUrl, "https://cdn.test/vimeo-123.mp4");
+  });
+
+  it("cancels a prewarm worker and its yt-dlp child, releasing the lock", () => {
+    const pageUrl = "https://vimeo.com/777";
+    const key = prewarmKey(pageUrl);
+    // The worker reports its own pid first and its yt-dlp child from onChild.
+    const startedAt = Date.now();
+    acquireLock(key, { state: "running", pid: 111, startedAt }, { cacheDir });
+    updateLock(key, { state: "running", pid: 111, ytdlpPid: 222, startedAt }, { cacheDir });
+    writeEntry(key, { videoUrl: "https://cdn.test/vimeo-777.mp4" }, { cacheDir });
+    const killed = [];
+    const out = cancelPrewarm(pageUrl, {
+      cacheDir,
+      invalidate: true,
+      pidAliveFn: () => true,
+      killPid: (pid) => { killed.push(pid); return true; },
+    });
+    assert.equal(out.cancelled, true);
+    assert.equal(out.invalidated, true);
+    assert.deepEqual(killed, [222, 111]);
+    assert.equal(hasActiveLock(key, { cacheDir }), false);
+    assert.equal(readEntry(key, { cacheDir }), null);
+  });
+
+  it("keeps a completed entry when a tab close only cancels the worker", () => {
+    const pageUrl = "https://vimeo.com/888";
+    const key = prewarmKey(pageUrl);
+    writeEntry(key, { videoUrl: "https://cdn.test/vimeo-888.mp4" }, { cacheDir });
+    const out = cancelPrewarm(pageUrl, { cacheDir, pidAliveFn: () => true, killPid: () => true });
+    assert.equal(out.cancelled, false);
+    assert.equal(out.invalidated, false);
+    assert.ok(readEntry(key, { cacheDir }), "another tab may still use this entry");
+  });
+
+  it("cancels a stale worker lock without killing a reused pid", () => {
+    const pageUrl = "https://vimeo.com/999";
+    const key = prewarmKey(pageUrl);
+    acquireLock(key, { state: "running", pid: 111, startedAt: Date.now() }, { cacheDir });
+    const killed = [];
+    const out = cancelPrewarm(pageUrl, {
+      cacheDir,
+      pidAliveFn: () => false,
+      killPid: (pid) => { killed.push(pid); return true; },
+    });
+    assert.equal(out.cancelled, false);
+    assert.deepEqual(killed, []);
+    assert.equal(hasActiveLock(key, { cacheDir }), false);
   });
 
   it("dedupes concurrent prewarm with a lock file and reclaims stale locks", async () => {

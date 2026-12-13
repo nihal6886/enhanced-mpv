@@ -153,3 +153,66 @@ test("seeks rebase only during browser ownership at each supported rate and mute
     assert.equal(video.playbackRate, rate);
   }
 });
+
+function handoffContext(overrides = {}) {
+  const video = Object.assign(new EventTarget(), {
+    currentSrc: "https://media.test/movie.mp4", isConnected: true, currentTime: 30, duration: 120,
+    playbackRate: 1, readyState: 4, paused: false, volume: 0.5, muted: false,
+    pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
+    seekable: { length: 1, start: () => 0, end: () => 120 }, ...overrides,
+  });
+  const context = { deepVideos: () => [video], location: { href: "https://page.test/watch" },
+    performance: { now: () => 0 }, AbortController, setTimeout, clearTimeout, safeRuntimeSendMessage() {} };
+  const block = source.slice(source.indexOf("let relayFeeder"), source.indexOf("const titleDocumentStartedAt"));
+  require("node:vm").runInNewContext(block, context);
+  const send = (op, position) => context.handoffMessage({ id: "a", op, src: video.currentSrc, position });
+  return { video, context, send };
+}
+
+test("a relay feeder that falls back to a page is unmuted and paused before the retry", async () => {
+  const { video, context, send } = handoffContext();
+  assert.equal(send("arm").ok, true);
+  assert.equal(send("sampleFeeder", 30).ok, true);
+  assert.equal(video.muted, true, "the relay mutes its own feeder");
+  assert.equal(video.paused, false);
+  const held = send("hold");
+  assert.equal(held.ok, true);
+  assert.equal(held.paused, true);
+  assert.equal(video.paused, true, "the browser must stop streaming behind mpv");
+  assert.equal(video.muted, false, "the audio mute belonged to the relay and is released");
+  // A paused held launch stays reversible: Ctrl+Alt+B resumes it with sound.
+  send("finish");
+  const back = await context.returnPlayback({ id: "a", position: 44 });
+  assert.equal(back.ok, true);
+  assert.equal(video.currentTime, 44);
+  assert.equal(video.paused, false);
+  assert.equal(video.muted, false);
+});
+
+test("Ctrl+Alt+B unmutes and seeks a feeder that is still playing", async () => {
+  const { video, context, send } = handoffContext();
+  send("arm");
+  send("sampleFeeder", 30);
+  assert.equal(video.muted, true);
+  send("finish");
+  const back = await context.returnPlayback({ id: "a", position: 58 });
+  assert.equal(back.ok, true);
+  assert.equal(video.muted, false, "browser audio returns with the element");
+  assert.equal(video.currentTime, 58);
+  assert.equal(video.paused, false);
+});
+
+test("a held element pauses and only commits from an aligned paused position", () => {
+  const { video, send } = handoffContext();
+  assert.equal(send("arm").ok, true);
+  const held = send("hold");
+  assert.equal(held.paused, true);
+  assert.equal(video.paused, true, "a direct launch pauses before the host starts");
+  const aligned = send("sample", video.currentTime);
+  assert.equal(aligned.ok, true);
+  assert.equal(aligned.paused, true);
+  const drifted = send("sample", video.currentTime + 9);
+  assert.equal(drifted.ok, true);
+  assert.equal(drifted.paused, false, "a mismatched clock keeps the loader");
+  assert.equal(video.paused, true, "sampling never resumes the browser element");
+});

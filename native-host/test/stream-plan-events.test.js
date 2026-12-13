@@ -7,7 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { sanitizeEvent, validateLaunchPlan } = require("../protocol");
-const { launchPlanned, holdFallbackPlayer, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded, attachPlannedSubtitles } = require("../index");
+const { launchPlanned, holdFallbackPlayer, handle, planEntryOptions, planLaunchArgs, planPrimaryArgs, seekPlannedHlsStart, waitForPlanFileLoaded, attachPlannedSubtitles } = require("../index");
 const { sharedHeaderPromotion, promotedHeaderValues, globalHeaderArgs } = require("../sanitizer");
 const { buildPlan, manifestResultFromBody, probeCandidate } = require("../stream-plan");
 const players = require("../players");
@@ -1284,6 +1284,90 @@ describe("launchPlanned ladder", () => {
     assert.equal(planned.primary.url, media);
     assert.equal(planned.primary.kind, "youtube-extracted");
     assert.equal(planned.fallbackCount, 1);
+  });
+
+  it("joins a running prewarm for a generic extractor page instead of extracting again", async () => {
+    const resolveCache = require("../resolve-cache");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-prewarm-join-"));
+    const pageUrl = "https://vimeo.com/123456";
+    const media = "https://cdn.test/vimeo-123456.mp4";
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    let waited = 0;
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+      cacheOptions: { cacheDir },
+      waitPrewarm: async (url, options) => {
+        waited += 1;
+        assert.equal(url, pageUrl);
+        assert.equal(options.inFlightWaitMs, 2000, "a click never waits out a slow extractor");
+        return { videoUrl: media, headers: {} };
+      },
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    child.emit("exit", 0);
+    await pending;
+    assert.equal(waited, 1, "the in-flight worker was joined, not restarted");
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.url, media);
+    assert.equal(planned.primary.kind, "extracted");
+    assert.equal(resolveCache.readEntry(resolveCache.prewarmKey(pageUrl), { cacheDir }), null,
+      "joining never invents a cache entry");
+  });
+
+  it("routes a cancelPrewarm action to the resolver without trusting its options", async () => {
+    const out = await handle({ action: "cancelPrewarm", url: "https://vimeo.com/555000",
+      killPid: () => assert.fail("the message must not supply a kill helper"),
+      cacheDir: "C:/must-not-be-used" });
+    assert.equal(out.ok, true);
+    assert.equal(out.code, "OK");
+    assert.equal(out.cancelled, false, "no worker was running");
+  });
+
+  it("drops a 403 prewarm entry so the next click extracts again", async () => {
+    const resolveCache = require("../resolve-cache");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-prewarm-403-"));
+    const pageUrl = "https://vimeo.com/403403";
+    const media = "https://cdn.test/vimeo-403403.mp4";
+    const key = resolveCache.prewarmKey(pageUrl);
+    resolveCache.writeEntry(key, { pageUrl, videoUrl: media }, { cacheDir });
+    assert.ok(resolveCache.readEntry(key, { cacheDir }), "the prewarm must exist before the click");
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const children = [];
+    const events = [];
+    const commands = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, currentTime: 12, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv",
+      spawn: (_bin, args) => {
+        commands.push(args);
+        const child = new FakeChild(7000 + children.length);
+        children.push(child);
+        return child;
+      },
+      sendIpc: async () => ({ error: "success" }),
+      cacheOptions: { cacheDir },
+      readPrewarm: (id) => resolveCache.readEntry(id, { cacheDir }),
+      waitPrewarm: async () => {
+        assert.fail("a completed entry needs no wait");
+      },
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    assert.ok(commands[0].includes(media), "the prewarmed stream is opened first");
+    children[0].stderr.emit("data", Buffer.from("[curl] HTTP error 403\n"));
+    children[0].emit("exit", 2);
+    await until(() => events.filter((event) => event.event === "started").length === 2);
+    assert.equal(resolveCache.readEntry(key, { cacheDir }), null,
+      "a signed 403 URL must never be replayed from the cache");
+    children[1].stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":11}\n'));
+    children[1].emit("exit", 0);
+    assert.equal((await pending).ok, true);
   });
 
   for (const warm of [false, true]) {
