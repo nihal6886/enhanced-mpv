@@ -4,7 +4,7 @@
 
 [![Version](https://img.shields.io/badge/version-1.8.0-B6E548?style=flat-square&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/nihal6886/enhanced-mpv/ci.yml?branch=main&style=flat-square&label=CI&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/actions/workflows/ci.yml)
-![Tests](https://img.shields.io/badge/tests-848%20passing-B6E548?style=flat-square&labelColor=141514)
+![Tests](https://img.shields.io/badge/tests-901%20passing-B6E548?style=flat-square&labelColor=141514)
 ![Runtime deps](https://img.shields.io/badge/runtime%20deps-0-56CBEF?style=flat-square&labelColor=141514)
 [![License: MIT](https://img.shields.io/badge/license-MIT-EFF3F3?style=flat-square&labelColor=141514)](LICENSE)
 ![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-EFF3F3?style=flat-square&labelColor=141514)
@@ -116,23 +116,24 @@ Good to know:
 
 - <kbd>Alt</kbd>+<kbd>M</kbd> is a normal browser extension shortcut. Remap it on your browser's extension shortcuts page if it conflicts.
 - With prewarming on, the host can start a hidden idle mpv before you click. Playback only begins on launch.
+- Supported extractor pages are also pre-resolved in the background: keyed per page (the video id on YouTube, a stable `u_<40hex>` hash elsewhere), joining a run that is already in flight and cancelled when the tab navigates or closes. A warm click opens that result in about 0.6 s (measured 595-1100 ms in Brave); a missing or expired entry falls back to the normal cold plan.
 - Launch requests browser takeover. On rescan the popup keeps the selected video, subtitle and keyboard focus.
 
 ## Core capabilities
 
 <img src="docs/images/playback-flow.svg" alt="Play requests browser takeover. A planned launch selects streams and loads the titled playlist in mpv. Queue leaves the tab playing." width="100%" />
 
-| **848** | **0** | **3 + 2** | **400 ms** | **5** |
+| **901** | **0** | **3 + 2** | **400 ms** | **5** |
 |:---:|:---:|:---:|:---:|:---:|
 | automated tests | runtime npm dependencies | max video and audio probe slots | default split-audio probe grace | browsers (Firefox is experimental) |
 
 | Capability | What it does |
 |---|---|
-| **Frame-owned handoff & `Ctrl+Alt+B` return** | Transfers live playback rate, position, and mute state only after mpv renders moving video, pauses/mutes the browser element promptly (including MSE producers), and lets <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> return playback to the originating `<video>` |
+| **Frame-owned handoff & `Ctrl+Alt+B` return** | Transfers live playback rate, position, and mute state only after mpv renders moving video, pauses/mutes the browser element promptly (including MSE producers and players inside closed shadow roots, addressed frame 0 first), reveals at the first ready frame when the page already stopped instead of waiting on a live alignment, and lets <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> return playback to the originating `<video>` |
 | **Thompson sampling** | Ranks four playback strategies per host (synthesized master, IPC audio add, direct primary, yt-dlp page rung) with discounted Gaussian Thompson sampling. Each attempted rung is credited on its own outcome, and a CDN and player archetype prior covers cold starts. Only hostnames and two numbers per strategy are stored |
 | **Universal Title** | Carries the title of the media you picked, per frame and route, into mpv. It comes from the player element, Media Session, page metadata or the document title. The loader scopes it to the playlist entry and restores the window title afterward |
 | **Split-HLS, MSE & 403 failover** | Pairs video-only and audio-only tracks, pipelines startup, relays protected or custom non-DRM MSE streams through an authenticated `127.0.0.1` relay with instant byte-level HLS/binary classification (`sendRelayBody`), and fails over pre-first-frame HTTP 403 errors via page extraction and `yt-dlp` |
-| **Subtitle & live-frame caption recovery** | Captures late subtitles after launch, reads timed cues from `blob:` or live frame tracks when native downloads fail (up to 256 KiB inline WebVTT), and covers other media via local scan, OpenSubtitles hash lookup, and candidate scoring |
+| **Subtitle & live-frame caption recovery** | Captures late subtitles after launch, retries a throttled (`429`) or empty caption reply with a bounded backoff and fetches YouTube `/api/timedtext` tracks one at a time, reuses cue text it already fetched in the same session, reads timed cues from `blob:` or live frame tracks when native downloads fail (up to 256 KiB inline WebVTT), and covers other media via local scan, OpenSubtitles hash lookup, and candidate scoring |
 | **ModernZ, HiDPI window fit & 144 Hz loader** | ModernZ controls, thumbfast previews, HiDPI-aware `window-fit.lua`, direct reveal on synchronized live handoffs, and the Paper & Ink loader for paused, cold, and subsequent entries (60 to 144 Hz; real-hardware pacing is not measured, see below) |
 
 Streams are scored against what the tab is actually playing, gated for DRM, ads, segments and expired signed URLs, then probed before they get a vote. The full gates, weights and sequence diagrams are on the [Architecture and Routing](https://github.com/nihal6886/enhanced-mpv/wiki/Architecture-and-Routing) wiki page.
@@ -145,7 +146,8 @@ Measurements come from repository verification runs. Host playback events and ph
 |---|---|
 | Local fixtures (progressive, muxed HLS, split HLS) reach `playback-restart` with no errors, audio within 20 ms at first sample | **Measured** with `vo=null` ([phase 8](docs/phase8-verification.md)) |
 | Loader cost of about 0.2 ms mean per tick | **Measured** in a historical instrumented run with null output, excludes GPU work ([phase 6](docs/phase6-loader.md)) |
-| Duplicate split-HLS variant reads dropped from two to one. Host first-frame medians were 468 ms before and 476 ms after, five local runs per revision | **Measured** offline comparison at 64c871b ([docs/PROGRESS.md](docs/PROGRESS.md)) |
+| Duplicate split-HLS variant reads dropped from two to one. Host first-frame medians were 468 ms before and 476 ms after, five local runs per revision | **Measured** offline comparison at 64c871b |
+| Warm YouTube click on a pre-resolved entry (first frame, Brave on Windows) | **Measured** in live runs: 595, 598, 640 and 1100 ms, against 8923 ms for the same page on a cold ladder |
 | Click-to-first-presented-frame | **Not measured** |
 | 144 Hz frame pacing on real hardware | **Not measured** |
 | Linux, macOS and Firefox runtime | **Not verified** |
