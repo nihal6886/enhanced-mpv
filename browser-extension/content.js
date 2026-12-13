@@ -1,8 +1,12 @@
 "use strict";
 
 (() => {
-if (globalThis.__empvContentInstalled) return;
-globalThis.__empvContentInstalled = true;
+const runtime = chrome.runtime;
+if (globalThis.__empvContentInstalled === runtime) return;
+globalThis.__empvContentInstalled = runtime;
+const observedVideos = new WeakSet();
+const trackedVideos = new WeakSet();
+const videoAreas = new WeakMap();
 
 const RESOURCE_RE = /\.(m3u8|mpd|vtt|srt)(?:$|[?#])/i;
 const MANIFEST_RE = /\.(m3u8|mpd)(?:$|[?#])/i;
@@ -188,7 +192,7 @@ function scheduleSpeculativeScan() {
 
 function safeRuntimeSendMessage(message) {
   try {
-    const pending = chrome.runtime.sendMessage(message);
+    const pending = runtime.sendMessage(message);
     if (pending && typeof pending.catch === "function") pending.catch(() => {});
     return pending;
   } catch {
@@ -314,8 +318,8 @@ function visibleRatio(el) {
 }
 
 function trackVideo(video) {
-  if (!video || video.__empvNowPlayingTracked) return;
-  try { Object.defineProperty(video, "__empvNowPlayingTracked", { value: true }); } catch { return; }
+  if (!video || trackedVideos.has(video)) return;
+  trackedVideos.add(video);
   if (visibilityObserver) visibilityObserver.observe(video);
 }
 
@@ -959,8 +963,8 @@ setInterval(() => {
 }, 4000);
 
 function watchVideo(video) {
-  if (video.__empvObserved) return;
-  try { Object.defineProperty(video, "__empvObserved", { value: true }); } catch { return; }
+  if (observedVideos.has(video)) return;
+  observedVideos.add(video);
   trackVideo(video);
   const ready = () => { if (video.readyState >= 1) scheduleSpeculativeScan(); };
   video.addEventListener("loadedmetadata", ready, { passive: true });
@@ -976,9 +980,8 @@ function watchVideo(video) {
     const height = Number(video.videoHeight) || 0;
     if (!width || !height) return;
     const area = width * height;
-    const previous = Number(video.__empvLastArea) || 0;
-    if (previous === area) return;
-    video.__empvLastArea = area;
+    if (videoAreas.get(video) === area) return;
+    videoAreas.set(video, area);
     safeRuntimeSendMessage({
       type: "qualityChanged",
       width,

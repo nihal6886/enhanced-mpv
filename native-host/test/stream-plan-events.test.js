@@ -1286,6 +1286,47 @@ describe("launchPlanned ladder", () => {
     assert.equal(planned.fallbackCount, 1);
   });
 
+  for (const warm of [false, true]) {
+    it("recovers a pre-frame 403 through a supervised page extractor (" + (warm ? "YouTube prewarm" : "generic site") + ")", async () => {
+      const pageUrl = warm ? "https://youtu.be/abcdefghijk" : "https://player.test/watch";
+      const url = warm ? "https://video.googlevideo.com/videoplayback" : "https://media.test/movie.mp4";
+      const page = { url: pageUrl, kind: "page", frameId: 0 };
+      const primary = warm ? page : { url, kind: "progressive", frameId: 0 };
+      const children = [];
+      const events = [];
+      const commands = [];
+      const pending = launchPlanned({
+        action: "launchHandoff", handoffSource: primary.url, usePrewarm: warm,
+        intent: { pageUrl, currentTime: 19, candidates: [primary] }, ladder: [primary],
+      }, (event) => events.push(event), {
+        config: {}, findMpv: () => "mpv",
+        spawn: (_bin, args) => {
+          assert.ok(children.length < 2, "only one recovery player is allowed");
+          commands.push(args);
+          const child = new FakeChild();
+          children.push(child);
+          return child;
+        },
+        sendIpc: async () => ({ error: "success" }),
+        readPrewarm: () => ({ videoUrl: url }),
+      });
+      await until(() => events.some((event) => event.event === "started"));
+      assert.ok(commands[0].includes(url));
+      children[0].stderr.emit("data", Buffer.from("[curl] HTTP error 403\n[demux] Failed to recognize file format.\n"));
+      children[0].emit("exit", 2);
+      await until(() => events.filter((event) => event.event === "started").length === 2);
+      assert.deepEqual(commands[1].filter((arg) => arg.startsWith("https:")), [pageUrl]);
+      assert.ok(commands[1].includes("--ytdl=yes"));
+      assert.equal(events.find((event) => event.event === "failover").pageFallback, true);
+      assert.equal(events.find((event) => event.event === "failover").handoffEligible, true);
+      children[1].stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":15}\n'));
+      children[1].emit("exit", 0);
+      assert.equal((await pending).ok, true);
+      assert.equal(new Set(events.map((event) => event.launchId)).size, 1);
+      assert.deepEqual(events.map((event) => event.event), ["planned", "started", "failover", "started", "first-frame", "ended"]);
+    });
+  }
+
   it("checks the loaded page or extracted stream before reporting missing browser captions", async () => {
     for (const kind of ["page", "youtube-extracted"]) {
       const child = new FakeChild();
@@ -2000,6 +2041,7 @@ describe("launchPlanned ladder", () => {
     let thinCalls = 0;
     const child = new FakeChild();
     const deps = {
+      config: { pageRung: false },
       findMpv: () => "C:/mpv/mpv.exe",
       spawn: () => child,
       sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),

@@ -1079,7 +1079,7 @@ function readyCapture(state, video, player, pageUrl, selectedTrack) {
   if (frame !== null && video.frameId !== frame && video.url !== src) return false;
   if (src && state.videos.some((item) => item.url === src && isDisplayVideo(item)) && video.url !== src) return false;
   const pageId = youtubeVideoIdFromUrl(pageUrl);
-  if (video.youtubeId && pageId && video.youtubeId !== pageId) return false;
+  if (pageId && (isYoutubeMediaUrl(video.url) || (video.youtubeId && video.youtubeId !== pageId))) return false;
   const readyUrl = (url) => {
     const horizon = remainingTokenHorizonMs(url, Date.now());
     return horizon == null || horizon > TOKEN_REFRESH_HORIZON_MS;
@@ -3302,7 +3302,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Below 0.70 nothing is probed, so a background tab costs no network.
       if (Number.isInteger(tabId) && tabId >= 0) {
         const intent = autoPrewarmIntent(tabId, sender.tab, msg.playing === true);
-        if (intent.schedule) schedulePrepareHint(tabId);
+        if (intent.schedule) {
+          schedulePrepareHint(tabId);
+          void maybePrewarmYoutubeUrl(sender.tab?.url);
+        }
         sendResponse({ ok: true, intentScore: intent.score, scheduled: intent.schedule });
       } else {
         sendResponse({ ok: true, intentScore: 0, scheduled: false });
@@ -3847,14 +3850,15 @@ async function buildPayload(tab, url, extra) {
   const bestStateVideo = displayVideos.sort((a, b) =>
     effectiveVideoScore(b, pickContext) - effectiveVideoScore(a, pickContext))[0];
   const automaticPage = !suppliedCandidate && (!url || url === pageUrl || url === tab?.url || player);
-  const selected = extra?.forcePageUrl === true ? pageUrl
+  const youtubePage = automaticPage && extra?.action === "play" && isYoutubeVideoPage(pageUrl);
+  const selected = extra?.forcePageUrl === true || youtubePage ? pageUrl
     : suppliedCandidate?.url || (automaticPage && bestStateVideo?.url) || url || pageUrl;
   const cfg = (await settings).extension || {};
   const storedVideo = state.videos.find((v) => v.url === selected) || state.videos.find(v => v.url.split("?")[0] === selected.split("?")[0]);
   let selectedVideo = suppliedCandidate
     ? { ...(storedVideo || {}), ...suppliedCandidate }
     : storedVideo;
-  if (extra?.forcePageUrl || suppliedCandidate?.type === "ytdlp") {
+  if (extra?.forcePageUrl || youtubePage || suppliedCandidate?.type === "ytdlp") {
     selectedVideo = null;
   } else if (player && selectedVideo) {
     selectedVideo = { ...selectedVideo, frameId: player.frameId };
@@ -4265,17 +4269,23 @@ async function getTabVideoState(tabId, preferredFrameId = null) {
     for (const meta of state.requestMeta.values()) addFrame(meta && meta.frameId);
   }
   const videos = [];
-  await Promise.all([...frameIds].map(async (frameId) => {
+  const readFrame = async (frameId) => {
     try {
       const res = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }, { frameId });
-      const list = Array.isArray(res && res.videos) ? res.videos : [];
-      for (const item of list) {
-        if (item && typeof item === "object") {
-          videos.push({ ...item, frameUrl: res.frameUrl || item.frameUrl, frameId });
-        }
+      if (!Array.isArray(res?.videos)) return false;
+      for (const item of res.videos) {
+        if (item && typeof item === "object") videos.push({ ...item, frameUrl: res.frameUrl || item.frameUrl, frameId });
       }
-    } catch { /* frame may not have content script */ }
-  }));
+      return true;
+    } catch { return false; }
+  };
+  const missing = (await Promise.all([...frameIds].map(async (frameId) =>
+    (await readFrame(frameId)) ? null : frameId))).filter((frameId) => frameId !== null);
+  if (missing.length) {
+    const injectedFrames = await injectTabContentScripts(tabId);
+    const retryFrames = new Set([...missing, ...injectedFrames.filter((frameId) => !frameIds.has(frameId))]);
+    await Promise.all([...retryFrames].map(readFrame));
+  }
   return videos.length ? { videos } : null;
 }
 
@@ -4996,7 +5006,7 @@ function bindHandoffSource(message, handoff, source) {
 function holdPageHandoff(handoff, message) {
   const coldPage = message.event === "planned" && message.primary?.kind === "page";
   const pageFailover = message.event === "failover" && message.pageFallback && message.handoffEligible;
-  if ((!coldPage && !pageFailover) || handoff.feeder || handoff.pageHold || handoff.sampled) return;
+  if ((!coldPage && !pageFailover) || handoff.autoPlay === false || handoff.feeder || handoff.pageHold || handoff.sampled) return;
   handoff.loader = true;
   handoff.pageHold = handoff.frame("hold").then((state) => {
     if (!state?.ok || state.paused !== true || !Number.isFinite(state.position)) handoff.release("cancel");
@@ -5527,7 +5537,10 @@ async function launchPlanDispatch(payload, handoff = null) {
   const pageRoute = payload.forcePageUrl || ((youtube || isYtdlPage(payload.pageUrl)) && !playable);
   const live = payload?.nowPlaying?.paused === false;
   if (live && !handoff && !payload.loaderOnly) return ownershipFailure();
-  if (pageRoute) stopMseRelay(payload.tabId);
+  if (pageRoute) {
+    stopMseRelay(payload.tabId);
+    if (handoff) holdPageHandoff(handoff, { event: "planned", primary: { kind: "page" } });
+  }
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
   if (!pageRoute) payload = await recoverCapturedLadder(payload);
@@ -5546,7 +5559,9 @@ async function launchPlanDispatch(payload, handoff = null) {
   planMessage.requirePlan = true;
   if (pageRoute || freshness.pageLaunch || !planMessage.intent.candidates.length) {
     const page = { url: payload.pageUrl, kind: "page", start: payload.startTime };
-    if (youtube && !payload.forcePageUrl && !payload.selectedAudioTrack) planMessage.usePrewarm = true;
+    if (youtube && !payload.forcePageUrl && (!payload.selectedAudioTrack || payload.selectedAudioTrack.isDefault)) {
+      planMessage.usePrewarm = true;
+    }
     planMessage.ladder = [page];
     planMessage.intent.candidates = [{ ...page, frameId: handoff?.frameId ?? payload.frameId ?? null }];
   }
@@ -5649,27 +5664,37 @@ async function prewarmNative(options) {
   return { ok: true, skipped: true, reason: "thin_host", command: [] };
 }
 
-async function injectTabContentScripts(tabId) {
-  if (!Number.isInteger(tabId) || tabId < 0) return;
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      world: "MAIN",
-      files: ["content-extractor.js"],
-    });
-  } catch { /* restricted pages and browser-owned tabs cannot be injected */ }
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      files: ["content.js"],
-    });
-  } catch { /* restricted pages and browser-owned tabs cannot be injected */ }
+const probeInjections = new Map();
+
+function injectTabContentScripts(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return Promise.resolve([]);
+  if (!probeInjections.has(tabId)) {
+    const inject = async () => {
+      const target = { tabId, allFrames: true };
+      try {
+        await chrome.scripting.executeScript({
+          target, world: "MAIN", files: ["media-hook.js", "content-extractor.js"], injectImmediately: true,
+        });
+      } catch { /* The isolated probe can still see ordinary media elements. */ }
+      try {
+        const frames = await chrome.scripting.executeScript({
+          target, files: ["shared/player-taxonomy.js", "content.js"], injectImmediately: true,
+        });
+        return (frames || []).map((frame) => frame.frameId).filter(Number.isInteger);
+      } catch { return []; }
+    };
+    probeInjections.set(tabId, inject().finally(() => probeInjections.delete(tabId)));
+  }
+  return probeInjections.get(tabId);
 }
 
 async function injectOpenTabs() {
   try {
     const tabs = await chrome.tabs.query({});
-    await Promise.allSettled(tabs.filter(tab => Number.isInteger(tab.id)).map(tab => injectTabContentScripts(tab.id)));
+    await Promise.allSettled(tabs.filter(tab => Number.isInteger(tab.id)).map(tab => {
+      if (tab.active) void maybePrewarmYoutubeUrl(tab.url);
+      return injectTabContentScripts(tab.id);
+    }));
   } catch { /* browser startup may not have tabs available yet */ }
 }
 
@@ -5711,7 +5736,7 @@ async function launch(tab, url, action, extra) {
   cancelLateSubtitleWatch();
   await sessionRestorePromise;
   if (tab && Number.isInteger(tab.id)) flushPersist(tab.id);
-  const settings = chrome.storage.sync.get("extension");
+  const settings = chrome.storage.sync.get(["extension", "autoPlay"]);
   // Prime the exact selected URL alongside frame discovery. Other candidates
   // share the same in-flight lookup in cookiesForUrl.
   if (extra?.candidate?.url) void cookiesForUrl(extra.candidate.url).catch(() => {});
@@ -5757,9 +5782,16 @@ async function launch(tab, url, action, extra) {
         caption: player.caption, playerSrc: player.src, subLang: player.subLang, audioLang: player.audioLang }, player);
       return null;
     }
-    const reserve = !player.src || (await settings).extension?.seamlessHandoff === false;
+    const config = await settings;
+    const reserve = !player.src || config.extension?.seamlessHandoff === false;
     if (request !== playRequest) return null;
-    const page = candidate?.type === "ytdlp" || candidate?.url === tab.url;
+    const pageUrl = (player.frameId > 0 && /^https?:\/\//i.test(player.frameUrl) && !extra?.forcePageUrl)
+      ? player.frameUrl : tab.url;
+    const automaticPage = !candidate && (isYoutubeVideoPage(pageUrl) ||
+      (isYtdlPage(pageUrl) && !/^https?:\/\//i.test(player.src) &&
+        !state.videos.some((video) => readyCapture(state, video, player, pageUrl, extra?.selectedAudioTrack))));
+    const page = extra?.forcePageUrl || candidate?.type === "ytdlp" || candidate?.kind === "page" ||
+      candidate?.url === pageUrl || automaticPage;
     if (candidate && !page && candidate.url !== player.src && captureFrameId(candidate) !== null &&
         candidate.frameId !== player.frameId) return ownershipFailure();
     owner = beginHandoff(tab.id, player.frameId, player.src);
@@ -5783,6 +5815,7 @@ async function launch(tab, url, action, extra) {
       return { position: player.currentTime, duration: player.duration };
     }
     owner.loader = reserve || reply.loader === true || !owner.src;
+    owner.autoPlay = config.autoPlay !== false;
     owner.src = reply.src || player.src;
     owner.rate = reply.rate;
     player = { ...player, src: owner.src, frameUrl: reply.frameUrl || player.frameUrl,
@@ -5796,6 +5829,7 @@ async function launch(tab, url, action, extra) {
       candidate = { kind: classifyStreamCandidate(player.src), score: SCORE_PROGRESSIVE,
         ...known, ...candidate, url: player.src, frameId: player.frameId };
     }
+    if (page) holdPageHandoff(owner, { event: "planned", primary: { kind: "page" } });
     return reply;
   })();
   let startTime = extra && extra.startTime;
@@ -5954,7 +5988,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   });
 });
 
-const prewarmedYoutubeVideos = new Set();
+const prewarmedYoutubeVideos = new Map();
+const YOUTUBE_PREWARM_REFRESH_MS = 5 * 60 * 1000;
+
+chrome.tabs.onActivated?.addListener(({ tabId }) => {
+  void chrome.tabs.get(tabId).then((tab) => maybePrewarmYoutubeUrl(tab?.url)).catch(() => {});
+});
 const prewarmYoutubeInFlight = new Set();
 
 function youtubeVideoIdFromUrl(value) {
@@ -5970,16 +6009,16 @@ function youtubeVideoIdFromUrl(value) {
 
 async function maybePrewarmYoutubeUrl(url) {
   const videoId = youtubeVideoIdFromUrl(url);
-  if (!videoId || prewarmedYoutubeVideos.has(videoId) || prewarmYoutubeInFlight.has(videoId)) {
+  if (!videoId || (prewarmedYoutubeVideos.get(videoId) || 0) > Date.now() || prewarmYoutubeInFlight.has(videoId)) {
     return { ok: true, skipped: true };
   }
   prewarmYoutubeInFlight.add(videoId);
   try {
 
-    if (prewarmedYoutubeVideos.has(videoId)) return { ok: true, skipped: true };
-    prewarmedYoutubeVideos.add(videoId);
+    prewarmedYoutubeVideos.delete(videoId);
+    prewarmedYoutubeVideos.set(videoId, Date.now() + YOUTUBE_PREWARM_REFRESH_MS);
     if (prewarmedYoutubeVideos.size > 200) {
-      const oldest = prewarmedYoutubeVideos.values().next().value;
+      const oldest = prewarmedYoutubeVideos.keys().next().value;
       prewarmedYoutubeVideos.delete(oldest);
     }
     bgLog("thin prewarm youtube videoId=" + videoId);

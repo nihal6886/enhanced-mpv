@@ -1884,7 +1884,8 @@ async function retirePlannedChild(child, exited, timeoutMs, deps = {}) {
 // on another extractor or bypass the normal plan URL and header checks.
 function prewarmedPage(msg, validated, deps) {
   const page = validated.ladder[0];
-  if (!msg.usePrewarm || msg.selectedAudioTrack || validated.ladder.length !== 1 ||
+  if (!msg.usePrewarm || (msg.selectedAudioTrack && msg.selectedAudioTrack.isDefault !== true) ||
+      validated.ladder.length !== 1 ||
       page.kind !== "page" || page.url !== validated.intent.pageUrl) return null;
   const id = resolveCache.extractVideoId(page.url);
   if (!id) return null;
@@ -1894,7 +1895,7 @@ function prewarmedPage(msg, validated, deps) {
     const headers = cached.headers || {};
     const checked = validateLaunchPlan({ ladder: [{
       url: cached.videoUrl, sourceUrl: page.url, kind: "youtube-extracted", headers, start: page.start,
-      audioFiles: cached.audioUrl ? [{ url: cached.audioUrl, headers }] : [],
+      audioFiles: cached.audioUrl ? [{ url: cached.audioUrl, headers: cached.audioHeaders || headers }] : [],
       subs: msg.subtitlesDisabled ? [] : cached.subtitles,
     }] });
     const direct = checked.ladder?.[0];
@@ -1904,16 +1905,16 @@ function prewarmedPage(msg, validated, deps) {
   } catch { return null; }
 }
 
-async function launchPlanned(msg, emit = () => {}, deps = {}) {
-  const startedAt = Date.now();
-  const strategy = deps.originStrategy === false ? null : (deps.originStrategy || null);
+async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
+  const startedAt = recovery?.startedAt ?? Date.now();
+  const strategy = recovery || deps.originStrategy === false ? null : (deps.originStrategy || null);
   const cfg = deps.config || (deps.readConfig || readConfig)();
   const validated = validateLaunchPlan(msg, { allowLoopback: deps.allowLoopback === true });
   // One id for this launch: every event carries it so a superseded session's
   // late event can be ignored by the extension.
   const planLaunchNumber = ++launchSeq;
-  const plannedId = "planned-" + process.pid + "-" + planLaunchNumber;
-  const events = [];
+  const plannedId = recovery?.id || "planned-" + process.pid + "-" + planLaunchNumber;
+  const events = recovery?.events || [];
   const emitEvent = (event) => {
     if (!event) return;
     events.push(event);
@@ -1927,7 +1928,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   // the port stays open for as long as that player runs.
   const handoff = msg.action === "launchHandoff";
   const requirePlan = handoff || msg.requirePlan === true;
-  const loader = handoff && msg.handoffLoader === true;
+  const loader = handoff && (msg.handoffLoader === true || Boolean(recovery));
+  let handoffCancelled = false;
   const startThinFallback = (fallbackMsg) => (deps.launchThin || launchThin)({ ...fallbackMsg, noReuse: true }, deps);
   const finishThinFallback = async (fallback) => {
     await holdFallbackPlayer(fallback, deps);
@@ -1980,7 +1982,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     // A rejected direct probe still has the selected frame's extractor.
     const { pageUrl, candidates, currentTime, subs } = validated.intent;
     if (!plan?.primary && plan?.reasons?.includes("No playable stream") && requirePlan &&
-        cfg.pageRung !== false && pageUrl && ytdlSupported(pageUrl) && !msg.handoffFeeder &&
+        cfg.pageRung !== false && pageUrl && !msg.handoffFeeder &&
         (!handoff || candidates[0]?.url === msg.handoffSource)) {
       plan = { primary: { url: pageUrl, sourceUrl: candidates[0].url, kind: "page", start: currentTime,
         headers: {}, audioFiles: [], subs }, fallbacks: [], subs, reasons: ["Capture unavailable"] };
@@ -2048,6 +2050,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     for (const file of synthesizedMasterPathsForPlan(plan)) unlinkSynthesizedMaster(file);
     send("failed", { code: "HANDOFF_CANCELLED", reason: "The selected source changed. Playback continues in the browser." });
     return { ok: false, code: "HANDOFF_CANCELLED", events };
+  }
+  const belongsToHandoff = (rung) => [rung.url, rung.sourceUrl, rung.effectiveUrl].includes(msg.handoffSource);
+  const isOwningPage = (rung) => !msg.handoffFeeder && rung.kind === "page" && rung.url === validated.intent.pageUrl;
+  if (handoff) {
+    // A browser-owned transfer may switch to the owning page or the same media.
+    // An unrelated capture would cancel ownership before the extractor can run.
+    plan.fallbacks = plan.fallbacks.filter((rung) => belongsToHandoff(rung) ||
+      (!validated.ladder.length && isOwningPage(rung)));
   }
   let strategyOutcome = null;
   if (strategy) {
@@ -2122,10 +2132,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         // Memory is an optimization; never let it change a launch result.
       }
     }
-    appendLaunchTelemetry(record, deps);
+    if (!recovery) appendLaunchTelemetry(record, deps);
   };
 
-  send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
+  if (!recovery) send("planned", { primary: plan.primary, fallbackCount: plan.fallbacks.length, reasons: plan.reasons });
 
   // Fetch and classify sidecars while mpv starts instead of after file-loaded:
   // unlabeled tracks need their text read before the attach order is decided.
@@ -2136,7 +2146,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
     plan.subs = [selected, ...(plan.subs || []).filter((sub) => sub.url !== selected.url)];
   }
   let cueRead;
-  const captionRecovery = selected ? {
+  const captionRecovery = recovery?.captionRecovery || (selected ? {
     recoverCaption: () => (cueRead ||= (async () => {
       if (!validated.intent.requestSelectedCues) return [];
       const inlineVtt = await requestSelectedCues(plannedId, send);
@@ -2146,14 +2156,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       return preparePlannedSubtitles(msg, [track], deps);
     })().catch(() => [])),
     onSelectedUnavailable: () => send("caption-unavailable"),
-  } : {};
-  const preparedSubsPromise = Array.isArray(plan.subs) && plan.subs.length
-    ? preparePlannedSubtitles(msg, plan.subs, {
-      materializeSubtitles: deps.materializeSubtitles,
-      appendLaunchLog: deps.appendLaunchLog,
-      subtitleLangs: cfg.subtitleLangs,
-    }).catch(() => [])
-    : null;
+  } : {});
+  const preparedSubsPromise = recovery ? recovery.preparedSubsPromise
+    : Array.isArray(plan.subs) && plan.subs.length
+      ? preparePlannedSubtitles(msg, plan.subs, {
+        materializeSubtitles: deps.materializeSubtitles,
+        appendLaunchLog: deps.appendLaunchLog,
+        subtitleLangs: cfg.subtitleLangs,
+      }).catch(() => [])
+      : null;
 
   let snapshot = null;
   let primaryRelayToken = null;
@@ -2229,6 +2240,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
   const registryFile = players.registryPath(deps);
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
+  const hasPage = [plan.primary, ...plan.fallbacks].some((rung) => rung.kind === "page");
+  const language = hasPage && resolveCache.extractVideoId(validated.intent.pageUrl) && msg.selectedAudioTrack?.language;
+  if (typeof language === "string" && /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(language)) {
+    const format = resolveYtdlFormat(msg, cfg);
+    const preferred = format.replace(/\bbestaudio\b/g, "bestaudio[language^=" + language + "]");
+    if (preferred !== format) extraArgs.push("--ytdl-format=" + preferred + "/" + format);
+  }
   const feeder = handoff && msg.handoffFeeder === true && validated.allowLoopback && isLoopbackUrl(msg.handoffSource);
   if (feeder) extraArgs.push("--rebase-start-time=no");
   if (handoff && Number.isFinite(msg.handoffRate) && msg.handoffRate > 0 && msg.handoffRate <= 16) {
@@ -2276,9 +2294,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const handoffRungs = new Set([0]);
   if (handoff) ladderEntries.forEach((rung, index) => {
     // Only a host-planned fallback to the owning page may change URL.
-    const pageFallback = !feeder && !validated.ladder.length && rung.kind === "page" &&
-      rung.url === validated.intent.pageUrl && ytdlSupported(rung.url);
-    if (pageFallback || [rung.url, rung.sourceUrl, rung.effectiveUrl].includes(msg.handoffSource)) handoffRungs.add(index);
+    if ((!validated.ladder.length && isOwningPage(rung)) || belongsToHandoff(rung)) handoffRungs.add(index);
   });
   const rungs = ladderEntries
     .map((rung, index) => ({
@@ -2303,12 +2319,31 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   };
   const failoverTargets = new Set();
 
+  const retryWithPage = async (reason, stderrTail = [], interrupted = false) => {
+    const pageUrl = validated.intent.pageUrl;
+    if (recovery || cfg.pageRung === false || msg.handoffFeeder || handoffCancelled ||
+        deps.isLaunchDisconnected?.() || !pageUrl || plan.primary.url === pageUrl || plan.primary.kind === "page") return null;
+    const pageIndex = ladderEntries.findIndex((rung) => rung.kind === "page" && rung.url === pageUrl);
+    const priorPage = rungs[pageIndex];
+    // The controller announces a transition before the demuxer opens the page.
+    // An abrupt process exit can interrupt that transition with no page error.
+    if (priorPage?.attempted && !(interrupted && !priorPage.phase && !priorPage.httpStatus)) return null;
+    const page = { ...ladderEntries[pageIndex], kind: "page", url: pageUrl,
+      sourceUrl: handoff ? msg.handoffSource : pageUrl, start: plan.primary.start ?? validated.intent.currentTime };
+    if (!priorPage?.attempted) {
+      send("failover", { from: currentRung, to: pageIndex < 0 ? rungs.length : pageIndex,
+        reason, stderrTail, pageFallback: true, ...(handoff ? { handoffEligible: true } : {}) });
+    }
+    return launchPlanned({ ...msg, ladder: [page], usePrewarm: false }, emit, deps,
+      { id: plannedId, events, startedAt, preparedSubsPromise, captionRecovery });
+  };
+
   // A pre-warmed standby player is already running and only needs the ladder
   // loaded over its pipe. An hls-synthesized master is a host-owned local file
   // in os.tmpdir(): the standby is spawned with load-unsafe-playlists and the
   // file+http protocol whitelist, so it can open that master and its remote
   // children exactly like a cold planned spawn.
-  const standbyUsable = !handoff && cfg.keepWarm !== false && !primaryRelayToken;
+  const standbyUsable = !recovery && !handoff && cfg.keepWarm !== false && !primaryRelayToken;
   if (standbyUsable && (!deps.spawn || deps.standbyPipe)) {
     // Read the standby under the registry lock: a concurrent prewarm or launch
     // must not hand back a record that is already being retired.
@@ -2444,6 +2479,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         const reason = supervised.cause === "no-frame"
           ? "standby produced no frame within " + (Number(deps.noFrameTimeoutMs) || PLAN_NO_FRAME_TIMEOUT_MS) + " ms"
           : "standby player exited before playback";
+        const retry = await retryWithPage(reason);
+        if (retry) return retry;
         send("failed", { reason, code: "PLAN_NO_FRAME" });
         return {
           ok: false, error: reason, code: "PLAN_NO_FRAME", pid: standby.pid,
@@ -2560,7 +2597,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   if (handoff) {
     handoffSessions.set(plannedId, createHandoffSession(
       (command) => (deps.sendIpc || sendIpc)(command, ipcPipe, 650),
-      () => { if (!childExited) child.kill(); },
+      () => {
+        handoffCancelled = true;
+        if (!childExited) child.kill();
+      },
     ));
   }
   child.once("exit", (code) => {
@@ -2952,6 +2992,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
 
   const pollMs = Math.max(75, Number(deps.pollMs) || 250);
   let quitSent = false;
+  let startupIdle = 0;
   // A failover can leave mpv idle for one poll between rungs. With the faster
   // poll a single idle sample would quit into a rung that is still loading, so
   // confirm idle on a second consecutive poll before sending quit.
@@ -2966,6 +3007,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
         const timeReply = await ipcSend(["get_property", "time-pos"], ipcPipe, 500);
         if (!childExited && currentRung === rungBeforePoll && Number(timeReply && timeReply.data) > 0) {
           emitFirstFrame(Date.now() - startedAt);
+        } else if (!quitSent && currentRung === ladderEntries.length - 1 && validated.intent.pageUrl &&
+            /http error|failed to open|failed to recognize file format/i.test(stderrTail().join(" "))) {
+          // A final load error can leave an idle=yes player open with no Lua
+          // transition. Confirm idle twice before retiring it for page recovery.
+          const idleReply = await ipcSend(["get_property", "idle-active"], ipcPipe, 500);
+          startupIdle = idleReply?.data === true && !childExited && firstFrameMs === null ? startupIdle + 1 : 0;
+          if (startupIdle >= 2 && !quitSent) {
+            quitSent = true;
+            await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
+          }
         }
       }
       // mpv is kept idle while the ladder loads (so a fast failure has a next
@@ -2990,10 +3041,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   }, pollMs);
   if (poll.unref) poll.unref();
 
-  // A player that is still alive but has produced no frame (rejected loadfile,
-  // CDN stall) must not hold the session open indefinitely: mpv idles with a
-  // dark window and the launcher never reports a reason. Break the wait, kill
-  // the stuck player and retry the primary manifest through launchThin.
+  // Bound a stalled load, retire its player, then give the page extractor a
+  // fresh player when the original ladder never got to it.
   const stallMs = Number.isFinite(Number(deps.noFrameTimeoutMs))
     ? Math.max(0, Number(deps.noFrameTimeoutMs)) : PLAN_NO_FRAME_TIMEOUT_MS;
   let stallTimer = null;
@@ -3011,10 +3060,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
   const stalledWithoutFrame = code === STALL;
   if (stalledWithoutFrame) code = null;
   clearInterval(poll);
-  // A launch that never rendered a frame is a failure even when mpv exits 0
-  // (clean idle shutdown). It is reported as one failure and nothing else: a
-  // second player pointed at the same rejected URL only produced a dark window
-  // and a false "ended" (measured: 403 -> failover, then started, then ended).
+  // Only a rendered frame makes a launch successful, including after a retry.
   if (firstFrameMs === null) firstFrameMs = 0;
   if (firstFrameMs === 0) {
     noteRungFailure(rungs[currentRung], stalledWithoutFrame ? "timeout" : "exit-before-frame");
@@ -3032,15 +3078,18 @@ async function launchPlanned(msg, emit = () => {}, deps = {}) {
       : "mpv exited before playback") + loadDetail + stderrDetail();
     appendLaunchLog("[" + new Date().toISOString() + "] planned ladder failed: rungs=" +
       rungs.map((item) => String(item.index) + ":" + (item.httpStatus || "-")).join(","));
+    recordStrategyOutcome(firstFrameMs, null);
+    if (stalledWithoutFrame || code !== 0 || stderrLines.length) {
+      const retry = await retryWithPage(stalledWithoutFrame ? "timeout" :
+        rungFailureReason("exit-before-frame", rungs[currentRung]?.httpStatus), stderrTail(), observedExit && code !== 0);
+      if (retry) return retry;
+    }
     send("failed", {
       reason,
       code: "PLAN_NO_FRAME",
       stderrTail: stderrTail(),
       rungs: rungSummary(),
     });
-    // No rung ever rendered: the leading arm earns nothing. Audio silence is
-    // already implied, so it is not penalized a second time.
-    recordStrategyOutcome(firstFrameMs, null);
     return {
       ok: false,
       error: reason,
@@ -3221,7 +3270,7 @@ function main() {
   const framer = createFramer(async (msg) => {
     inFlight += 1;
     try {
-      const result = await handle(msg, { emit: writeOut, writeTelemetry: true });
+      const result = await handle(msg, { emit: writeOut, writeTelemetry: true, isLaunchDisconnected: () => stdinEnded });
       writeOut(result);
       if (["launchPlan", "launchHandoff"].includes(msg?.action)) stdinEnded = true;
     } catch (err) {

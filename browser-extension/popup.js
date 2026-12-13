@@ -644,7 +644,8 @@ async function selectedYoutubeAudioTrack(tabId) {
         const id = String(track.id || track.trackId || "");
         const idLanguage = id.match(/(?:^|[._])([a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?=[._]|$)/i)?.[1] || "";
         const language = String(track.languageCode || track.language || track.lang || idLanguage);
-        return id || language || displayName ? { id, language, displayName } : null;
+        const isDefault = track.isDefault === true || track.audioIsDefault === true;
+        return id || language || displayName ? { id, language, displayName, isDefault } : null;
       },
     });
     return results && results[0] && results[0].result || null;

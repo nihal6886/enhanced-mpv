@@ -260,11 +260,10 @@ it("plans an independent link without taking over unrelated playback in its tab"
 });
 
 it("defaults to a ready capture in the playing frame and retains explicit page extraction", async () => {
-  for (const kind of ["youtube-extracted", "hls-master", "dash", "mp4"]) {
+  for (const kind of ["hls-master", "dash", "mp4"]) {
     const h = createBackgroundHarness();
-    const youtube = kind === "youtube-extracted";
-    const tab = { id: 42, url: youtube ? "https://youtu.be/abcdefghijk" : "https://vimeo.com/123" };
-    const url = youtube ? "https://video.googlevideo.com/videoplayback" : "https://media.test/movie";
+    const tab = { id: 42, url: "https://vimeo.com/123" };
+    const url = "https://media.test/movie";
     const state = h.bg.getState(tab.id);
     const player = { frameId: 0, src: "blob:https://media.test/movie", paused: true };
     state.nowPlaying = player;
@@ -282,11 +281,6 @@ it("defaults to a ready capture in the playing frame and retains explicit page e
     assert.equal(wire.ladder, undefined);
     const { intent } = validateLaunchPlan(wire);
     assert.equal(intent.candidates[0].kind, kind);
-    if (youtube) {
-      const plan = await buildPlan(intent, {}, { probe: () => assert.fail("redundant media probe") });
-      assert.equal(plan.primary.url, url);
-      assert.equal(plan.fallbacks.at(-1).kind, "page");
-    }
     const explicit = await h.bg.buildPayload(tab, tab.url, { action: "play", player, candidate: page });
     await h.bg.launchPlanDispatch(explicit);
     assert.equal(h.ports[1].posted[0].ladder[0].kind, "page");
@@ -303,7 +297,7 @@ it("classifies same-site media independently of page extractor support", async (
   assert.equal((await h.bg.buildPayload(tab, tab.url)).url, media);
 });
 
-it("rechecks automatic Play after a late YouTube capture and sends split audio and active captions together", async () => {
+it("starts YouTube default Play through yt-dlp despite a late raw capture and preserves the active caption", async () => {
   const h = createBackgroundHarness({ launchEvents: () => [] });
   const tab = { id: 42, url: "https://youtu.be/abcdefghijk" };
   const player = { src: "blob:https://player.test/video", frameId: 0, paused: false, duration: 80, currentTime: 7 };
@@ -316,22 +310,74 @@ it("rechecks automatic Play after a late YouTube capture and sends split audio a
   assert.equal(h.bg.viewState(tab.id, tab.url).videos[0].type, "ytdlp");
   h.bg.addAudioStream(tab.id, audio, { frameId: 0, source: "youtube-extracted" });
   h.bg.addSub(tab.id, caption, { frameId: 0, language: "en", kind: "captions" });
-  h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, src: player.src, position: 7, duration: 80,
-    caption: { url: caption, language: "en" } });
+  const ops = [];
+  h.bg.chrome.tabs.sendMessage = async (_, { op }, target) => {
+    assert.equal(target.frameId, player.frameId);
+    ops.push(op);
+    if (op === "hold") player.paused = true;
+    return { ok: true, paused: player.paused, src: player.src, position: 7, duration: 80,
+      caption: { url: caption, language: "en" } };
+  };
   const run = h.bg.launch(tab, tab.url, "play", { automaticVideo: true, candidate: page, sampledTabId: tab.id, player });
   await new Promise(setImmediate);
   const port = h.ports[0];
   const wire = port.posted[0];
-  const { intent } = validateLaunchPlan(wire);
-  assert.equal(wire.handoffSource, video);
-  assert.equal(wire.ladder, undefined);
-  const plan = await buildPlan(intent, {}, { probe: () => assert.fail("redundant media probe") });
-  assert.equal(plan.primary.kind, "youtube-extracted");
-  assert.equal(plan.audioFiles[0].url, audio);
-  assert.equal(plan.subs[0].url, caption);
-  assert.equal(plan.subs[0].selected, true);
-  port.emit({ event: "failed", launchId: "test" });
-  await run;
+  const { intent, ladder } = validateLaunchPlan(wire);
+  assert.equal(wire.handoffSource, tab.url);
+  assert.equal(wire.usePrewarm, true);
+  assert.equal(ladder[0].kind, "page");
+  assert.deepEqual(Array.from(intent.candidates, (item) => item.url), [tab.url]);
+  assert.equal(intent.subs[0].url, caption);
+  assert.equal(intent.subs[0].selected, true);
+  assert.equal(player.paused, true, "pause precedes all native launch replies");
+  assert.deepEqual(ops, ["arm", "hold"]);
+  port.emit({ event: "planned", launchId: "test", primary: { kind: "page" } });
+  port.emit({ event: "started", launchId: "test" });
+  port.emit({ event: "handoff", launchId: "test", stage: "unlocked" });
+  await new Promise(setImmediate);
+  assert.equal(port.posted.at(-1).op, "loader");
+  port.emit({ event: "handoff", launchId: "test", stage: "committed" });
+  assert.equal((await run).result.ok, true);
+});
+
+it("reconnects an orphaned frame before pausing its page launch and recovers its captions", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://player.test/watch" };
+  const frameId = 6;
+  const src = "blob:https://player.test/movie";
+  const caption = "https://player.test/english.vtt";
+  const video = { src, paused: false, currentTime: 20, duration: 90, caption: { url: caption, language: "en" } };
+  const injected = [];
+  const ops = [];
+  let reconnected = false;
+  h.bg.chrome.scripting.executeScript = async ({ files }) => {
+    injected.push(Array.from(files));
+    if (files.includes("content.js")) reconnected = true;
+    return [{ frameId: 0 }, { frameId }];
+  };
+  h.bg.chrome.tabs.sendMessage = async (_, { type, op }, target) => {
+    if (!reconnected) throw new Error("Receiving end does not exist");
+    if (type === "getVideoState") return { frameUrl: tab.url, videos: target.frameId === frameId ? [video] : [] };
+    assert.equal(target.frameId, frameId);
+    ops.push(op);
+    if (op === "hold") video.paused = true;
+    if (op === "cancel") video.paused = false;
+    return { ok: true, src, paused: video.paused, position: video.currentTime, caption: video.caption };
+  };
+
+  const run = h.bg.launch(tab, tab.url, "play", { forcePageUrl: true });
+  await new Promise(setImmediate);
+  assert.deepEqual(injected, [["media-hook.js", "content-extractor.js"], ["shared/player-taxonomy.js", "content.js"]]);
+  assert.deepEqual(ops, ["arm", "hold"]);
+  assert.ok(video.paused);
+  const port = h.ports[0];
+  const { intent } = validateLaunchPlan(port.posted[0]);
+  assert.equal(intent.candidates[0].frameId, frameId);
+  assert.equal(intent.subs[0].url, caption);
+  assert.equal(h.bg.getState(tab.id).nowPlaying.frameId, frameId);
+  port.emit({ event: "failed", launchId: "orphan" });
+  assert.equal((await run).result.ok, false);
+  assert.equal(video.paused, false);
 });
 
 it("holds only the owned element at page planning or page failover and rolls back before first frame", async () => {
@@ -2643,7 +2689,7 @@ describe("frame-owned launches from capture to native commit", () => {
         if (msg.type === "getVideoState") return { videos: target.frameId === frameId ? [player] : [] };
         assert.equal(target.frameId, frameId);
         ops.push(msg.op);
-        return { ok: true, paused: msg.op === "sample", position: 4, duration: null, rate: 1 };
+        return { ok: true, paused: msg.op === "sample" || msg.op === "hold", position: 4, duration: null, rate: 1 };
       };
       h.bg.chrome.scripting.executeScript = async ({ target }) => {
         assert.deepEqual([...target.frameIds], [frameId]);
@@ -2665,23 +2711,24 @@ describe("frame-owned launches from capture to native commit", () => {
       port.emit({ event: "planned", launchId });
       port.emit({ event: "started", launchId });
       port.emit({ event: "first-frame", launchId, ms: 18 });
-      assert.deepEqual(ops, ["arm"]);
+      const extracting = kind === "page" || kind === "fallback";
+      assert.deepEqual(ops, extracting ? ["arm", "hold"] : ["arm"]);
       assert.equal(h.bg.getLaunchStatus().state, "aligning");
       port.emit({ event: "handoff", launchId, stage: "position", position: 4, advancing: true });
       await settle();
-      assert.equal(port.posted.at(-1).op, "commit");
+      assert.equal(port.posted.at(-1).op, extracting ? "loader" : "commit");
       port.emit({ event: "handoff", launchId, stage: "committed" });
       assert.equal((await pending).result.planned, true);
       assert.equal(h.bg.getLaunchStatus().canReturn, true);
       assert.equal(h.bg.buildDiagnostics(tab.id).nowPlaying.paused, true);
-      assert.deepEqual(ops, ["arm", "sample", "finish"]);
+      assert.deepEqual(ops, ["arm", extracting ? "hold" : "sample", "finish"]);
       port.emit({ event: "failover", launchId, handoffEligible: true, from: 0, to: 1 });
       assert.equal(h.bg.getLaunchStatus().canReturn, false);
       port.emit({ event: "handoff", launchId: "stale", stage: "recovered" });
       assert.equal(h.bg.getLaunchStatus().canReturn, false);
       port.emit({ event: "handoff", launchId, stage: "recovered" });
       assert.equal(h.bg.getLaunchStatus().canReturn, true);
-      assert.deepEqual(ops, ["arm", "sample", "finish"]);
+      assert.deepEqual(ops, ["arm", extracting ? "hold" : "sample", "finish"]);
       port.emit({ event: "failover", launchId, from: 1, to: 2 });
       port.emit({ event: "handoff", launchId, stage: "recovered" });
       assert.equal(h.bg.getLaunchStatus().canReturn, false);
@@ -2697,7 +2744,7 @@ describe("frame-owned launches from capture to native commit", () => {
     for (const frameId of [0, 7]) for (const decodedByteGrowth of [0, undefined, 4096]) {
       for (const mode of ["direct", "stationary", "drift", "missing", "rotated", "buffering", "disabled", "unlocked", "injected"]) {
         const h = createBackgroundHarness({ launchEvents: () => [] });
-        const page = frameId ? tab : { ...tab, url: "https://youtu.be/example" };
+        const page = tab;
         const src = frameId ? movie : "blob:https://youtu.be/player";
         const time = 1676.007;
         const state = h.bg.getState(tab.id);
@@ -2732,7 +2779,10 @@ describe("frame-owned launches from capture to native commit", () => {
           return new Promise((resolve) => receive(msg, {}, resolve));
         };
         h.bg.chrome.scripting.executeScript = async () => [{ result: cues }];
-        const run = h.bg.launch(page, page.url, "play", { sampledTabId: page.id, player: mode === "missing" ? null : player });
+        const run = h.bg.launch(page, page.url, "play", {
+          candidate: { url: movie, kind: "progressive", frameId },
+          sampledTabId: page.id, player: mode === "missing" ? null : player,
+        });
         await settle();
         const port = h.ports[0];
         const wire = port.posted[0];
