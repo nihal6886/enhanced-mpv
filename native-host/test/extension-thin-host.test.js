@@ -253,6 +253,72 @@ it("requires a confirmed hold before accepting a stationary or legacy report", a
     "a refused hold still pauses the tab before the launch");
 });
 
+// The live YouTube report: a prewarm launch whose click carried no handoff (the
+// sample was stale) kept the page playing behind mpv because only the handoff
+// path paused anything.
+it("pauses a playing tab before a non-relay launch that carries no handoff", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const payload = {
+    tabId: 42, url: "https://www.youtube.com/watch?v=abcdefghijk",
+    pageUrl: "https://www.youtube.com/watch?v=abcdefghijk", forcePageUrl: true,
+    // The stale probe that produced the live report: the extension believed
+    // the page was paused, so no handoff was armed.
+    nowPlaying: { frameId: 0, paused: true, currentTime: 12, src: "blob:https://youtu.be/player" },
+  };
+  const pending = h.bg.launchPlanDispatch(payload);
+  await new Promise(setImmediate);
+  assert.ok(h.tabMessages.some(({ msg }) => msg.type === "quietOtherMedia"),
+    "the page must stop before the host spawns its player");
+  assert.equal(h.bg.getLaunchStatus().handoff.pause, "tab-paused");
+  h.ports[0].emit({ event: "planned", launchId: "warm-1", primary: { kind: "youtube-extracted" } });
+  h.ports[0].emit({ event: "started", launchId: "warm-1", pid: 4242 });
+  h.ports[0].emit({ event: "first-frame", launchId: "warm-1", ms: 1244 });
+  h.ports[0].emit({ event: "ended", launchId: "warm-1", code: 0 });
+  await pending;
+});
+
+it("leaves the page playing when Auto-Play is off", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const payload = {
+    tabId: 42, url: "https://www.youtube.com/watch?v=abcdefghijk",
+    pageUrl: "https://www.youtube.com/watch?v=abcdefghijk", forcePageUrl: true,
+    nowPlaying: { frameId: 0, paused: true, currentTime: 12 },
+  };
+  const pending = h.bg.launchPlanDispatch(payload, null, { autoPlay: false });
+  await new Promise(setImmediate);
+  assert.ok(!h.tabMessages.some(({ msg }) => msg.type === "quietOtherMedia"));
+  assert.equal(h.bg.getLaunchStatus().handoff.pause, "auto-play");
+  h.ports[0].emit({ event: "started", launchId: "auto-1", pid: 4242 });
+  h.ports[0].emit({ event: "ended", launchId: "auto-1", code: 0 });
+  await pending;
+});
+
+it("reuses the acknowledged hold instead of a second tab pause", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  let paused = false;
+  h.bg.chrome.tabs.sendMessage = async (_tab, msg, _target) => {
+    if (msg.type !== "playbackHandoff") return { ok: true };
+    if (msg.op === "hold") paused = true;
+    return { ok: true, paused, position: 12 };
+  };
+  const owner = h.bg.beginHandoff(42, 0, "blob:https://youtu.be/player");
+  const pending = h.bg.launchPlanDispatch({
+    tabId: 42, url: "https://www.youtube.com/watch?v=abcdefghijk",
+    pageUrl: "https://www.youtube.com/watch?v=abcdefghijk", forcePageUrl: true,
+  }, owner);
+  await new Promise(setImmediate);
+  assert.ok(paused, "the armed element is paused by its own hold");
+  assert.ok(!h.tabMessages.some(({ msg }) => msg.type === "quietOtherMedia"));
+  assert.equal(h.bg.getLaunchStatus().handoff.hold, "paused");
+  const port = h.ports[0];
+  port.emit({ event: "planned", launchId: "own-1", primary: { kind: "youtube-extracted" } });
+  port.emit({ event: "handoff", launchId: "own-1", stage: "unlocked" });
+  await new Promise(setImmediate);
+  assert.equal(port.posted.at(-1).op, "loader");
+  port.emit({ event: "handoff", launchId: "own-1", stage: "committed" });
+  await pending;
+});
+
 it("plans an independent link without taking over unrelated playback in its tab", async () => {
   const h = createBackgroundHarness();
   const url = "https://other.test/watch";
@@ -788,9 +854,14 @@ describe("Card S1b: copied diagnostics redaction", () => {
     };
     state.frameResources.set(4, [{ type: "manifest", url: "https://media.example.test/private?token=resource-secret" }]);
 
+    h.bg.setLaunchHandoff({ pause: "tab-paused", hold: "paused", tabPaused: true });
+    h.bg.emitLaunchStatus({ state: "started", tabId: 71, events: [] });
     const diagnostics = h.bg.buildDiagnostics(71);
     const text = JSON.stringify(diagnostics);
     const candidate = diagnostics.candidates[0];
+    assert.equal(JSON.stringify(diagnostics.launch.handoff),
+      JSON.stringify({ pause: "tab-paused", hold: "paused", tabPaused: true }),
+      "copy diagnostics must say whether the page stopped before the player");
 
     assert.equal(candidate.host, "media.example.test");
     assert.equal(candidate.pathShape, "/*/*.m3u8");
@@ -2940,14 +3011,26 @@ describe("frame-owned launches from capture to native commit", () => {
       const owner = mode === "ended" || mode === "failed" ? h.bg.beginHandoff(tab.id, 0, movie) : null;
       const launch = h.bg.launchPlanDispatch(payload, owner);
       if (owner || mode === "disconnect") {
+        // The pre-launch pause yields before the port opens.
+        await new Promise(setImmediate);
         const port = h.ports[0];
         port.emit({ event: "planned", launchId: "id" });
         if (owner) port.emit({ event: mode, code: "PLAN_NO_FRAME", launchId: "id" });
         else port.emitDisconnect();
       }
-      if (mode === "timeout") expire();
+      if (mode === "timeout") {
+        // The pre-launch pause yields before the port opens, so the host reply
+        // timer exists one tick later.
+        await new Promise(setImmediate);
+        expire();
+      }
       const out = await launch;
-      assert.equal(out.code, owner ? "PLAN_NO_FRAME" : mode === "timeout" ? "HOST_TIMEOUT" : "HOST_DISCONNECTED", mode);
+      // The default harness refuses the pre-launch hold, so an armed handoff can
+      // also abort as HANDOFF_CANCELLED when the refusal lands after the port
+      // opened. Either way the launch never gains a detached retry.
+      const expected = owner ? ["PLAN_NO_FRAME", "HANDOFF_CANCELLED"]
+        : mode === "timeout" ? ["HOST_TIMEOUT"] : ["HOST_DISCONNECTED"];
+      assert.ok(expected.includes(out.code), mode + " -> " + out.code);
       assert.ok(!h.nativeCalls.some((m) => m.action === "launch"));
     }
   });

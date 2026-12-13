@@ -118,8 +118,13 @@ async function main() {
   // Drive the production worker's decision instead of copying its timing
   // thresholds into this benchmark. Only the transport is substituted.
   const worker = fs.readFileSync(path.join(root, "browser-extension/background.js"), "utf8");
+  // The handoff state machine plus the launch-status notes it records. The tab
+  // pause helpers it also names stay unused in this benchmark.
+  const notesAt = worker.indexOf("let launchHandoffNotes = null;");
+  const handoffSource = worker.slice(notesAt >= 0 ? notesAt : worker.indexOf("function holdPageHandoff("),
+    worker.indexOf("function beginHandoff("));
   const { holdPageHandoff, sampleHandoff } = require("node:vm").runInNewContext(
-    worker.slice(worker.indexOf("function holdPageHandoff("), worker.indexOf("function beginHandoff(")) +
+    "async function quietOtherMedia() {}\nfunction bgLog() {}\n" + handoffSource +
     "\n({ holdPageHandoff, sampleHandoff })");
   const liveCaption = route === "page" || route === "loader" || route === "drift" || route === "recovery";
   const pageUrl = fixture.appOrigin + "/roundtrip.html";

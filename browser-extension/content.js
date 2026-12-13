@@ -180,7 +180,14 @@ function handoffMessage(msg) {
   // Identity and explicit media events determine ownership, never elapsed time.
   if (owner.interrupted || !same || v.ended || v.mediaKeys || v.volume !== owner.volume ||
       v.playbackRate !== owner.rate || v.paused !== owner.paused ||
-      v.muted !== (owner.feeding || owner.muted)) return { ok: false };
+      v.muted !== (owner.feeding || owner.muted)) {
+    // A hold that cannot pause names its reason so Copy diagnostics shows why
+    // the page kept playing; sampling stays a bare refusal.
+    if (!hold) return { ok: false };
+    return { ok: false, reason: owner.interrupted ? "interrupted" : !same ? "element-changed"
+      : v.mediaKeys ? "protected" : v.ended ? "ended" : v.paused !== owner.paused ? "playback-state"
+        : v.muted !== (owner.feeding || owner.muted) ? "muted" : "volume-or-rate" };
+  }
   // Spend the first correction on a perceptible gap, but keep the original
   // bound for slow seeks and sources which cannot accurately seek.
   const correctable = feeder || (v.seekable?.length > 0 && Number.isFinite(v.duration));
