@@ -1147,9 +1147,26 @@ function loadStillCurrent(target, expected, deps, isCurrent = () => true) {
   };
 }
 
+// Post-attach readback (WP-14/WP-15): a sub-add mpv accepted can still be
+// discarded by a later demuxer restart, so an attach count alone never
+// proves the selected caption exists. Success is an external, selected sub
+// in track-list. Returns true/false for an array answer, or null when the
+// reply carries no track list at all (unknown: keep the legacy accept).
+async function readSelectedExternalSub(sendCommand) {
+  try {
+    const reply = await sendCommand(["get_property", "track-list"], 500);
+    if (!reply || reply.error !== "success" || !Array.isArray(reply.data)) return null;
+    return reply.data.some((track) => track && track.type === "sub" &&
+      track.external === true && track.selected === true);
+  } catch {
+    return null;
+  }
+}
+
 async function attachThinSubtitles(files, target, expected, deps) {
   const waitMs = deps.fileLoadedWaitMs ?? 6000;
   const session = deps.ipcSession;
+  const sender = (command, timeout) => (deps.sendIpc || sendIpc)(command, target, timeout);
   if (session && typeof session.waitForFileLoadedEvent === "function") {
     const scope = createLoadScope({ session, expected });
     let attached = null;
@@ -1163,16 +1180,26 @@ async function attachThinSubtitles(files, target, expected, deps) {
     } finally {
       scope.dispose();
     }
-    if (attached > 0) return attached;
-    // Fast path missed or attached zero sidecars: fall through to the
-    // preserved legacy poll guard instead of dropping the sidecar
-    // (WP-14 fix). scope.owns() is stricter than loadStillCurrent (it
-    // also requires currentLoad().loaded), so a demuxer restart between
-    // loaded() and the attach can refuse every sub-add; the poll guard
-    // only needs a live session owning the expected load.
+    if (attached > 0 && (await readSelectedExternalSub(sender)) !== false) return attached;
+    // Fast path missed, attached zero sidecars, or attached sidecars the
+    // readback cannot see (a demuxer restart discarded them): fall through
+    // to the preserved legacy poll guard instead of dropping the sidecar
+    // (WP-14 fix). scope.owns() is stricter than loadStillCurrent (it also
+    // requires currentLoad().loaded), so a demuxer restart between loaded()
+    // and the attach can refuse every sub-add; the poll guard only needs a
+    // live session owning the expected load.
   }
   if (await waitForPlanFileLoaded(target, { ...deps, fileLoadedWaitMs: waitMs }, expected)) {
-    return attachSubtitleFiles(files, target, { ...deps, canAttach: loadStillCurrent(target, expected, deps) });
+    const pollDeps = { ...deps, canAttach: loadStillCurrent(target, expected, deps) };
+    let attached = await attachSubtitleFiles(files, target, pollDeps);
+    if (attached > 0) {
+      if ((await readSelectedExternalSub(sender)) !== false) return attached;
+      // Accepted but invisible in track-list: one fresh attach through the
+      // same poll-guard ownership check, then report that leg's count.
+      const retry = await attachSubtitleFiles(files, target, pollDeps);
+      if (retry > 0) attached = retry;
+    }
+    return attached;
   }
   return 0;
 }

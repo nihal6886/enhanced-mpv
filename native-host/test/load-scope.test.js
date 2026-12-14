@@ -163,8 +163,14 @@ describe("load scope", () => {
       onEvent: () => () => {},
       send: async (command) => { commands.push(command); return { error: "success", data: null }; },
     };
+    let subAdded = false;
     const sendIpc = async (command) => {
       commands.push(command);
+      if (command[0] === "sub-add") subAdded = true;
+      if (command[1] === "track-list") {
+        return { error: "success", data: subAdded
+          ? [{ id: 1, type: "sub", external: true, selected: true }] : [] };
+      }
       if (command[1] === "playlist") {
         return { error: "success", data: [{ id: 7, filename: URL, playing: true }] };
       }
@@ -198,8 +204,14 @@ describe("load scope", () => {
       onEvent: () => () => {},
       send: async (command) => { commands.push(command); return { error: "success", data: null }; },
     };
+    let subAdded = false;
     const sendIpc = async (command) => {
       commands.push(command);
+      if (command[0] === "sub-add") subAdded = true;
+      if (command[1] === "track-list") {
+        return { error: "success", data: subAdded
+          ? [{ id: 1, type: "sub", external: true, selected: true }] : [] };
+      }
       if (command[1] === "playlist") {
         return { error: "success", data: [{ id: 7, filename: URL, playing: true }] };
       }
@@ -213,5 +225,41 @@ describe("load scope", () => {
     assert.equal(commands.filter((command) => command[0] === "sub-add").length, 1,
       "only the legacy poll-guard leg issues the sidecar sub-add");
     assert.ok(currentLoadCalls > 5, "scope.owns() saw the cleared loaded flag");
+  });
+
+  it("a fast-path attach missing from track-list readback re-attaches through the poll guard", async () => {
+    const { attachThinSubtitles } = require("../index");
+    const commands = [];
+    let trackListReads = 0;
+    const session = {
+      closed: false,
+      waitForFileLoadedEvent: async () => true,
+      ownsFileLoad: async () => true,
+      currentLoad: () => ({ id: 7, generation: 1, loaded: true }),
+      onEvent: () => () => {},
+      send: async (command) => { commands.push(command); return { error: "success", data: null }; },
+    };
+    const sendIpc = async (command) => {
+      commands.push(command);
+      if (command[1] === "track-list") {
+        trackListReads++;
+        // The fast-path sub-add was accepted but a demuxer restart dropped
+        // it: the first readback is empty, the poll-guard re-attach lands.
+        return { error: "success", data: trackListReads > 1
+          ? [{ id: 1, type: "sub", external: true, selected: true }] : [] };
+      }
+      if (command[1] === "playlist") {
+        return { error: "success", data: [{ id: 7, filename: URL, playing: true }] };
+      }
+      if (command[1] === "time-pos") return { error: "success", data: 12.5 };
+      return { error: "success", data: null };
+    };
+    const attached = await attachThinSubtitles(
+      ["media.en.srt"], "\\\\.\\pipe\\thin-test", { index: 0, url: URL },
+      { ipcSession: session, sendIpc, fileLoadedWaitMs: 200 });
+    assert.equal(attached, 1, "the poll-guard re-attach is the reported count");
+    assert.equal(commands.filter((command) => command[0] === "sub-add").length, 2,
+      "one sub-add per leg: the dropped fast-path add and the verified re-attach");
+    assert.equal(trackListReads, 2, "readback runs after each leg that attached");
   });
 });
