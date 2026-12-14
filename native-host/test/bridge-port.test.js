@@ -42,7 +42,7 @@ function fakePort() {
 // Minimal worker harness (mirrors extension-thin-host.test.js): the first
 // native port is an old host that answers bridgeHello with a legacy-shaped
 // reply; the second is a legacy host that starts the posted plan.
-function createBridgeHarness() {
+function createBridgeHarness({ helloMode = "legacy", videoState = null, handoffReply = null } = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "background.js");
   const code = fs.readFileSync(file, "utf8");
   const ports = [];
@@ -68,7 +68,12 @@ function createBridgeHarness() {
           postMessage: (msg) => {
             port.posted.push(msg);
             setTimeout(() => {
-              if (index === 0 && msg && msg.action === "bridgeHello") {
+              if (index === 0 && msg && msg.action === "bridgeHello" && helloMode === "negotiated") {
+                for (const fn of messageListeners) fn({
+                  reply: "bridgeHello", requestId: msg.requestId, ok: true, code: "OK",
+                  data: { version: 2, features: ["events", "trace"] },
+                });
+              } else if (index === 0 && msg && msg.action === "bridgeHello") {
                 // Old host: no reply/requestId correlation at all.
                 for (const fn of messageListeners) fn({ ok: false, error: "unknown action", code: "BAD_URL", command: [] });
               } else if (msg && (msg.action === "launchPlan" || msg.action === "launchHandoff")) {
@@ -95,7 +100,11 @@ function createBridgeHarness() {
       onUpdated: emptyListener,
       query: async () => [],
       get: async () => null,
-      sendMessage: async () => null,
+      sendMessage: async (_tabId, msg) => {
+        if (msg && msg.type === "getVideoState") return videoState;
+        if (msg && msg.type === "playbackHandoff") return handoffReply;
+        return null;
+      },
     },
     action: { setBadgeBackgroundColor: noop, setBadgeTextColor: noop, setBadgeText: noop },
     storage: {
@@ -212,5 +221,25 @@ describe("bridge negotiation", () => {
     assert.equal(port.posted[0].bridge.attemptId, "attempt-9");
     client.dispose();
     host.dispose();
+  });
+
+  it("DRM early return disconnects the unused bridge port", async () => {
+    const h = createBridgeHarness({
+      helloMode: "negotiated",
+      videoState: {
+        videos: [{
+          frameId: 0, src: "https://media.test/movie.mp4", paused: false,
+          currentTime: 10, duration: 60, area: 1280 * 720, readyState: 4, ended: false,
+        }],
+      },
+      handoffReply: { ok: false, protected: true },
+    });
+    const out = await h.bg.launch({ id: 42, url: "https://page.test/watch" }, "https://page.test/watch", "play");
+    assert.equal(out.result.ok, false);
+    assert.equal(out.result.code, "DRM");
+    assert.equal(h.ports.length, 1);
+    assert.equal(h.ports[0].posted[0].action, "bridgeHello");
+    assert.equal(h.ports[0].posted.length, 1);
+    assert.equal(h.ports[0].disconnected, true);
   });
 });

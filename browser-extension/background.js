@@ -6251,10 +6251,14 @@ async function launch(tab, url, action, extra) {
   let payload;
   try {
     const [videoState, ack] = await Promise.all([videoStateTask, takeover]);
-    if ((playing && request !== playRequest) || (owner && !owner.current())) return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+    if ((playing && request !== playRequest) || (owner && !owner.current())) {
+      await discardBridgeSession();
+      return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+    }
     if (ack?.ok === false) {
       emitLaunchStatus({ ...launchStatusBase({ intent: { tabId: tab.id } }), state: "failed",
         error: ack.error, code: ack.code });
+      await discardBridgeSession();
       return { result: ack };
     }
     if ((owner || loaderOnly || !startTimeSource) && Number.isFinite(ack?.position)) {
