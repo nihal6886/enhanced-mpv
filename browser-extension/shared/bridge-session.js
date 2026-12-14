@@ -180,5 +180,45 @@
     };
   }
 
-  return Object.freeze({ createClient, createTrace, MAX_OUTSTANDING });
+  // Document-bound targeted dispatch (WP-04): K = {tabId,frameId,doc,route,
+  // attemptId}. The frame and tab come only from K; a reply whose doc/route
+  // disagree with K is a changed generation and is never acted on.
+  function sendOwned(K, msg, ms) {
+    var fail = function (code, value) { return { ok: false, code, value: value || null }; };
+    if (!K || !Number.isInteger(K.tabId) || !Number.isInteger(K.frameId)) {
+      return Promise.resolve(fail("FRAME_UNKNOWN"));
+    }
+    var tabs = (typeof globalThis !== "undefined" && globalThis.chrome && globalThis.chrome.tabs) || null;
+    if (!tabs || typeof tabs.sendMessage !== "function") return Promise.resolve(fail("FRAME_UNKNOWN"));
+    var timeout = Number.isFinite(ms) && ms > 0 ? ms : 250;
+    var payload = Object.assign({}, msg || {});
+    if (K.doc) payload.doc = K.doc;
+    if (Number.isInteger(K.route)) payload.route = K.route;
+    if (K.attemptId) payload.attemptId = K.attemptId;
+    var timer = null;
+    var timedOut = new Promise(function (resolve) {
+      timer = setTimeout(function () { resolve(fail("FRAME_UNKNOWN")); }, timeout);
+      if (timer && typeof timer.unref === "function") timer.unref();
+    });
+    var call = (async function () {
+      try {
+        return await tabs.sendMessage(K.tabId, payload, { frameId: K.frameId });
+      } catch {
+        return null;
+      }
+    })();
+    return Promise.race([call, timedOut]).then(function (reply) {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (!reply || typeof reply !== "object") return fail("FRAME_UNKNOWN");
+      if (K.doc && reply.doc && reply.doc !== K.doc) return fail("FRAME_CHANGED");
+      if (Number.isInteger(K.route) && reply.route != null && reply.route !== K.route) {
+        return fail("FRAME_CHANGED");
+      }
+      if (reply.protected === true) return fail("DRM", reply);
+      if (reply.ok === false) return fail("NO_PLAYER", reply);
+      return { ok: true, code: "OK", value: reply };
+    });
+  }
+
+  return Object.freeze({ createClient, createTrace, sendOwned, MAX_OUTSTANDING });
 });

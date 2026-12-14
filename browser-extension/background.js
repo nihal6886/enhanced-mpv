@@ -633,6 +633,9 @@ function touchFrameGraph(state, details) {
   if (Number.isInteger(details.parentFrameId) && details.parentFrameId >= 0) {
     node.parentFrameId = details.parentFrameId;
   }
+  // Isolated-world generation (WP-04): only content-supplied doc/route bind.
+  if (typeof details.doc === "string" && details.doc) node.doc = details.doc;
+  if (Number.isInteger(details.route)) node.route = details.route;
   node.updatedAt = Date.now();
   return node;
 }
@@ -778,6 +781,8 @@ function updateFrameGraphFromTracks(state, msg, sender) {
   if (msg.mediaTitle) setFrameMediaTitle(node, msg.mediaTitle, msg);
   const audioLanguage = String((msg.nowPlaying && msg.nowPlaying.audioLang) || (active && active.audioLang) || "");
   node.audioTrack = normalizeAudioTrack({ language: audioLanguage }) || node.audioTrack;
+  if (typeof msg.doc === "string" && msg.doc) node.doc = msg.doc;
+  if (Number.isInteger(msg.route)) node.route = msg.route;
   node.updatedAt = Date.now();
   return node;
 }
@@ -3153,8 +3158,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "mseChunk") {
     const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
     const entry = tabId != null ? activeMseTabs.get(tabId) : null;
-    const active = entry && typeof msg.dataBase64 === "string" && (entry.frameId == null || sender.frameId === entry.frameId);
-    const chunk = { kind: msg.kind === "audio" ? "audio" : "video", dataBase64: msg.dataBase64 };
+    const active = entry && typeof msg.dataBase64 === "string" && Number.isInteger(entry.frameId) &&
+      sender.frameId === entry.frameId &&
+      (!entry.attemptId || msg.attemptId === entry.attemptId);
+    const chunk = { kind: msg.kind === "audio" ? "audio" : "video", dataBase64: msg.dataBase64, attemptId: msg.attemptId };
     sendResponse({ ok: Boolean(active && forwardMseChunk(entry, chunk)) });
     return false;
   }
@@ -4315,8 +4322,16 @@ async function getTabVideoState(tabId, preferredFrameId = null) {
     try {
       const res = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }, { frameId });
       if (!Array.isArray(res?.videos)) return false;
+      if (typeof res.doc === "string" && res.doc) {
+        touchFrameGraph(state, { frameId, doc: res.doc, route: Number.isInteger(res.route) ? res.route : undefined });
+      }
       for (const item of res.videos) {
-        if (item && typeof item === "object") videos.push({ ...item, frameUrl: res.frameUrl || item.frameUrl, frameId });
+        if (item && typeof item === "object") {
+          videos.push({
+            ...item, frameUrl: res.frameUrl || item.frameUrl, frameId,
+            ...(res.doc ? { doc: res.doc, route: res.route } : {}),
+          });
+        }
       }
       return true;
     } catch { return false; }
@@ -5306,8 +5321,30 @@ async function sampleHandoff(handoff, message, control) {
 
 function beginHandoff(tabId, frameId, src) {
   const id = generateId();
-  const frame = (op, position, rate) => chrome.tabs.sendMessage(tabId,
-    { type: "playbackHandoff", op, id, src: owner.src, position, rate }, { frameId }).catch(() => null);
+  const boundNode = frameGraphFor(getState(tabId), frameId);
+  const boundDoc = boundNode && typeof boundNode.doc === "string" && boundNode.doc ? boundNode.doc : null;
+  const boundRoute = boundNode && Number.isInteger(boundNode.route) ? boundNode.route : null;
+  const frame = async (op, position, rate) => {
+    // Validate the bound generation before dispatch: a reused frame with a
+    // new document must never receive a delayed hold for the old element.
+    if (boundDoc) {
+      const current = frameGraphFor(getState(tabId), frameId);
+      if (!current || current.doc !== boundDoc) return { ok: false, code: "FRAME_CHANGED" };
+    }
+    const msg = { type: "playbackHandoff", op, id, src: owner.src, position, rate };
+    const helper = globalThis.EnhancedMpvBridge;
+    if (boundDoc && helper && typeof helper.sendOwned === "function") {
+      const r = await helper.sendOwned(
+        { tabId, frameId, doc: boundDoc, route: boundRoute }, msg, 5000);
+      if (r.ok || r.value) return r.value;
+      return { ok: false, code: r.code };
+    }
+    const reply = await chrome.tabs.sendMessage(tabId, msg, { frameId }).catch(() => null);
+    if (reply && boundDoc && reply.doc && reply.doc !== boundDoc) {
+      return { ok: false, code: "FRAME_CHANGED" };
+    }
+    return reply;
+  };
   const owner = {
     id, src, frameId, tabId, frame, corrections: 0, busy: false, committing: false,
     current: () => pendingHandoffs.get(tabId) === owner,
@@ -5342,15 +5379,26 @@ async function quietOtherMedia(tabId) {
     (launching.handled === true || Number(launching.paused) > 0));
   if (handled) {
     // A subframe player (an embedded trailer or a floating preview) goes quiet
-    // too, but its answer never decides whether frame 0 stopped.
-    void quiet(undefined);
+    // too, but its answer never decides whether frame 0 stopped: enumerate the
+    // known sibling frames once, unique ascending, each targeted.
+    const state = getState(tabId);
+    const siblings = [...new Set(
+      [...state.frameGraph.keys()].map((key) => Number(key))
+        .filter((id) => Number.isInteger(id) && id > 0),
+    )].sort((a, b) => a - b).slice(0, 32);
+    for (const siblingId of siblings) void quiet({ frameId: siblingId });
     return true;
   }
   try {
+    const feeder = activeMseTabs.get(tabId);
     await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: () => {
-        for (const media of document.querySelectorAll("video, audio")) if (!media.paused && !media.muted) media.pause();
+      target: { tabId, frameIds: [0] },
+      args: [feeder && feeder.frameId === 0 ? (feeder.src || "") : ""],
+      func: (keepSrc) => {
+        for (const media of document.querySelectorAll("video, audio")) {
+          if (keepSrc && (media.currentSrc || media.src) === keepSrc) continue;
+          if (!media.paused && !media.muted) media.pause();
+        }
       },
     });
   } catch { /* Restricted frames cannot be controlled. */ }
@@ -5648,6 +5696,7 @@ function hasRelayableCandidate(payload) {
 // The hook can append the first keyframe while the native pipe is still
 // starting. Queue only a bounded prefix from the selected frame, in order.
 function forwardMseChunk(entry, chunk) {
+  if (entry.attemptId && chunk.attemptId !== entry.attemptId) return false;
   if (!entry.token) {
     if (!Number.isInteger(entry.frameId) || !chunk.dataBase64 || entry.prefix.length >= 32 ||
         entry.prefixSize + chunk.dataBase64.length > 4 * 1024 * 1024) return false;
@@ -5661,13 +5710,13 @@ function forwardMseChunk(entry, chunk) {
   } catch { return false; }
 }
 
-function sendMseStop(tabId, frameId) {
+function sendMseStop(tabId, frameId, attemptId = null) {
+  // Stops are always frame-targeted: an unresolved frame never broadcasts a
+  // mutation into sibling frames.
+  if (!Number.isInteger(frameId)) return;
   try {
-    // A frame-targeted stop keeps a hook armed in a sibling frame untouched.
-    // An unresolved frame uses the same broadcast as the start request.
-    const pending = Number.isInteger(frameId)
-      ? chrome.tabs.sendMessage(tabId, { type: "mseStop" }, { frameId })
-      : chrome.tabs.sendMessage(tabId, { type: "mseStop" });
+    const pending = chrome.tabs.sendMessage(tabId,
+      { type: "mseStop", ...(attemptId ? { attemptId } : {}) }, { frameId });
     if (pending && typeof pending.catch === "function") pending.catch(() => {});
   } catch { /* tab gone */ }
 }
@@ -5682,7 +5731,7 @@ function stopMseRelay(tabId, expected = null) {
   entry.prefix.length = 0;
   entry.cancelled = !expected;
   entry.abort();
-  sendMseStop(tabId, entry.frameId);
+  sendMseStop(tabId, entry.frameId, entry.attemptId || null);
   try { entry.port?.disconnect(); } catch { /* already closed */ }
   if (entry.cancelled) entry.stopLaunch?.();
 }
@@ -5702,9 +5751,13 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
   const activeFrameId = handoff ? handoff.frameId : Number.isInteger(payload.frameId) ? payload.frameId
     : (Number.isInteger(state.mseFrameId) ? state.mseFrameId
       : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : null));
+  // An unknown MSE origin takes the ordinary ladder/page path: no relay is
+  // started, stopped, or fed from an unbound frame.
+  if (!Number.isInteger(activeFrameId)) return null;
   let abort;
   const aborted = new Promise((resolve) => { abort = () => resolve(null); });
   const attempt = { frameId: activeFrameId, port: null, token: null, cancelled: false, abort, prefix: [], prefixSize: 0,
+    attemptId: generateId(), src: handoff ? handoff.src : "",
     keepHandoff: Boolean(handoff), fallbackPending: false };
   activeMseTabs.set(tabId, attempt);
   const ownsRelay = () => activeMseTabs.get(tabId) === attempt;
@@ -5714,18 +5767,11 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     // Start the host process while the frame collects its init buffers.
     try { attempt.port = chrome.runtime.connectNative(HOST); } catch { cleanup(); return null; }
   }
-  if (Number.isInteger(activeFrameId)) {
-    hook = await Promise.race([
-      aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart", ...(handoff ? { src: handoff.src } : {}) }, { frameId: activeFrameId }).catch(() => null),
-    ]);
-  }
-  // A page may have armed its hook before the frame id was known; broadcast is
-  // the old behaviour and stays the fallback.
-  if (!handoff && !hook && ownsRelay()) {
-    attempt.frameId = null;
-    attempt.prefix.length = 0;
-    hook = await Promise.race([aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null)]);
-  }
+  hook = await Promise.race([
+    aborted, chrome.tabs.sendMessage(tabId,
+      { type: "mseStart", attemptId: attempt.attemptId, ...(handoff ? { src: handoff.src } : {}) },
+      { frameId: activeFrameId }).catch(() => null),
+  ]);
   if (!ownsRelay()) return MSE_LAUNCH_CANCELLED;
   const tracks = hook?.ok === true && hook.hasDrm !== true && Array.isArray(hook.tracks) ? hook.tracks.slice(0, 4) : [];
   if (!tracks.length) {

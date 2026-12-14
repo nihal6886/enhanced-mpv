@@ -308,8 +308,8 @@ it("stops at an acknowledged frame 0 and only then quiets sibling frames", async
   h.bg.chrome.scripting.executeScript = async () => { injected++; return []; };
   assert.equal(await h.bg.quietOtherMedia(42), true);
   assert.equal(injected, 0, "an acknowledged pause needs no DOM injection");
-  assert.deepEqual(JSON.parse(JSON.stringify(targets)), [{ frameId: 0 }, null],
-    "sibling frames are quieted without deciding the outcome");
+  assert.deepEqual(JSON.parse(JSON.stringify(targets)), [{ frameId: 0 }],
+    "with no known sibling frames, nothing else is messaged");
 });
 
 it("ignores a quiet request for a tab that no longer exists", async () => {
@@ -610,6 +610,7 @@ it("restores browser ownership if the sampled rendition fails before commit", as
   assert.equal((await result).result.code, "HANDOFF_CANCELLED");
   assert.deepEqual(h.tabMessages.filter((m) => m.msg.type === "playbackHandoff").map((m) => m.msg.op),
     ["hold", "sample", "cancel"]);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.ok(h.tabMessages.some((m) => m.msg.type === "quietOtherMedia"),
     "a refused hold falls back to a tab-wide pause");
   assert.equal(port.posted.some((m) => m.op === "commit"), false);
@@ -2810,8 +2811,14 @@ it("recovers the checked blob from its owner when the captured frame has gone aw
       return { result: await vm.runInNewContext("(" + func + ")", context)(...args) };
     }));
   };
-  const sub = { url, frameId: 7, selected: true };
-  assert.match(await h.bg.browserSubtitleCues(42, sub), /^WEBVTT\n\n00:00.000 --> 00:02.000\nHello\./);
+  // WP-04: an owned track (known frameId) is read only from its own frame, so
+  // a gone captured frame yields nothing instead of borrowing another frame.
+  const owned = { url, frameId: 7, selected: true };
+  assert.equal(await h.bg.browserSubtitleCues(42, owned), "");
+  assert.deepEqual(JSON.parse(JSON.stringify(targets)), [{ tabId: 42, frameIds: [7] }]);
+  // Legacy unowned tracks keep the all-frames recovery path.
+  const unowned = { url, selected: true };
+  assert.match(await h.bg.browserSubtitleCues(42, unowned), /^WEBVTT\n\n00:00.000 --> 00:02.000\nHello\./);
   assert.deepEqual(reads, [[origin, url]]);
   assert.equal(targets.length, 2);
 });

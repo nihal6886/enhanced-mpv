@@ -32,7 +32,7 @@ test("every async branch keeps the channel open with a synchronous return true",
     "scan must run inside an IIFE so return true is synchronous");
   const scan = body.slice(body.indexOf('if (msg.type === "scan")'));
   assert.ok(scan.indexOf("return true;") > scan.indexOf("(async () => {"));
-  assert.match(body, /pauseVideos[\s\S]{0,200}return true;/);
+  assert.doesNotMatch(body, /pauseVideos/, "the broadcast pause handler is retired (WP-04)");
   assert.match(body, /getVideoState[\s\S]{0,200}return true;/);
   assert.match(body, /quietOtherMedia[\s\S]{0,2000}return true;/,
     "quietOtherMedia answers after the MAIN-world pause, so it must hold the channel open");
@@ -93,7 +93,8 @@ test("a tab-wide quiet pauses through the hook and keeps the relay feeder playin
 test("starting and stopping an MSE reader leaves the live producer running", async () => {
   const context = { chrome: { runtime: { onMessage: { addListener(fn) { context.listener = fn; } } } },
     hookRequest: async () => ({ ok: true }) };
-  require("node:vm").runInNewContext("let relayFeeder = null; function releaseFeeder() {}\n" + listenerBody(), context);
+  require("node:vm").runInNewContext(
+    "let relayFeeder = null; let relayAttemptId = null; function empvIdentity() { return { doc: 'd', route: 1 }; } function releaseFeeder() {}\n" + listenerBody(), context);
   for (const type of ["mseStart", "mseStop"]) {
     assert.equal((await new Promise((res) => context.listener({ type }, {}, res))).ok, true);
   }

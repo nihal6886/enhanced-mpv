@@ -268,6 +268,7 @@
   let mseRelayActive = false;
   let relayTracks = new Set();
   let relayOffset = null;
+  let relayAttemptId = null;
 
   function toUint8Slice(data) {
     if (!data) return null;
@@ -326,7 +327,7 @@
                   for (let offset = 0; offset < bytes.length; offset += MSE_SLICE_BYTES) {
                     const slice = bytes.subarray(offset, offset + MSE_SLICE_BYTES);
                     document.dispatchEvent(new CustomEvent(MSE_CHUNK_EVENT, {
-                      detail: JSON.stringify({ kind: info.kind, dataBase64: bytesToBase64(slice) }),
+                      detail: JSON.stringify({ kind: info.kind, attemptId: relayAttemptId, dataBase64: bytesToBase64(slice) }),
                     }));
                   }
                 }
@@ -604,6 +605,7 @@
       return;
     }
     if (req.op === "mseStart") {
+      relayAttemptId = typeof req.attemptId === "string" ? req.attemptId : null;
       const hasDrm = media.some((el) => Boolean(el && el.mediaKeys));
       const tracks = mseTracks.filter((track) => track.initBase64 && (!req.src || track.source.has(req.src)));
       const video = tracks.filter((track) => track.kind === "video");
@@ -620,8 +622,13 @@
       return;
     }
     if (req.op === "mseStop") {
+      if (relayAttemptId && req.attemptId !== relayAttemptId) {
+        respond({ id: req.id, ok: false });
+        return;
+      }
       mseRelayActive = false;
       relayTracks.clear();
+      relayAttemptId = null;
       respond({ id: req.id, ok: true });
       return;
     }
@@ -645,6 +652,7 @@
   // belong to a different stream: drop the old page's relay state with it.
   function resetRouteState() {
     mseRelayActive = false;
+    relayAttemptId = null;
     stopSubtitlePlayerEvents();
     relayTracks.clear();
     mseTracks.length = 0;

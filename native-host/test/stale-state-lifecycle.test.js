@@ -161,6 +161,7 @@ describe("stale tab state lifecycle", () => {
     const sub = { url: "https://subs.test/en.vtt", language: "en" };
     h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, tracks: [{ mime: "video/mp4" }] });
     h.bg.getState(tabId).mse = true;
+    h.bg.getState(tabId).mseFrameId = 0;
     let message;
     h.bg.openLaunchPort = async (plan) => { message = plan; return { result: { ok: true } }; };
     const result = h.bg.tryMseFallbackLaunch(tabId, { action: "play", tabId, subtitles: [sub] });
@@ -207,7 +208,11 @@ describe("stale tab state lifecycle", () => {
       const tabId = 51;
       const owner = h.bg.beginHandoff(tabId, frameId, "blob:https://media.test/source");
       h.bg.getState(tabId).mse = true;
-      h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, tracks: [{ mime: "video/mp4" }] });
+      let relayAttemptId = null;
+      h.bg.chrome.tabs.sendMessage = async (_tab, msg) => {
+        if (msg && msg.type === "mseStart") relayAttemptId = msg.attemptId;
+        return { ok: true, tracks: [{ mime: "video/mp4" }] };
+      };
       h.bg.openLaunchPort = async () => ({ result: { ok: true } });
       const result = h.bg.tryMseFallbackLaunch(tabId, { tabId, action: "play" }, owner);
       const port = h.ports[0];
@@ -216,8 +221,8 @@ describe("stale tab state lifecycle", () => {
       const append = (id, kind) => {
         let accepted;
         for (const listener of h.onMessageListeners) {
-          listener({ type: "mseChunk", kind, dataBase64: "YQ==" }, { tab: { id: tabId }, frameId: id },
-            (reply) => { accepted = reply.ok; });
+          listener({ type: "mseChunk", kind, attemptId: relayAttemptId, dataBase64: "YQ==" },
+            { tab: { id: tabId }, frameId: id }, (reply) => { accepted = reply.ok; });
         }
         return accepted;
       };
@@ -248,6 +253,7 @@ describe("stale tab state lifecycle", () => {
       };
       h.bg.openLaunchPort = async (plan) => { plans.push(plan); return { result: { ok: true } }; };
       h.bg.getState(tabId).mse = true;
+      h.bg.getState(tabId).mseFrameId = 0;
       const launch = h.bg.tryMseFallbackLaunch(tabId, message);
       await flush();
       const old = h.ports[0];

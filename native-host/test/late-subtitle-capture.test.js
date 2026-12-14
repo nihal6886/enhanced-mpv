@@ -31,7 +31,7 @@ class FakeMutationObserver {
 function createContentWatcher() {
   const source = fs.readFileSync(path.join(__dirname, "../../browser-extension/content.js"), "utf8");
   const start = source.indexOf("let lateSubtitleCapture = null;");
-  const end = source.indexOf("async function pauseAllMedia()", start);
+  const end = source.indexOf("function isResumable", start);
   assert.ok(start >= 0 && end > start, "content late capture block should be present");
   const listeners = new Map();
   const sent = [];
@@ -70,6 +70,7 @@ function createContentWatcher() {
       });
     })(),
     requestPlayerGraphs: async () => [],
+    empvIdentity: () => ({ doc: "late-doc", route: 1 }),
     refreshMediaRoute() {},
     safeRuntimeSendMessage: (message) => { sent.push(message); return Promise.resolve(); },
   };

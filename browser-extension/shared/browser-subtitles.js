@@ -99,8 +99,9 @@ async function browserSubtitleCues(tabId, sub) {
     } catch { return ""; }
   };
   if (Number.isInteger(sub.frameId)) {
-    const cues = await read({ tabId, frameIds: [sub.frameId] });
-    if (cues || sub.playerSrc || !sub.selected || !sub.url.startsWith("blob:")) return cues;
+    // An owned track is read only from its own frame: a missing cue there
+    // never borrows another frame's track.
+    return read({ tabId, frameIds: [sub.frameId] });
   }
   return read({ tabId, allFrames: true });
 }

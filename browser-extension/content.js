@@ -14,6 +14,16 @@ let speculativeTimer = null;
 let relayFeeder = null;
 let handoffOwner = null;
 let returnOwner = null;
+// Isolated-world document identity (WP-04): generated once here in the
+// isolated world (never MAIN), route increments on every empv-route.
+const empvDocId = (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function")
+  ? globalThis.crypto.randomUUID()
+  : "doc-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+let empvRoute = 1;
+let relayAttemptId = null;
+function empvIdentity() {
+  return { doc: empvDocId, route: empvRoute };
+}
 
 function releaseFeeder(owner) {
   if (!owner) return;
@@ -438,8 +448,11 @@ document.addEventListener("__empv_mse_chunk", (event) => {
   try {
     const detail = JSON.parse(String(event.detail || "{}"));
     if (!detail || typeof detail.dataBase64 !== "string" || !detail.dataBase64) return;
+    if (relayAttemptId && detail.attemptId !== relayAttemptId) return;
     safeRuntimeSendMessage({
       type: "mseChunk",
+      ...empvIdentity(),
+      attemptId: relayAttemptId,
       kind: detail.kind === "audio" ? "audio" : "video",
       dataBase64: detail.dataBase64,
     });
@@ -635,7 +648,7 @@ function postLateSubtitleCapture(watch) {
     })).filter((track) => track.src && /^(subtitles|captions)$/.test(track.kind)).slice(0, 20);
     const playerGraphs = await requestPlayerGraphs();
     if (watch !== lateSubtitleCapture || capture.route !== titleRoute || capture.url !== location.href) return;
-    safeRuntimeSendMessage({ type: "lateSubtitleCapture", watchId: watch.id, capture, tracks, playerGraphs });
+    safeRuntimeSendMessage({ type: "lateSubtitleCapture", ...empvIdentity(), watchId: watch.id, capture, tracks, playerGraphs });
   }, 35);
 }
 
@@ -700,13 +713,6 @@ function startLateSubtitleCapture(watchId, durationMs) {
   void hookRequest("lateSubsStart");
   postLateSubtitleCapture(watch);
   return true;
-}
-
-async function pauseAllMedia() {
-  await hookRequest("pause");
-  for (const v of deepVideos()) {
-    try { v.pause(); } catch { /* ignore */ }
-  }
 }
 
 // Resume only from a real mid-playback position: > 3 s in, a finite duration
@@ -971,6 +977,7 @@ async function collect() {
     ? titleForMedia(titlePlayer, capture.url, titlePlayers.length === 1) : "";
   return {
     type: "tracks",
+    ...empvIdentity(),
     capture,
     page: { title: normalizeMediaTitle(document.title), url: capture.url, referer: document.referrer, userAgent: navigator.userAgent },
     mediaTitle: { title, src: titlePlayer?.src || "", solePlayer: titlePlayers.length === 1, engine: titlePlayer?.engine },
@@ -1009,6 +1016,7 @@ document.addEventListener(HOOK_MEDIA, (event) => {
     if (capture.route !== titleRoute || capture.url !== location.href) return;
     return safeRuntimeSendMessage({
       type: "mediaObserved",
+      ...empvIdentity(),
       capture,
       url: observation.url || "",
       kind: observation.kind,
@@ -1025,6 +1033,8 @@ function refreshMediaRoute() {
   stopLateSubtitleCapture(null, true);
   titleRouteUrl = url;
   titleRoute += 1;
+  empvRoute += 1;
+  relayAttemptId = null;
   previousMediaSrc = lastMediaSrc;
   lastMediaSrc = "";
   routeStartTime = performance.now();
@@ -1034,7 +1044,7 @@ function refreshMediaRoute() {
   forgetReturn();
   clearTimeout(speculativeTimer);
   speculativeTimer = null;
-  safeRuntimeSendMessage({ type: "spaNavigate", url, capture: mediaCapture() });
+  safeRuntimeSendMessage({ type: "spaNavigate", ...empvIdentity(), url, capture: mediaCapture() });
   scheduleSpeculativeScan();
 }
 window.addEventListener("empv-route", refreshMediaRoute);
@@ -1095,10 +1105,12 @@ document.addEventListener("visibilitychange", observeVideos);
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "playbackHandoff") {
     if (msg.op === "return") {
-      void returnPlayback(msg).then(sendResponse, () => sendResponse({ ok: false }));
+      void returnPlayback(msg).then(
+        (reply) => sendResponse({ ...(reply || { ok: false }), ...empvIdentity() }),
+        () => sendResponse({ ok: false, ...empvIdentity() }));
       return true;
     }
-    sendResponse(handoffMessage(msg));
+    sendResponse({ ...handoffMessage(msg), ...empvIdentity() });
     return false;
   }
   if (msg.type === "startLateSubtitleCapture") {
@@ -1151,19 +1163,27 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     })();
     return true;
   }
-  if (msg.type === "pauseVideos") {
-    pauseAllMedia().then(() => sendResponse({ ok: true }));
-    return true;
-  }
   if (msg.type === "mseStart" || msg.type === "mseStop") {
-    if (msg.type === "mseStop") releaseFeeder(relayFeeder);
-    void hookRequest(msg.type, msg.src ? { src: msg.src } : {}).then((res) => {
-      try { sendResponse(res || { ok: false }); } catch { /* channel closed */ }
+    if (msg.type === "mseStop") {
+      if (relayAttemptId && msg.attemptId !== relayAttemptId) {
+        sendResponse({ ok: false, ...empvIdentity() });
+        return false;
+      }
+      releaseFeeder(relayFeeder);
+      relayAttemptId = null;
+    } else {
+      relayAttemptId = typeof msg.attemptId === "string" ? msg.attemptId : null;
+    }
+    const hookArgs = {};
+    if (msg.src) hookArgs.src = msg.src;
+    if (relayAttemptId) hookArgs.attemptId = relayAttemptId;
+    void hookRequest(msg.type, hookArgs).then((res) => {
+      try { sendResponse({ ...(res || { ok: false }), ...empvIdentity() }); } catch { /* channel closed */ }
     });
     return true;
   }
   if (msg.type === "getVideoState") {
-    videoState().then(videos => sendResponse({ frameUrl: location.href,
+    videoState().then(videos => sendResponse({ frameUrl: location.href, ...empvIdentity(),
       videos: videos.filter((v) => v.src || v.hookId != null) }));
     return true;
   }
