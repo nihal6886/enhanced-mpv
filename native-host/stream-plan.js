@@ -19,7 +19,7 @@ const PROBE_TIMEOUT_MS = 1500;
 const VERIFY_TIMEOUT_MS = 1000;
 const RACE_BUDGET_MS = 400;
 const { raceProbes, isAudioOnlyResult, SCORE_GRACE_MS } = require("./probe-race");
-const { classifyRead, createReadBudget, budgetKeyFor } = require("./read-policy");
+const { classifyRead, createReadBudget, budgetKeyFor, matchingChildTarget, provenChildRead } = require("./read-policy");
 const MAX_CANDIDATES = 3;
 const MAX_LADDER_RUNGS = 3;
 const PROBE_RANGE_BYTES = 1024;      // first attempt: Range bytes=0-1023
@@ -73,6 +73,23 @@ function headerMap(headers) {
   const out = {};
   for (const item of launchHeaders(entry).map.values()) out[item.name] = item.value;
   return out;
+}
+
+// Exact-header gate for child evidence (WP-10): the validated fetch must
+// have sent precisely the candidate's canonical headers (a probe Range is
+// the only tolerated addition, this is a media-playlist read).
+function headersExactlyMatch(candidateHeaders, sentHeaders) {
+  const want = headerMap(candidateHeaders);
+  const got = {};
+  for (const [name, value] of Object.entries(sentHeaders || {})) {
+    const key = String(name).toLowerCase();
+    if (key === "range") continue;
+    got[key] = String(value);
+  }
+  const wantEntries = Object.entries(want).map(([k, v]) => [k.toLowerCase(), String(v)]).sort();
+  const gotEntries = Object.entries(got).sort();
+  if (wantEntries.length !== gotEntries.length) return false;
+  return wantEntries.every(([k, v], i) => gotEntries[i][0] === k && gotEntries[i][1] === v);
 }
 
 // Fill a generated entry from the winning candidate without letting a stale or
@@ -363,7 +380,7 @@ async function probeCandidate(candidate, options = {}) {
       }))) {
     return fail("read budget");
   }
-  const fetchImpl = options.fetch || globalThis.fetch;
+  const fetchImpl = options.fetch || options.fetchImpl || globalThis.fetch;
   const baseHeaders = headerMap(candidate.headers);
   const manifestRequest = isManifestUrl(url);
   let lastStatus = 0;
@@ -401,6 +418,17 @@ async function probeCandidate(candidate, options = {}) {
       const initOnly = kind === "mp4" && initOnlyBody(buffer, response.headers);
       const fragment = kind === "mp4" && isFragmentBody(buffer);
       const ok = (response.status === 200 || response.status === 206) && Boolean(kind) && !drm && !initOnly && !fragment;
+      // Child evidence is consumed only after the selected playlist above
+      // validated and the fetch used the candidate's exact headers; the
+      // child URL is evidence, never a fetch source.
+      const matchedChildTarget = ok && kind === "hls" && parsed
+        ? matchingChildTarget(manifestText, effectiveUrl,
+          Number(candidate.startTime) || Number(candidate.currentTime) || 0)
+        : null;
+      const provenChild = matchedChildTarget &&
+        provenChildRead(candidate, matchedChildTarget) &&
+        headersExactlyMatch(candidate.headers, sentHeaders)
+        ? matchedChildTarget : null;
       return {
         candidate,
         ok,
@@ -411,6 +439,7 @@ async function probeCandidate(candidate, options = {}) {
         manifestText,
         headers: headersForUrl(headerMap(sentHeaders), url, effectiveUrl),
         effectiveUrl,
+        ...(provenChild ? { childTarget: provenChild } : {}),
         ...(disguisedSegment ? { disguisedSegment: true } : {}),
         ...(hasSsaiAdMarkers(manifestText) ? { ssaiAds: true } : {}),
         ttfbMs,
@@ -738,7 +767,7 @@ function pickVariant(variants, currentHeight, maxHeight) {
 async function readHlsMediaEvidence(url, headers, options, deadline = Date.now() + PROBE_TIMEOUT_MS) {
   const allowLoopback = options.allowLoopback === true;
   if (!isSafePlanUrl(url, { allowLoopback })) return null;
-  const fetchImpl = options.fetch || globalThis.fetch;
+  const fetchImpl = options.fetch || options.fetchImpl || globalThis.fetch;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const remaining = deadline - Date.now();
     if (remaining <= 0 || (attempt > 0 && remaining < 50)) return null;

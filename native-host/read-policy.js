@@ -53,7 +53,70 @@ function classifyRead(candidate, options = {}) {
       !signedOrUnknownExpiry(candidate, url)) {
     return "repeatable";
   }
+  // Independently proven child (WP-10): the segment the accumulated EXTINF
+  // timeline targets was itself captured complete at least twice in 30 s.
+  // The parent's evidence never implies this; without a complete known VOD
+  // with unique rows the target cannot be computed and we omit (consume).
+  const childTarget = typeof candidate.manifestBody === "string" && candidate.manifestBody
+    ? matchingChildTarget(candidate.manifestBody, url,
+      Number(candidate.startTime) || Number(candidate.currentTime) || 0)
+    : null;
+  if (childTarget && provenChildRead(candidate, childTarget) &&
+      !hasSensitiveHeaders(candidate.headers) && !hasSensitiveHeaders(candidate.audioHeaders) &&
+      !signedOrUnknownExpiry(candidate, url)) {
+    return "repeatable";
+  }
   return "consume";
+}
+
+// Accumulated-EXTINF rows of a complete known VOD with unique segment URLs.
+// Any doubt (live, truncated, a segment without EXTINF, a duplicate row, an
+// unparseable duration or URI) yields null instead of a guessed timeline.
+function mediaPlaylistRows(text, baseUrl) {
+  if (typeof text !== "string" || !text || !/#EXT-X-ENDLIST/i.test(text)) return null;
+  const rows = [];
+  const seen = new Set();
+  let pendingDuration = null;
+  let start = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^#EXTINF:/i.test(line)) {
+      const duration = Number(line.slice(line.indexOf(":") + 1).split(",")[0]);
+      if (!Number.isFinite(duration) || duration <= 0) return null;
+      pendingDuration = duration;
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+    if (pendingDuration === null) return null;
+    let resolved;
+    try { resolved = new URL(line, baseUrl).toString(); } catch { return null; }
+    if (seen.has(resolved)) return null;
+    seen.add(resolved);
+    rows.push({ url: resolved, start, duration: pendingDuration });
+    start += pendingDuration;
+    pendingDuration = null;
+  }
+  if (pendingDuration !== null || !rows.length) return null;
+  return rows;
+}
+
+function matchingChildTarget(text, baseUrl, atSeconds) {
+  const rows = mediaPlaylistRows(text, baseUrl);
+  if (!rows) return null;
+  const at = Number.isFinite(Number(atSeconds)) && Number(atSeconds) > 0 ? Number(atSeconds) : 0;
+  const row = rows.find((item) => at >= item.start && at < item.start + item.duration) || rows[0];
+  return row ? row.url : null;
+}
+
+function provenChildRead(candidate, targetUrl) {
+  if (!candidate || !Array.isArray(candidate.childReads) || !targetUrl) return null;
+  const child = candidate.childReads.slice(0, 2).find((item) => item && item.url === targetUrl);
+  if (!child || child.complete !== true) return null;
+  if (!(Number(child.fullResponses) >= 2)) return null;
+  const ageMs = Number(child.ageMs);
+  if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > 30000) return null;
+  return child;
 }
 
 function budgetKeyFor(candidate, options = {}) {
@@ -110,4 +173,7 @@ module.exports = {
   createReadBudget,
   budgetKeyFor,
   hasSensitiveHeaders,
+  mediaPlaylistRows,
+  matchingChildTarget,
+  provenChildRead,
 };

@@ -18,6 +18,20 @@ const { buildPlan } = require("../../native-host/stream-plan");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Injected reader for buildPlan (WP-10 §6): counts every request the
+// planner makes, split by manifest (.m3u8/.mpd) vs direct resource, so the
+// consume-once read counts are recorded next to the LIVE playback lines.
+function countingReader(counts) {
+  return async (url, init) => {
+    const text = String(url || "");
+    counts.total += 1;
+    if (/\.m3u8(?:$|\?)/i.test(text) || /\.mpd(?:$|\?)/i.test(text)) counts.manifest += 1;
+    else counts.direct += 1;
+    return fetch(url, init);
+  };
+}
+function newCounts() { return { direct: 0, manifest: 0, total: 0 }; }
+
 function ipcTarget() {
   const name = "enhanced-mpv-s3-" + process.pid + "-" + Date.now();
   if (process.platform !== "win32") return path.join(os.tmpdir(), name);
@@ -65,21 +79,29 @@ async function main() {
   if (!mpvBin || !fs.existsSync(mpvBin)) throw new Error("mpv binary not found (set MPV_PATH)");
   const fixture = await start();
   try {
+    const hlsCounts = newCounts();
     const hls = await buildPlan({
       currentTime: 2,
       nowPlaying: { height: 180 },
       candidates: [{ url: fixture.urls.master, kind: "hls", headers: { Referer: fixture.appOrigin + "/" } }],
-    }, { maxHeight: 180 }, { allowLoopback: true });
+    }, { maxHeight: 180 }, { allowLoopback: true, fetchImpl: countingReader(hlsCounts) });
     if (!hls.primary) throw new Error("no HLS plan: " + JSON.stringify(hls.reasons));
     const hlsResult = await playForCheck(mpvBin, hls.primary.url, hls.primary.headers, "HLS " + hls.primary.kind);
 
-    const mp4 = await buildPlan({ candidates: [{ url: fixture.urls.mp4, kind: "mp4" }] }, {}, { allowLoopback: true });
+    const mp4Counts = newCounts();
+    const mp4 = await buildPlan(
+      { candidates: [{ url: fixture.urls.mp4, kind: "mp4" }] }, {},
+      { allowLoopback: true, fetchImpl: countingReader(mp4Counts) });
     if (!mp4.primary) throw new Error("no mp4 plan: " + JSON.stringify(mp4.reasons));
     const mp4Result = await playForCheck(mpvBin, mp4.primary.url, mp4.primary.headers, "mp4");
 
     for (const result of [hlsResult, mp4Result]) {
       console.log("LIVE OK " + result.expected + " time-pos=" + result.position.toFixed(2));
     }
+    console.log("READS hls direct=" + hlsCounts.direct + " manifest=" + hlsCounts.manifest +
+      " total=" + hlsCounts.total);
+    console.log("READS mp4 direct=" + mp4Counts.direct + " manifest=" + mp4Counts.manifest +
+      " total=" + mp4Counts.total);
   } finally {
     await stop(fixture);
   }

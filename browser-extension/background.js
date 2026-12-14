@@ -496,6 +496,7 @@ function emptyState() {
     cookies: "",
     requestHeaders: new Map(),
     requestMeta: new Map(),
+    childReadsObs: new Map(),
     segmentEvidence: new Map(),
     nowPlaying: null,
     mse: false,
@@ -898,6 +899,83 @@ function captureResponseMetadata(details) {
     acceptRanges: headerValue(headers, "accept-ranges"),
     headers,
   };
+}
+
+// Exact webRequest observations of complete child responses (WP-10): a
+// 200 with a length and no content-range is a full response; partials and
+// header-less guesses never count. Memory only, bounded per tab.
+function childReadObservations(state) {
+  if (!state.childReadsObs || typeof state.childReadsObs.get !== "function") {
+    state.childReadsObs = new Map();
+  }
+  return state.childReadsObs;
+}
+
+function recordChildReadObservation(tabId, url, response, frameId) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !url || !response) return;
+  const complete = Number(response.status) === 200 && Number(response.contentLength) > 0 &&
+    !response.contentRange;
+  if (!complete) return;
+  const state = getState(tabId);
+  const observations = childReadObservations(state);
+  const previous = observations.get(url);
+  observations.set(url, {
+    fullResponses: (previous ? previous.fullResponses : 0) + 1,
+    complete: true,
+    lastAt: Date.now(),
+    frameId: frameId == null ? null : frameId,
+    qualityEpoch: Number(state.qualityEpoch) || 0,
+  });
+  capMap(observations, 200);
+}
+
+function mediaPlaylistRows(text, baseUrl) {
+  if (typeof text !== "string" || !text || !/#EXT-X-ENDLIST/i.test(text)) return null;
+  const rows = [];
+  const seen = new Set();
+  let pendingDuration = null;
+  let start = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^#EXTINF:/i.test(line)) {
+      const duration = Number(line.slice(line.indexOf(":") + 1).split(",")[0]);
+      if (!Number.isFinite(duration) || duration <= 0) return null;
+      pendingDuration = duration;
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+    if (pendingDuration === null) return null;
+    let resolved;
+    try { resolved = new URL(line, baseUrl).toString(); } catch { return null; }
+    if (seen.has(resolved)) return null;
+    seen.add(resolved);
+    rows.push({ url: resolved, start, duration: pendingDuration });
+    start += pendingDuration;
+    pendingDuration = null;
+  }
+  if (pendingDuration !== null || !rows.length) return null;
+  return rows;
+}
+
+// Child evidence for one candidate: at most the EXTINF-matching target
+// segment, and only when it was independently captured complete at least
+// twice within 30 s in the current generation. In doubt, omit entirely.
+function childReadsForCandidate(state, candidate, manifestBody) {
+  if (!state || !candidate || !manifestBody) return null;
+  const rows = mediaPlaylistRows(manifestBody, candidate.url);
+  if (!rows) return null;
+  const at = Number(candidate.startTime) || Number(candidate.currentTime) || 0;
+  const target = rows.find((row) => at >= row.start && at < row.start + row.duration) || rows[0];
+  if (!target) return null;
+  const observation = childReadObservations(state).get(target.url);
+  if (!observation || observation.complete !== true || observation.fullResponses < 2) return null;
+  const ageMs = Date.now() - Number(observation.lastAt || 0);
+  if (!(ageMs >= 0 && ageMs <= 30000)) return null;
+  if ((Number(state.qualityEpoch) || 0) !== observation.qualityEpoch) return null;
+  if (candidate.frameId != null && observation.frameId != null &&
+      candidate.frameId !== observation.frameId) return null;
+  return [{ url: target.url, fullResponses: observation.fullResponses, complete: true, ageMs: Math.round(ageMs) }];
 }
 
 function recordSegmentEvidence(tabId, url, metadata, frameId) {
@@ -2914,6 +2992,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     touchFrameGraph(state, details);
     const requestHeaders = state.requestHeaders.get(url) || {};
     recordSegmentEvidence(details.tabId, url, { requestHeaders, responseHeaders: headers }, details.frameId);
+    recordChildReadObservation(details.tabId, url, response, details.frameId);
     if (["hls", "dash", "progressive", "audio"].includes(classification)) {
       addVideo(details.tabId, url, { ...details, classification, response, responseHeaders: headers, headers: requestHeaders });
       if (classification === "hls" && details.tabId > 0 && !skipPreLaunchProbe({ url, headers: requestHeaders, response })) {
@@ -3988,9 +4067,11 @@ async function buildPayload(tab, url, extra) {
     ]);
     const tabIdNum = tab && Number.isInteger(tab.id) ? tab.id : 0;
     const manifestBody = (!audioOnly && lookupCookies) ? readManifestBody(tabIdNum, c.url) : "";
+    const childReads = manifestBody ? childReadsForCandidate(state, c, manifestBody) : null;
     return {
       ...c,
       ...(manifestBody ? { manifestBody } : {}),
+      ...(childReads ? { childReads } : {}),
       headers: withCookie(c.headers, urlCookies),
       audioHeaders: c.audioUrl ? withCookie(c.audioHeaders, audioCookies) : (c.audioHeaders || {}),
     };
