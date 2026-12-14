@@ -148,6 +148,60 @@ function defaultReuseSpawnHost() {
   });
 }
 
+// Injected prime adapter for the WP-17 fixture: a real framed child that
+// primes one idle player through production startPrimePlayer, then claims
+// it with a negotiated handoff launchPlanned against the fixture MP4.
+function defaultPrimeSpawnHost() {
+  ensureIsolation();
+  const indexPath = JSON.stringify(path.join(__dirname, "../../native-host/index.js"));
+  const launcherPath = JSON.stringify(path.join(__dirname, "../../native-host/mpv-launcher.js"));
+  const protocolPath = JSON.stringify(path.join(__dirname, "../../native-host/protocol.js"));
+  const mpvConfig = JSON.stringify(path.join(__dirname, "../../mpv-config"));
+  const script = [
+    "const { launchPlanned, startPrimePlayer, getPrimeHandle } = require(" + indexPath + ");",
+    "const { sendIpc } = require(" + launcherPath + ");",
+    "const { encodeMessage } = require(" + protocolPath + ");",
+    "const write = (obj) => process.stdout.write(encodeMessage(obj));",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "const base = process.env.EMP_PRIME_MP4;",
+    "async function main() {",
+    "  const initial = await startPrimePlayer({ config: { keepWarm: true, mpvConfigDir: " + mpvConfig + " } });",
+    "  const deadline = Date.now() + 10000;",
+    "  let handle = getPrimeHandle();",
+    "  while (Date.now() < deadline && (!handle || handle.state !== 'idle')) { await sleep(100); handle = getPrimeHandle(); }",
+    "  if (!handle || handle.state !== 'idle') throw new Error('prime never idled');",
+    "  const primePid = handle.pid; const primePipe = handle.pipe;",
+    "  write({ step: 'prime', state: initial, idle: true, pid: primePid, pipe: primePipe });",
+    "  let firstFrame = false; let startedPid = null;",
+    "  const pending = launchPlanned({",
+    "    action: 'launchHandoff', bridge: { version: 2, attemptId: 'prime-fix-1' }, handoffSource: base,",
+    "    intent: { pageUrl: 'http://127.0.0.1:9000/watch', currentTime: 0, candidates: [{ url: base, kind: 'mp4', frameId: 0 }] },",
+    "  }, (e) => { if (e.event === 'started') startedPid = e.pid || null; if (e.event === 'first-frame') firstFrame = true; },",
+    "  { allowLoopback: true, config: { keepWarm: true, pageRung: false } });",
+    "  const end = Date.now() + 12000;",
+    "  while (Date.now() < end && !firstFrame) await sleep(100);",
+    "  const pidReply = await sendIpc(['get_property', 'pid'], primePipe, 600).catch(() => null);",
+    "  const playingPid = pidReply && pidReply.error === 'success' ? Number(pidReply.data) : null;",
+    "  write({ step: 'playing', firstFrame, startedPid, playingPid, primePid });",
+    "  await sendIpc(['quit'], primePipe, 600).catch(() => {});",
+    "  const result = await pending;",
+    "  write({ step: 'done', ok: result.ok === true, code: result.code || null });",
+    "  process.exit(0); }",
+    "main().catch((err) => { write({ step: 'error', message: String((err && err.message) || err) }); process.exit(1); });",
+  ].join("\n");
+  return spawn(process.execPath, ["-e", script], {
+    env: {
+      ...process.env,
+      ENHANCED_MPV_CONFIG_DIR: process.env.ENHANCED_MPV_CONFIG_DIR,
+      ENHANCED_MPV_CACHE_DIR: process.env.ENHANCED_MPV_CACHE_DIR,
+      EMP_PRIME_MP4: process.env.EMP_PRIME_MP4 || "",
+    },
+    windowsHide: true,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
 function defaultSpawnHost() {
   ensureIsolation();
   return spawn(process.execPath, [path.join(__dirname, "../../native-host/index.js")], {
@@ -167,13 +221,14 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost
-    : (name === "lease" ? defaultLeaseSpawnHost : name === "reuse" ? defaultReuseSpawnHost : defaultSpawnHost);
+    : (name === "lease" ? defaultLeaseSpawnHost : name === "reuse" ? defaultReuseSpawnHost
+      : name === "prime" ? defaultPrimeSpawnHost : defaultSpawnHost);
   const now = typeof options.now === "function" ? options.now : Date.now;
   let deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
     ? options.deadlineMs : 10000;
-  if (name === "reuse" && !options.deadlineMs) deadlineMs = 60000;
+  if ((name === "reuse" || name === "prime") && !options.deadlineMs) deadlineMs = 60000;
   ensureIsolation();
   let reuseFixture = null;
   const stopReuseFixture = async () => {
@@ -183,9 +238,23 @@ async function runCase(name, options = {}) {
     delete process.env.EMP_REUSE_MP4;
     try { await require("../fixtures/server").stop(fixture); } catch { /* best effort */ }
   };
+  let primeFixture = null;
+  let primeMediaRequests = 0;
+  const stopPrimeFixture = async () => {
+    if (!primeFixture) return;
+    const fixture = primeFixture;
+    primeFixture = null;
+    delete process.env.EMP_PRIME_MP4;
+    try { await require("../fixtures/server").stop(fixture); } catch { /* best effort */ }
+  };
   if (name === "reuse" && typeof options.spawnHost !== "function") {
     reuseFixture = await require("../fixtures/server").start();
     process.env.EMP_REUSE_MP4 = reuseFixture.urls.mp4;
+  }
+  if (name === "prime" && typeof options.spawnHost !== "function") {
+    primeFixture = await require("../fixtures/server").start();
+    process.env.EMP_PRIME_MP4 = primeFixture.urls.mp4;
+    primeFixture.servers[2].on("request", () => { primeMediaRequests++; });
   }
   const { createFramer, encodeMessage } = protocol;
   let child;
@@ -193,10 +262,12 @@ async function runCase(name, options = {}) {
     child = spawnHost();
   } catch {
     await stopReuseFixture();
+    await stopPrimeFixture();
     return { ok: false, code: "HOST_DISCONNECTED" };
   }
   if (!child || !child.stdin || !child.stdout) {
     await stopReuseFixture();
+    await stopPrimeFixture();
     return { ok: false, code: "HOST_DISCONNECTED" };
   }
 
@@ -691,6 +762,46 @@ async function runCase(name, options = {}) {
       if (!claimOk) return { ok: false, code: "BAD_MESSAGE" };
       return { ok: true, code: "OK" };
     }
+    if (name === "prime") {
+      try {
+        const gotPrime = await waitUntil(
+          () => messages.some((m) => m && m.step === "prime") ||
+            messages.some((m) => m && m.step === "error") || exited, deadlineMs);
+        const requestsAtPrime = primeMediaRequests;
+        if (!gotPrime || deadlineExceeded()) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        const gotDone = await waitUntil(
+          () => messages.some((m) => m && m.step === "done") ||
+            messages.some((m) => m && m.step === "error") || exited, deadlineMs);
+        if (!gotDone || deadlineExceeded()) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (!(await waitForExit())) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+        const step = (name2) => messages.find((m) => m && m.step === name2);
+        const primeStep = step("prime");
+        const playing = step("playing");
+        const done = step("done");
+        const primeOk = primeStep && primeStep.idle === true &&
+          Number.isInteger(primeStep.pid) &&
+          playing && playing.firstFrame === true &&
+          playing.playingPid === primeStep.pid && playing.primePid === primeStep.pid &&
+          playing.startedPid === primeStep.pid &&
+          done && done.ok === true &&
+          requestsAtPrime === 0 &&
+          frameErrors === 0 && rawBytes === framedBytes;
+        if (!primeOk) return { ok: false, code: "BAD_MESSAGE" };
+        return { ok: true, code: "OK" };
+      } finally {
+        await stopPrimeFixture();
+      }
+    }
     if (name === "reuse") {
       try {
         const gotRegistry = await waitUntil(
@@ -794,8 +905,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse|prime");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })

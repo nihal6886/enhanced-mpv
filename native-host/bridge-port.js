@@ -135,6 +135,18 @@ function createBridgePort(deps = {}) {
       });
       return emit(started);
     }
+    if (action === "primePlayer") {
+      if (!validBridgeId(msg.requestId)) {
+        return emit(replyTo("primePlayer", "invalid", false, "BAD_MESSAGE", null));
+      }
+      if (typeof deps.primePlayer !== "function") {
+        return emit(replyTo("primePlayer", msg.requestId, false, "UNSUPPORTED", null));
+      }
+      let state = "skipped";
+      try { state = await deps.primePlayer(); } catch { state = "skipped"; }
+      if (!["starting", "idle", "skipped"].includes(state)) state = "skipped";
+      return emit(replyTo("primePlayer", msg.requestId, true, "OK", { state }));
+    }
     if (action === "dropWarm") {
       if (!validBridgeId(msg.requestId)) {
         return emit(replyTo("dropWarm", "invalid", false, "BAD_MESSAGE", null));
@@ -181,10 +193,12 @@ function createBridgePort(deps = {}) {
         return emit(replyTo("bridgeHello", msg.requestId, false, "BUSY", null));
       }
       if (negotiatedAt === null) negotiatedAt = now();
+      const features = BRIDGE_FEATURES.slice();
+      if (typeof deps.resolvePage === "function") features.push("resolve2");
+      if (typeof deps.primePlayer === "function") features.push("prime2");
       return emit(replyTo("bridgeHello", msg.requestId, true, "OK", {
         version: 2,
-        features: typeof deps.resolvePage === "function"
-          ? [...BRIDGE_FEATURES, "resolve2"] : BRIDGE_FEATURES.slice(),
+        features,
       }));
     }
     if (action === "relayOpen") {

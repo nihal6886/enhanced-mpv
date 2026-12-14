@@ -6561,6 +6561,12 @@ async function launch(tab, url, action, extra) {
           height: 0, holderId: tab?.id ?? "shared",
         }, 500).catch(() => null);
       }
+      // WP-17: this launch gesture is the approved foreground intent; ask
+      // the host to prime one hidden idle player for the claim that follows.
+      // The host rechecks keepWarm and live-player state itself.
+      if (session.features.includes("prime2")) {
+        void sessionClient.request("primePlayer", {}, 500).catch(() => null);
+      }
       return session;
     }
     try { sessionClient.dispose(); } catch { /* already closed */ }

@@ -163,6 +163,10 @@ function M.start(mp, emit)
       if op == "loader" and not loader then mp.commandv("script-message", "handoff-loader") end
       cancel_timers()
       active = false
+      -- WP-17: a claimed prime only gains a window at reveal.
+      if os.getenv("ENHANCED_MPV_PRIME") == "1" then
+        mp.set_property("force-window", "yes")
+      end
       mp.set_property_number("volume", (mp.get_property_number("volume") or 100) * (tonumber(volume) or 1))
       mp.set_property_native("mute", mute == "yes")
       mp.set_property_native("window-minimized", false)

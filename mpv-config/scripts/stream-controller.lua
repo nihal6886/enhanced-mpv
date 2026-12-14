@@ -708,6 +708,24 @@ if ladder_mode then
         msg.error("stream-controller: script-modules/bridge-ready.lua missing")
       end
     end
+    -- WP-17: accept the host's prime arm exactly once while idle with an
+    -- empty playlist. Held state applies before the first start-file, the
+    -- ack goes out as prime-armed, and no startup UI or reveal fires.
+    if os.getenv("ENHANCED_MPV_PRIME") == "1" then
+      local prime_armed = false
+      mp.register_script_message("enhanced-mpv-arm", function(json)
+        if prime_armed then return end
+        if (mp.get_property_number("playlist-count") or 0) > 0 then return end
+        local ok, data = pcall(utils.parse_json, json)
+        if not ok or type(data) ~= "table" or data.held ~= true then return end
+        prime_armed = true
+        local rate = tonumber(data.rate)
+        if rate and rate > 0 and rate <= 16 then
+          mp.set_property_number("speed", rate)
+        end
+        emit_host_event("prime-armed", { epoch = tonumber(data.epoch) or 1 })
+      end)
+    end
 
     mp.observe_property("time-pos", "number", function(_, value)
       core.on_position(value)

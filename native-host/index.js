@@ -36,8 +36,141 @@ const lateSubtitleSessions = new Map();
 const { createAudioRelays } = require("./audio-relays");
 const { createHandoffSession } = require("./handoff-session");
 const { createReadiness } = require("./readiness");
+const { createPrime } = require("./prime-player");
 const handoffSessions = new Map();
 const captionReads = new Map();
+
+// WP-17: one supervised idle prime player, held between the browser's
+// foreground intent (primePlayer) and a negotiated handoff claim. The V1
+// standby above is a separate, detached path and is never claimed here.
+let primeHandle = null;
+let primeReservationId = null;
+let primeSeq = 0;
+
+function primeMarkerBus() {
+  const subs = new Set();
+  return {
+    subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+    emit(marker) { for (const fn of [...subs]) fn(marker); },
+  };
+}
+
+function primeSessionAdapter(pipe, bus) {
+  let current = null;
+  const ensure = () => {
+    if (!current || current.closed) current = openIpcSession(pipe);
+    return current;
+  };
+  return {
+    send: (command, timeoutMs) => ensure().send(command, timeoutMs),
+    batchSend: (commands, timeoutMs) => ensure().batchSend(commands, timeoutMs),
+    waitForFileLoadedEvent: (ms, expected) => ensure().waitForFileLoadedEvent(ms, expected),
+    ownsFileLoad: (expected) => ensure().ownsFileLoad(expected),
+    currentLoad: () => (current && !current.closed
+      ? current.currentLoad() : { id: null, generation: 0, loaded: false }),
+    onEvent: (name, fn) => ensure().onEvent(name, fn),
+    onMarker: (fn) => bus.subscribe(fn),
+    close: () => { try { current?.close(); } catch { /* already closed */ } current = null; },
+    get closed() { return !current || current.closed; },
+  };
+}
+
+async function forgetPrimeReservation(deps, registryFile) {
+  if (!primeReservationId) return;
+  const id = primeReservationId;
+  primeReservationId = null;
+  try {
+    await players.withLock(registryFile, () => {
+      const registry = players.readRegistry(registryFile);
+      players.removeLaunch(registry, id);
+      players.writeRegistry(registryFile, registry);
+    }, deps);
+  } catch { /* best effort */ }
+}
+
+async function spawnPrimeChild(cfg, deps, registryFile) {
+  const mpvBin = (deps.findMpv || findMpv)();
+  if (!mpvBin) return null;
+  primeSeq += 1;
+  const pipe = deps.primePipe ||
+    `\\\\.\\pipe\\enhanced-mpv-prime-${process.pid}-${primeSeq}`;
+  const primeExtra = ["--force-window=no", "--mute=yes", "--window-minimized=yes"];
+  if (typeof cfg.mpvConfigDir === "string" && cfg.mpvConfigDir &&
+      !/[\r\n\0]/.test(cfg.mpvConfigDir)) {
+    primeExtra.push("--config-dir=" + cfg.mpvConfigDir);
+  }
+  const args = planLaunchArgs(pipe, primeExtra, null, cfg, deps);
+  let child;
+  try {
+    child = (deps.spawnMpv || spawn)(mpvBin, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: false,
+      shell: false,
+      env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: "1",
+        ENHANCED_MPV_READY_V2: "1", ENHANCED_MPV_PRIME: "1",
+        ENHANCED_MPV_HANDOFF_LOADER: "0", ENHANCED_MPV_HANDOFF_PAUSED: "0",
+        ENHANCED_MPV_HANDOFF_FEEDER: "0", ENHANCED_MPV_HANDOFF_RUNGS: "0" },
+    });
+  } catch {
+    return null;
+  }
+  const bus = primeMarkerBus();
+  let stdoutBuffer = "";
+  child.stdout?.on("data", (chunk) => {
+    const lines = (stdoutBuffer + chunk.toString("utf8")).split("\n");
+    stdoutBuffer = lines.pop() || "";
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.startsWith(PLAN_EVENT_PREFIX)) {
+        try { bus.emit(JSON.parse(line.slice(PLAN_EVENT_PREFIX.length))); } catch { /* ignore */ }
+      }
+    }
+  });
+  child.stderr?.on("data", () => {}); // captured and drained, never echoed
+  process.once("exit", () => { try { child.kill(); } catch { /* already gone */ } });
+  // Reservation only: the exclusive lock is released before the idle wait.
+  const reserved = await players.withLock(registryFile, () => {
+    const registry = players.readRegistry(registryFile);
+    if (players.newestLive(registry, deps)) return false;
+    primeReservationId = "prime-" + child.pid;
+    players.recordLaunch(registry, {
+      id: primeReservationId, pid: child.pid, pipe, kind: "prime",
+      startedAt: new Date().toISOString(),
+    });
+    players.writeRegistry(registryFile, registry);
+    return true;
+  }, deps).catch(() => false);
+  if (!reserved) {
+    try { child.kill(); } catch { /* already gone */ }
+    return null;
+  }
+  child.once?.("exit", () => { void forgetPrimeReservation(deps, registryFile); });
+  return { child, session: primeSessionAdapter(pipe, bus), pipe };
+}
+
+async function startPrimePlayer(deps = {}) {
+  if (primeHandle && primeHandle.state !== "closed") {
+    return primeHandle.state === "idle" ? "idle" : "starting";
+  }
+  primeHandle = null;
+  let cfg = deps.config || {};
+  if (!deps.config) {
+    try { cfg = readConfig() || {}; } catch { cfg = {}; }
+  }
+  if (cfg.keepWarm === false) return "skipped";
+  const registryFile = players.registryPath(deps);
+  try {
+    if (players.newestLive(players.readRegistry(registryFile), deps)) return "skipped";
+  } catch { /* unreadable registry: the reservation lock still guards spawn */ }
+  primeHandle = createPrime({
+    spawn: () => spawnPrimeChild(cfg, deps, registryFile),
+    now: Date.now,
+  });
+  void primeHandle.start()
+    .then((started) => { if (!started && primeHandle?.state === "closed") primeHandle = null; })
+    .catch(() => { if (primeHandle?.state === "closed") primeHandle = null; });
+  return "starting";
+}
 
 // A request carries only the launch ID. The worker still owns the selected
 // track and its frame. A reply supplies bounded text, never a URL to fetch.
@@ -2649,7 +2782,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", events, command: [] };
   }
 
-  const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
+  let ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
   const registryFile = players.registryPath(deps);
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hasPage = [plan.primary, ...plan.fallbacks].some((rung) => rung.kind === "page");
@@ -2931,7 +3064,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     const registry = players.readRegistry(registryFile);
     // The record for this launch can already be on disk if it won the lock
     // while the retire was waiting: never kill the window we just spawned.
-    await players.retireAll(registry, { ...deps, keepIds: [...(deps.keepIds || []), plannedId] });
+    await players.retireAll(registry, { ...deps,
+      keepIds: [...(deps.keepIds || []), plannedId,
+        ...(primeReservationId ? [primeReservationId] : [])] });
     players.writeRegistry(registryFile, registry);
   }, deps);
   // Observe retirement before requesting the registration lock. A rejection
@@ -2955,8 +3090,55 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (snapshot) plan.primary.url = snapshot.url;
   }
   const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
-  let child;
-  try {
+  let child = null;
+  let claimedPrime = null;
+  {
+    // WP-17: claim the supervised idle prime only for a single direct
+    // primary with no fallbacks, feeder or deferred seek. The prime's own
+    // pipe/session/child join the supervised launch below unchanged.
+    const primeEntry = plan.primary;
+    const primeUrl = String(primeEntry?.url || "");
+    const primeDirect = primeEntry && !isHlsEntry(primeEntry) && !feeder &&
+      ladderEntries.length === 1 &&
+      (/\.(mp4|webm|m4v|mov|mkv)([?#]|$)/i.test(primeUrl) ||
+        primeEntry.kind === "youtube-extracted") &&
+      planEntryStartSeconds(primeEntry) === 0 && !primeEntry.audioFiles?.length;
+    if (primeDirect && handoff && msg.bridge?.version === 2 &&
+        primeHandle && primeHandle.state === "idle") {
+      const promotedCommands = [];
+      if (promoteValues?.["user-agent"]) {
+        promotedCommands.push(["set_property", "user-agent", promoteValues["user-agent"]]);
+      }
+      if (promoteValues?.referer) {
+        promotedCommands.push(["set_property", "referrer", promoteValues.referer]);
+      }
+      const verdict = await primeHandle.claim({
+        epoch: 1,
+        held: true,
+        rate: Number.isFinite(Number(msg.handoffRate)) && Number(msg.handoffRate) > 0
+          ? Number(msg.handoffRate) : 1,
+        entry: primeEntry,
+        pipe: primeHandle.pipe,
+        session: primeHandle.session,
+        preCommands: promotedCommands,
+        loadfileOptions: planEntryOptions(primeEntry, cfg, promotion, promoteValues),
+      }).catch(() => "cold");
+      if (verdict === "claimed") {
+        claimedPrime = primeHandle;
+        primeHandle = null;
+        child = claimedPrime.child;
+        ipcPipe = claimedPrime.pipe;
+      } else if (verdict === "uncertain") {
+        stopAudioRelays();
+        releaseSynthesized();
+        send("failed", { code: "LOAD_UNCERTAIN",
+          reason: "The primed player load could not be confirmed." });
+        return { ok: false, code: "LOAD_UNCERTAIN", events };
+      }
+      // "cold": the prime retired inside claim; normal spawn below.
+    }
+  }
+  if (!child) try {
     child = (deps.spawn || spawn)(mpvBin, [...args, ...ladderArgs], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: false,
@@ -2980,6 +3162,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let registered = false;
   let forgotPlayer;
   let plannedSession = deps.ipcSession || null;
+  if (claimedPrime) plannedSession = claimedPrime.session;
   // WP-16: negotiated-handoff readiness gate, created in the loaded task
   // below. Declared before the exit handler can fire (releaseOwned reads it).
   let readinessGate = null;
@@ -3058,6 +3241,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         pageUrl: pageUrlForState(msg.pageUrl || msg.url || ""),
         startedAt: new Date().toISOString(),
       });
+      if (claimedPrime && primeReservationId) {
+        players.removeLaunch(registry, primeReservationId);
+        primeReservationId = null;
+      }
       registered = true;
       players.writeRegistry(registryFile, registry);
     }, deps).then(() => true, () => false)
@@ -3816,6 +4003,7 @@ function main() {
     send: writeOut,
     close: () => {},
     now: Date.now,
+    primePlayer: () => startPrimePlayer(),
     resolvePage: async (input, signal) => {
       const resolved = await resolveCache.resolveWithYtDlp(input.pageUrl, {
         signal,
@@ -3906,6 +4094,8 @@ module.exports = {
   planPrimaryArgs,
   attachThinSubtitles,
   readSelectedExternalSub,
+  startPrimePlayer,
+  getPrimeHandle: () => primeHandle,
   waitForPlanFileLoaded,
   seekPlannedHlsStart,
   attachPlannedSubtitles,
