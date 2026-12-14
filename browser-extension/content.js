@@ -988,7 +988,7 @@ async function collect() {
     type: "tracks",
     ...empvIdentity(),
     capture,
-    page: { title: normalizeMediaTitle(document.title), url: capture.url, referer: document.referrer, userAgent: navigator.userAgent },
+    page: { title: normalizeMediaTitle(document.title), url: capture.url, referer: document.referrer, userAgent: navigator.userAgent, visible: document.visibilityState === "visible" },
     mediaTitle: { title, src: titlePlayer?.src || "", solePlayer: titlePlayers.length === 1, engine: titlePlayer?.engine },
     videos,
     tracks,

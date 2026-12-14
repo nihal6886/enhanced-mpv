@@ -482,23 +482,23 @@ function hookYoutubePlayerApi() {
   }
 }
 
-const EXTRACTION_IDLE_GRACE_MS = 15000;
-const extractionStartedAt = Date.now();
 let extractTimer = null;
 let extractObserver = null;
 
-function schedulePeriodicExtraction() {
-  if (extractTimer) return;
-  extractTimer = setInterval(() => {
-    if (window.location.hostname.includes("youtube.com") || window.location.hostname.includes("youtu.be")) {
-      extractAndForward();
-    }
-  }, 2000);
+// One trailing 120 ms coalesced extraction (WP-07): visible player/source
+// changes, visible navigation and explicit scans schedule it; hidden frames
+// disconnect below and schedule nothing.
+function scheduleExtractionSoon() {
+  if (extractTimer || document.visibilityState !== "visible") return;
+  extractTimer = setTimeout(() => {
+    extractTimer = null;
+    if (document.visibilityState === "visible") extractAndForward();
+  }, 120);
 }
 
 function stopIdleExtraction() {
   if (extractTimer) {
-    clearInterval(extractTimer);
+    clearTimeout(extractTimer);
     extractTimer = null;
   }
   if (extractObserver) {
@@ -510,24 +510,20 @@ function stopIdleExtraction() {
 function observeDomForExtraction() {
   if (extractObserver || !document.documentElement) return;
   extractObserver = new MutationObserver(() => {
-    extractAndForward();
+    scheduleExtractionSoon();
   });
   extractObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
 }
 
-// Ad/tracking iframes and idle tabs must not keep a 2 s loop and a subtree
-// observer alive. Stop both once the frame is hidden with no media present.
+// Hidden frames stop extraction entirely: no timer, no subtree observer.
 function pauseExtractionIfIdle() {
   if (document.visibilityState !== "hidden") return;
-  if (Date.now() - extractionStartedAt < EXTRACTION_IDLE_GRACE_MS) return;
-  if (document.querySelector("video, audio")) return;
   stopIdleExtraction();
 }
 
 function resumeExtraction() {
-  schedulePeriodicExtraction();
   observeDomForExtraction();
-  extractAndForward();
+  scheduleExtractionSoon();
 }
 
 function init() {
@@ -537,7 +533,6 @@ function init() {
   hookMediaSource();
   hookHlsShaka();
   hookYoutubePlayerApi();
-  schedulePeriodicExtraction();
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", extractAndForward);
@@ -545,8 +540,8 @@ function init() {
     extractAndForward();
   }
 
-  window.addEventListener("yt-navigate-finish", extractAndForward);
-  window.addEventListener("spfnavigate", extractAndForward);
+  window.addEventListener("yt-navigate-finish", scheduleExtractionSoon);
+  window.addEventListener("spfnavigate", scheduleExtractionSoon);
 
   observeDomForExtraction();
 
@@ -554,7 +549,6 @@ function init() {
     if (document.visibilityState === "visible") resumeExtraction();
     else pauseExtractionIfIdle();
   });
-  setTimeout(pauseExtractionIfIdle, EXTRACTION_IDLE_GRACE_MS);
 }
 
 try {

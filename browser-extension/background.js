@@ -8,7 +8,7 @@ if (typeof globalThis.importScripts === "function") {
   // scorer reads the taxonomy gates and the calibrated deltas at load time.
   globalThis.importScripts("shared/player-taxonomy.js", "shared/calibrated-weights.js",
     "shared/stream-score.js", "shared/token-horizon.js", "shared/browser-subtitles.js",
-    "shared/bridge-session.js");
+    "shared/bridge-session.js", "shared/intent-policy.js");
 }
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
 const sharedTokenHorizon = globalThis.EnhancedMpvTokenHorizon || null;
@@ -60,7 +60,6 @@ const SEGMENT_HOST_RE = /(googlevideo\.com|\.m4s$|\.ts$)/i;
 const AUDIO_PLAYLIST_RE = /(?:^|\/)audio(?:[_\-.]|\/|$)|audio_only|audio-only|mp4a|aac|channels=|type=audio/i;
 const PROXY_VIDEO_RE = /m3u8_proxy\/video\//i;
 const PROXY_AUDIO_RE = /m3u8_proxy\/audio(?:\/|$)/i;
-const PROXY_PATTERNS = [/\/proxy\//i, /m3u8_proxy/i, /cors-anywhere/i, /\.proxy\./i, /\/proxy\./i];
 
 // Simple UUID generator that works in both browser and Node.js test environments
 function generateId() {
@@ -732,6 +731,17 @@ function observePlayback(state, info, sender) {
   if (!info || typeof info !== "object") return;
   const frameId = captureFrameId(sender) ?? 0;
   touchFrameGraph(state, { frameId, documentUrl: sender.url });
+  if (!info.paused && Number.isFinite(Number(info.currentTime))) {
+    const prior = playbackAdvanceByState.get(state);
+    const current = Number(info.currentTime);
+    if (!prior || current < prior.currentTime) {
+      playbackAdvanceByState.set(state, { firstAt: Date.now(), currentTime: current });
+    } else {
+      prior.currentTime = current;
+    }
+  } else {
+    playbackAdvanceByState.delete(state);
+  }
   const current = state.nowPlaying;
   if (info.paused && current?.paused === false && current.frameId !== frameId &&
       frameGraphFor(state, current.frameId)) return;
@@ -783,6 +793,7 @@ function updateFrameGraphFromTracks(state, msg, sender) {
   node.audioTrack = normalizeAudioTrack({ language: audioLanguage }) || node.audioTrack;
   if (typeof msg.doc === "string" && msg.doc) node.doc = msg.doc;
   if (Number.isInteger(msg.route)) node.route = msg.route;
+  if (msg.page && typeof msg.page.visible === "boolean") node.visible = msg.page.visible;
   node.updatedAt = Date.now();
   return node;
 }
@@ -791,6 +802,7 @@ function updateFrameGraphFromTracks(state, msg, sender) {
 // long as the popup would still consider it "the launch from this tab".
 const LAUNCH_TELEMETRY_TTL_MS = 90_000;
 function resetTabState(tabId, { preserveTelemetry = null } = {}) {
+  if (warmLease) warmLease.release(tabId);
   pendingHandoffs.get(tabId)?.release("cancel");
   forgetBrowserReturn(tabId);
   const prev = tabState.get(tabId);
@@ -907,16 +919,51 @@ function recordSegmentEvidence(tabId, url, metadata, frameId) {
   persist(tabId);
 }
 
-let lastWarmRequest = 0;
-let warmInFlight = null;
+const playbackAdvanceByState = new WeakMap();
+let cachedHostConfig = null;
+const warmLease = globalThis.EnhancedMpvIntent && typeof globalThis.EnhancedMpvIntent.createWarmLease === "function"
+  ? globalThis.EnhancedMpvIntent.createWarmLease(Date.now) : null;
 
-function scheduleWarmLaunch() {
-  const now = Date.now();
-  if (warmInFlight || now - lastWarmRequest < 60000) return;
-  lastWarmRequest = now;
-  warmInFlight = prewarmNative()
-    .catch(() => null)
-    .finally(() => { warmInFlight = null; });
+function visibleForState(state) {
+  const node = state && frameGraphFor(state, (state.nowPlaying && state.nowPlaying.frameId) ?? 0);
+  return !node || node.visible !== false;
+}
+
+function advancedMsForState(state) {
+  const np = state && state.nowPlaying;
+  if (!np || np.paused) return 0;
+  if (Number(np.decodedByteGrowth) > 0) return 750;
+  const sample = playbackAdvanceByState.get(state);
+  return sample ? Math.max(0, Date.now() - sample.firstAt) : 0;
+}
+
+function intentPrefs() {
+  return {
+    pointerPrewarm: cachedHostConfig?.pointerPrewarm === true,
+    prepareStreams: cachedHostConfig?.prepareStreams === true,
+    keepWarm: cachedHostConfig?.keepWarm === true,
+  };
+}
+
+async function intentDecision(tabId, extra = {}) {
+  const policy = globalThis.EnhancedMpvIntent;
+  if (!policy || typeof policy.decide !== "function") {
+    return { level: "warm", extract: true, prime: false };
+  }
+  let tab = null;
+  try { tab = await chrome.tabs.get?.(tabId); } catch { /* unknown tab */ }
+  const state = getState(tabId);
+  const np = state.nowPlaying;
+  return policy.decide({
+    active: tab ? tab.active === true : true,
+    visible: visibleForState(state),
+    playing: extra.playing === true || Boolean(np && !np.paused),
+    advancedMs: advancedMsForState(state),
+    hoverAgeMs: extra.hoverAgeMs != null ? extra.hoverAgeMs
+      : (recentHoverAt.has(tabId) ? Date.now() - recentHoverAt.get(tabId) : Infinity),
+    explicit: extra.explicit === true,
+    protectedMedia: Boolean(np && (np.protected === true || np.mediaKeys)),
+  }, intentPrefs());
 }
 
 // Card S5: prepare hints. The host probes the top candidates ahead of a click;
@@ -936,7 +983,17 @@ function autoPrewarmIntent(tabId, tab, playingHint, now = Date.now()) {
     (Number(nowPlaying.decodedByteGrowth) > 0 || Number(nowPlaying.currentTime) > 0));
   const hover = now - (recentHoverAt.get(tabId) || 0) <= INTENT_HOVER_WINDOW_MS;
   const score = (active ? 0.45 : 0) + (playing ? 0.30 : 0) + (hover ? 0.25 : 0);
-  return { active, playing, hover, score, schedule: active && score >= INTENT_THRESHOLD };
+  const policy = globalThis.EnhancedMpvIntent;
+  const decision = policy && typeof policy.decide === "function"
+    ? policy.decide({
+      active, visible: visibleForState(state), playing,
+      advancedMs: advancedMsForState(state),
+      hoverAgeMs: recentHoverAt.has(tabId) ? now - recentHoverAt.get(tabId) : Infinity,
+      explicit: false, protectedMedia: Boolean(nowPlaying && (nowPlaying.protected === true || nowPlaying.mediaKeys)),
+    }, intentPrefs())
+    : null;
+  const schedule = decision ? decision.level === "warm" : (active && score >= INTENT_THRESHOLD);
+  return { active, playing, hover, score, schedule };
 }
 
 function schedulePrepareHint(tabId) {
@@ -966,6 +1023,8 @@ function clearPrepareHint(tabId) {
 
 async function sendPrepareHint(tabId) {
   try {
+    const decision = await intentDecision(tabId);
+    if (!decision.extract) return;
     const tab = await chrome.tabs.get(tabId);
     if (!tab || !tab.url || !/^https?:/i.test(tab.url)) return;
     const tabState = getState(tabId);
@@ -1444,10 +1503,6 @@ function isAudioPlaylistUrl(url) {
   return AUDIO_PLAYLIST_RE.test(url.toLowerCase());
 }
 
-function isProxyUrl(url) {
-  return PROXY_PATTERNS.some(re => re.test(url));
-}
-
 const audioProbeDone = new Set();
 const audioRecoveryInFlight = new Map();
 const HOT_ATTACH_WINDOW_MS = 15000;
@@ -1606,7 +1661,6 @@ function addAudioStream(tabId, url, extra) {
   pairAllVideoOnly(tabId);
   maybeHotAttachAudio(tabId);
   persist(tabId);
-  scheduleWarmLaunch();
 }
 
 function inferQualityLabel(url) {
@@ -1673,54 +1727,6 @@ function buildQualityTiers(video, info) {
     out[0].label = inferQualityLabel(baseUrl) || "Auto (Best)";
   }
   return out;
-}
-
-function schedulePreResolve(tabId, url, headers) {
-  if (tabId == null || tabId < 0 || !/\.m3u8(?:$|[?#])/i.test(url) || isAudioPlaylistUrl(url)) return;
-  // A signed manifest is resolved by mpv, not by an early manifest GET: the
-  // fetch can spend the signature and leaves the click with a 403.
-  if (skipPreLaunchProbe({ url, headers })) return;
-  const state = getState(tabId);
-  const entry = state.videos.find((v) => v.url.split("?")[0] === url.split("?")[0]);
-  if (entry && entry.preResolvedAt && Date.now() - entry.preResolvedAt < 60000) return;
-  const key = tabId + "|" + url;
-  if (preResolveInFlight.has(key) || manifestResolution.has(key)) return;
-  const promise = (async () => {
-    const text = await fetchManifestText(url, headers, 3000);
-    if (!text || !text.includes("#EXTM3U")) return;
-    const info = parseManifestInfo(text, url);
-    const currentState = getState(tabId);
-    const idx = currentState.videos.findIndex((v) => v.url.split("?")[0] === url.split("?")[0]);
-    if (idx < 0) return;
-    const video = currentState.videos[idx];
-    const next = {
-      ...video,
-      manifestInfo: info,
-      qualities: buildQualityTiers({ ...video, manifestInfo: info }, info),
-      preResolvedAt: Date.now(),
-    };
-    if (info.isMaster && info.hasAudio) {
-      next.kind = "hls-master";
-      next.isVerifiedMaster = true;
-      next.isMuxedMaster = info.isMuxed;
-      let baseScore = SCORE_HLS_MASTER;
-      if (info.isMuxed) baseScore = SCORE_MUXED_MASTER;
-      if (isProxyUrl(url)) baseScore += PROXY_PENALTY;
-      next.score = Math.max(next.score || 0, baseScore);
-      if (!next.liveBoosted && hasLiveTraffic(tabId, url)) {
-        next.liveBoosted = true;
-        next.score += LIVE_SIGNAL_SCORE;
-      }
-    }
-    currentState.videos[idx] = next;
-    currentState.videos.sort((a, b) => b.score - a.score);
-    persist(tabId);
-  })().catch(() => {
-    void 0;
-  }).finally(() => {
-    preResolveInFlight.delete(key);
-  });
-  preResolveInFlight.set(key, promise);
 }
 
 async function harvestFrameAudioResources(tabId) {
@@ -1924,109 +1930,6 @@ function applyQualityChange(tabId, width, height, src) {
   return state;
 }
 
-function parentMasterCandidates(videoUrl) {
-  const candidates = new Set();
-  try {
-    const u = new URL(videoUrl);
-    for (const name of ["master.m3u8", "index.m3u8"]) {
-      try { candidates.add(new URL("../" + name, u).toString()); } catch { void 0; }
-    }
-    const parts = u.pathname.split("/").filter(Boolean);
-    for (let cut = 1; cut <= 3; cut++) {
-      const keep = Math.max(1, parts.length - 1 - cut);
-      const basePath = "/" + parts.slice(0, keep).join("/") + "/";
-      for (const name of ["index.m3u8", "master.m3u8"]) {
-        try { candidates.add(new URL(u.origin + basePath + name).toString()); } catch { void 0; }
-      }
-    }
-  } catch {
-    void 0;
-  }
-  candidates.delete(videoUrl);
-  return [...candidates];
-}
-
-function manifestFetchHeaders(headers) {
-  // webRequest captures lowercase every header name, so read both shapes:
-  // `headers.userAgent` alone silently fell back to the browser default UA.
-  const src = headers || {};
-  const h = { "User-Agent": src.userAgent || src["user-agent"] || navigator.userAgent };
-  const referer = src.referer || src.Referer;
-  const origin = src.origin || src.Origin;
-  if (referer) h.Referer = referer;
-  if (origin) h.Origin = origin;
-  return h;
-}
-
-async function fetchManifestText(url, headers, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs || MANIFEST_PROBE_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      method: "GET",
-      credentials: "include",
-      headers: manifestFetchHeaders(headers),
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    return await res.text();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function looksLikeMasterManifest(text) {
-  if (!text || text.indexOf("#EXTM3U") === -1) return false;
-  return /#EXT-X-MEDIA:[^\n]*TYPE=AUDIO/i.test(text) || text.indexOf("#EXT-X-STREAM-INF") !== -1;
-}
-
-function promoteToMaster(tabId, videoUrl, masterUrl, text, headers) {
-  if (PROXY_VIDEO_RE.test(videoUrl)) return false;
-  const state = getState(tabId);
-  const idx = state.videos.findIndex(v => v.url.split("?")[0] === videoUrl.split("?")[0]);
-  if (idx < 0) return false;
-  const manifestInfo = parseManifestInfo(text, masterUrl);
-  const previousAudioUrl = state.videos[idx].audioUrl || null;
-    state.videos[idx] = {
-      ...state.videos[idx],
-      url: videoUrl,
-      playUrl: masterUrl,
-      kind: "hls-master",
-      verified: true,
-      isVerifiedMaster: true,
-      isMuxedMaster: manifestInfo.isMuxed,
-      relayReady: true,
-      manifestInfo,
-      audioUrl: manifestInfo.isMuxed === true ? null : previousAudioUrl,
-      score: Math.max(state.videos[idx].score || 0, manifestInfo.isMuxed ? SCORE_MUXED_MASTER : SCORE_HLS_MASTER),
-    headers: { ...(state.videos[idx].headers || {}), ...(headers || {}) },
-  };
-  state.videos.sort((a, b) => b.score - a.score);
-  persist(tabId);
-
-  return true;
-}
-
-async function probeAndPromoteParentMaster(tabId, url, headers) {
-  if (tabId == null || tabId < 0) return false;
-  const candidates = parentMasterCandidates(url).slice(0, 5);
-  if (!candidates.length) return false;
-  const probes = candidates.map(async (cand) => {
-    const text = await fetchManifestText(cand, headers);
-    if (text && looksLikeMasterManifest(text)) return { cand, text };
-    return null;
-  });
-  const settled = await Promise.allSettled(probes);
-  for (const r of settled) {
-    if (r.status === "fulfilled" && r.value) {
-      return promoteToMaster(tabId, url, r.value.cand, r.value.text, headers);
-    }
-  }
-  return false;
-}
-
 function ensureAudioRecovery(tabId, url, headers, frameId) {
   if (tabId == null || tabId < 0) return Promise.resolve();
   // Recovery is scoped to a quality epoch: after a 720p -> 1080p switch the
@@ -2053,9 +1956,9 @@ function ensureAudioRecovery(tabId, url, headers, frameId) {
           const sib = siblingAudioUrl(url);
           if (sib) {
             addAudioStream(tabId, sib, { frameId, headers });
-          } else if (!hasSignedQueryParams(url)) {
-            await probeAndPromoteParentMaster(tabId, url, headers);
           }
+          // No automatic parent-guess network probes (WP-07): recovery stays
+          // local harvesting plus exact sibling pairing.
         }
       }
       rekindleAudioPairing(tabId, url);
@@ -2346,6 +2249,7 @@ async function probeLivenessParallel(candidates) {
         const headers = { "Accept": "*/*" };
         for (const [name, value] of Object.entries(candidate.headers || {})) {
           if (/^(accept|range|authorization|x-[\w-]+)$/i.test(name) && typeof value === "string") headers[name] = value;
+          else if (/^user-agent$/i.test(name) && typeof value === "string") headers["User-Agent"] = value;
         }
         const res = await fetch(url, { method: "GET", credentials: "include", signal: controller.signal,
           headers: { ...headers, Range: "bytes=0-2047" } });
@@ -2611,7 +2515,6 @@ function addVideo(tabId, url, extra) {
     }
     maybeHotAttachAudio(tabId);
     persist(tabId);
-    scheduleWarmLaunch();
     return;
   }
 
@@ -2654,12 +2557,12 @@ function addVideo(tabId, url, extra) {
   logCapturedCandidate(videoItem);
 
   persist(tabId);
-  scheduleWarmLaunch();
-  schedulePreResolve(tabId, url, headers);
 
-  // Non-blocking liveness probe to enhance scores
+  // Liveness enhancement is an autonomous network probe: only under intent.
   void (async () => {
     try {
+      const decision = await intentDecision(tabId);
+      if (!decision.extract) return;
       const enhanced = await enhanceScoresWithLiveness(state.videos, tabId);
       if (enhanced && enhanced.length) {
         state.videos = enhanced;
@@ -3014,11 +2917,14 @@ chrome.webRequest.onHeadersReceived.addListener(
         const requestHeaders = state.requestHeaders.get(url) || {};
         const pageUrl = state.page.url || url;
         const origin = requestHeaders.origin || (() => { try { return new URL(pageUrl).origin; } catch { return ""; } })();
-        resolveAndVerifyM3U8(details.tabId, url, {
-          referer: requestHeaders.referer || pageUrl,
-          origin,
-          userAgent: requestHeaders["user-agent"] || requestHeaders.userAgent || navigator.userAgent,
-          cookie: requestHeaders.cookie || state.cookies,
+        void intentDecision(details.tabId).then((decision) => {
+          if (!decision.extract) return null;
+          return resolveAndVerifyM3U8(details.tabId, url, {
+            referer: requestHeaders.referer || pageUrl,
+            origin,
+            userAgent: requestHeaders["user-agent"] || requestHeaders.userAgent || navigator.userAgent,
+            cookie: requestHeaders.cookie || state.cookies,
+          });
         }).then((result) => {
           if (result && result.verified) {
             const videoIdx = state.videos.findIndex(v => v.url.split("?")[0] === url.split("?")[0]);
@@ -3496,8 +3402,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       const reply = await nativeSend(payload);
-      if (payload.action === "getConfig" && Array.isArray(reply.config?.preferredSubtitleLanguages)) {
-        preferredLanguages = reply.config.preferredSubtitleLanguages.slice(0, 20);
+      if (payload.action === "getConfig" && reply.config && typeof reply.config === "object") {
+        cachedHostConfig = reply.config;
+        if (Array.isArray(reply.config.preferredSubtitleLanguages)) {
+          preferredLanguages = reply.config.preferredSubtitleLanguages.slice(0, 20);
+        }
       }
       sendResponse(reply);
       return;
@@ -6703,7 +6612,21 @@ async function maybePrewarmPageUrl(tabId, url, { force = false } = {}) {
     urls.add(page);
     while (urls.size > PREWARM_URLS_PER_TAB) urls.delete(urls.values().next().value);
   }
+  let leaseAcquired = false;
+  if (!force) {
+    const decision = await intentDecision(tabId);
+    if (decision.level !== "warm" && decision.level !== "click") {
+      return { ok: true, skipped: true, reason: "no_intent" };
+    }
+    if (warmLease) {
+      if (!warmLease.tryStart(key, owned ? tabId : "shared")) {
+        return { ok: true, skipped: true, reason: "warm_leased" };
+      }
+      leaseAcquired = true;
+    }
+  }
   if (!force && (prewarmPagesInFlight.has(key) || (prewarmedPages.get(key) || 0) > Date.now())) {
+    if (leaseAcquired) warmLease.release(owned ? tabId : "shared");
     return { ok: true, skipped: true, reason: "already_warm" };
   }
   const token = {};
@@ -6724,6 +6647,7 @@ async function maybePrewarmPageUrl(tabId, url, { force = false } = {}) {
     }
     return res;
   } finally {
+    if (leaseAcquired) warmLease.release(owned ? tabId : "shared");
     if (prewarmPageTokens.get(key) === token) {
       prewarmPageTokens.delete(key);
       prewarmPagesInFlight.delete(key);
