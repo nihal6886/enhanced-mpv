@@ -184,3 +184,128 @@ test("late connect confirms the current entry twice", async () => {
   assert.equal(expected.entryId, 77);
   session.close();
 });
+
+function autoReply(socket, handler) {
+  const write = socket.write.bind(socket);
+  socket.write = (chunk) => {
+    write(chunk);
+    for (const line of chunk.trim().split("\n")) {
+      if (!line) continue;
+      const { command, request_id } = JSON.parse(line);
+      const data = handler(command);
+      if (data === "hold") continue;
+      queueMicrotask(() => socket.feed({ request_id, error: "success", data }));
+    }
+  };
+}
+
+test("a late scoped poll publishes the same loaded entry to the session and scope", async () => {
+  const { createLoadScope } = require("../load-scope");
+  const { socket, session } = makeSession();
+  const url = "https://media.example.test/video.m3u8";
+  const expected = { index: 0, url };
+  autoReply(socket, (command) => {
+    if (command[1] === "playlist") return [{ id: 1, filename: url, playing: true }];
+    if (command[1] === "time-pos") return 12.5;
+    return null;
+  });
+  // ID-less file-loaded alone proves nothing (the QA page capture).
+  socket.feed({ event: "file-loaded" });
+  assert.deepEqual(session.currentLoad(), { id: null, generation: 0, loaded: false });
+
+  assert.equal(await session.waitForFileLoadedEvent(500, expected), true);
+  assert.equal(expected.entryId, 1);
+  assert.deepEqual(session.currentLoad(), { id: 1, generation: 0, loaded: true },
+    "the poll publishes loaded identity in generation 0 before resolving");
+
+  const scope = createLoadScope({ session, expected });
+  assert.equal(await scope.loaded(500), true, "the scope accepts the published identity");
+  assert.equal(await scope.owns(), true);
+  assert.equal((await scope.send(["get_property", "sid"])).error, "success",
+    "a guarded send runs on the published load");
+
+  // A delayed ID-less notification for the same load cannot erase the proof.
+  socket.feed({ event: "file-loaded" });
+  assert.deepEqual(session.currentLoad(), { id: 1, generation: 0, loaded: true });
+  assert.equal(await scope.owns(), true);
+
+  // Replacement start, matching end and close each revoke ownership.
+  socket.feed({ event: "start-file", playlist_entry_id: 2 });
+  assert.deepEqual(session.currentLoad(), { id: 2, generation: 1, loaded: false });
+  assert.equal(await scope.owns(), false, "replacement start revokes the published proof");
+  socket.feed({ event: "file-loaded", playlist_entry_id: 2 });
+  socket.feed({ event: "end-file", playlist_entry_id: 2 });
+  assert.equal(session.currentLoad().loaded, false);
+  session.close();
+  assert.deepEqual(session.currentLoad(), { id: null, generation: 2, loaded: false });
+  assert.equal(session.pendingCount, 0);
+});
+
+test("a stale or incomplete poll cannot publish a loaded entry", async (t) => {
+  const url = "https://media.example.test/video.m3u8";
+  const playing = (id) => [{ id, filename: url, playing: true }];
+
+  await t.test("withheld confirming reply after a generation advance", async () => {
+    const { socket, session } = makeSession();
+    const expected = { index: 0, url };
+    let playlistReads = 0;
+    let heldRequestId = null;
+    autoReply(socket, (command) => {
+      if (command[1] === "playlist") {
+        playlistReads++;
+        return playlistReads === 1 ? playing(1) : "hold";
+      }
+      if (command[1] === "time-pos") return 2.0;
+      return null;
+    });
+    // Capture the withheld request id from the raw write stream.
+    const writeFrames = socket.write.bind(socket);
+    socket.write = (chunk) => {
+      for (const line of chunk.trim().split("\n")) {
+        if (!line) continue;
+        const { command, request_id } = JSON.parse(line);
+        if (command[1] === "playlist") heldRequestId = request_id;
+      }
+      writeFrames(chunk);
+    };
+    const pending = session.waitForFileLoadedEvent(150, expected);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    socket.feed({ event: "start-file", playlist_entry_id: 9 });
+    assert.ok(heldRequestId != null, "the confirming playlist reply is withheld");
+    socket.feed({ request_id: heldRequestId, error: "success", data: playing(1) });
+    assert.equal(await pending, false,
+      "a generation advance before the confirming reply lands blocks promotion");
+    assert.equal(expected.entryId, undefined);
+    assert.equal(session.currentLoad().loaded, false);
+    session.close();
+    assert.equal(session.pendingCount, 0, "pending replies are cleaned up on close");
+  });
+
+  const noPublish = async (label, { events = [], playlist, timePos = 1, previousIds } = {}) => {
+    await t.test(label, async () => {
+      const { socket, session } = makeSession();
+      const expected = { index: 0, url, ...(previousIds ? { previousIds } : {}) };
+      autoReply(socket, (command) => {
+        if (command[1] === "playlist") return playlist;
+        if (command[1] === "time-pos") return timePos;
+        return null;
+      });
+      for (const event of events) socket.feed(event);
+      assert.equal(await session.waitForFileLoadedEvent(80, expected), false, label);
+      assert.equal(expected.entryId, undefined, label + ": entryId stays unpinned");
+      assert.equal(session.currentLoad().loaded, false, label + ": nothing published");
+      session.close();
+      assert.equal(session.pendingCount, 0);
+    });
+  };
+
+  await noPublish("previous entry id", { playlist: playing(1), previousIds: new Set([1]) });
+  await noPublish("ended entry id", {
+    events: [{ event: "end-file", playlist_entry_id: 5 }], playlist: playing(5),
+  });
+  await noPublish("invalid time-pos", { playlist: playing(1), timePos: null });
+  await noPublish("missing playlist id", { playlist: [{ filename: url, playing: true }] });
+  await noPublish("observed start without file-loaded", {
+    events: [{ event: "start-file", playlist_entry_id: 1 }], playlist: playing(1),
+  });
+});

@@ -3023,3 +3023,124 @@ test("an explicit ladder materializes its primary subtitle before starting IPC",
   await pending;
   assert.deepEqual(prepared, [caption]);
 });
+
+// WP-14 amendment: a real openIpcSession over an injected fake socket, with
+// mpv already playing entry 1 in generation 0 and no start-file observed.
+function makeLateHarness(url, { selectedReadback }) {
+  const { openIpcSession } = require("../ipc-batch");
+  const socket = new EventEmitter();
+  const frames = [];
+  let subAdds = 0;
+  socket.write = (chunk) => {
+    for (const line of String(chunk).trim().split("\n")) {
+      if (!line) continue;
+      const { command, request_id } = JSON.parse(line);
+      frames.push(command);
+      let data = null;
+      if (command[0] === "sub-add") subAdds++;
+      else if (command[1] === "playlist") data = [{ id: 1, filename: url, playing: true }];
+      else if (command[1] === "time-pos") data = 4.25;
+      else if (command[1] === "track-list") {
+        data = selectedReadback && subAdds > 0
+          ? [{ id: 5, type: "sub", external: true, selected: true, lang: "en", title: "Live captions" }]
+          : [];
+      }
+      queueMicrotask(() => socket.emit("data",
+        Buffer.from(JSON.stringify({ request_id, error: "success", data }) + "\n", "utf8")));
+    }
+    return true;
+  };
+  socket.end = () => {};
+  socket.destroy = () => socket.emit("close");
+  const session = openIpcSession("\\\\.\\pipe\\late-test", { connect: () => socket });
+  return { socket, session, frames, subAddCount: () => subAdds };
+}
+
+test("a planned caption attaches once after a late IPC connection", async () => {
+  const variants = [
+    { label: "ID-less file-loaded", idLess: true, bridge: null },
+    { label: "no load event", idLess: false, bridge: { version: 2, attemptId: "att-late-1" } },
+  ];
+  for (const variant of variants) {
+    const url = "https://media.example.test/video.mp4";
+    const child = new FakeChild();
+    const events = [];
+    const { socket, session, frames } = makeLateHarness(url, { selectedReadback: true });
+    if (variant.idLess) {
+      socket.emit("data", Buffer.from(JSON.stringify({ event: "file-loaded" }) + "\n", "utf8"));
+    }
+    const sub = { url: "https://media.example.test/en.vtt", language: "en", label: "Live captions", selected: true };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      ...(variant.bridge ? { bridge: variant.bridge } : {}),
+      intent: { pageUrl: "https://player.example.test/watch", candidates: [{ url, kind: "mp4", frameId: 0 }] },
+    }, (event) => events.push(event), {
+      findMpv: () => "mpv", spawn: () => child, ipcSession: session, config: { keepWarm: false },
+      buildPlan: async () => ({ primary: entry(url, { subs: [sub] }), fallbacks: [], subs: [sub], reasons: [] }),
+      materializeSubtitles: async () => ["late.en.srt"],
+      fileLoadedWaitMs: 1500,
+    });
+    let result;
+    try {
+      await until(() => frames.some((command) => command[0] === "sub-add"));
+      const subAddAt = frames.findIndex((command) => command[0] === "sub-add");
+      const confirmingReads = frames.slice(0, subAddAt)
+        .filter((command) => command[1] === "playlist").length;
+      assert.ok(confirmingReads >= 2,
+        variant.label + ": zero adds before the poll confirms identity twice");
+      child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":40}\n'));
+      await until(() => events.some((event) => event.event === "first-frame"));
+    } finally {
+      child.emit("exit", 0);
+      result = await pending;
+      session.close();
+    }
+    assert.equal(result.ok, true, variant.label);
+    assert.equal(frames.filter((command) => command[0] === "sub-add").length, 1,
+      variant.label + ": exactly one add after confirmation");
+    assert.ok(frames.some((command, index) => index > frames.findIndex((c) => c[0] === "sub-add") &&
+      command[1] === "track-list"), variant.label + ": selected readback after the add");
+    assert.ok(!events.some((event) => event.event === "caption-unavailable"),
+      variant.label + ": no unavailable when the readback lands");
+    if (variant.bridge) {
+      assert.equal(events.filter((event) => event.event === "bridge-stage" &&
+        event.stage === "captionReady").length, 1,
+      variant.label + ": one captionReady only after readback");
+    }
+  }
+});
+
+test("a persistently empty selected readback reports unavailable once", async () => {
+  const url = "https://media.example.test/video.mp4";
+  const child = new FakeChild();
+  const events = [];
+  const { session, frames } = makeLateHarness(url, { selectedReadback: false });
+  const sub = { url: "https://media.example.test/en.vtt", language: "en", label: "Live captions", selected: true };
+  const pending = launchPlanned({
+    action: "launchPlan",
+    bridge: { version: 2, attemptId: "att-empty-1" },
+    intent: { pageUrl: "https://player.example.test/watch", candidates: [{ url, kind: "mp4", frameId: 0 }] },
+  }, (event) => events.push(event), {
+    findMpv: () => "mpv", spawn: () => child, ipcSession: session, config: { keepWarm: false },
+    buildPlan: async () => ({ primary: entry(url, { subs: [sub] }), fallbacks: [], subs: [sub], reasons: [] }),
+    materializeSubtitles: async () => ["late.en.srt"],
+    fileLoadedWaitMs: 1500,
+  });
+  let result;
+  try {
+    await until(() => events.some((event) => event.event === "caption-unavailable"));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":40}\n'));
+    await until(() => events.some((event) => event.event === "first-frame"));
+  } finally {
+    child.emit("exit", 0);
+    result = await pending;
+    session.close();
+  }
+  assert.equal(result.ok, true, "video continues uninterrupted");
+  assert.equal(frames.filter((command) => command[0] === "sub-add").length, 2,
+    "the first add plus exactly one readback retry");
+  assert.equal(events.filter((event) => event.event === "caption-unavailable").length, 1,
+    "exactly one caption-unavailable");
+  assert.equal(events.filter((event) => event.event === "bridge-stage" &&
+    event.stage === "captionReady").length, 0, "never captionReady without readback");
+});
