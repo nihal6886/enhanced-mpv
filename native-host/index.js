@@ -10,6 +10,7 @@ const { createTrace } = require("./bridge-trace");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { createMemoryMaster } = require("./memory-master");
 const { indexVod } = require("./hls-index");
+const { createLoadScope } = require("./load-scope");
 const { matchingChildTarget, provenChildRead, classifyRead } = require("./read-policy");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
@@ -1118,6 +1119,21 @@ function loadStillCurrent(target, expected, deps, isCurrent = () => true) {
 
 async function attachThinSubtitles(files, target, expected, deps) {
   const waitMs = deps.fileLoadedWaitMs ?? 6000;
+  const session = deps.ipcSession;
+  if (session && typeof session.waitForFileLoadedEvent === "function") {
+    const scope = createLoadScope({ session, expected });
+    try {
+      if (await scope.loaded(waitMs)) {
+        return await attachSubtitleFiles(files, target, {
+          ...deps,
+          canAttach: async () => scope.owns(),
+        });
+      }
+    } finally {
+      scope.dispose();
+    }
+    return 0;
+  }
   if (await waitForPlanFileLoaded(target, { ...deps, fileLoadedWaitMs: waitMs }, expected)) {
     return attachSubtitleFiles(files, target, { ...deps, canAttach: loadStillCurrent(target, expected, deps) });
   }
@@ -1760,7 +1776,7 @@ async function superviseStandbyPlayback(options) {
     const waitMs = deps.fileLoadedWaitMs ?? (plan.primary.kind === "page" ? PLAN_NO_FRAME_TIMEOUT_MS : 1500);
     const loaded = needsAttachments && options.previousIds &&
       (typeof session.waitForFileLoadedEvent === "function"
-        ? await session.waitForFileLoadedEvent(waitMs, expected)
+        ? await createLoadScope({ session, expected }).loaded(waitMs)
         : await waitForPlanFileLoaded(standby.pipe, { ...attachDeps, fileLoadedWaitMs: waitMs }, expected));
     if (loaded) {
       await Promise.all([
@@ -2667,7 +2683,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
           attach: async (subs, canContinue) => {
             const waitMs = deps.fileLoadedWaitMs ?? PLAN_FILE_LOADED_TIMEOUT_MS;
             const loaded = typeof reused.session.waitForFileLoadedEvent === "function"
-              ? await reused.session.waitForFileLoadedEvent(waitMs, standbyExpected)
+              ? await createLoadScope({ session: reused.session, expected: standbyExpected }).loaded(waitMs)
               : await waitForPlanFileLoaded(standby.pipe, {
                 sendIpc: (command, _target, timeout) => reused.session.send(command, timeout),
                 ipcSession: reused.session,
@@ -3133,13 +3149,23 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (!isCurrent()) return null;
     const expected = { index, url: ladderEntries[index].url };
     const waitMs = deps.fileLoadedWaitMs ?? (ladderEntries[index].kind === "page" ? PLAN_NO_FRAME_TIMEOUT_MS : timeout);
-    const loaded = attachDeps.ipcSession
-      ? await attachDeps.ipcSession.waitForFileLoadedEvent(waitMs, expected)
+    const loadScope = attachDeps.ipcSession
+      ? createLoadScope({ session: attachDeps.ipcSession, expected })
+      : null;
+    const loaded = loadScope
+      ? await loadScope.loaded(waitMs)
       : await waitForPlanFileLoaded(ipcPipe,
         { ...attachDeps, fileLoadedWaitMs: waitMs, isLoadCurrent: isCurrent }, expected);
-    return loaded && isCurrent()
-      ? { ...attachDeps, canAttach: loadStillCurrent(ipcPipe, expected, attachDeps, isCurrent) }
-      : null;
+    if (!(loaded && isCurrent())) {
+      loadScope?.dispose();
+      return null;
+    }
+    const fallbackCanAttach = loadStillCurrent(ipcPipe, expected, attachDeps, isCurrent);
+    return {
+      ...attachDeps,
+      loadScope,
+      canAttach: async () => isCurrent() && (loadScope ? loadScope.owns() : fallbackCanAttach()),
+    };
   };
   let primaryLoad;
   const getFileLoadedPromise = () => primaryLoad ||= waitForRungLoad(0, PLAN_FILE_LOADED_TIMEOUT_MS);
@@ -3208,6 +3234,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     pendingFailoverAudio = null;
     const rungEntry = ladderEntries[index];
     if (!rungEntry) return;
+    // A new load supersedes earlier rungs: retire their audio relays so a
+    // stale token cannot be replayed into the failover entry.
+    for (let prev = 0; prev < index; prev++) {
+      for (const prevAudio of ladderEntries[prev]?.audioFiles || []) {
+        try { audioRelays.release?.(prevAudio.url); } catch { /* best effort */ }
+      }
+    }
     void (async () => {
       try {
         const loaded = await waitForRungLoad(index, PLAN_AUDIO_WAIT_MS);

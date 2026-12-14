@@ -140,3 +140,47 @@ test("a scoped file-loaded wait rejects the previous entry and remembers a match
   assert.equal(await session.ownsFileLoad(expected), false);
   session.close();
 });
+
+test("currentLoad tracks generation across start, loaded, end and close", async () => {
+  const { socket, session } = makeSession();
+  assert.deepEqual(session.currentLoad(), { id: null, generation: 0, loaded: false });
+  socket.feed({ event: "start-file", playlist_entry_id: 41 });
+  assert.deepEqual(session.currentLoad(), { id: 41, generation: 1, loaded: false });
+  socket.feed({ event: "file-loaded", playlist_entry_id: 41 });
+  assert.deepEqual(session.currentLoad(), { id: 41, generation: 1, loaded: true });
+  socket.feed({ event: "start-file", playlist_entry_id: 42 });
+  assert.deepEqual(session.currentLoad(), { id: 42, generation: 2, loaded: false },
+    "a same-path replacement advances the generation instead of satisfying the old load");
+  socket.feed({ event: "file-loaded", playlist_entry_id: 42 });
+  socket.feed({ event: "end-file", playlist_entry_id: 42 });
+  assert.equal(session.currentLoad().id, null);
+  assert.equal(session.currentLoad().loaded, false);
+  assert.equal(session.currentLoad().generation, 3);
+  session.close();
+  assert.deepEqual(session.currentLoad(), { id: null, generation: 3, loaded: false });
+});
+
+test("late connect confirms the current entry twice", async () => {
+  const { socket, session } = makeSession();
+  const expected = { index: 0, url: "https://media.example.test/video.m3u8" };
+  let playlistReads = 0;
+  const write = socket.write.bind(socket);
+  socket.write = (chunk) => {
+    write(chunk);
+    for (const line of chunk.trim().split("\n")) {
+      const { command, request_id } = JSON.parse(line);
+      let data = null;
+      if (command[1] === "playlist") {
+        playlistReads++;
+        data = [{ id: 77, filename: expected.url, playing: true }];
+      } else if (command[1] === "time-pos") {
+        data = 12.5;
+      }
+      queueMicrotask(() => socket.feed({ request_id, error: "success", data }));
+    }
+  };
+  assert.equal(await session.waitForFileLoadedEvent(500, expected), true);
+  assert.ok(playlistReads >= 2, "the scoped readiness poll confirms identity twice");
+  assert.equal(expected.entryId, 77);
+  session.close();
+});

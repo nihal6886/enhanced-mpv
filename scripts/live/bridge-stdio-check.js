@@ -91,6 +91,63 @@ function defaultLeaseSpawnHost() {
   });
 }
 
+// Injected launchThin adapter for the reuse fixture (WP-14): a real framed
+// child driving production launchThin against a fresh temp registry and a
+// locally generated MP4, reporting pid/pipe for each launch step.
+function defaultReuseSpawnHost() {
+  ensureIsolation();
+  const indexPath = JSON.stringify(path.join(__dirname, "../../native-host/index.js"));
+  const playersPath = JSON.stringify(path.join(__dirname, "../../native-host/players.js"));
+  const launcherPath = JSON.stringify(path.join(__dirname, "../../native-host/mpv-launcher.js"));
+  const protocolPath = JSON.stringify(path.join(__dirname, "../../native-host/protocol.js"));
+  const script = [
+    "const { launchThin } = require(" + indexPath + ");",
+    "const players = require(" + playersPath + ");",
+    "const { sendIpc } = require(" + launcherPath + ");",
+    "const { encodeMessage } = require(" + protocolPath + ");",
+    "const write = (obj) => process.stdout.write(encodeMessage(obj));",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "const registryFile = players.registryPath({});",
+    "const base = process.env.EMP_REUSE_MP4;",
+    "const deps = { registryFile };",
+    "async function waitIpc(pipe) { const end = Date.now() + 15000;",
+    "  while (Date.now() < end) { try { const r = await sendIpc(['get_property', 'pid'], pipe, 400);",
+    "    if (r && r.error === 'success') return true; } catch {} await sleep(150); } return false; }",
+    "async function main() {",
+    "  const r1 = await launchThin({ action: 'launch', mode: 'play', url: base + '?launch=1' }, deps);",
+    "  write({ step: 'launch1', ok: r1.ok === true, pid: r1.pid || null, pipe: r1.ipcPipe || null, reused: r1.reused === true });",
+    "  if (!r1.ipcPipe || !(await waitIpc(r1.ipcPipe))) throw new Error('first player pipe never answered');",
+    "  const r2 = await launchThin({ action: 'launch', mode: 'play', url: base + '?launch=2' }, deps);",
+    "  write({ step: 'launch2', ok: r2.ok === true, pid: r2.pid || null, pipe: r2.ipcPipe || null, reused: r2.reused === true });",
+    "  const beforeReply = await sendIpc(['get_property', 'playlist-count'], r1.ipcPipe, 500).catch(() => null);",
+    "  const r3 = await launchThin({ action: 'launch', mode: 'queue', url: base + '?queue=1' }, deps);",
+    "  write({ step: 'launch3', ok: r3.ok === true, pid: r3.pid || null, pipe: r3.ipcPipe || null, reused: r3.reused === true, queued: r3.queued === true });",
+    "  await sleep(1000);",
+    "  const afterReply = await sendIpc(['get_property', 'playlist-count'], r1.ipcPipe, 500).catch(() => null);",
+    "  write({ step: 'counts', before: beforeReply ? Number(beforeReply.data) : null, after: afterReply ? Number(afterReply.data) : null });",
+    "  await sendIpc(['quit'], r1.ipcPipe, 500).catch(() => {});",
+    "  for (let i = 0; i < 50; i++) { try { process.kill(r1.pid, 0); } catch { break; } await sleep(100); }",
+    "  const r4 = await launchThin({ action: 'launch', mode: 'play', url: base + '?launch=3' }, deps);",
+    "  write({ step: 'launch4', ok: r4.ok === true, pid: r4.pid || null, pipe: r4.ipcPipe || null, reused: r4.reused === true });",
+    "  const registry = players.readRegistry(registryFile);",
+    "  write({ step: 'registry', pids: (registry.launches || []).map((l) => l.pid), pipes: (registry.launches || []).map((l) => l.pipe) });",
+    "  if (r4.ipcPipe) { await waitIpc(r4.ipcPipe); await sendIpc(['quit'], r4.ipcPipe, 500).catch(() => {}); }",
+    "  process.exit(0); }",
+    "main().catch((err) => { write({ step: 'error', message: String((err && err.message) || err) }); process.exit(1); });",
+  ].join("\n");
+  return spawn(process.execPath, ["-e", script], {
+    env: {
+      ...process.env,
+      ENHANCED_MPV_CONFIG_DIR: process.env.ENHANCED_MPV_CONFIG_DIR,
+      ENHANCED_MPV_CACHE_DIR: process.env.ENHANCED_MPV_CACHE_DIR,
+      EMP_REUSE_MP4: process.env.EMP_REUSE_MP4 || "",
+    },
+    windowsHide: true,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
 function defaultSpawnHost() {
   ensureIsolation();
   return spawn(process.execPath, [path.join(__dirname, "../../native-host/index.js")], {
@@ -110,21 +167,38 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost
-    : (name === "lease" ? defaultLeaseSpawnHost : defaultSpawnHost);
+    : (name === "lease" ? defaultLeaseSpawnHost : name === "reuse" ? defaultReuseSpawnHost : defaultSpawnHost);
   const now = typeof options.now === "function" ? options.now : Date.now;
-  const deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
+  let deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
     ? options.deadlineMs : 10000;
+  if (name === "reuse" && !options.deadlineMs) deadlineMs = 60000;
   ensureIsolation();
+  let reuseFixture = null;
+  const stopReuseFixture = async () => {
+    if (!reuseFixture) return;
+    const fixture = reuseFixture;
+    reuseFixture = null;
+    delete process.env.EMP_REUSE_MP4;
+    try { await require("../fixtures/server").stop(fixture); } catch { /* best effort */ }
+  };
+  if (name === "reuse" && typeof options.spawnHost !== "function") {
+    reuseFixture = await require("../fixtures/server").start();
+    process.env.EMP_REUSE_MP4 = reuseFixture.urls.mp4;
+  }
   const { createFramer, encodeMessage } = protocol;
   let child;
   try {
     child = spawnHost();
   } catch {
+    await stopReuseFixture();
     return { ok: false, code: "HOST_DISCONNECTED" };
   }
-  if (!child || !child.stdin || !child.stdout) return { ok: false, code: "HOST_DISCONNECTED" };
+  if (!child || !child.stdin || !child.stdout) {
+    await stopReuseFixture();
+    return { ok: false, code: "HOST_DISCONNECTED" };
+  }
 
   const startedAt = now();
   const realStartedAt = Date.now();
@@ -617,6 +691,45 @@ async function runCase(name, options = {}) {
       if (!claimOk) return { ok: false, code: "BAD_MESSAGE" };
       return { ok: true, code: "OK" };
     }
+    if (name === "reuse") {
+      try {
+        const gotRegistry = await waitUntil(
+          () => messages.some((m) => m && m.step === "registry") ||
+            messages.some((m) => m && m.step === "error") || exited, deadlineMs);
+        if (!gotRegistry || deadlineExceeded()) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (!(await waitForExit())) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+        const step = (name2) => messages.find((m) => m && m.step === name2);
+        const launch1 = step("launch1");
+        const launch2 = step("launch2");
+        const launch3 = step("launch3");
+        const counts = step("counts");
+        const launch4 = step("launch4");
+        const registry = step("registry");
+        const reuseOk = launch1?.ok === true && launch1?.reused === false &&
+          Number.isInteger(launch1?.pid) && typeof launch1?.pipe === "string" &&
+          launch2?.ok === true && launch2?.reused === true &&
+          launch2?.pid === launch1?.pid && launch2?.pipe === launch1?.pipe &&
+          launch3?.ok === true && launch3?.queued === true && launch3?.reused === true &&
+          launch3?.pid === launch1?.pid &&
+          Number.isFinite(counts?.before) && Number.isFinite(counts?.after) && counts.after > counts.before &&
+          launch4?.ok === true && launch4?.reused === false &&
+          Number.isInteger(launch4?.pid) && launch4?.pid !== launch1?.pid &&
+          Array.isArray(registry?.pids) && registry.pids.includes(launch4.pid) &&
+          Array.isArray(registry?.pipes) && registry.pipes.includes(launch4.pipe) &&
+          frameErrors === 0 && rawBytes === framedBytes;
+        if (!reuseOk) return { ok: false, code: "BAD_MESSAGE" };
+        return { ok: true, code: "OK" };
+      } finally {
+        await stopReuseFixture();
+      }
+    }
     if (name === "smoke") {
       const configFrame = encodeMessage({ action: "getConfig" });
       child.stdin.write(configFrame.subarray(0, 2));
@@ -681,8 +794,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })

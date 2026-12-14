@@ -83,6 +83,8 @@ function openIpcSession(target, deps = {}) {
   const failAll = (error) => {
     if (closed) return;
     closed = true;
+    startedEntryId = null;
+    loadedEntryId = null;
     for (const batch of [...batches]) failBatch(batch, error);
     emit("close", { event: "close", error: String((error && error.message) || error) });
   };
@@ -260,6 +262,14 @@ function openIpcSession(target, deps = {}) {
     try { socket.destroy(); } catch { /* already gone */ }
   }
 
+  function currentLoad() {
+    return {
+      id: loadedEntryId ?? startedEntryId,
+      generation: loadGeneration,
+      loaded: loadedEntryId != null && (startedEntryId == null || loadedEntryId === startedEntryId),
+    };
+  }
+
   return {
     target,
     send,
@@ -267,6 +277,7 @@ function openIpcSession(target, deps = {}) {
     onEvent,
     waitForFileLoadedEvent,
     ownsFileLoad,
+    currentLoad,
     close,
     get closed() { return closed; },
     get pendingCount() { return pending.size; },
