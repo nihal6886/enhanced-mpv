@@ -37,6 +37,7 @@ const { createAudioRelays } = require("./audio-relays");
 const { createHandoffSession } = require("./handoff-session");
 const { createReadiness } = require("./readiness");
 const { createPrime } = require("./prime-player");
+const { createMirror } = require("./state-mirror");
 const handoffSessions = new Map();
 const captionReads = new Map();
 
@@ -2349,6 +2350,28 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     sendTrace("captionReady");
     return true;
   }
+  // WP-18: one observed-state mirror per owned entry. A new epoch starts on
+  // failover so observations from different entries never combine.
+  function startStateMirror(session, phase) {
+    if (!session || mirrorHandle) return;
+    mirrorHandle = createMirror({
+      session,
+      launchId: plannedId,
+      attemptId: traceAttemptId,
+      epoch: mirrorEpoch,
+      phase,
+    }, (frame) => {
+      try { send("bridge-state", { state: frame.state }); return true; } catch { return false; }
+    });
+    void mirrorHandle.start()
+      .then((ok) => { if (!ok && mirrorHandle) mirrorHandle = null; })
+      .catch(() => { mirrorHandle = null; });
+  }
+  function restartStateMirror(session) {
+    if (mirrorHandle) { mirrorHandle.close(); mirrorHandle = null; }
+    mirrorEpoch += 1;
+    startStateMirror(session, "recovering");
+  }
   const emitEvent = (event) => {
     if (!event) return;
     events.push(event);
@@ -3170,6 +3193,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let heldHandoffOffer = null;
   let readyFailureSent = false;
   let captionUnavailableSent = false;
+  let mirrorHandle = null;
+  let mirrorEpoch = 1;
   const earlyOutput = [];
   const earlyStdoutSink = (chunk) => earlyOutput.push(["stdout", chunk]);
   const earlyStderrSink = (chunk) => earlyOutput.push(["stderr", chunk]);
@@ -3185,6 +3210,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }, deps).catch(() => {});
   };
   const releaseOwned = () => {
+    mirrorHandle?.close();
+    mirrorHandle = null;
     readinessGate?.close();
     handoffSessions.get(plannedId)?.close();
     handoffSessions.delete(plannedId);
@@ -3338,6 +3365,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
     firstFrameMs = frameMs;
     firstFrameWinner = rung || null;
+    mirrorHandle?.setPhase("playing");
     sendTrace("motion");
     send("first-frame", { ms: firstFrameMs });
   };
@@ -3361,6 +3389,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     // Rung 0's split audio never belongs to the rung mpv just moved to: bind the
     // new rung's own audioFiles (the raw hls-video-only fallback now carries
     // them) or the failover plays silent video.
+    if (mirrorHandle) restartStateMirror(plannedSession);
     if (attachFailoverAudio) attachFailoverAudio(currentRung);
     else pendingFailoverAudio = currentRung;
     send("failover", {
@@ -3381,8 +3410,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       if (marker.stage === "return" && !handoffSessions.get(plannedId)?.requestReturn()) return;
       if (marker.stage === "committed") {
         handoffSessions.get(plannedId)?.markCommitted();
+        mirrorHandle?.setPhase("playing");
         sendTrace("revealed");
       }
+      if (marker.stage === "return") mirrorHandle?.setPhase("returning");
       if ((marker.stage === "position" || marker.stage === "unlocked") &&
           readinessGate && !readyApproved) {
         heldHandoffOffer = marker;
@@ -3448,7 +3479,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let plannedSessionPromise = null;
   const getPlannedSession = () => {
     if (childExited || deps.sendIpc || deps.ipcSession === false) return Promise.resolve(null);
-    if (plannedSession) return Promise.resolve(plannedSession);
+    if (plannedSession) {
+      startStateMirror(plannedSession);
+      return Promise.resolve(plannedSession);
+    }
     if (!plannedSessionPromise) {
       plannedSessionPromise = Promise.resolve()
         .then(() => openSession(ipcPipe, deps.ipcBatch || {}))
@@ -3458,6 +3492,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
             return null;
           }
           plannedSession = session;
+          startStateMirror(session);
           return session;
         })
         .catch(() => null);

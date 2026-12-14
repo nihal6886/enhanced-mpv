@@ -192,6 +192,8 @@ async function restoreSiteMemory() {
 }
 void restoreSiteMemory();
 let launchStatus = null;
+// WP-18: one observed-state snapshot for the current launch owner only.
+let bridgeStateCache = null;
 
 // Tabs with a live MSE relay: tabId -> { port, token }. The port carries the
 // SourceBuffer chunks to the host and stays open for as long as mpv plays.
@@ -3211,6 +3213,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: Boolean(active && forwardMseChunk(entry, chunk)) });
     return false;
   }
+  if (msg.type === "getStatus") {
+    // WP-18: the observed snapshot for this tab's launch, or null when it
+    // is stale (>3500 ms: controls stay disabled until resynchronized).
+    const helper = globalThis.EnhancedMpvBridge;
+    const nowMs = Date.now();
+    const fresh = helper && typeof helper.freshStateSnapshot === "function"
+      ? helper.freshStateSnapshot(bridgeStateCache, nowMs)
+      : (bridgeStateCache && nowMs - bridgeStateCache.receivedAt <= 3500 ? bridgeStateCache.state : null);
+    const ageMs = helper && typeof helper.stateSnapshotAgeMs === "function"
+      ? helper.stateSnapshotAgeMs(bridgeStateCache, nowMs)
+      : (bridgeStateCache ? Math.max(0, nowMs - bridgeStateCache.receivedAt) : null);
+    let candidateCount = 0;
+    try {
+      const tabState = getState(msg.tabId);
+      candidateCount = tabState && Array.isArray(tabState.videos) ? tabState.videos.length : 0;
+    } catch { candidateCount = 0; }
+    if (!candidateCount && launchStatus && launchStatus.planned) {
+      candidateCount = 1 + (Number(launchStatus.planned.fallbackCount) || 0);
+    }
+    sendResponse({
+      connected: Boolean(activeLaunchPort || fresh),
+      candidateCount,
+      state: fresh,
+      ageMs,
+      code: fresh ? "OK" : "STATE_UNAVAILABLE",
+    });
+    return false;
+  }
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   (async () => {
     if (msg.type === "cancelPlaybackHandoff") {
@@ -5058,6 +5088,33 @@ function beginDisplayedTrace(launchId) {
   displayedTrace = { attemptId: displayedTrace.attemptId, launchId, epoch: displayedTrace.epoch, marks: [] };
 }
 
+// WP-18: accept a bridge-state snapshot only for the current launch owner,
+// validated by identity, epoch and strictly increasing seq (bridge-session
+// helper when present, an inline equivalent otherwise).
+function recordBridgeState(message) {
+  if (!message || message.event !== "bridge-state") return;
+  const currentLaunchId = launchStatus && typeof launchStatus.launchId === "string"
+    ? launchStatus.launchId : null;
+  if (currentLaunchId && message.launchId && message.launchId !== currentLaunchId) return;
+  const helper = globalThis.EnhancedMpvBridge;
+  if (helper && typeof helper.acceptStateSnapshot === "function") {
+    bridgeStateCache = helper.acceptStateSnapshot(bridgeStateCache, message, Date.now());
+    return;
+  }
+  const state = message.state;
+  if (!state || typeof state !== "object") return;
+  const launchId = typeof message.launchId === "string" ? message.launchId : state.launchId;
+  if (typeof launchId !== "string" || !launchId) return;
+  const epoch = Number(state.epoch);
+  const seq = Number(state.seq);
+  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(seq) || seq < 1) return;
+  if (bridgeStateCache && bridgeStateCache.launchId === launchId) {
+    if (epoch < bridgeStateCache.epoch) return;
+    if (epoch === bridgeStateCache.epoch && seq <= bridgeStateCache.seq) return;
+  }
+  bridgeStateCache = { launchId, epoch, seq, state, receivedAt: Date.now() };
+}
+
 function recordHostTrace(frame) {
   if (!frame || !HOST_TRACE_STAGES.has(frame.stage)) return;
   const epoch = Number.isInteger(frame.epoch) && frame.epoch >= 1 ? frame.epoch : 1;
@@ -5691,6 +5748,10 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         if (negotiated && typeof message.reply === "string") return;
         if (message.event === "bridge-stage") {
           recordHostTrace(message);
+          return;
+        }
+        if (message.event === "bridge-state") {
+          recordBridgeState(message);
           return;
         }
         if (message.event === "planned") beginDisplayedTrace(message.launchId);

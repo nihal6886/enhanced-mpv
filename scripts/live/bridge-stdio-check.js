@@ -202,6 +202,79 @@ function defaultPrimeSpawnHost() {
   });
 }
 
+// Injected state adapter for the WP-18 fixture: a real framed child driving
+// production launchPlanned against the fixture MP4, reporting the observed
+// bridge-state sequence and paused-heartbeat stability.
+function defaultStateSpawnHost() {
+  ensureIsolation();
+  const indexPath = JSON.stringify(path.join(__dirname, "../../native-host/index.js"));
+  const launcherPath = JSON.stringify(path.join(__dirname, "../../native-host/mpv-launcher.js"));
+  const protocolPath = JSON.stringify(path.join(__dirname, "../../native-host/protocol.js"));
+  const playersPath = JSON.stringify(path.join(__dirname, "../../native-host/players.js"));
+  const mpvConfig = JSON.stringify(path.join(__dirname, "../../mpv-config"));
+  const script = [
+    "const { launchPlanned } = require(" + indexPath + ");",
+    "const { sendIpc } = require(" + launcherPath + ");",
+    "const { encodeMessage } = require(" + protocolPath + ");",
+    "const players = require(" + playersPath + ");",
+    "const write = (obj) => process.stdout.write(encodeMessage(obj));",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "const base = process.env.EMP_STATE_MP4;",
+    "async function main() {",
+    "  const states = [];",
+    "  const pending = launchPlanned({",
+    "    action: 'launchHandoff', bridge: { version: 2, attemptId: 'state-fix-1' }, handoffSource: base,",
+    "    intent: { pageUrl: 'http://127.0.0.1:9000/watch', currentTime: 0, candidates: [{ url: base, kind: 'mp4', frameId: 0 }] },",
+    "  }, (e) => { if (e.event === 'bridge-state' && e.state) states.push(e.state); },",
+    "  { allowLoopback: true, config: { keepWarm: false, pageRung: false }, extraMpvArgs: ['--config-dir=' + " + mpvConfig + "] });",
+    "  const registryFile = players.registryPath({});",
+    "  async function plannedPipe() {",
+    "    const end = Date.now() + 10000;",
+    "    while (Date.now() < end) {",
+    "      const live = players.newestLive(players.readRegistry(registryFile));",
+    "      if (live && live.pipe) return live.pipe;",
+    "      await sleep(100); }",
+    "    return null; }",
+    "  const pipe = await plannedPipe();",
+    "  if (!pipe) throw new Error('planned pipe never registered');",
+    "  const end = Date.now() + 10000;",
+    "  const positioned = () => states.map((s) => s.position).filter((p) => Number.isFinite(p));",
+    "  while (Date.now() < end) {",
+    "    const ps = positioned();",
+    "    if (ps.length >= 2 && ps[ps.length - 1] > ps[0]) break;",
+    "    await sleep(100); }",
+    "  await sendIpc(['set_property', 'pause', true], pipe, 600).catch(() => {});",
+    "  const pauseEnd = Date.now() + 8000;",
+    "  let pausedSnaps = []; let pausedStable = false;",
+    "  while (Date.now() < pauseEnd) {",
+    "    pausedSnaps = states.filter((s) => s.paused === true);",
+    "    if (pausedSnaps.length >= 2) {",
+    "      const a = pausedSnaps[pausedSnaps.length - 2]; const b = pausedSnaps[pausedSnaps.length - 1];",
+    "      if (b.seq > a.seq && b.position === a.position) { pausedStable = true; break; } }",
+    "    await sleep(100); }",
+    "  await sendIpc(['quit'], pipe, 600).catch(() => {});",
+    "  const result = await pending;",
+    "  const atDone = states.length;",
+    "  await sleep(600);",
+    "  write({ step: 'state', ok: result.ok === true, seqs: states.map((s) => s.seq),",
+    "    revisions: states.map((s) => s.revision), positions: positioned(),",
+    "    pausedStable, pausedCount: pausedSnaps.length, eventsAfterDone: states.length - atDone });",
+    "  process.exit(0); }",
+    "main().catch((err) => { write({ step: 'error', message: String((err && err.message) || err) }); process.exit(1); });",
+  ].join("\n");
+  return spawn(process.execPath, ["-e", script], {
+    env: {
+      ...process.env,
+      ENHANCED_MPV_CONFIG_DIR: process.env.ENHANCED_MPV_CONFIG_DIR,
+      ENHANCED_MPV_CACHE_DIR: process.env.ENHANCED_MPV_CACHE_DIR,
+      EMP_STATE_MP4: process.env.EMP_STATE_MP4 || "",
+    },
+    windowsHide: true,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
 function defaultSpawnHost() {
   ensureIsolation();
   return spawn(process.execPath, [path.join(__dirname, "../../native-host/index.js")], {
@@ -221,10 +294,11 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost
     : (name === "lease" ? defaultLeaseSpawnHost : name === "reuse" ? defaultReuseSpawnHost
-      : name === "prime" ? defaultPrimeSpawnHost : defaultSpawnHost);
+      : name === "prime" ? defaultPrimeSpawnHost : name === "state" ? defaultStateSpawnHost
+        : defaultSpawnHost);
   const now = typeof options.now === "function" ? options.now : Date.now;
   let deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
     ? options.deadlineMs : 10000;
@@ -256,6 +330,18 @@ async function runCase(name, options = {}) {
     process.env.EMP_PRIME_MP4 = primeFixture.urls.mp4;
     primeFixture.servers[2].on("request", () => { primeMediaRequests++; });
   }
+  let stateFixture = null;
+  const stopStateFixture = async () => {
+    if (!stateFixture) return;
+    const fixture = stateFixture;
+    stateFixture = null;
+    delete process.env.EMP_STATE_MP4;
+    try { await require("../fixtures/server").stop(fixture); } catch { /* best effort */ }
+  };
+  if (name === "state" && typeof options.spawnHost !== "function") {
+    stateFixture = await require("../fixtures/server").start();
+    process.env.EMP_STATE_MP4 = stateFixture.urls.mp4;
+  }
   const { createFramer, encodeMessage } = protocol;
   let child;
   try {
@@ -263,11 +349,13 @@ async function runCase(name, options = {}) {
   } catch {
     await stopReuseFixture();
     await stopPrimeFixture();
+    await stopStateFixture();
     return { ok: false, code: "HOST_DISCONNECTED" };
   }
   if (!child || !child.stdin || !child.stdout) {
     await stopReuseFixture();
     await stopPrimeFixture();
+    await stopStateFixture();
     return { ok: false, code: "HOST_DISCONNECTED" };
   }
 
@@ -802,6 +890,38 @@ async function runCase(name, options = {}) {
         await stopPrimeFixture();
       }
     }
+    if (name === "state") {
+      try {
+        const gotState = await waitUntil(
+          () => messages.some((m) => m && m.step === "state") ||
+            messages.some((m) => m && m.step === "error") || exited, deadlineMs);
+        if (!gotState || deadlineExceeded()) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (!(await waitForExit())) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+        const report = messages.find((m) => m && m.step === "state");
+        const seqs = Array.isArray(report?.seqs) ? report.seqs : [];
+        const positions = Array.isArray(report?.positions) ? report.positions : [];
+        const monotone = seqs.length >= 3 && seqs[0] === 1 &&
+          seqs.every((seq, i) => i === 0 || seq > seqs[i - 1]);
+        const advancing = positions.length >= 2 &&
+          positions.every((pos, i) => i === 0 || pos > positions[i - 1] || pos === positions[i - 1]) &&
+          positions[positions.length - 1] > positions[0];
+        const stateOk = report && report.ok === true && monotone && advancing &&
+          report.revisions?.[0] === 1 && report.pausedStable === true &&
+          report.eventsAfterDone === 0 &&
+          frameErrors === 0 && rawBytes === framedBytes;
+        if (!stateOk) return { ok: false, code: "BAD_MESSAGE" };
+        return { ok: true, code: "OK" };
+      } finally {
+        await stopStateFixture();
+      }
+    }
     if (name === "reuse") {
       try {
         const gotRegistry = await waitUntil(
@@ -905,8 +1025,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse|prime");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse|prime|state");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })

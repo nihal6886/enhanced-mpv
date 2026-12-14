@@ -11,7 +11,7 @@ const { startMseStreamRelay, createAppendQueue } = require("./mse-relay");
 const { createResolveLease } = require("./resolve-lease");
 const resolveCache = require("./resolve-cache");
 
-const BRIDGE_FEATURES = ["events", "trace", "mse2", "flow", "ready2"];
+const BRIDGE_FEATURES = ["events", "trace", "mse2", "flow", "ready2", "state2"];
 const PLAN_ACTIONS = new Set(["launchPlan", "launchHandoff"]);
 const RELAY_UNCLAIMED_MS = 5000;
 const RELAY_MAX_INIT_BYTES = 128 * 1024;

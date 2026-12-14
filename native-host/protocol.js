@@ -120,7 +120,7 @@ async function readExact(stream, n) {
 
 // Card S4a: launch-port events. The host emits these on the connectNative port;
 // they carry no header values, cookies or tokens.
-const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage", "readiness"]);
+const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage", "readiness", "bridge-state"]);
 const BRIDGE_STAGES = new Set([
   "received", "plan", "spawn", "loaded", "seekSent", "seekSettled", "audioReady",
   "captionReady", "motion", "revealed", "ended", "renewal",
@@ -262,6 +262,39 @@ function sanitizeEvent(event, options = {}) {
     out.entryId = Math.trunc(Number(event.entryId));
     out.stage = event.stage;
     out.position = Number(event.position);
+  } else if (name === "bridge-state") {
+    // WP-18: whitelisted snapshot only. Track metadata stays projected
+    // empty until WP-20; nothing supplied from the wire survives beyond
+    // the fields below.
+    const s = event.state;
+    if (!s || typeof s !== "object" || !Number.isSafeInteger(Number(s.seq)) || Number(s.seq) < 1) {
+      return null;
+    }
+    const uintOrNull = (v) => (Number.isSafeInteger(Number(v)) && Number(v) >= 0 ? Number(v) : null);
+    const numOrNull = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null);
+    out.state = {
+      launchId: typeof s.launchId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(s.launchId) ? s.launchId : null,
+      attemptId: typeof s.attemptId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(s.attemptId) ? s.attemptId : null,
+      epoch: uintOrNull(s.epoch) ?? 0,
+      seq: Number(s.seq),
+      revision: uintOrNull(s.revision) ?? 0,
+      phase: ["aligning", "playing", "returning", "recovering", "detached"].includes(s.phase) ? s.phase : "aligning",
+      position: numOrNull(s.position),
+      duration: numOrNull(s.duration),
+      paused: s.paused === true,
+      seeking: s.seeking === true,
+      buffering: s.buffering === true,
+      rate: Number.isFinite(Number(s.rate)) && Number(s.rate) > 0 ? Number(s.rate) : 1,
+      muted: s.muted === true,
+      volume: Number.isFinite(Number(s.volume)) ? Math.min(1, Math.max(0, Number(s.volume))) : 1,
+      aid: uintOrNull(s.aid),
+      sid: uintOrNull(s.sid),
+      vid: uintOrNull(s.vid),
+      height: uintOrNull(s.height),
+      seekable: s.seekable === true,
+      tracks: [],
+      choices: [],
+    };
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);
   } else if (name === "failover") {

@@ -369,5 +369,59 @@
     return { accept, close };
   }
 
-  return Object.freeze({ createClient, createTrace, createAppendQueue, sendOwned, MAX_OUTSTANDING });
+  // WP-18 observed-state cache: one snapshot for the current owner only. A
+  // former epoch can never win again, even with a higher sequence; within
+  // an epoch only a strictly higher seq may replace the cached snapshot,
+  // so an old command reply cannot roll back a newer observation.
+  var STATE_STALE_MS = 3500;
+  var STATE_EXTRAPOLATE_MS = 500;
+  function acceptStateSnapshot(cache, message, nowMs) {
+    if (!message || message.event !== "bridge-state") return cache || null;
+    var state = message.state;
+    if (!state || typeof state !== "object") return cache || null;
+    var launchId = typeof message.launchId === "string" ? message.launchId : state.launchId;
+    if (typeof launchId !== "string" || !launchId) return cache || null;
+    var epoch = Number(state.epoch);
+    var seq = Number(state.seq);
+    if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(seq) || seq < 1) return cache || null;
+    var now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    if (!cache || cache.launchId !== launchId) {
+      return { launchId: launchId, epoch: epoch, seq: seq, state: state, receivedAt: now };
+    }
+    if (epoch < cache.epoch) return cache;
+    if (epoch === cache.epoch && seq <= cache.seq) return cache;
+    return { launchId: launchId, epoch: epoch, seq: seq, state: state, receivedAt: now };
+  }
+  function stateSnapshotAgeMs(cache, nowMs) {
+    if (!cache || !cache.state) return null;
+    var now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    return Math.max(0, now - cache.receivedAt);
+  }
+  function freshStateSnapshot(cache, nowMs) {
+    var age = stateSnapshotAgeMs(cache, nowMs);
+    return age != null && age <= STATE_STALE_MS ? cache.state : null;
+  }
+  function extrapolateStatePosition(cache, nowMs) {
+    if (!cache || !cache.state) return null;
+    var state = cache.state;
+    var pos = Number.isFinite(state.position) ? state.position : null;
+    if (pos == null) return null;
+    var now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    var age = now - cache.receivedAt;
+    if (state.paused || state.seeking || state.phase !== "playing" || age > STATE_EXTRAPOLATE_MS) {
+      return pos;
+    }
+    var rate = Number.isFinite(state.rate) && state.rate > 0 ? state.rate : 1;
+    var extrapolated = pos + rate * (age / 1000);
+    if (Number.isFinite(state.duration) && state.duration > 0) {
+      extrapolated = Math.min(extrapolated, state.duration);
+    }
+    return extrapolated;
+  }
+
+  return Object.freeze({
+    createClient, createTrace, createAppendQueue, sendOwned, MAX_OUTSTANDING,
+    acceptStateSnapshot, stateSnapshotAgeMs, freshStateSnapshot, extrapolateStatePosition,
+    STATE_STALE_MS, STATE_EXTRAPOLATE_MS,
+  });
 });
