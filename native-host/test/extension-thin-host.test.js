@@ -560,6 +560,83 @@ it("reconnects an orphaned frame before pausing its page launch and recovers its
   assert.equal(video.paused, false);
 });
 
+it("fails NO_PLAYER on a tied source in one frame without arming", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://page.test/watch" };
+  const tied = {
+    src: "https://cdn.example.test/movie.mp4", paused: false, muted: false,
+    area: 100, readyState: 4, currentTime: 10, duration: 60,
+  };
+  h.bg.chrome.tabs.sendMessage = async (_tab, msg, target) => {
+    if (msg.type === "getVideoState") return { frameUrl: tab.url, videos: [tied, { ...tied }] };
+    h.tabMessages.push({ tabId: tab.id, msg, target });
+    return { ok: true, paused: true, position: 10, duration: 60, src: tied.src };
+  };
+  const out = await h.bg.launch(tab, tab.url, "play", { candidate: { url: tied.src, frameId: 0 } });
+  assert.equal(out.result.code, "NO_PLAYER");
+  assert.ok(!h.tabMessages.some(({ msg }) => msg.type === "playbackHandoff"),
+    "a tie must never arm an arbitrary element");
+});
+
+it("does not arm frame zero for unknown ownership", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://page.test/watch" };
+  const state = h.bg.getState(tab.id);
+  state.nowPlaying = {
+    paused: false, playerSrc: "https://cdn.example.test/movie.mp4",
+    currentTime: 5, duration: 60,
+  };
+  h.bg.chrome.tabs.sendMessage = async (_tab, msg, target) => {
+    if (msg.type === "getVideoState") return { frameUrl: tab.url, videos: [] };
+    h.tabMessages.push({ tabId: tab.id, msg, target });
+    return { ok: true, paused: true, position: 5, duration: 60 };
+  };
+  const run = h.bg.launch(tab, tab.url, "play", {});
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+  assert.ok(!h.tabMessages.some(({ msg }) => msg.type === "playbackHandoff"),
+    "unknown ownership must not fall back to arming frame zero");
+  const port = h.ports[0];
+  if (port) port.emit({ event: "failed", launchId: "unknown-owner" });
+  await run.catch(() => {});
+});
+
+it("queue performs no arm", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://page.test/watch" };
+  const out = await h.bg.launch(tab, tab.url, "queue", { startTime: 0, duration: 300, startTimeSource: "executeScript" });
+  assert.equal(out.result.ok, true);
+  assert.ok(!h.tabMessages.some(({ msg }) => msg.type === "playbackHandoff"));
+});
+
+it("both click entry shapes arm the same exact frame", async () => {
+  const src = "https://cdn.example.test/movie.mp4";
+  for (const extra of [
+    { candidate: { url: src, frameId: 7 } },
+    { sampledTabId: 42, player: { frameId: 7, src, paused: false, currentTime: 5, duration: 60, frameUrl: "https://page.test/watch" } },
+  ]) {
+    const h = createBackgroundHarness({ launchEvents: () => [] });
+    const tab = { id: 42, url: "https://page.test/watch" };
+    const video = { src, paused: false, currentTime: 5, duration: 60 };
+    h.bg.chrome.tabs.sendMessage = async (_tab, msg, target) => {
+      if (msg.type === "getVideoState") {
+        return { frameUrl: tab.url, videos: target.frameId === 7 ? [video] : [] };
+      }
+      h.tabMessages.push({ tabId: tab.id, msg, target });
+      return { ok: true, paused: true, position: 5, duration: 60, src };
+    };
+    const run = h.bg.launch(tab, tab.url, "play", extra);
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    const arms = h.tabMessages.filter(({ msg }) => msg.type === "playbackHandoff");
+    assert.ok(arms.length > 0, "the exact player is armed");
+    assert.ok(arms.every(({ target }) => target && target.frameId === 7),
+      "every arm targets the exact owning frame");
+    const port = h.ports[0];
+    if (port) port.emit({ event: "failed", launchId: "entry-shape" });
+    await run.catch(() => {});
+  }
+});
+
 it("holds the owned element at every planned launch and rolls back before first frame", async () => {
   for (const fallback of [false, true]) {
     const h = createBackgroundHarness({ launchEvents: () => [] });

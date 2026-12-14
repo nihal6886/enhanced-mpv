@@ -3962,15 +3962,29 @@ async function buildPayload(tab, url, extra) {
   // positions let two audio entries occupy slots 1-2 and starved every
   // fallback rung of its origin cookies.
   let cookieVideoSlots = 0;
+  // Per-click credential map (also supplied by launch()): exact URLs share
+  // one read started together with the other required reads above.
+  const CREDENTIAL_DEADLINE_MS = 250;
+  const credentialMap = new Map();
+  const credentialForUrl = (targetUrl) => {
+    const supplied = typeof extra?.credentialForUrl === "function" ? extra.credentialForUrl : null;
+    const key = String(targetUrl || "");
+    if (!key) return Promise.resolve("");
+    if (!credentialMap.has(key)) {
+      credentialMap.set(key, Promise.resolve()
+        .then(() => (supplied ? supplied(key) : cookiesForUrl(key))).catch(() => ""));
+    }
+    return credentialMap.get(key);
+  };
   const playCookiesPromise = requestHeaders.cookie
     ? Promise.resolve(requestHeaders.cookie)
-    : cookiesForUrl(playUrl).then((value) => value || (playUrl === pageUrl ? pageCookies || "" : ""));
+    : credentialForUrl(playUrl).then((value) => value || (playUrl === pageUrl ? pageCookies || "" : ""));
   const enrichedCandidatesPromise = Promise.all(candidates.map(async (c) => {
     const audioOnly = String(c.kind || "").toLowerCase() === "hls-audio-only";
     const lookupCookies = audioOnly ? cookieVideoSlots < 3 : cookieVideoSlots++ < 3;
     const [urlCookies, audioCookies] = await Promise.all([
-      c.cookies ? Promise.resolve(c.cookies) : (lookupCookies ? cookiesForUrl(c.url) : Promise.resolve("")),
-      c.audioUrl && lookupCookies ? cookiesForUrl(c.audioUrl) : Promise.resolve(""),
+      c.cookies ? Promise.resolve(c.cookies) : (lookupCookies ? credentialForUrl(c.url) : Promise.resolve("")),
+      c.audioUrl && lookupCookies ? credentialForUrl(c.audioUrl) : Promise.resolve(""),
     ]);
     const tabIdNum = tab && Number.isInteger(tab.id) ? tab.id : 0;
     const manifestBody = (!audioOnly && lookupCookies) ? readManifestBody(tabIdNum, c.url) : "";
@@ -3983,7 +3997,22 @@ async function buildPayload(tab, url, extra) {
   }));
   // A stream captured before webRequest had headers may have none; backfill the
   // three always-safe values so the thin launch is not header-less.
-  const [enrichedCandidates, playCookies] = await Promise.all([enrichedCandidatesPromise, playCookiesPromise]);
+  const [enrichedResult, playResult] = await Promise.all([
+    raceDeadline(enrichedCandidatesPromise, CREDENTIAL_DEADLINE_MS),
+    raceDeadline(playCookiesPromise, CREDENTIAL_DEADLINE_MS),
+  ]);
+  let playCookies;
+  if (playResult.settled) {
+    playCookies = playResult.value;
+  } else if (playUrl === pageUrl && pageCookies) {
+    playCookies = pageCookies;
+  } else {
+    const unavailable = new Error("HEADER_UNAVAILABLE");
+    unavailable.code = "HEADER_UNAVAILABLE";
+    throw unavailable;
+  }
+  // Optional candidate credentials never delay posting past the deadline.
+  const enrichedCandidates = enrichedResult.settled ? enrichedResult.value : candidates;
   const launchHeaderMap = withCookie(
     backfillStreamHeaders(headers, playUrl, "", pageUrl),
     playCookies,
@@ -4001,10 +4030,11 @@ async function buildPayload(tab, url, extra) {
     }
     const headers = backfillStreamHeaders(state.requestHeaders.get(sub.url) || sub.headers || {},
       sub.url, sub.frameUrl || frameGraphFor(state, sub.frameId)?.origin, pageUrl);
-    const [cookie, inlineVtt] = await Promise.all([
-      cookiesForUrl(sub.url),
+    const [cookieResult, inlineVtt] = await Promise.all([
+      raceDeadline(credentialForUrl(sub.url), CREDENTIAL_DEADLINE_MS),
       selected && !extra?.preparing ? globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "",
     ]);
+    const cookie = cookieResult.settled ? cookieResult.value : "";
     return { ...sub, selected, headers: withCookie(headers, cookie), ...(inlineVtt ? { inlineVtt } : {}) };
   }));
 
@@ -4234,9 +4264,7 @@ function liveCandidateFromState(state, frameId) {
     })[0] || null;
 }
 
-async function getTabVideoState(tabId, preferredFrameId = null) {
-  if (!Number.isInteger(tabId) || tabId < 0) return null;
-  const state = getState(tabId);
+function knownFrameIds(state, preferredFrameId = null) {
   const frameIds = new Set([0]);
   const addFrame = (raw) => {
     const id = Number(raw);
@@ -4253,6 +4281,81 @@ async function getTabVideoState(tabId, preferredFrameId = null) {
   if (state.requestMeta && typeof state.requestMeta.values === "function") {
     for (const meta of state.requestMeta.values()) addFrame(meta && meta.frameId);
   }
+  return frameIds;
+}
+
+function raceDeadline(promise, ms) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise).then((value) => ({ settled: true, value }), () => ({ settled: true, value: null })),
+    new Promise((resolve) => { timer = setTimeout(() => resolve({ settled: false, value: null }), ms); }),
+  ]).then((result) => {
+    if (timer) clearTimeout(timer);
+    return result;
+  });
+}
+
+const CLICK_TARGETED_MS = 100;
+const CLICK_DISCOVERY_MS = 250;
+
+// Click-time discovery (WP-09): one targeted read within 100 ms when the
+// frame is known; on absence one bounded read-only 250 ms all-frame sweep.
+// Late replies from an expired phase are discarded, never pushed.
+async function discoverClickVideos(tabId, preferredFrameId = null) {
+  if (!Number.isInteger(tabId) || tabId < 0) return null;
+  const state = getState(tabId);
+  const frameIds = knownFrameIds(state, preferredFrameId);
+  const videos = [];
+  let phase = 0;
+  const readFrame = async (frameId, myPhase) => {
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }, { frameId });
+      if (myPhase !== phase || !Array.isArray(res?.videos)) return false;
+      if (typeof res.doc === "string" && res.doc) {
+        touchFrameGraph(state, { frameId, doc: res.doc, route: Number.isInteger(res.route) ? res.route : undefined });
+      }
+      for (const item of res.videos) {
+        if (item && typeof item === "object") {
+          videos.push({
+            ...item, frameUrl: res.frameUrl || item.frameUrl, frameId,
+            ...(res.doc ? { doc: res.doc, route: res.route } : {}),
+          });
+        }
+      }
+      return true;
+    } catch { return false; }
+  };
+  const runPhase = async (work, ms) => {
+    const myPhase = ++phase;
+    const result = await raceDeadline(work(myPhase), ms);
+    if (!result.settled) phase += 1;
+    return result.settled;
+  };
+  if (Number.isInteger(preferredFrameId) && preferredFrameId >= 0) {
+    await runPhase((myPhase) => readFrame(preferredFrameId, myPhase), CLICK_TARGETED_MS);
+    if (videos.length) return { videos };
+  }
+  // One bounded sweep: read every known frame, reconnect frames with no
+  // answering script once, and re-read — all inside the same 250 ms budget
+  // and still without any playback mutation.
+  await runPhase(async (myPhase) => {
+    const frames = [...frameIds];
+    const answered = await Promise.all(frames.map(async (frameId) => (await readFrame(frameId, myPhase)) ? frameId : null));
+    const missing = frames.filter((frameId) => !answered.includes(frameId));
+    if (!missing.length) return;
+    let injectedFrames = [];
+    try { injectedFrames = await injectTabContentScripts(tabId); } catch { injectedFrames = []; }
+    const retryFrames = new Set([...missing,
+      ...injectedFrames.filter((frameId) => !frameIds.has(frameId))]);
+    await Promise.all([...retryFrames].map((frameId) => readFrame(frameId, myPhase)));
+  }, CLICK_DISCOVERY_MS);
+  return videos.length ? { videos } : null;
+}
+
+async function getTabVideoState(tabId, preferredFrameId = null) {
+  if (!Number.isInteger(tabId) || tabId < 0) return null;
+  const state = getState(tabId);
+  const frameIds = knownFrameIds(state, preferredFrameId);
   const videos = [];
   const readFrame = async (frameId) => {
     try {
@@ -6186,20 +6289,41 @@ function ownershipFailure() {
   return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected browser player changed." };
 }
 
-function selectPlayer(videos, selected, now) {
+function playerScoreTuple(v, selected, now) {
+  return [!v.paused, v.src === selected?.url, v.frameId === selected?.frameId,
+    v.frameId === now?.frameId, !v.muted, Number(v.area) || 0, Number(v.readyState) || 0];
+}
+
+function rankPlayers(videos, selected, now) {
   const pool = videos.filter((v) => !v.ended && typeof v.paused === "boolean" &&
     !isProbeNoise(v.src) && !isAudioCandidateItem({ ...v, url: v.src }));
-  const score = (v) => [!v.paused, v.src === selected?.url, v.frameId === selected?.frameId,
-    v.frameId === now?.frameId, !v.muted, Number(v.area) || 0, Number(v.readyState) || 0];
   return pool.sort((a, b) => {
-    const left = score(a);
-    const right = score(b);
+    const left = playerScoreTuple(a, selected, now);
+    const right = playerScoreTuple(b, selected, now);
     for (let i = 0; i < left.length; i++) {
       const diff = Number(right[i]) - Number(left[i]);
       if (diff) return diff;
     }
     return a.frameId - b.frameId;
-  })[0];
+  });
+}
+
+function selectPlayer(videos, selected, now) {
+  return rankPlayers(videos, selected, now)[0];
+}
+
+// Two distinct elements with the same source in the same frame and identical
+// ranking criteria cannot be told apart: the click fails NO_PLAYER rather
+// than arming an arbitrary one.
+function tiedPlayers(videos, selected, now) {
+  const ranked = rankPlayers(videos, selected, now);
+  if (ranked.length < 2) return false;
+  const [first, second] = ranked;
+  if (!first.src || first.src !== second.src) return false;
+  if (first.frameId !== second.frameId) return false;
+  const left = playerScoreTuple(first, selected, now);
+  const right = playerScoreTuple(second, selected, now);
+  return left.every((value, index) => Number(value) === Number(right[index]));
 }
 
 async function launch(tab, url, action, extra) {
@@ -6212,9 +6336,18 @@ async function launch(tab, url, action, extra) {
   // needs the setting even when no handoff was armed for this click.
   const autoPlayEnabled = Promise.resolve(settings)
     .then((config) => !config || config.autoPlay !== false).catch(() => true);
-  // Prime the exact selected URL alongside frame discovery. Other candidates
-  // share the same in-flight lookup in cookiesForUrl.
-  if (extra?.candidate?.url) void cookiesForUrl(extra.candidate.url).catch(() => {});
+  // Per-click credential map: exact URLs coalesce to one read for this
+  // click, started together with discovery below.
+  const credentialMap = new Map();
+  const credentialForUrl = (targetUrl) => {
+    const key = String(targetUrl || "");
+    if (!key) return Promise.resolve("");
+    if (!credentialMap.has(key)) {
+      credentialMap.set(key, Promise.resolve().then(() => cookiesForUrl(key)).catch(() => ""));
+    }
+    return credentialMap.get(key);
+  };
+  if (extra?.candidate?.url) void credentialForUrl(extra.candidate.url);
   const playing = action === "play" && Number.isInteger(tab?.id);
   const browserTraceMarks = [];
   const browserTraceSeen = new Set();
@@ -6238,7 +6371,7 @@ async function launch(tab, url, action, extra) {
   let loaderOnly = false;
   const confirmedSample = sampled?.paused === false && sampled.src && captureFrameId(sampled) !== null &&
     !isProbeNoise(sampled.src) && !isAudioCandidateItem({ ...sampled, url: sampled.src });
-  const discovery = playing && !confirmedSample ? getTabVideoState(tab.id, candidate?.frameId).catch(() => null) : null;
+  const discovery = playing && !confirmedSample ? discoverClickVideos(tab.id, candidate?.frameId).catch(() => null) : null;
   // V2 negotiation starts with the gesture, concurrently with discovery.
   // Only an explicit boolean extension.bridgeV2 enables it (the constant
   // above is the default), and a missing helper keeps the legacy path. A
@@ -6297,6 +6430,9 @@ async function launch(tab, url, action, extra) {
     const videos = (await discovery)?.videos || [];
     if (discovery) markBrowserTrace("discovery");
     const now = state.nowPlaying;
+    if (!confirmedSample && tiedPlayers(videos, candidate, now)) {
+      return { ok: false, code: "NO_PLAYER", error: "Multiple matching players in one frame." };
+    }
     player = confirmedSample ? sampled : selectPlayer(videos, candidate, now) || selectPlayer(sampled ? [sampled] : [], candidate, now);
     // Context-menu links can target unrelated media. Only transfer a page or a
     // stream selected for this player, never an arbitrary link in its tab.
@@ -6307,11 +6443,17 @@ async function launch(tab, url, action, extra) {
     }
     if ((!player || player.paused && now?.frameId !== player.frameId) && now?.paused === false) {
       const src = now.playerSrc || frameGraphFor(state, now.frameId)?.activeVideo?.url;
-      player = { ...now, src, caption: now.caption, frameId: captureFrameId(now) ?? captureFrameId(candidate) ?? 0 };
+      player = { ...now, src, caption: now.caption, frameId: captureFrameId(now) ?? captureFrameId(candidate) };
     }
     if (request !== playRequest) return null;
     if (!player) return null;
-    if (captureFrameId(player) === null) player = { ...player, frameId: captureFrameId(now) ?? 0 };
+    if (captureFrameId(player) === null) {
+      // No fallback to frame zero for unknown ownership: without an exact
+      // frame there is nothing safe to arm or hold.
+      if (captureFrameId(now) !== null) player = { ...player, frameId: captureFrameId(now) };
+      else if (captureFrameId(candidate) !== null) player = { ...player, frameId: captureFrameId(candidate) };
+      else return null;
+    }
     if (player.paused !== false) {
       observePlayback(state, { currentTime: player.currentTime, duration: player.duration, paused: true,
         caption: player.caption, playerSrc: player.src, subLang: player.subLang, audioLang: player.audioLang }, player);
@@ -6373,7 +6515,7 @@ async function launch(tab, url, action, extra) {
   const probeStart = startTime == null && (!extra || extra.start == null) && !startTimeSource &&
     tab && Number.isInteger(tab.id) && tab.id >= 0;
   const videoStateTask = probeStart && !confirmedSample
-    ? discovery || getTabVideoState(tab.id).catch(() => null)
+    ? discovery || discoverClickVideos(tab.id, candidate?.frameId).catch(() => null)
     : Promise.resolve(null);
   let payload;
   try {
@@ -6416,6 +6558,7 @@ async function launch(tab, url, action, extra) {
       duration,
       startTimeSource,
       userAgent: extra && extra.userAgent,
+      credentialForUrl,
     });
     // A muted preview may start between discovery and payload construction.
     if (playing && !owner && !independentLink && (loaderOnly || payload.nowPlaying?.paused === false)) {

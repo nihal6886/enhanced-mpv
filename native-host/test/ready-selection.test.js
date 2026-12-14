@@ -160,4 +160,97 @@ describe("ready selection", () => {
     assert.equal(cueReads, 0, "unselected blob cues are never read on the posting path");
     assert.equal(payload.subtitles.length, 2);
   });
+
+  it("a known frame is read once within the targeted budget", async () => {
+    const h = createBackgroundHarness();
+    const state = h.bg.getState(42);
+    for (const frameId of [0, 2, 7]) h.bg.touchFrameGraph(state, { frameId });
+    const reads = [];
+    h.bg.chrome.tabs.sendMessage = async (_tab, _msg, target) => {
+      reads.push(target.frameId);
+      return {
+        videos: [{ src: "https://cdn.example.test/a.mp4", paused: false, currentTime: 1 }],
+        frameUrl: "https://page.test/watch",
+      };
+    };
+    const started = Date.now();
+    const found = await h.bg.discoverClickVideos(42, 2);
+    assert.deepEqual(reads, [2]);
+    assert.equal(found.videos[0].frameId, 2);
+    assert.ok(Date.now() - started < 100, "targeted read stays within 100 ms");
+  });
+
+  it("all-frame discovery stops at the 250 ms bound", async () => {
+    const h = createBackgroundHarness();
+    const state = h.bg.getState(42);
+    for (const frameId of [0, 2, 7]) h.bg.touchFrameGraph(state, { frameId });
+    h.bg.chrome.tabs.sendMessage = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return { videos: [{ src: "https://cdn.example.test/a.mp4", paused: false }] };
+    };
+    const started = Date.now();
+    const found = await h.bg.discoverClickVideos(42, null);
+    assert.equal(found, null);
+    assert.ok(Date.now() - started < 450, "discovery must not wait out slow frames");
+  });
+
+  it("tied players on one source in one frame are a NO_PLAYER tie", () => {
+    const h = createBackgroundHarness();
+    const video = {
+      src: "https://cdn.example.test/a.mp4", paused: false, muted: false,
+      area: 100, readyState: 4, frameId: 2, currentTime: 1, duration: 60,
+    };
+    assert.equal(h.bg.tiedPlayers([video, { ...video }], null, null), true);
+    assert.equal(h.bg.tiedPlayers([video, { ...video, frameId: 0 }], null, null), false);
+    assert.equal(h.bg.tiedPlayers([video], null, null), false);
+  });
+
+  it("exact credential URLs coalesce per click", async () => {
+    const h = createBackgroundHarness();
+    let calls = 0;
+    h.bg.chrome.cookies.getAll = async () => { calls++; return [{ name: "s", value: "v" }]; };
+    const tab = { id: 42, url: "https://page.test/watch" };
+    const state = h.bg.getState(42);
+    state.videos.push({
+      id: "v1", url: "https://cdn.example.test/movie.mp4", kind: "mp4",
+      headers: {}, time: Date.now(), score: 100,
+    });
+    const payload = await h.bg.buildPayload(tab, tab.url, { action: "play" });
+    assert.equal(calls, 1, "play and candidate reads for one exact URL share one read");
+    assert.equal(payload.headers.Cookie, "s=v");
+  });
+
+  it("a missing required credential at 250 ms fails HEADER_UNAVAILABLE", async () => {
+    const h = createBackgroundHarness();
+    h.bg.chrome.cookies.getAll = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return [{ name: "s", value: "v" }];
+    };
+    const tab = { id: 42, url: "https://page.test/watch" };
+    const state = h.bg.getState(42);
+    state.videos.push({
+      id: "v1", url: "https://cdn.example.test/movie.mp4", kind: "mp4",
+      headers: {}, time: Date.now(), score: 100,
+    });
+    const started = Date.now();
+    await assert.rejects(
+      h.bg.buildPayload(tab, tab.url, { action: "play" }),
+      (err) => err && err.code === "HEADER_UNAVAILABLE");
+    assert.ok(Date.now() - started < 450, "the credential deadline is 250 ms");
+  });
+
+  it("a missing credential at 250 ms falls back to the owning page cookies", async () => {
+    const h = createBackgroundHarness();
+    h.bg.chrome.cookies.getAll = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return [{ name: "live", value: "slow" }];
+    };
+    const tab = { id: 42, url: "https://page.test/watch" };
+    const state = h.bg.getState(42);
+    state.cookies = "page=1";
+    const started = Date.now();
+    const payload = await h.bg.buildPayload(tab, tab.url, { action: "play", forcePageUrl: true });
+    assert.ok(Date.now() - started < 450, "the owning-page fallback lands at the deadline");
+    assert.equal(payload.headers.Cookie, "page=1");
+  });
 });
