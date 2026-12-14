@@ -190,4 +190,21 @@ describe("append flow", () => {
     assert.equal(after.code, "MSE_GAP");
     assert.deepEqual(pushes, []);
   });
+
+  it("clock cancellation emits MSE_CLOCK", async () => {
+    for (const create of [createAppendQueue, createBrowserAppendQueue]) {
+      const pushes = [];
+      const q = create({
+        ordered: true, now: () => 0,
+        push: (meta, buffer) => { pushes.push(buffer.toString()); return { status: "accepted" }; },
+      });
+      await q.accept(part(1, 0, "AA", { count: 2 }));
+      q.close("MSE_CLOCK");
+      const after = await q.accept(part(1, 1, "BB", { count: 2 }));
+      assert.equal(after.ok, false);
+      assert.equal(after.code, "MSE_CLOCK");
+      assert.equal(after.data.status, "dropped");
+      assert.deepEqual(pushes, []);
+    }
+  });
 });

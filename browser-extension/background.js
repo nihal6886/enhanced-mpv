@@ -3084,7 +3084,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const owner = pendingHandoffs.get(tabId);
       if (owner?.id === msg.id && owner.frameId === sender.frameId) owner.release("cancel");
       const relayEntry = activeMseTabs.get(tabId);
-      if (relayEntry && relayEntry.frameId === sender.frameId) relayEntry.queue?.close();
+      if (relayEntry && relayEntry.frameId === sender.frameId) {
+        relayEntry.queue?.close(msg.reason === "clock" || msg.code === "MSE_CLOCK" ? "MSE_CLOCK" : undefined);
+      }
       sendResponse({ ok: true }); return;
     }
     if (msg.type === "lateSubtitleWatchEnded") {

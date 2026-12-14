@@ -236,6 +236,7 @@
     var clock = typeof opts.now === "function" ? opts.now : Date.now;
     var ordered = opts.ordered === true;
     var cancelled = false;
+    var cancelCode = "MSE_GAP";
     var inFlight = 0;
     var queuedBytes = 0;
     var kinds = {
@@ -255,7 +256,16 @@
       for (var k in kinds) kinds[k].assemblies.clear();
       queuedBytes = 0;
     }
-    function cancelGeneration() { cancelled = true; clearAll(); }
+    function cancelCodeFor(reason) {
+      var value = reason && typeof reason === "object" ? (reason.code || reason.reason) : reason;
+      return value === "MSE_CLOCK" || value === "clock" ? "MSE_CLOCK" : "MSE_GAP";
+    }
+    function cancelGeneration(reason) {
+      var code = cancelCodeFor(reason);
+      if (!cancelled || code === "MSE_CLOCK") cancelCode = code;
+      cancelled = true;
+      clearAll();
+    }
     function sweep() {
       if (cancelled) return;
       var t = clock();
@@ -296,9 +306,9 @@
       return status;
     }
     async function accept(part) {
-      if (cancelled) return reply(part, false, "MSE_GAP", "dropped");
+      if (cancelled) return reply(part, false, cancelCode, "dropped");
       sweep();
-      if (cancelled) return reply(part, false, "MSE_GAP", "dropped");
+      if (cancelled) return reply(part, false, cancelCode, "dropped");
       var valid = part && typeof part === "object" &&
         (part.kind === "video" || part.kind === "audio") &&
         Number.isInteger(part.append) && part.append >= 1 &&
@@ -354,7 +364,8 @@
       if (finalStatus === "dropped") return reply(part, false, "MSE_PRESSURE", "dropped");
       return reply(part, true, "OK", "buffered");
     }
-    function close() { cancelGeneration(); }
+    // close("MSE_CLOCK") marks a clock cancellation; plain close() stays MSE_GAP.
+    function close(reason) { cancelGeneration(reason); }
     return { accept, close };
   }
 

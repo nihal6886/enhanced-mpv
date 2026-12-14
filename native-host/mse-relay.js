@@ -186,6 +186,7 @@ function createAppendQueue(options = {}) {
   const clock = typeof options.now === "function" ? options.now : Date.now;
   const ordered = options.ordered === true;
   let cancelled = false;
+  let cancelCode = "MSE_GAP";
   let inFlight = 0;
   let queuedBytes = 0;
   const kinds = {
@@ -222,7 +223,14 @@ function createAppendQueue(options = {}) {
     }
   }
 
-  function cancelGeneration() {
+  function cancelCodeFor(reason) {
+    const value = reason && typeof reason === "object" ? (reason.code || reason.reason) : reason;
+    return value === "MSE_CLOCK" || value === "clock" ? "MSE_CLOCK" : "MSE_GAP";
+  }
+
+  function cancelGeneration(reason) {
+    const code = cancelCodeFor(reason);
+    if (!cancelled || code === "MSE_CLOCK") cancelCode = code;
     cancelled = true;
     clearAll();
   }
@@ -248,9 +256,9 @@ function createAppendQueue(options = {}) {
   }
 
   async function accept(part) {
-    if (cancelled) return reply(part, false, "MSE_GAP", "dropped");
+    if (cancelled) return reply(part, false, cancelCode, "dropped");
     sweep();
-    if (cancelled) return reply(part, false, "MSE_GAP", "dropped");
+    if (cancelled) return reply(part, false, cancelCode, "dropped");
     const validShape = part && typeof part === "object" &&
       (part.kind === "video" || part.kind === "audio") &&
       Number.isInteger(part.append) && part.append >= 1 &&
@@ -316,8 +324,10 @@ function createAppendQueue(options = {}) {
     return reply(part, true, "OK", "buffered");
   }
 
-  function close() {
-    cancelGeneration();
+  // close("MSE_CLOCK") (or "clock") marks a clock/offset cancellation so
+  // later parts answer MSE_CLOCK; a plain close() stays MSE_GAP.
+  function close(reason) {
+    cancelGeneration(reason);
   }
 
   return { accept, close };

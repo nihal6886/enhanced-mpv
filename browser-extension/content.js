@@ -441,7 +441,7 @@ document.addEventListener("__empv_mse_clock_changed", () => {
   const owner = handoffOwner || relayFeeder;
   if (owner) {
     owner.interrupted = true;
-    safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id });
+    safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id, reason: "clock" });
   }
 });
 document.addEventListener("__empv_mse_chunk", (event) => {
