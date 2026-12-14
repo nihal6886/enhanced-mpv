@@ -7,7 +7,8 @@ if (typeof globalThis.importScripts === "function") {
   // player-taxonomy and calibrated-weights must load before stream-score: the
   // scorer reads the taxonomy gates and the calibrated deltas at load time.
   globalThis.importScripts("shared/player-taxonomy.js", "shared/calibrated-weights.js",
-    "shared/stream-score.js", "shared/token-horizon.js", "shared/browser-subtitles.js");
+    "shared/stream-score.js", "shared/token-horizon.js", "shared/browser-subtitles.js",
+    "shared/bridge-session.js");
 }
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
 const sharedTokenHorizon = globalThis.EnhancedMpvTokenHorizon || null;
@@ -22,6 +23,10 @@ const isInitSegment = sharedStreamScore && typeof sharedStreamScore.isInitSegmen
   : (value) => /(?:^|[/_.-])init\.(?:mp4|m4s|cmfv|cmfa)$/.test(String(value || "").split(/[?#]/)[0].toLowerCase());
 
 const HOST = "com.enhanced.mpv.host";
+// WP-02 rollout: V2 negotiation is opt-in per install through the existing
+// storage.sync extension object (extension.bridgeV2 boolean). Missing or
+// invalid values use this constant, so the legacy path stays the default.
+const BRIDGE_V2_DEFAULT = false;
 const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov)(?:$|[?#])/i;
 const AUDIO_RE = /\.(aac|m4a)(?:$|[?#])/i;
 const SUB_RE = /\.(vtt|srt|ass|ssa|dfxp|ttml)(?:$|[?#])/i;
@@ -5280,7 +5285,7 @@ async function quietOtherMedia(tabId) {
 // Opens the connectNative launch port and resolves as soon as playback has
 // started (or failed). The port stays open across playback so host events keep
 // updating the stored status, and is closed on ended/failed.
-function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lateWatch = null, handoff = null) {
+function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lateWatch = null, handoff = null, bridgeSession = null) {
   const plannedTabId = planMessage && planMessage.intent && Number.isInteger(planMessage.intent.tabId)
     ? planMessage.intent.tabId
     : null;
@@ -5298,14 +5303,20 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
       if (timer) clearTimeout(timer);
       resolve(result);
     };
+    const session = bridgeSession && typeof bridgeSession === "object" && bridgeSession.port
+      ? bridgeSession : null;
+    if (session) session.adopted = true;
+    const negotiated = Boolean(session && session.negotiated && session.client);
+    const bridgeClient = negotiated ? session.client : null;
     const closePort = () => {
       if (lateWatch && activeLateSubtitleWatch === lateWatch) cancelLateSubtitleWatch(lateWatch);
       if (activeLaunchPort === port) activeLaunchPort = null;
       if (handoff && returnOwners.get(plannedTabId) === handoff) forgetBrowserReturn(plannedTabId);
+      try { if (bridgeClient) bridgeClient.dispose(); } catch { /* already closed */ }
       try { if (port) port.disconnect(); } catch { /* already closed */ }
     };
     try {
-      port = chrome.runtime.connectNative(HOST);
+      port = session ? session.port : chrome.runtime.connectNative(HOST);
     } catch (error) {
       settle({ portFailed: true, error: String((error && error.message) || error) });
       return;
@@ -5337,6 +5348,9 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     if (port.onMessage && typeof port.onMessage.addListener === "function") {
       port.onMessage.addListener((message) => {
         if (mseAttempt?.cancelled || !message || typeof message !== "object") return;
+        // V2 replies were demultiplexed by the bridge client listener, which
+        // registered first; they never settle the launch as legacy results.
+        if (negotiated && typeof message.reply === "string") return;
         if (message.event === "planned") nativeLaunchId = message.launchId;
         if (message.event === "caption-request") {
           if (captionRequested || !nativeLaunchId || message.launchId !== nativeLaunchId) return;
@@ -5519,7 +5533,12 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     }, handoff ? 16000 : LAUNCH_PORT_TIMEOUT_MS);
     if (timer && timer.unref) timer.unref();
     try {
-      port.postMessage(planMessage);
+      if (negotiated) {
+        planMessage.bridge = { version: 2, attemptId: generateId() };
+        bridgeClient.claim(planMessage);
+      } else {
+        port.postMessage(planMessage);
+      }
     } catch (error) {
       closePort();
       settle({ portFailed: true, error: String((error && error.message) || error) });
@@ -5824,7 +5843,8 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   // Bind after the pause outcome is known: an acknowledged hold tells the host
   // to reveal at the first ready frame instead of aligning to a stopped page.
   if (handoff && handoffCandidate) bindHandoffSource(planMessage, handoff, handoffCandidate.url);
-  const outcome = await openLaunchPort(planMessage, payload, null, lateWatch, handoff);
+  const outcome = await openLaunchPort(planMessage, payload, null, lateWatch, handoff,
+    launchOptions.bridgeSession || null);
   if (handoff) {
     if (!outcome?.result?.ok) handoff.release("cancel");
     return outcome.result || { ok: false, code: "HOST_DISCONNECTED", error: "Reconnect the native host and try again." };
@@ -6004,6 +6024,42 @@ async function launch(tab, url, action, extra) {
   const confirmedSample = sampled?.paused === false && sampled.src && captureFrameId(sampled) !== null &&
     !isProbeNoise(sampled.src) && !isAudioCandidateItem({ ...sampled, url: sampled.src });
   const discovery = playing && !confirmedSample ? getTabVideoState(tab.id, candidate?.frameId).catch(() => null) : null;
+  // V2 negotiation starts with the gesture, concurrently with discovery.
+  // Only an explicit boolean extension.bridgeV2 enables it (the constant
+  // above is the default), and a missing helper keeps the legacy path. A
+  // failed or old hello disconnects the unused port and downgrades to one
+  // fresh legacy port; a plan is never retried after it was posted.
+  const bridgeSession = playing ? (async () => {
+    const enabled = await Promise.resolve(settings)
+      .then((config) => typeof config?.extension?.bridgeV2 === "boolean"
+        ? config.extension.bridgeV2 : BRIDGE_V2_DEFAULT)
+      .catch(() => BRIDGE_V2_DEFAULT);
+    const helper = globalThis.EnhancedMpvBridge;
+    if (!enabled || !helper || typeof helper.createClient !== "function" ||
+        typeof chrome.runtime.connectNative !== "function") return null;
+    let sessionPort;
+    try { sessionPort = chrome.runtime.connectNative(HOST); } catch { return null; }
+    if (!sessionPort || typeof sessionPort.postMessage !== "function") return null;
+    let sessionClient;
+    try { sessionClient = helper.createClient(sessionPort); } catch { return null; }
+    const hello = await sessionClient.request("bridgeHello", { version: 2 }, 150).catch(() => null);
+    const negotiatedHello = hello && hello.reply === "bridgeHello" && hello.ok === true &&
+      hello.data && hello.data.version === 2 && Array.isArray(hello.data.features) &&
+      hello.data.features.includes("events");
+    if (negotiatedHello) return { port: sessionPort, client: sessionClient, negotiated: true, adopted: false };
+    try { sessionClient.dispose(); } catch { /* already closed */ }
+    try { sessionPort.disconnect(); } catch { /* already closed */ }
+    let legacyPort;
+    try { legacyPort = chrome.runtime.connectNative(HOST); } catch { return null; }
+    return legacyPort && typeof legacyPort.postMessage === "function"
+      ? { port: legacyPort, client: null, negotiated: false, adopted: false } : null;
+  })() : null;
+  const discardBridgeSession = async () => {
+    const session = bridgeSession ? await bridgeSession.catch(() => null) : null;
+    if (!session || session.adopted) return;
+    try { session.client?.dispose(); } catch { /* already closed */ }
+    try { session.port?.disconnect(); } catch { /* already closed */ }
+  };
   let player;
   let independentLink = false;
   const takeover = (async () => {
@@ -6143,10 +6199,14 @@ async function launch(tab, url, action, extra) {
   } catch (err) {
     await takeover;
     owner?.release("cancel");
+    await discardBridgeSession();
     throw err;
   }
   if (state) state.lastLaunch = { time: Date.now(), url: payload.url };
-  if (playing && (request !== playRequest || (owner && !owner.current()))) return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+  if (playing && (request !== playRequest || (owner && !owner.current()))) {
+    await discardBridgeSession();
+    return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+  }
   const dispatchStartedAt = Date.now();
   bgLog("launch dispatch begin action=" + payload.action + " candidate=" + String(payload.candidateId || "unknown"));
   let result = null;
@@ -6154,9 +6214,13 @@ async function launch(tab, url, action, extra) {
   if (payload.action === "play") {
     try {
       result = await launchPlanDispatch(payload, owner,
-        { autoPlay: await autoPlayEnabled, takeOverTab: !independentLink });
+        { autoPlay: await autoPlayEnabled, takeOverTab: !independentLink,
+          bridgeSession: bridgeSession ? await bridgeSession.catch(() => null) : null });
     }
-    finally { if (owner?.current()) owner.release("cancel"); }
+    finally {
+      if (owner?.current()) owner.release("cancel");
+      await discardBridgeSession();
+    }
   } else if (payload.action === "queue") {
     // The plan path always starts playback, so queueing keeps the thin host.
     result = await nativeSend(buildThinLaunchMessage(payload));

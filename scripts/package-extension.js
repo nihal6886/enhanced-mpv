@@ -30,7 +30,7 @@ function copyManifest(kind) {
   const manifest = JSON.parse(fs.readFileSync(path.join(ext, "manifest.json"), "utf8"));
   if (kind === "firefox") {
     delete manifest.key; // Chrome-only stable-id hint; gecko id is used instead
-    manifest.background = { scripts: ["shared/browser-subtitles.js", "background.js"] };
+    manifest.background = { scripts: ["shared/bridge-session.js", "shared/browser-subtitles.js", "background.js"] };
     manifest.browser_specific_settings = {
       gecko: {
         id: "enhanced-mpv@enhanced-mpv.local",

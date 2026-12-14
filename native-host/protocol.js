@@ -133,6 +133,11 @@ function finite(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+// Bridge (V2) identities are short ASCII tokens: request and attempt ids.
+function validBridgeId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(value);
+}
+
 // mpv stderr lines are already redacted by the host; this only bounds and
 // normalizes them so a failure event can carry an explanation safely.
 function cleanStderrTail(value) {
@@ -279,6 +284,14 @@ function validateLaunchPlan(msg, options = {}) {
   // An inbound message may opt into loopback for its own fixture candidates, but
   // that flag must never let a page point subtitle or page URLs at this machine.
   const strictUrlPolicy = { allowLoopback: options.allowLoopback === true };
+  // A negotiated plan carries its bridge identity at the top level. Any other
+  // shape is a version disagreement and rejects the whole plan before work.
+  if (msg.bridge !== undefined) {
+    const bridge = msg.bridge && typeof msg.bridge === "object" ? msg.bridge : null;
+    if (!bridge || bridge.version !== 2 || !validBridgeId(bridge.attemptId)) {
+      return { ok: false, error: "unsupported bridge version" };
+    }
+  }
 
   // Page tracks and late tracks share this URL, cue and header sanitizer.
   const subEntry = (raw) => cleanPlanSubtitle(raw, strictUrlPolicy);
@@ -431,4 +444,5 @@ module.exports = {
   sanitizeEvent,
   synthesizedMasterPath,
   validateLaunchPlan,
+  validBridgeId,
 };

@@ -5,6 +5,7 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan,
   cleanPlanSubtitle, synthesizedMasterPath } = require("./protocol");
+const { createBridgePort } = require("./bridge-port");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
@@ -207,6 +208,22 @@ async function handle(msg, deps = {}) {
         activeMseRelays.delete(token);
       }
       return { ok: true, error: null, code: "OK", command: [] };
+    }
+    case "bridgeHello": {
+      // Direct handle callers may supply the port context; main() dispatches
+      // bridgeHello through it before handle() is ever reached.
+      if (deps.bridge && typeof deps.bridge.receive === "function") {
+        const reply = await deps.bridge.receive(msg);
+        if (reply) return reply;
+      }
+      return {
+        reply: "bridgeHello",
+        requestId: typeof msg.requestId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(msg.requestId)
+          ? msg.requestId : "invalid",
+        ok: false,
+        code: "UNSUPPORTED",
+        data: null,
+      };
     }
     default:
       if (msg.url) {
@@ -3351,10 +3368,21 @@ function main() {
     if (stdinEnded && inFlight === 0) process.exit(0);
   };
   process.stdin.on("error", () => process.exit(1));
+  // One negotiated V2 session per stdin stream. bridgeHello replies and plan
+  // claim rejections are written by the port itself; everything else keeps
+  // the legacy handle/writeOut path so framing stays synchronous and
+  // controls dispatch concurrently during a launch.
+  const bridgePort = createBridgePort({
+    send: writeOut,
+    close: () => {},
+    now: Date.now,
+  });
   const framer = createFramer(async (msg) => {
     inFlight += 1;
     try {
-      const result = await handle(msg, { emit: writeOut, writeTelemetry: true, isLaunchDisconnected: () => stdinEnded });
+      const bridgeReply = await bridgePort.receive(msg);
+      if (bridgeReply) return;
+      const result = await handle(msg, { bridge: bridgePort, emit: writeOut, writeTelemetry: true, isLaunchDisconnected: () => stdinEnded });
       writeOut(result);
       if (["launchPlan", "launchHandoff"].includes(msg?.action)) stdinEnded = true;
     } catch (err) {
@@ -3375,6 +3403,7 @@ function main() {
   process.stdin.on("data", (chunk) => framer.push(chunk));
   process.stdin.on("end", () => {
     stdinEnded = true;
+    bridgePort.dispose();
     for (const session of handoffSessions.values()) session.cancel();
     for (const finish of captionReads.values()) finish("");
     closeAllMseRelays();

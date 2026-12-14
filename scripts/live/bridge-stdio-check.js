@@ -65,7 +65,7 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost : defaultSpawnHost;
   const now = typeof options.now === "function" ? options.now : Date.now;
   const deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
@@ -156,6 +156,95 @@ async function runCase(name, options = {}) {
   }
 
   try {
+    if (name === "hello") {
+      const helloFrame = (requestId, version) => encodeMessage({ action: "bridgeHello", requestId, version });
+      const isHelloReply = (m, requestId) => m && m.reply === "bridgeHello" && m.requestId === requestId;
+      child.stdin.write(helloFrame("hello-1", 2));
+      if (!(await waitUntil(() => messages.length >= 1 || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (exited && messages.length < 1) return { ok: false, code: "HOST_DISCONNECTED" };
+      // A duplicate identical hello (same requestId) is idempotent.
+      child.stdin.write(helloFrame("hello-1", 2));
+      if (!(await waitUntil(() => messages.length >= 2 || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      try {
+        child.stdin.end();
+      } catch {
+        // stdin already closed
+      }
+      if (!(await waitForExit())) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+      const [first, second] = messages;
+      const negotiated = isHelloReply(first, "hello-1") && first.ok === true && first.code === "OK" &&
+        first.data && first.data.version === 2 && Array.isArray(first.data.features) &&
+        first.data.features.includes("events");
+      if (!negotiated || !isHelloReply(second, "hello-1") || second.ok !== true ||
+          JSON.stringify(second) !== JSON.stringify(first) || messages.length !== 2 ||
+          frameErrors > 0 || rawBytes !== framedBytes) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      // Malformed version on a fresh child, then a clean EOF.
+      let fresh;
+      try {
+        fresh = spawnHost();
+      } catch {
+        return { ok: false, code: "HOST_DISCONNECTED" };
+      }
+      if (!fresh || !fresh.stdin || !fresh.stdout) return { ok: false, code: "HOST_DISCONNECTED" };
+      const freshMessages = [];
+      let freshExited = typeof fresh.exitCode === "number";
+      let freshExitCode = freshExited ? fresh.exitCode : null;
+      const onFreshExit = (code) => {
+        freshExited = true;
+        freshExitCode = typeof code === "number" ? code : null;
+      };
+      if (typeof fresh.once === "function") fresh.once("exit", onFreshExit);
+      else if (typeof fresh.on === "function") fresh.on("exit", onFreshExit);
+      if (fresh.stderr && typeof fresh.stderr.on === "function") fresh.stderr.on("data", () => {});
+      const freshFramer = createFramer((msg) => freshMessages.push(msg), () => {});
+      if (typeof fresh.stdout.on === "function") {
+        fresh.stdout.on("data", (chunk) => freshFramer.push(chunk));
+      }
+      const disposeFresh = () => {
+        if (freshExited) return;
+        try {
+          if (typeof fresh.kill === "function") fresh.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+        try {
+          if (fresh.stdin && typeof fresh.stdin.destroy === "function") fresh.stdin.destroy();
+        } catch {
+          // already closed
+        }
+      };
+      fresh.stdin.write(helloFrame("hello-3", 3));
+      const gotFresh = await waitUntil(() => freshMessages.length >= 1 || freshExited, 3000);
+      try {
+        fresh.stdin.end();
+      } catch {
+        // stdin already closed
+      }
+      const exitedFresh = await waitUntil(() => freshExited, 3000);
+      if (!gotFresh || !exitedFresh) {
+        disposeFresh();
+        return { ok: false, code: deadlineExceeded() || !gotFresh ? "TIMEOUT" : "HOST_DISCONNECTED" };
+      }
+      if (freshExitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+      const rejected = freshMessages[0];
+      if (freshMessages.length !== 1 || !isHelloReply(rejected, "hello-3") ||
+          rejected.ok !== false || rejected.code !== "UNSUPPORTED" || rejected.data !== null) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      return { ok: true, code: "OK" };
+    }
     if (name === "smoke") {
       const configFrame = encodeMessage({ action: "getConfig" });
       child.stdin.write(configFrame.subarray(0, 2));
@@ -220,8 +309,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })

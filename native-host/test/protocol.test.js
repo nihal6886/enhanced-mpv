@@ -2,7 +2,7 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { encodeMessage, createFramer, MAX_MESSAGE } = require("../protocol");
+const { encodeMessage, createFramer, MAX_MESSAGE, validateLaunchPlan, validBridgeId } = require("../protocol");
 
 describe("native messaging framing", () => {
   it("round-trips JSON with a 4-byte little-endian prefix", () => {
@@ -40,5 +40,30 @@ describe("native messaging framing", () => {
     header.writeUInt32LE(MAX_MESSAGE + 8, 0);
     framer.push(header);
     assert.equal(errors.length, 1);
+  });
+});
+
+describe("bridge plan identity", () => {
+  const plan = (bridge) => ({
+    ladder: [{ url: "https://cdn.example.test/a.mp4", kind: "mp4", headers: {} }],
+    ...(bridge === undefined ? {} : { bridge }),
+  });
+
+  it("accepts a version 2 bridge identity and rejects disagreements", () => {
+    assert.equal(validateLaunchPlan(plan({ version: 2, attemptId: "attempt-1" })).ok, true);
+    assert.equal(validateLaunchPlan(plan()).ok, true);
+    const wrongVersion = validateLaunchPlan(plan({ version: 3, attemptId: "attempt-1" }));
+    assert.equal(wrongVersion.ok, false);
+    assert.equal(wrongVersion.error, "unsupported bridge version");
+    assert.equal(validateLaunchPlan(plan({ version: 2, attemptId: "bad attempt!" })).ok, false);
+    assert.equal(validateLaunchPlan(plan(null)).ok, false);
+  });
+
+  it("validates bridge ids as short ASCII tokens", () => {
+    assert.equal(validBridgeId("aB09._:-x"), true);
+    assert.equal(validBridgeId(""), false);
+    assert.equal(validBridgeId("has space"), false);
+    assert.equal(validBridgeId("x".repeat(65)), false);
+    assert.equal(validBridgeId(42), false);
   });
 });
