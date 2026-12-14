@@ -107,6 +107,11 @@ describe("frame ownership", () => {
       .filter((m) => m.msg.type === "quietOtherMedia")
       .map((m) => m.target);
     assert.deepEqual(JSON.parse(JSON.stringify(targets)), [{ frameId: 0 }, { frameId: 2 }, { frameId: 7 }]);
+    const mutationTypes = new Set(["playbackHandoff", "mseStart", "mseStop", "mseChunk", "quietOtherMedia"]);
+    assert.ok(
+      h.tabMessages.filter((m) => m.msg && mutationTypes.has(m.msg.type))
+        .every((m) => m.target && Number.isInteger(m.target.frameId)),
+      "no tabs.sendMessage mutation lacks a numeric frameId");
   });
 
   it("a closed shadow player survives an SVG sibling", () => {

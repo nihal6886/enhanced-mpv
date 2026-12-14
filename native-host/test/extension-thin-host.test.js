@@ -265,6 +265,14 @@ it("pauses a playing tab before a non-relay launch that carries no handoff", asy
     // the page was paused, so no handoff was armed.
     nowPlaying: { frameId: 0, paused: true, currentTime: 12, src: "blob:https://youtu.be/player" },
   };
+  const originalSendMessage = h.bg.chrome.tabs.sendMessage;
+  h.bg.chrome.tabs.sendMessage = async (tabId, msg, target) => {
+    if (msg && msg.type === "quietOtherMedia") {
+      h.tabMessages.push({ tabId, msg, target });
+      return { ok: true, handled: true, paused: 1 };
+    }
+    return originalSendMessage(tabId, msg, target);
+  };
   const pending = h.bg.launchPlanDispatch(payload);
   await new Promise(setImmediate);
   assert.ok(h.tabMessages.some(({ msg }) => msg.type === "quietOtherMedia"),
@@ -294,6 +302,17 @@ it("pauses frame 0 itself instead of trusting a subframe acknowledgment", async 
   assert.equal(await h.bg.quietOtherMedia(42), false);
   assert.deepEqual({ ...targets[0] }, { frameId: 0 }, "frame 0 is asked first and on its own");
   assert.equal(injected, 1, "a subframe ack cannot stand in for the launching frame");
+});
+
+it("records quiet-failed when the fallback quieting is refused", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  h.bg.chrome.tabs.sendMessage = async (_tab, msg) => {
+    if (msg.type !== "quietOtherMedia") return null;
+    return { ok: true, handled: false, paused: 0 };
+  };
+  h.bg.chrome.scripting.executeScript = async () => [];
+  assert.equal(await h.bg.pausePageForLaunch(42, null, {}), "quiet-failed");
+  assert.equal(h.bg.currentLaunchHandoff().tabPaused, false);
 });
 
 it("stops at an acknowledged frame 0 and only then quiets sibling frames", async () => {

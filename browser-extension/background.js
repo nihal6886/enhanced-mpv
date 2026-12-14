@@ -5164,10 +5164,10 @@ async function pausePageForLaunch(tabId, handoff, options = {}) {
   // reports paused (the stale sample behind this report).
   if (options.takeOverTab === false) return "not-owning";
   if (!Number.isInteger(tabId) || tabId < 0) return "no-tab";
-  await quietOtherMedia(tabId);
-  setLaunchHandoff({ tabPaused: true });
+  const quieted = await quietOtherMedia(tabId);
+  setLaunchHandoff({ tabPaused: quieted });
   bgLog("launch pause fallback tab=" + tabId + " handoff=" + Boolean(handoff));
-  return "tab-paused";
+  return quieted ? "tab-paused" : "quiet-failed";
 }
 
 // A hold the frame never answers would otherwise leave the page running: once

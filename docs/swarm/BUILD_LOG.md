@@ -115,3 +115,10 @@
 - VERIFIED G: tokens:check, lint:js, lint:lua 0/18, lint:manifest exit 0; `npm test` 925 pass / 0 fail / 0 cancelled (LUA_BIN=luajit); luajit loadfile + `-bl` 18 clean; `git diff --check` clean. (One interim failure — legacy shape check bypassing MSE_LAUNCH_CANCELLED — was fixed in-commit and re-verified.)
 - VERIFIED L: smoke/disconnect/hello PASS; fixture `relay` PASS (BAD_RELAY on wrong ownership, listener closed after close/EOF); playback-handoff exit 0 (5 labels); browser-roundtrip 9 routes exit 0 finite returnFrameMs. Physical browser/display: needs maintainer.
 - Rollback: revert only this WP commit on a clean branch after QA.
+
+## WP-04 fix — quiet-failed outcome and frameId mutation guard (QA FAIL BUILDER_FIX)
+
+- Parent: `e6d2e1c` · Fix for QA_REPORT WP-04 §5.1/§5.2. Files: `browser-extension/background.js`, `native-host/test/frame-ownership.test.js`, `native-host/test/extension-thin-host.test.js`, `docs/swarm/BUILD_LOG.md` (all inside the WP-04 MODIFY list).
+- Fix: the non-handoff fallback in `pausePageForLaunch` now records the actual `quietOtherMedia` result — `setLaunchHandoff({ tabPaused: quieted })` and returns `quieted ? "tab-paused" : "quiet-failed"` instead of unconditional `tab-paused`. The frame-0 guard test (`frame zero decides before siblings two and seven`) now also asserts every recorded `tabs.sendMessage` mutation (`playbackHandoff`, `mseStart`, `mseStop`, `mseChunk`, `quietOtherMedia`) carries a numeric integer `target.frameId` via `every(...)`. Added `records quiet-failed when the fallback quieting is refused`; the pre-existing no-handoff pause test now mocks an acknowledged quiet so its `tab-paused` expectation stays meaningful.
+- VERIFIED focused: frame-ownership 5 pass; extension-thin-host 132 pass. VERIFIED G: tokens:check, lint:js, lint:lua 0/18, lint:manifest exit 0; `npm test` 952 pass / 0 fail / 0 cancelled (LUA_BIN=luajit); `luajit -e "assert(loadfile('mpv-config/scripts/loading-screen.lua'))"` silent; `BRIDGE_V2_DEFAULT = false` unchanged. Live browser/physical display: needs maintainer.
+- Rollback: revert only this WP-04 fix commit on a clean branch after QA.
