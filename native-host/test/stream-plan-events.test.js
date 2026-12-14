@@ -1390,6 +1390,30 @@ describe("launchPlanned ladder", () => {
     await pending;
   });
 
+  it("fails EXTRACT_BUSY without a fallback spawn when the cancelled join has not exited", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const page = { kind: "page", url: pageUrl, frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    let spawned = 0;
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv",
+      spawn: () => { spawned++; return child; },
+      sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: () => {},
+      bridge: { takeWarm: async () => ({ state: "failed", code: "EXTRACT_BUSY", entry: null }) },
+      readPrewarm: () => assert.fail("EXTRACT_BUSY must not fall back to the sealed cache"),
+    });
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "EXTRACT_BUSY");
+    assert.equal(events.find((event) => event.event === "failed")?.code, "EXTRACT_BUSY");
+    assert.equal(spawned, 0, "no independent fallback player/extraction may start");
+  });
+
   it("uses a completed prewarm for its page only and keeps the extractor as fallback", async () => {
     const pageUrl = "https://youtu.be/abcdefghijk";
     const media = "https://video.googlevideo.com/videoplayback";

@@ -1983,6 +1983,13 @@ async function prewarmedPage(msg, validated, deps) {
       if ((taken.state === "hit" || taken.state === "joined") && taken.entry?.videoUrl) {
         cached = taken.entry;
       }
+      if (taken.code === "EXTRACT_BUSY") {
+        // The cancelled join's child did not exit within 400 ms, so no
+        // independent fallback extraction may overlap it.
+        const busyErr = new Error("EXTRACT_BUSY");
+        busyErr.code = "EXTRACT_BUSY";
+        throw busyErr;
+      }
       // miss/expired/failed: retain the existing sealed-cache/page route.
     }
     if (!cached) {
@@ -2007,7 +2014,10 @@ async function prewarmedPage(msg, validated, deps) {
     if (!direct || (cached.audioUrl && !direct.audioFiles.length)) return miss("plan-rejected");
     if (validated.intent.subs.length || validated.intent.pendingCaption) direct.subs = validated.intent.subs;
     return direct;
-  } catch { return miss("error"); }
+  } catch (err) {
+    if (err && err.code === "EXTRACT_BUSY") throw err;
+    return miss("error");
+  }
 }
 
 async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
@@ -2101,7 +2111,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let plan = null;
   let planSource = "probe";
   if (validated.ladder.length) {
-    const warm = await prewarmedPage(msg, validated, deps);
+    let warm = null;
+    try {
+      warm = await prewarmedPage(msg, validated, deps);
+    } catch (err) {
+      if (!err || err.code !== "EXTRACT_BUSY") throw err;
+      send("failed", { reason: "Resolver is still terminating.", code: "EXTRACT_BUSY" });
+      return { ok: false, code: "EXTRACT_BUSY", events, command: [] };
+    }
     const primary = warm || validated.ladder[0];
     const fallbacks = warm ? (cfg.pageRung === false ? [] : validated.ladder) : validated.ladder.slice(1);
     plan = { primary, fallbacks, reasons: [],

@@ -150,4 +150,41 @@ describe("resolve lease", () => {
     assert.equal(throttleCalls, 1);
     throttled.close();
   });
+
+  it("a resolver ignoring its signal fails EXTRACT_BUSY after the exit window", async () => {
+    let calls = 0;
+    let seenSignal = null;
+    const lease = createResolveLease({
+      now: () => 1000,
+      resolve: (_input, signal) => { calls++; seenSignal = signal; return new Promise(() => {}); },
+    });
+    await lease.start({ pageUrl: PAGE, selectedAudioTrack: null, height: 0, holderId: 1 });
+    const busy = await lease.take({ pageUrl: PAGE, height: 0, holderId: 1, selectedAudioTrack: null }, 20);
+    assert.equal(seenSignal.aborted, true);
+    assert.equal(busy.state, "failed");
+    assert.equal(busy.code, "EXTRACT_BUSY");
+    assert.equal(busy.entry, null);
+    assert.equal(calls, 1, "no independent fallback extraction may start");
+    lease.close();
+  });
+
+  it("a cancelled join that exits within 400 ms returns miss", async () => {
+    let calls = 0;
+    const lease = createResolveLease({
+      now: () => 1000,
+      resolve: (_input, signal) => {
+        calls++;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    });
+    await lease.start({ pageUrl: PAGE, selectedAudioTrack: null, height: 0, holderId: 1 });
+    const miss = await lease.take({ pageUrl: PAGE, height: 0, holderId: 1, selectedAudioTrack: null }, 20);
+    assert.equal(miss.state, "miss");
+    assert.equal(miss.code, undefined);
+    assert.equal(miss.entry, null);
+    assert.equal(calls, 1);
+    lease.close();
+  });
 });

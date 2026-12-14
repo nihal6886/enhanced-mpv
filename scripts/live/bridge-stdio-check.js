@@ -57,17 +57,27 @@ function defaultLeaseSpawnHost() {
     "const { createBridgePort } = require(" + portPath + ");",
     "const { createFramer, encodeMessage } = require(" + protocolPath + ");",
     "let resolveCalls = 0;",
+    "let activeResolvers = 0;",
     "const write = (obj) => process.stdout.write(encodeMessage(obj));",
     "const port = createBridgePort({ send: write, close: () => {}, now: Date.now,",
-    "  resolvePage: async () => { resolveCalls++; await new Promise((r) => setTimeout(r, 30));",
-    "    return { videoUrl: 'https://cdn.example.test/v.mp4', audioUrl: null, headers: {},",
-    "      audioHeaders: {}, subtitles: [], expiresAtMs: Date.now() + 60000 }; } });",
+    "  resolvePage: async () => { resolveCalls++; activeResolvers++;",
+    "    try { await new Promise((r) => setTimeout(r, 30));",
+    "      return { videoUrl: 'https://cdn.example.test/v.mp4', audioUrl: null, headers: {},",
+    "        audioHeaders: {}, subtitles: [], expiresAtMs: Date.now() + 60000 }; }",
+    "    finally { activeResolvers--; } } });",
     "const framer = createFramer(async (msg) => {",
     "  if (msg && msg.action === 'countResolve') { write({ count: resolveCalls }); return; }",
+    "  if (msg && msg.action === 'takeWarm') {",
+    "    const taken = await port.takeWarm({ pageUrl: msg.pageUrl, selectedAudioTrack: null,",
+    "      height: 0, holderId: msg.holderId == null ? 'shared' : String(msg.holderId) }, 1000);",
+    "    write({ claimId: msg.requestId, claimState: taken.state,",
+    "      claimCode: taken.code || null, hasEntry: Boolean(taken.entry && taken.entry.videoUrl) });",
+    "    return; }",
     "  await port.receive(msg);",
     "});",
     "process.stdin.on('data', (chunk) => framer.push(chunk));",
-    "process.stdin.on('end', () => { port.dispose(); process.exit(0); });",
+    "process.stdin.on('end', () => { port.dispose();",
+    "  write({ resolversOwned: activeResolvers }); process.exit(0); });",
   ].join("\n");
   return spawn(process.execPath, ["-e", script], {
     env: {
@@ -553,6 +563,20 @@ async function runCase(name, options = {}) {
         dispose();
         return { ok: false, code: "TIMEOUT" };
       }
+      const claimMessage = (requestId, holderId) => encodeMessage({
+        action: "takeWarm", requestId, holderId,
+        pageUrl: "https://www.youtube.com/watch?v=abcdefghijk",
+      });
+      child.stdin.write(claimMessage("lease-claim-1", 1));
+      if (!(await waitUntil(() => messages.some((m) => m && m.claimId === "lease-claim-1") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(claimMessage("lease-claim-2", 2));
+      if (!(await waitUntil(() => messages.some((m) => m && m.claimId === "lease-claim-2") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
       child.stdin.write(encodeMessage({ action: "dropWarm", requestId: "lease-d1", holderId: 1 }));
       child.stdin.write(encodeMessage({ action: "dropWarm", requestId: "lease-d2", holderId: 2 }));
       if (!(await waitUntil(() => replyFor("lease-d2") || exited, deadlineMs)) || deadlineExceeded()) {
@@ -567,6 +591,7 @@ async function runCase(name, options = {}) {
       } catch {
         // stdin already closed
       }
+      await waitUntil(() => messages.some((m) => m && typeof m.resolversOwned === "number") || exited, deadlineMs);
       if (!(await waitForExit())) {
         dispose();
         return { ok: false, code: "TIMEOUT" };
@@ -577,9 +602,15 @@ async function runCase(name, options = {}) {
       const w1 = replyFor("lease-w1");
       const w2 = replyFor("lease-w2");
       const w3 = replyFor("lease-w3");
+      const claim1 = messages.find((m) => m && m.claimId === "lease-claim-1");
+      const claim2 = messages.find((m) => m && m.claimId === "lease-claim-2");
+      const ownersAfterEof = messages.find((m) => m && typeof m.resolversOwned === "number");
       const claimOk = hello?.data?.features?.includes("resolve2") &&
         w1?.data?.state === "running" && w2?.data?.state === "running" &&
         w3?.data?.state === "ready" &&
+        claim1?.claimState === "hit" && claim1?.hasEntry === true &&
+        claim2?.claimState === "miss" &&
+        ownersAfterEof?.resolversOwned === 0 &&
         replyFor("lease-d1")?.ok === true && replyFor("lease-d2")?.ok === true &&
         gotCount && gotCount2 && counts.length >= 2 && counts.every((c) => c === 1) &&
         frameErrors === 0 && rawBytes === framedBytes;

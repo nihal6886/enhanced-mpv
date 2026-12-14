@@ -8,6 +8,7 @@
 
 const UNCLAIMED_TTL_MS = 30000;
 const EXPIRY_MARGIN_MS = 5000;
+const EXIT_CONFIRM_MS = 400;
 
 function audioKey(track) {
   if (!track || typeof track !== "object") return "default";
@@ -45,12 +46,36 @@ function createResolveLease(deps = {}) {
   let running = null;
   let ready = null;
   let failedKey = null;
+  let terminating = null;
 
   function abortRun(run) {
     generation += 1;
     if (running === run) running = null;
+    if (run.promise) {
+      terminating = run;
+      run.promise.then(() => { if (terminating === run) terminating = null; });
+    }
     try { run.controller?.abort(); } catch { /* already aborted */ }
     try { abortFn?.(run.controller?.signal); } catch { /* abort is best effort */ }
+  }
+
+  // A cancelled join's child may ignore its signal: no independent fallback
+  // may start until the resolver promise settles, and only within 400 ms.
+  // Uncertain termination answers EXTRACT_BUSY instead of a plain miss.
+  async function confirmExit(run) {
+    if (!run || !run.promise) return true;
+    let timer = null;
+    const exited = await Promise.race([
+      run.promise.then(() => true, () => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), EXIT_CONFIRM_MS); }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (exited && terminating === run) terminating = null;
+    return exited;
+  }
+
+  function busy() {
+    return { state: "failed", code: "EXTRACT_BUSY", entry: null };
   }
 
   function start(input) {
@@ -115,7 +140,10 @@ function createResolveLease(deps = {}) {
       return { state: "hit", entry };
     }
     if (failedKey === key) return { state: "failed", entry: null };
-    if (!running || running.key !== key) return { state: "miss", entry: null };
+    if (!running || running.key !== key) {
+      if (terminating && !(await confirmExit(terminating))) return busy();
+      return { state: "miss", entry: null };
+    }
     running.subscribers.add(holder);
     const run = running;
     const timeoutMs = Number.isFinite(Number(ms)) && Number(ms) > 0 ? Number(ms) : 8500;
@@ -127,7 +155,10 @@ function createResolveLease(deps = {}) {
     if (timer) clearTimeout(timer);
     if (timedOut) {
       run.subscribers.delete(holder);
-      if (!run.subscribers.size && running === run) abortRun(run);
+      if (!run.subscribers.size && running === run) {
+        abortRun(run);
+        if (!(await confirmExit(run))) return busy();
+      }
       return { state: "miss", entry: null };
     }
     if (ready && ready.key === key) {
@@ -157,13 +188,8 @@ function createResolveLease(deps = {}) {
   }
 
   function close() {
-    generation += 1;
-    if (running) {
-      const run = running;
-      running = null;
-      try { run.controller?.abort(); } catch { /* already aborted */ }
-      try { abortFn?.(run.controller?.signal); } catch { /* best effort */ }
-    }
+    if (running) abortRun(running);
+    else generation += 1;
     ready = null;
     failedKey = null;
   }
