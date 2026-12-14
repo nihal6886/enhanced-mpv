@@ -35,6 +35,7 @@ const LATE_SUBTITLE_SESSION_MS = 18000;
 const lateSubtitleSessions = new Map();
 const { createAudioRelays } = require("./audio-relays");
 const { createHandoffSession } = require("./handoff-session");
+const { createReadiness } = require("./readiness");
 const handoffSessions = new Map();
 const captionReads = new Map();
 
@@ -2914,7 +2915,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0",
         ENHANCED_MPV_HANDOFF_LOADER: loader ? "1" : "0",
         ENHANCED_MPV_HANDOFF_PAUSED: pausedHandoff && !feeder && !loader ? "1" : "0",
-        ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0", ENHANCED_MPV_HANDOFF_RUNGS: [...handoffRungs].join(",") },
+        ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0", ENHANCED_MPV_HANDOFF_RUNGS: [...handoffRungs].join(","),
+        ENHANCED_MPV_READY_V2: handoff && msg.bridge?.version === 2 ? "1" : "0" },
     });
   } catch {
     stopAudioRelays();
@@ -2929,6 +2931,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let registered = false;
   let forgotPlayer;
   let plannedSession = deps.ipcSession || null;
+  // WP-16: negotiated-handoff readiness gate, created in the loaded task
+  // below. Declared before the exit handler can fire (releaseOwned reads it).
+  let readinessGate = null;
+  let readyApproved = false;
+  let heldHandoffOffer = null;
+  let readyFailureSent = false;
   const earlyOutput = [];
   const earlyStdoutSink = (chunk) => earlyOutput.push(["stdout", chunk]);
   const earlyStderrSink = (chunk) => earlyOutput.push(["stderr", chunk]);
@@ -2944,6 +2952,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }, deps).catch(() => {});
   };
   const releaseOwned = () => {
+    readinessGate?.close();
     handoffSessions.get(plannedId)?.close();
     handoffSessions.delete(plannedId);
     if (childExited) return;
@@ -3129,11 +3138,18 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   // computed from this instead of being inferred from the plan alone.
   const handleMarker = (marker) => {
     if (!marker || typeof marker !== "object") return;
-    if (handoff && marker.event === "handoff") {
+    if (marker.event === "readiness") {
+      if (readinessGate?.onMarker(marker)) send("readiness", marker);
+    } else if (handoff && marker.event === "handoff") {
       if (marker.stage === "return" && !handoffSessions.get(plannedId)?.requestReturn()) return;
       if (marker.stage === "committed") {
         handoffSessions.get(plannedId)?.markCommitted();
         sendTrace("revealed");
+      }
+      if ((marker.stage === "position" || marker.stage === "unlocked") &&
+          readinessGate && !readyApproved) {
+        heldHandoffOffer = marker;
+        return;
       }
       send("handoff", marker);
     } else if (marker.event === "first-frame") emitFirstFrame(marker.ms);
@@ -3357,14 +3373,76 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     try {
       const startSeconds = planEntryStartSeconds(plan.primary);
       const needsSeek = startSeconds > 0 && isHlsEntry(plan.primary);
-      if (!needsSeek && !plan.subs?.length) return;
+      const readyV2 = handoff && msg.bridge?.version === 2;
+      if (!needsSeek && !plan.subs?.length && !readyV2) return;
       const loaded = await getFileLoadedPromise();
       if (!loaded) return;
       sendTrace("loaded");
+      // WP-16: arm readiness after file-loaded and before any deferred seek.
+      // Primary split audio (already prepared before spawn) attaches in
+      // parallel below; embedded audio skips the audio-add entirely.
+      let readyTask = null;
+      if (readyV2) {
+        const readySend = (command) => loaded.ipcSession &&
+            typeof loaded.ipcSession.send === "function"
+          ? loaded.ipcSession.send(command, 650)
+          : (deps.sendIpc || sendIpc)(command, ipcPipe, 650);
+        readinessGate = createReadiness({
+          scope: loaded.loadScope || loaded.ipcSession || null, send: readySend,
+        });
+        const cur = loaded.ipcSession && typeof loaded.ipcSession.currentLoad === "function"
+          ? loaded.ipcSession.currentLoad() : null;
+        const armed = await readinessGate.arm(
+          Number.isSafeInteger(cur?.generation) ? cur.generation : 1,
+          Number.isSafeInteger(cur?.id) ? cur.id : 1,
+          {
+            target: startSeconds,
+            audio: Boolean(plan.primary.audioFiles?.length) ||
+              Boolean(isSynthesizedEntry(plan.primary) &&
+                (plan.primary.embeddedAudioUrls?.length || plan.primary.embeddedAudio)) ||
+              plan.primary.hasAudio === true || plan.primary.isMuxedMaster === true,
+            seek: needsSeek,
+          });
+        readyTask = (async () => {
+          if (!armed || !(await readinessGate.waitArmed(300))) {
+            if (currentRung === 0 && !readyFailureSent) {
+              readyFailureSent = true;
+              send("failed", { code: "SCRIPT_MISMATCH",
+                reason: "The player script did not confirm readiness." });
+              handoffSessions.get(plannedId)?.cancel();
+            }
+            return { ok: false, code: "SCRIPT_MISMATCH" };
+          }
+          const outcome = await readinessGate.wait(3000);
+          if (!outcome.ok) {
+            if (currentRung === 0 && !readyFailureSent) {
+              readyFailureSent = true;
+              send("failed", { code: outcome.code,
+                reason: "Playback did not become ready." });
+              handoffSessions.get(plannedId)?.cancel();
+            }
+            return outcome;
+          }
+          readyApproved = true;
+          await readySend(["script-message", "enhanced-mpv-ready-approved"]).catch(() => {});
+          if (heldHandoffOffer) {
+            const held = heldHandoffOffer;
+            heldHandoffOffer = null;
+            send("handoff", held);
+          }
+          return outcome;
+        })();
+      }
       const seekTask = (async () => {
         if (!needsSeek) return { sought: false };
+        if (readyTask && readinessGate && !(await readinessGate.waitArmed(300))) {
+          return { sought: false, reason: "script-mismatch" };
+        }
         sendTrace("seekSent");
         const result = await seekPlannedHlsStart(plan.primary, ipcPipe, loaded);
+        if (result?.sought && readinessGate) {
+          await readinessGate.noteSeekSent().catch(() => {});
+        }
         sendTrace("seekSettled", result?.sought ? "OK" : "UNAVAILABLE");
         return result;
       })();
@@ -3381,6 +3459,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         sendTrace("captionReady");
         appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
       }
+      if (readyTask) await readyTask;
     } catch (error) {
       loadFailure = error;
       appendLaunchLog("[" + new Date().toISOString() + "] planned load task failed: " +

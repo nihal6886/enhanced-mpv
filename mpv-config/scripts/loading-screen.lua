@@ -65,6 +65,9 @@ local timer, started, minimum_visible_until, max_visible_deadline
 local arm_cold
 local browser_startup = os.getenv("ENHANCED_MPV_HANDOFF") == "1"
     and os.getenv("ENHANCED_MPV_HANDOFF_LOADER") ~= "1"
+-- WP-16: while readiness is pending the overlay stays up; the host approval
+-- (after bridge-ready reports ready) is what lets the frame fade begin.
+local ready_v2_pending = os.getenv("ENHANCED_MPV_READY_V2") == "1"
 -- Forward-declared: frame_arrived() runs before the helpers are defined below.
 local restore_titlebar
 local start_file_seen = false
@@ -705,7 +708,8 @@ local function tick(now)
     end
     local dt = CORE.frame_dt(now, last_time, 0.05)
     last_time = now
-    if current_frame_ready and not fade_started and now >= (minimum_visible_until or 0) then
+    if current_frame_ready and not ready_v2_pending and not fade_started
+        and now >= (minimum_visible_until or 0) then
         set_progress(99)
         fade_started = now
         restore_titlebar()
@@ -970,6 +974,9 @@ mp.register_script_message("loading-screen-status", function(status)
     update_titlebar_stage()
 end)
 mp.register_script_message("handoff-reveal", function() browser_startup = false end)
+mp.register_script_message("enhanced-mpv-ready-approved", function()
+    ready_v2_pending = false
+end)
 mp.register_script_message("handoff-loader", function()
     if not browser_startup then return end
     browser_startup = false

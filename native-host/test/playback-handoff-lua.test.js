@@ -19,6 +19,11 @@ test("a paused handoff offers its first ready frame, not a live position", () =>
   // A page that is still playing keeps the advancing-position offer and the
   // in-place alignment correction.
   assert.match(source, /elseif ready and pts and previous and pts > previous then/);
+  assert.match(source, /emit_offer\(\{ stage = "position", position = pts, advancing = true \}\)/);
+  // WP-16: under readiness V2 the offer waits for the host approval.
+  assert.match(source, /local ready_v2 = os\.getenv\("ENHANCED_MPV_READY_V2"\) == "1"/);
+  assert.match(source, /if ready_v2 and not ready_approved then pending_offer = data; return end/);
+  assert.match(source, /mp\.register_script_message\("enhanced-mpv-ready-approved"/);
   assert.match(source, /elseif op == "commit" or op == "loader" then/);
   // The reveal itself still comes only from an accepted commit/loader op.
   assert.match(source, /mp\.set_property_native\("window-minimized", false\)/);

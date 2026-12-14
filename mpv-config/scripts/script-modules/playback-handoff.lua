@@ -23,6 +23,23 @@ function M.start(mp, emit)
     return loaded and item and item.id == entry
   end
   local feeder = os.getenv("ENHANCED_MPV_HANDOFF_FEEDER") == "1"
+  -- WP-16: with readiness V2 the position/unlocked offer (and the reveal
+  -- itself) waits for the host's approval after bridge-ready reports ready.
+  -- The loader deadline and time-pos alone never override that gate.
+  local ready_v2 = os.getenv("ENHANCED_MPV_READY_V2") == "1"
+  local ready_approved, pending_offer = false, nil
+  local function emit_offer(data)
+    if ready_v2 and not ready_approved then pending_offer = data; return end
+    emit("handoff", data)
+  end
+  mp.register_script_message("enhanced-mpv-ready-approved", function()
+    ready_approved = true
+    if pending_offer then
+      local offer = pending_offer
+      pending_offer = nil
+      emit("handoff", offer)
+    end
+  end)
   local loader = os.getenv("ENHANCED_MPV_HANDOFF_LOADER") == "1"
   -- The page answered the pause before the spawn, so no live position is coming.
   -- Offer the first ready frame instead of waiting for an advancing time-pos.
@@ -44,10 +61,10 @@ function M.start(mp, emit)
       and not mp.get_property_native("pause")
     if loader or (held and ready) or mp.get_time() >= deadline then
       offered = true
-      emit("handoff", { stage = "unlocked" })
+      emit_offer({ stage = "unlocked" })
     elseif ready and pts and previous and pts > previous then
       offered = true
-      emit("handoff", { stage = "position", position = pts, advancing = true })
+      emit_offer({ stage = "position", position = pts, advancing = true })
     else
       sample_timer = mp.add_timeout(0.008, function() sample(epoch, ready and pts or nil, deadline) end)
     end
@@ -136,7 +153,11 @@ function M.start(mp, emit)
       local pts = mp.get_property_number("time-pos")
       if op == "commit" and (mp.get_property_native("seeking") or mp.get_property_native("core-idle")
         or mp.get_property_native("pause") or not pts or math.abs(pts - target) > 0.45) then
-        emit("handoff", { stage = "unlocked" })
+        emit_offer({ stage = "unlocked" })
+        return
+      end
+      if ready_v2 and not ready_approved then
+        emit_offer({ stage = "unlocked" })
         return
       end
       if op == "loader" and not loader then mp.commandv("script-message", "handoff-loader") end

@@ -120,7 +120,7 @@ async function readExact(stream, n) {
 
 // Card S4a: launch-port events. The host emits these on the connectNative port;
 // they carry no header values, cookies or tokens.
-const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage"]);
+const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage", "readiness"]);
 const BRIDGE_STAGES = new Set([
   "received", "plan", "spawn", "loaded", "seekSent", "seekSettled", "audioReady",
   "captionReady", "motion", "revealed", "ended", "renewal",
@@ -134,6 +134,7 @@ const BRIDGE_STAGE_CODES = new Set([
   "HOST_TIMEOUT", "HOST_ERROR", "DRM", "EXPIRED",
   "RENEWED", "INDEX_MISS", "PARENT_EXPIRED", "TIMELINE_CHANGED", "RENEW_DENIED",
   "UPSTREAM_FAILED",
+  "AUDIO_MISSING", "SEEK_UNSETTLED", "NO_MOTION", "SCRIPT_MISMATCH",
 ]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
@@ -251,6 +252,16 @@ function sanitizeEvent(event, options = {}) {
       if (event.advancing === true) out.advancing = true;
       if (event.stage === "return" && Number.isFinite(event.rate) && event.rate > 0 && event.rate <= 16) out.rate = event.rate;
     }
+  } else if (name === "readiness") {
+    // WP-16: sanitized marks only — epoch/entry identity, one stage, one
+    // position. Nothing else from the Lua marker survives.
+    if (!["armed", "motion", "audioReady", "ready", "timeout"].includes(event.stage)) return null;
+    if (!Number.isFinite(event.epoch) || !Number.isFinite(event.entryId)) return null;
+    if (!Number.isFinite(event.position) || event.position < 0) return null;
+    out.epoch = Math.trunc(Number(event.epoch));
+    out.entryId = Math.trunc(Number(event.entryId));
+    out.stage = event.stage;
+    out.position = Number(event.position);
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);
   } else if (name === "failover") {
