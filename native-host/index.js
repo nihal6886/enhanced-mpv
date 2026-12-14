@@ -8,6 +8,7 @@ const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan,
 const { createBridgePort } = require("./bridge-port");
 const { createTrace } = require("./bridge-trace");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
+const { createMemoryMaster } = require("./memory-master");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
 const players = require("./players");
@@ -728,7 +729,24 @@ const STALL = Symbol("plan-no-frame");
 // os.tmpdir(). Keep every file this host creates in one registry so a process
 // exit or a retired planned player removes it even if the TTL timer never runs.
 const synthesizedMasterFiles = new Set();
+const liveMemoryMasters = new Set();
 let synthesizedMasterExitHookInstalled = false;
+
+async function publishMemoryMaster(entry, deps = {}, handles = null) {
+  const spec = entry && entry.masterSpec;
+  if (!spec) return null;
+  const create = deps.createMemoryMaster || createMemoryMaster;
+  const handle = await create({ lines: spec.lines, children: spec.children });
+  if (handles) handles.push(handle);
+  if (handle) liveMemoryMasters.add(handle);
+  return handle;
+}
+
+function closeMemoryMaster(handle) {
+  if (!handle) return;
+  liveMemoryMasters.delete(handle);
+  try { handle.close(); } catch { /* already closed */ }
+}
 
 function unlinkSynthesizedMaster(localPath) {
   try { fs.unlinkSync(localPath); } catch { /* already gone */ }
@@ -737,6 +755,7 @@ function unlinkSynthesizedMaster(localPath) {
 function cleanupSynthesizedMasters() {
   for (const localPath of synthesizedMasterFiles) unlinkSynthesizedMaster(localPath);
   synthesizedMasterFiles.clear();
+  for (const handle of [...liveMemoryMasters]) closeMemoryMaster(handle);
 }
 
 function registerSynthesizedMasterCleanup(localPath, ttlMs) {
@@ -2140,6 +2159,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       verifiedPrimary: cfg.verifiedPrimary !== false,
       verifySegmentFetch: cfg.verifySegmentFetch !== false,
       synthesizedMasterTtlMs: cfg.synthesizedMasterTtlMs,
+      // V2 synthesis publishes through the memory master, never a tmp file.
+      memoryMaster: Boolean(msg.bridge && msg.bridge.attemptId),
       originStrategy: strategy,
       ...(deps.planOptions || {}),
       prepared,
@@ -2154,6 +2175,38 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
     if (plan && Array.isArray(plan.probes) && plan.probes.some((result) => result && result.probeSkipped)) {
       planSource = "signed";
+    }
+  }
+  // Publish host-private memory masters before the playable check below:
+  // their entry URL only exists once the listener is up. A failed
+  // publication keeps the original validated source with scoped audio, or
+  // fails closed with MASTER_UNAVAILABLE when no safe source remains.
+  const memoryHandles = [];
+  if (plan && plan.primary) {
+    let publicationFailed = false;
+    for (const entry of [plan.primary, ...(plan.fallbacks || [])]) {
+      if (!entry || !entry.masterSpec || entry.localPath || entry.url) continue;
+      try {
+        const handle = await publishMemoryMaster(entry, deps, memoryHandles);
+        entry.memoryHandle = handle;
+        entry.url = handle ? handle.url : null;
+      } catch {
+        const sourceUrl = entry.sourceUrl || entry.effectiveUrl;
+        if (sourceUrl && isSafeUrl(sourceUrl)) {
+          entry.kind = "hls-media";
+          entry.url = sourceUrl;
+          delete entry.masterSpec;
+          delete entry.sensitiveMaster;
+        } else {
+          publicationFailed = true;
+        }
+      }
+      if (publicationFailed) break;
+    }
+    if (publicationFailed) {
+      for (const handle of memoryHandles.splice(0)) closeMemoryMaster(handle);
+      send("failed", { reason: "Synthesized master unavailable.", code: "MASTER_UNAVAILABLE" });
+      return { ok: false, error: "Synthesized master unavailable.", code: "MASTER_UNAVAILABLE", events, command: [] };
     }
   }
   appendLaunchLog("[" + new Date().toISOString() + "] plan decision source=" + planSource +
@@ -2357,6 +2410,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         : false;
       if (rewritten) {
         primaryRelayToken = match[1];
+      } else if (match && plan.primary.masterSpec) {
+        // The memory master published above swaps its exact video child for
+        // the host-produced relay endpoint before anything serves it.
+        const handle = plan.primary.memoryHandle;
+        if (handle && handle.replace(0, String(relayedUrl))) {
+          primaryRelayToken = match[1];
+        } else {
+          try { (deps.stopRelay || relay.stopRelay)(match[1]); } catch { /* already closed */ }
+        }
       } else if (match) {
         // The master never referenced its source: do not leave a relay running
         // that nothing will fetch.
@@ -2393,7 +2455,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   for (const localPath of synthesizedPaths) {
     registerSynthesizedMasterCleanup(localPath, cfg.synthesizedMasterTtlMs);
   }
-  const releaseSynthesized = () => releaseSynthesizedMasters(synthesizedPaths);
+  const releaseSynthesized = () => {
+    releaseSynthesizedMasters(synthesizedPaths);
+    for (const handle of memoryHandles.splice(0)) closeMemoryMaster(handle);
+  };
 
   const mpvBin = (deps.findMpv || findMpv)();
   if (!mpvBin) {

@@ -1347,13 +1347,34 @@ function sweepSynthesizedMasters(options = {}) {
   return removed;
 }
 
-// No real master playlist exists, but the capture carries a video media
-// playlist plus split audio / WebVTT subtitle tracks. HLS has no other way to
-// bind those renditions to one stream, so write a small master into the OS temp
-// dir. `manifestText` is the body verifyCandidate already fetched: writing the
-// local file never makes a second HTTP request. Returns null (and leaves the
-// ladder untouched) when a real master is present or there is nothing to pair.
-function synthesizeMaster(entry, intent = {}, options = {}) {
+function relayShapedLoopback(raw) {
+  try {
+    const parsed = new URL(raw);
+    return (parsed.hostname === "127.0.0.1" || parsed.hostname === "::1" || parsed.hostname === "localhost") &&
+      /^\/[0-9a-f]{16,}\//i.test(parsed.pathname);
+  } catch { return false; }
+}
+
+function hasSensitiveHeaderNames(headers) {
+  return Boolean(headers && typeof headers === "object" && Object.keys(headers)
+    .some((name) => /^(?:cookie|authorization|proxy-authorization)$/i.test(String(name))));
+}
+
+// Nonpublic child material must never be written to a disk master: relay
+// endpoints and credentialed headers route through the memory master.
+function isSensitiveMasterMaterial(entry, childUrls) {
+  if (hasSensitiveHeaderNames(entry && entry.headers)) return true;
+  if (entry && Array.isArray(entry.audioFiles) &&
+      entry.audioFiles.some((audio) => hasSensitiveHeaderNames(audio && audio.headers))) return true;
+  if (entry && Array.isArray(entry.subs) &&
+      entry.subs.some((sub) => hasSensitiveHeaderNames(sub && sub.headers))) return true;
+  return (childUrls || []).some(relayShapedLoopback);
+}
+
+// Pure render (WP-11): builds the master text and host-private spec without
+// touching the filesystem. Returns null when a real master is present or
+// there is nothing to pair.
+function renderMaster(entry, intent = {}, options = {}) {
   if (!entry || !entry.url || !isSafeUrl(entry.url)) return null;
   const entryKind = String(entry.kind || "").toLowerCase();
   if (entryKind === "hls-master" || entryKind === "hls-synthesized") return null;
@@ -1404,17 +1425,13 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   const streamAttrs = ["BANDWIDTH=" + bandwidth];
   if (audio.length) streamAttrs.push('AUDIO="aud"');
   if (subtitleRenditions.length) streamAttrs.push('SUBTITLES="subs"');
+  const videoLine = lines.length + 1;
   lines.push("#EXT-X-STREAM-INF:" + streamAttrs.join(","), videoUri, "");
 
-  const localPath = synthesizedMasterPath();
-  try {
-    fs.writeFileSync(localPath, lines.join("\n"), "utf8");
-  } catch {
-    return null;
-  }
-  const ttlMs = Number.isFinite(Number(options.synthesizedMasterTtlMs))
-    ? Number(options.synthesizedMasterTtlMs) : SYNTHESIZED_MASTER_TTL_MS;
-  scheduleSynthesizedMasterCleanup(localPath, ttlMs);
+  const children = [videoUri, ...audio.map((item) => item.url),
+    ...subtitleRenditions.map((item) => item.url)];
+  const sensitive = options.memoryMaster === true ||
+    isSensitiveMasterMaterial(entry, children);
   // The winning video candidate is the authority for the request headers that
   // authenticate its own playlist. Copy them onto the generated master even if
   // the entry that reached synthesis carried none, so index.js can promote
@@ -1422,10 +1439,11 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   const fallbackHeaders = options.headers || headerFallbackForEntry(entry, intent);
   const title = mediaDisplayTitle(entry.title) || mediaDisplayTitle(intent.title);
   return {
+    lines,
+    videoLine,
+    children,
+    sensitive,
     ...(title ? { title } : {}),
-    url: localPath,
-    localPath,
-    kind: "hls-synthesized",
     sourceUrl: entry.sourceUrl || entry.url,
     effectiveUrl: entry.url,
     headers: mergeRequestHeaders(entry.headers, fallbackHeaders),
@@ -1441,7 +1459,7 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
     })),
     // Raw sidecars stay here for sub-add; only .m3u8 renditions are embedded.
     subs: sidecars,
-    // What the written master actually embedded. The host trusts the kind alone
+    // What the rendered master actually embeds. The host trusts the kind alone
     // only when this list is non-empty; a video-only master must still be
     // repaired over IPC instead of launching silent.
     embeddedAudioUrls: audio.map((item) => item.url),
@@ -1449,6 +1467,40 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
     // The wrapped playlist still carries SSAI ad segments; the relay rewrite is
     // what strips them once this master is routed through it.
     ...(hasSsaiAdMarkers(manifestText) ? { ssaiAds: true } : {}),
+  };
+}
+
+// Publication (WP-11): sensitive or explicitly memory-routed synthesis
+// returns a host-private masterSpec with no filesystem write at all; clean
+// legacy fixtures keep the tmpdir file shape and TTL cleanup.
+function synthesizeMaster(entry, intent = {}, options = {}) {
+  const rendered = renderMaster(entry, intent, options);
+  if (!rendered) return null;
+  const { lines, videoLine, children, sensitive, ...fields } = rendered;
+  if (sensitive) {
+    return {
+      ...fields,
+      url: null,
+      localPath: null,
+      kind: "hls-synthesized",
+      sensitiveMaster: true,
+      masterSpec: { lines, videoLine, children, sensitive: true },
+    };
+  }
+  const localPath = synthesizedMasterPath();
+  try {
+    fs.writeFileSync(localPath, lines.join("\n"), "utf8");
+  } catch {
+    return null;
+  }
+  const ttlMs = Number.isFinite(Number(options.synthesizedMasterTtlMs))
+    ? Number(options.synthesizedMasterTtlMs) : SYNTHESIZED_MASTER_TTL_MS;
+  scheduleSynthesizedMasterCleanup(localPath, ttlMs);
+  return {
+    ...fields,
+    url: localPath,
+    localPath,
+    kind: "hls-synthesized",
   };
 }
 
@@ -1937,6 +1989,7 @@ module.exports = {
   previewGate,
   readHlsMedia,
   synthesizeMaster,
+  renderMaster,
   sweepSynthesizedMasters,
   buildPlan,
   pickReady,
