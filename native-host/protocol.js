@@ -425,6 +425,28 @@ function validateLaunchPlan(msg, options = {}) {
       liveBoosted: raw.liveBoosted === true,
       verified: raw.verified === true,
       ...(cleanEvidence(raw.evidence) ? { evidence: cleanEvidence(raw.evidence) } : {}),
+      ...(raw.readEvidence && typeof raw.readEvidence === "object" &&
+        Number.isInteger(Number(raw.readEvidence.fullResponses)) && Number(raw.readEvidence.fullResponses) >= 0 &&
+        Number.isInteger(Number(raw.readEvidence.ageMs)) && Number(raw.readEvidence.ageMs) >= 0
+        ? {
+          readEvidence: {
+            fullResponses: Number(raw.readEvidence.fullResponses),
+            complete: raw.readEvidence.complete === true,
+            ageMs: Number(raw.readEvidence.ageMs),
+          },
+        } : {}),
+      ...(Array.isArray(raw.childReads) ? {
+        childReads: raw.childReads.slice(0, 2).filter((child) =>
+          child && typeof child.url === "string" && child.url && isSafePlanUrl(child.url, urlPolicy) &&
+          Number.isInteger(Number(child.fullResponses)) && Number(child.fullResponses) >= 0 &&
+          Number.isInteger(Number(child.ageMs)) && Number(child.ageMs) >= 0)
+          .map((child) => ({
+            url: String(child.url),
+            fullResponses: Number(child.fullResponses),
+            complete: child.complete === true,
+            ageMs: Number(child.ageMs),
+          })),
+      } : {}),
     };
   };
 

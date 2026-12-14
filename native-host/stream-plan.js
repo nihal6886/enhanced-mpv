@@ -19,6 +19,7 @@ const PROBE_TIMEOUT_MS = 1500;
 const VERIFY_TIMEOUT_MS = 1000;
 const RACE_BUDGET_MS = 400;
 const { raceProbes, isAudioOnlyResult, SCORE_GRACE_MS } = require("./probe-race");
+const { classifyRead, createReadBudget, budgetKeyFor } = require("./read-policy");
 const MAX_CANDIDATES = 3;
 const MAX_LADDER_RUNGS = 3;
 const PROBE_RANGE_BYTES = 1024;      // first attempt: Range bytes=0-1023
@@ -350,6 +351,18 @@ async function probeCandidate(candidate, options = {}) {
   if (!isSafePlanUrl(url, { allowLoopback: options.allowLoopback === true })) return fail("unsafe URL");
   if (isInitSegmentUrl(url)) return fail("init segment");
   if (isSegmentCandidate(candidate)) return fail("media segment");
+  if (options.speculative === true) {
+    const cls = classifyRead(candidate, {
+      now: options.now, explicit: false, allowLoopback: options.allowLoopback === true,
+    });
+    if (cls !== "repeatable" && cls !== "captured") return fail("read policy");
+  }
+  if (options.readBudget &&
+      !options.readBudget.take(budgetKeyFor(candidate, {
+        route: options.route, qualityEpoch: options.qualityEpoch,
+      }))) {
+    return fail("read budget");
+  }
   const fetchImpl = options.fetch || globalThis.fetch;
   const baseHeaders = headerMap(candidate.headers);
   const manifestRequest = isManifestUrl(url);
@@ -575,7 +588,7 @@ function manifestResultFromBody(candidate, options = {}) {
   const body = candidate && typeof candidate.manifestBody === "string" ? candidate.manifestBody : "";
   const url = candidate && candidate.url;
   const allowLoopback = options.allowLoopback === true;
-  if (!body || !isSafePlanUrl(url, { allowLoopback })) return null;
+  if (!body || Buffer.byteLength(body, "utf8") > 262144 || !isSafePlanUrl(url, { allowLoopback })) return null;
   const trimmed = body.replace(/^\uFEFF/, "").trimStart();
   const startedAt = Date.now();
   if (/^#EXTM3U/i.test(trimmed)) {
@@ -611,8 +624,8 @@ function manifestResultFromBody(candidate, options = {}) {
       completedAt: Date.now(),
     };
   }
-  if (/^<MPD\b/i.test(trimmed)) {
-    const drm = /<ContentProtection\b/i.test(body);
+  if (/<MPD[\s/>]/i.test(trimmed.slice(0, 1024))) {
+    const drm = drmInDash(body);
     if (drm) {
       return {
         candidate,
@@ -1603,18 +1616,32 @@ function pickReady(intent, prefs = {}) {
 }
 
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
+  const ownBudget = !options.readBudget;
+  const budget = options.readBudget || createReadBudget(options.now);
+  const innerOptions = ownBudget ? { ...options, readBudget: budget } : options;
+  try {
+    return await buildPlanInner(intent, prefs, innerOptions);
+  } finally {
+    if (ownBudget) budget.close();
+  }
+}
+
+async function buildPlanInner(intent = {}, prefs = {}, options = {}) {
   // Prepared results (fresh prepare-cache entries) replace the probe race; they
   // are not a separate plan. Everything below builds the ladder identically.
   const prepared = Array.isArray(options.prepared) ? options.prepared.filter(Boolean) : [];
   const candidates = Array.isArray(intent.candidates) ? intent.candidates : [];
-  const browserManifest = prepared.length === 0 && typeof options.probe !== "function" &&
+  const browserManifest = typeof options.probe !== "function" &&
     candidates[0] && candidates[0].manifestBody
     ? manifestResultFromBody(candidates[0], options)
     : null;
-  const skipSignedProbe = prepared.length === 0 && !browserManifest &&
+  // A complete current browser capture defeats mismatched prepared metadata.
+  const usePrepared = prepared.length > 0 &&
+    !(browserManifest?.ok && prepared[0]?.candidate?.url !== candidates[0]?.url);
+  const skipSignedProbe = !usePrepared && !browserManifest &&
     (options.verifiedPrimary === false || options.verifySegmentFetch === false) &&
     isSignedManifestCandidate(candidates[0]);
-  const skipLiveDirectProbe = prepared.length === 0 && !browserManifest &&
+  const skipLiveDirectProbe = !usePrepared && !browserManifest &&
     options.verifiedPrimary !== false && isLiveDirectCandidate(candidates[0]);
   // A captured manifest proves that rung only. Verify the other captured
   // split-video rungs in the same bounded race, leaving audio for pairing.
@@ -1642,7 +1669,7 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   } : null;
   const race = readyResult
     ? { results: [readyResult], winner: readyResult, elapsedMs: 0 }
-    : prepared.length
+    : usePrepared
     ? { results: prepared.slice(), winner: prepared[0] }
     : browserManifest && probePool.length === 1
       ? { results: [browserManifest], winner: browserManifest.ok ? browserManifest : null, elapsedMs: 0 }
@@ -1681,7 +1708,8 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   if (!winner) return failPlan();
   const ordered = orderLadder(winner, playable);
   const variantReads = { verified: new Map(), pending: new Map() };
-  if (!options.probe && (!options.fetchImpl || options.fetchImpl === (options.fetch || globalThis.fetch))) {
+  if (!options.probe && (!options.fetchImpl || options.fetchImpl === (options.fetch || globalThis.fetch)) &&
+      !(options.readBudget && options.readBudget.left() <= 0)) {
     for (const result of ordered) {
       const fetched = result.fetchedVariant;
       if (!result.segmentVerified || !reusableVariant(fetched?.parsed) || previewGate(fetched, intent) ||

@@ -62,6 +62,17 @@
 - VERIFIED G: tokens:check, lint:js, lint:lua 0/18, lint:manifest exit 0; `npm test` 946 pass / 0 fail / 0 cancelled (LUA_BIN=luajit); luajit loadfile + `-bl` 18 clean; `git diff --check` clean.
 - VERIFIED L: smoke/disconnect PASS; playback-handoff exit 0 (5 labels); browser-roundtrip 9 routes exit 0 finite returnFrameMs; `popup-rescan-check.js` exit 0 all four scales issues:[]. Physical browser/display: needs maintainer.
 - Rollback: revert only this WP commit on a clean branch after QA.
+- Completion: commit `d2e8954e8218bb6ea39d52ab0a3b981adf0f4b8f` (`WP-09 Take the shortest evidence-backed click path`, parent `6881ce7`). Administrative update kept for the next authorized commit.
+
+## WP-10 — Choose one consuming path per resource
+
+- Parent: `d2e8954` · Branch: `architecture/v1.9.0-swarm-spec` · Commit SHA: recorded in the next ledger entry after it exists. This entry also commits the WP-09 Completion entry above.
+- Files: `scripts/live/stream-plan-check.js`, `browser-extension/background.js`, `native-host/protocol.js`, `native-host/stream-plan.js`, `native-host/prepare-cache.js`, `native-host/read-policy.js`, `native-host/test/read-policy.test.js`, `docs/swarm/BUILD_LOG.md`, `docs/PROGRESS.md` (updated on disk; local-only/git-excluded, not staged). `native-host/index.js`, `native-host/probe-race.js`, `native-host/hls-manifest.js`, `stream-plan.test.js`, `stream-plan-verified-primary.test.js`, `split-audio-race.test.js` needed no change.
+- Contract: `classifyRead(candidate,{now,explicit,consumed})` → blocked|captured|consume|repeatable (safe-URL/expiry/DRM/preview/exhausted blocked first; complete captured bodies captured; repeatable only with 2+ complete responses in 30 s, no sensitive headers, known non-signed expiry); `readEvidence`/`childReads` (at most 2) sanitized through cleanCandidate and protocol entry. `createReadBudget(now,signal)` → take/left/close with exact key (bucket,URL,range,normalized headers,route,qualityEpoch), 350 ms from buildPlan entry, 3 video + 2 audio maximum, one read per key, closed in finally via the buildPlan wrapper. Speculative prepare probes only repeatable/captured candidates; complete browser manifests (XML-decl/BOM-aware MPD via drmInDash, 256 KiB cap) defeat mismatched prepared metadata; variant prefetch capped by budget left(). Live stream-plan-check passes `{allowLoopback:true}` as buildPlan third argument for both fixture inputs only.
+- VERIFIED focused: `node --require ./native-host/test/setup-config-dir.js --test native-host/test/read-policy.test.js` — 5 pass: `one use grants have zero speculative reads and one consumer`, `a delayed loser cannot extend the 350 ms plan budget`, `audio proof cannot be borrowed across header sets`, `XML declaration and protected MPD produce DRM`, `a complete browser manifest defeats stale prepared metadata`.
+- VERIFIED G: tokens:check, lint:js, lint:lua 0/18, lint:manifest exit 0; `npm test` 951 pass / 0 fail / 0 cancelled (LUA_BIN=luajit); luajit loadfile + `-bl` 18 clean; `git diff --check` clean.
+- VERIFIED L: smoke/disconnect PASS; `stream-plan-check.js` exit 0 with two LIVE OK lines (HLS time-pos 0.52, mp4 0.50 advancing); playback-handoff exit 0 (5 labels); browser-roundtrip 9 routes exit 0 finite returnFrameMs. Physical browser/display: needs maintainer.
+- Rollback: revert only this WP commit on a clean branch after QA.
 
 ## WP-08 — Lease a memory-only resolver on the launch port
 

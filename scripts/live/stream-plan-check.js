@@ -69,11 +69,11 @@ async function main() {
       currentTime: 2,
       nowPlaying: { height: 180 },
       candidates: [{ url: fixture.urls.master, kind: "hls", headers: { Referer: fixture.appOrigin + "/" } }],
-    }, { maxHeight: 180 });
+    }, { maxHeight: 180 }, { allowLoopback: true });
     if (!hls.primary) throw new Error("no HLS plan: " + JSON.stringify(hls.reasons));
     const hlsResult = await playForCheck(mpvBin, hls.primary.url, hls.primary.headers, "HLS " + hls.primary.kind);
 
-    const mp4 = await buildPlan({ candidates: [{ url: fixture.urls.mp4, kind: "mp4" }] });
+    const mp4 = await buildPlan({ candidates: [{ url: fixture.urls.mp4, kind: "mp4" }] }, {}, { allowLoopback: true });
     if (!mp4.primary) throw new Error("no mp4 plan: " + JSON.stringify(mp4.reasons));
     const mp4Result = await playForCheck(mpvBin, mp4.primary.url, mp4.primary.headers, "mp4");
 

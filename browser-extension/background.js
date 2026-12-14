@@ -3720,6 +3720,13 @@ function candidateFromVideo(state, video, pageTitle, selectedAudioTrack) {
       qualityEpoch: Number(state.qualityEpoch) || 0,
       origin: video.hookId != null || video.source === "graph" ? "graph" : video.response ? "response" : "element",
     },
+    ...(video.response ? {
+      readEvidence: {
+        fullResponses: 1,
+        complete: video.response.complete === true || Boolean(video.manifestBody),
+        ageMs: Math.max(0, Date.now() - (Number(video.time) || Date.now())),
+      },
+    } : {}),
     qualities: buildQualityTiers(video, info),
   };
 }
@@ -4506,6 +4513,27 @@ function buildLaunchPlanMessage(payload) {
             origin: candidate.evidence.origin,
           },
         } : {}),
+      ...(candidate.readEvidence && typeof candidate.readEvidence === "object" &&
+        Number.isInteger(Number(candidate.readEvidence.fullResponses)) &&
+        Number.isInteger(Number(candidate.readEvidence.ageMs))
+        ? {
+          readEvidence: {
+            fullResponses: Number(candidate.readEvidence.fullResponses),
+            complete: candidate.readEvidence.complete === true,
+            ageMs: Number(candidate.readEvidence.ageMs),
+          },
+        } : {}),
+      ...(Array.isArray(candidate.childReads) ? {
+        childReads: candidate.childReads.slice(0, 2)
+          .filter((child) => child && typeof child.url === "string" && child.url &&
+            Number.isInteger(Number(child.fullResponses)) && Number.isInteger(Number(child.ageMs)))
+          .map((child) => ({
+            url: String(child.url),
+            fullResponses: Number(child.fullResponses),
+            complete: child.complete === true,
+            ageMs: Number(child.ageMs),
+          })),
+      } : {}),
     };
   };
   // Dispatch installs an explicit page rung when there is no usable capture.
