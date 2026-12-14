@@ -220,5 +220,143 @@
     });
   }
 
-  return Object.freeze({ createClient, createTrace, sendOwned, MAX_OUTSTANDING });
+  // Whole-append assembly (WP-06), identical semantics to the host copy in
+  // native-host/mse-relay.js. See that file for the contract.
+  function decodeBase64(text) {
+    if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(text, "base64"));
+    var bin = atob(text);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function createAppendQueue(options) {
+    var opts = options || {};
+    var pushFn = typeof opts.push === "function" ? opts.push : function () { return { status: "accepted" }; };
+    var clock = typeof opts.now === "function" ? opts.now : Date.now;
+    var ordered = opts.ordered === true;
+    var cancelled = false;
+    var inFlight = 0;
+    var queuedBytes = 0;
+    var kinds = {
+      video: { next: 1, assemblies: new Map() },
+      audio: { next: 1, assemblies: new Map() },
+    };
+    function reply(part, ok, code, status) {
+      return {
+        reply: "relayPart",
+        requestId: part && part.requestId !== undefined ? part.requestId : null,
+        ok, code,
+        data: { append: part && part.append != null ? part.append : null,
+          index: part && part.index != null ? part.index : null, status },
+      };
+    }
+    function clearAll() {
+      for (var k in kinds) kinds[k].assemblies.clear();
+      queuedBytes = 0;
+    }
+    function cancelGeneration() { cancelled = true; clearAll(); }
+    function sweep() {
+      if (cancelled) return;
+      var t = clock();
+      for (var k in kinds) {
+        var st = kinds[k];
+        st.assemblies.forEach(function (asm, append) {
+          if (t - asm.firstSeen > 1000) {
+            queuedBytes = Math.max(0, queuedBytes - asm.bytes);
+            st.assemblies.delete(append);
+            cancelled = true;
+          }
+        });
+      }
+    }
+    function bytesEqual(a, b) {
+      if (a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
+    }
+    async function deliver(kind, st, asm, triggerPart) {
+      var total = 0;
+      for (var i = 0; i < asm.count; i++) total += asm.parts.get(i).length;
+      var buffer = new Uint8Array(total);
+      var off = 0;
+      for (var j = 0; j < asm.count; j++) { buffer.set(asm.parts.get(j), off); off += asm.parts.get(j).length; }
+      inFlight += 1;
+      var result;
+      try {
+        result = await pushFn({ kind, append: asm.append, index: triggerPart.index, count: asm.count }, buffer);
+      } catch { result = { status: "dropped" }; }
+      inFlight -= 1;
+      st.assemblies.delete(asm.append);
+      queuedBytes = Math.max(0, queuedBytes - asm.bytes);
+      if (ordered) st.next = asm.append + 1;
+      var status = result && result.status === "accepted" ? "accepted"
+        : result && result.status === "closed" ? "closed" : "dropped";
+      if (status !== "accepted") cancelGeneration();
+      return status;
+    }
+    async function accept(part) {
+      if (cancelled) return reply(part, false, "MSE_GAP", "dropped");
+      sweep();
+      if (cancelled) return reply(part, false, "MSE_GAP", "dropped");
+      var valid = part && typeof part === "object" &&
+        (part.kind === "video" || part.kind === "audio") &&
+        Number.isInteger(part.append) && part.append >= 1 &&
+        Number.isInteger(part.count) && part.count >= 1 && part.count <= 32 &&
+        Number.isInteger(part.index) && part.index >= 0 && part.index < part.count &&
+        typeof part.dataBase64 === "string" && part.dataBase64.length > 0 &&
+        /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(part.dataBase64);
+      if (!valid) return reply(part, false, "MSE_GAP", "dropped");
+      var buf = decodeBase64(part.dataBase64);
+      if (buf.length > 256 * 1024) return reply(part, false, "MSE_PRESSURE", "dropped");
+      var st = kinds[part.kind];
+      if (ordered && part.append < st.next) return reply(part, false, "MSE_GAP", "dropped");
+      var asm = st.assemblies.get(part.append);
+      if (!asm) {
+        asm = { append: part.append, count: part.count, parts: new Map(), bytes: 0, firstSeen: clock() };
+        st.assemblies.set(part.append, asm);
+      }
+      if (asm.count !== part.count) { cancelGeneration(); return reply(part, false, "MSE_GAP", "dropped"); }
+      var existing = asm.parts.get(part.index);
+      if (existing) {
+        if (bytesEqual(existing, buf)) return reply(part, true, "OK", "buffered");
+        cancelGeneration();
+        return reply(part, false, "MSE_GAP", "dropped");
+      }
+      if (asm.bytes + buf.length > 8 * 1024 * 1024 || queuedBytes + buf.length > 8 * 1024 * 1024) {
+        st.assemblies.delete(part.append);
+        queuedBytes = Math.max(0, queuedBytes - asm.bytes);
+        return reply(part, false, "MSE_PRESSURE", "dropped");
+      }
+      asm.parts.set(part.index, buf);
+      asm.bytes += buf.length;
+      queuedBytes += buf.length;
+      if (asm.parts.size < asm.count) {
+        return reply(part, true, part.append === 1 ? "MSE_INIT" : "OK", "buffered");
+      }
+      if (ordered && part.append !== st.next) return reply(part, true, "OK", "buffered");
+      var finalStatus = null;
+      for (;;) {
+        var current = st.assemblies.get(ordered ? st.next : part.append);
+        if (!current || current.parts.size < current.count) break;
+        if (inFlight >= 4) {
+          st.assemblies.delete(current.append);
+          queuedBytes = Math.max(0, queuedBytes - current.bytes);
+          return reply(part, false, "MSE_PRESSURE", "dropped");
+        }
+        var status = await deliver(part.kind, st, current, part);
+        if (current.append === part.append) finalStatus = status;
+        if (status !== "accepted") break;
+        if (!ordered) break;
+      }
+      if (finalStatus === "accepted") return reply(part, true, "OK", "accepted");
+      if (finalStatus === "closed") return reply(part, false, "CANCELLED", "closed");
+      if (finalStatus === "dropped") return reply(part, false, "MSE_PRESSURE", "dropped");
+      return reply(part, true, "OK", "buffered");
+    }
+    function close() { cancelGeneration(); }
+    return { accept, close };
+  }
+
+  return Object.freeze({ createClient, createTrace, createAppendQueue, sendOwned, MAX_OUTSTANDING });
 });

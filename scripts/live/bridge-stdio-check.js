@@ -65,7 +65,7 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost : defaultSpawnHost;
   const now = typeof options.now === "function" ? options.now : Date.now;
   const deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
@@ -397,6 +397,91 @@ async function runCase(name, options = {}) {
       if (!listenerClosed) return { ok: false, code: "BAD_MESSAGE" };
       return { ok: true, code: "OK" };
     }
+    if (name === "flow") {
+      const http = require("node:http");
+      const replyFor = (requestId) => messages.find((m) => m && m.requestId === requestId && typeof m.reply === "string");
+      const timed = (promise, ms) => Promise.race([
+        promise, new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+      ]);
+      child.stdin.write(encodeMessage({ action: "bridgeHello", requestId: "flow-hello", version: 2 }));
+      if (!(await waitUntil(() => replyFor("flow-hello") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      const initBase64 = Buffer.from("INIT").toString("base64");
+      child.stdin.write(encodeMessage({
+        action: "relayOpen", requestId: "flow-open", attemptId: "flow-1",
+        tracks: [{ kind: "video", mime: "video/mp4", initBase64 }],
+      }));
+      if (!(await waitUntil(() => replyFor("flow-open") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      const opened = replyFor("flow-open");
+      const videoRelayUrl = opened?.data?.videoRelayUrl || "";
+      if (!opened?.ok || !videoRelayUrl) return { ok: false, code: "BAD_MESSAGE" };
+      const sendPart = (requestId, index, text) => {
+        child.stdin.write(encodeMessage({
+          action: "relayPart", requestId, attemptId: "flow-1", kind: "video",
+          append: 1, index, count: 2, dataBase64: Buffer.from(text).toString("base64"),
+        }));
+      };
+      sendPart("flow-p0", 0, "hello-");
+      if (!(await waitUntil(() => replyFor("flow-p0") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      const firstChunk = await timed(new Promise((resolve) => {
+        const req = http.get(videoRelayUrl, (res) => {
+          res.once("data", (chunk) => { resolve(chunk); req.destroy(); });
+        });
+        req.on("error", () => resolve(null));
+      }), 2000);
+      if (!firstChunk || !firstChunk.toString().startsWith("INIT")) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      const second = await timed(new Promise((resolve) => {
+        const chunks = [];
+        const req = http.get(videoRelayUrl, (res) => {
+          res.pause();
+          resolve({ req, res, chunks });
+        });
+        req.on("error", () => resolve(null));
+      }), 2000);
+      if (!second) return { ok: false, code: "BAD_MESSAGE" };
+      const secondDone = new Promise((resolve) => {
+        second.res.on("data", (chunk) => second.chunks.push(chunk));
+        second.res.on("end", () => resolve(Buffer.concat(second.chunks).toString()));
+      });
+      sendPart("flow-p1", 1, "world");
+      if (!(await waitUntil(() => replyFor("flow-p1") || exited, deadlineMs)) || deadlineExceeded()) {
+        try { second.req.destroy(); } catch { /* already gone */ }
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      second.res.resume();
+      child.stdin.write(encodeMessage({ action: "relayClose", requestId: "flow-close", attemptId: "flow-1" }));
+      const received = await timed(secondDone, 2000);
+      try {
+        child.stdin.end();
+      } catch {
+        // stdin already closed
+      }
+      if (!(await waitForExit())) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+      const p0 = replyFor("flow-p0");
+      const p1 = replyFor("flow-p1");
+      const closed = replyFor("flow-close");
+      if (!p0 || p0.data?.status !== "buffered" || !p1 || p1.data?.status !== "accepted" ||
+          !closed || closed.ok !== true || received !== "INIT" + "hello-" + "world" ||
+          frameErrors > 0 || rawBytes !== framedBytes) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      return { ok: true, code: "OK" };
+    }
     if (name === "smoke") {
       const configFrame = encodeMessage({ action: "getConfig" });
       child.stdin.write(configFrame.subarray(0, 2));
@@ -461,8 +546,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })

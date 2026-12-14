@@ -449,11 +449,20 @@ document.addEventListener("__empv_mse_chunk", (event) => {
     const detail = JSON.parse(String(event.detail || "{}"));
     if (!detail || typeof detail.dataBase64 !== "string" || !detail.dataBase64) return;
     if (relayAttemptId && detail.attemptId !== relayAttemptId) return;
+    const sliceBytes = globalThis.__empvRelaySliceBytes || (globalThis.__empvRelaySliceBytes = new Map());
+    const approxBytes = Math.floor(detail.dataBase64.length * 3 / 4);
+    if ((globalThis.__empvRelayQueuedBytes || 0) + approxBytes > 8 * 1024 * 1024) return;
+    globalThis.__empvRelayQueuedBytes = (globalThis.__empvRelayQueuedBytes || 0) + approxBytes;
+    const sliceKey = detail.kind + ":" + detail.append + ":" + detail.index;
+    sliceBytes.set(sliceKey, approxBytes);
     safeRuntimeSendMessage({
       type: "mseChunk",
       ...empvIdentity(),
       attemptId: relayAttemptId,
       kind: detail.kind === "audio" ? "audio" : "video",
+      append: detail.append,
+      index: detail.index,
+      count: detail.count,
       dataBase64: detail.dataBase64,
     });
   } catch {
@@ -1163,6 +1172,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     })();
     return true;
   }
+  if (msg.type === "mseCredit") {
+    const sliceKey = msg.kind + ":" + msg.append + ":" + msg.index;
+    const sliceBytes = globalThis.__empvRelaySliceBytes;
+    const credited = sliceBytes ? sliceBytes.get(sliceKey) : undefined;
+    if (credited) {
+      sliceBytes.delete(sliceKey);
+      globalThis.__empvRelayQueuedBytes = Math.max(0, (globalThis.__empvRelayQueuedBytes || 0) - credited);
+    }
+    try {
+      document.dispatchEvent(new CustomEvent("__empv_mse_credit", {
+        detail: JSON.stringify({ kind: msg.kind, append: msg.append, index: msg.index, status: msg.status }),
+      }));
+    } catch { /* the hook is gone */ }
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg.type === "mseStart" || msg.type === "mseStop") {
     if (msg.type === "mseStop") {
       if (relayAttemptId && msg.attemptId !== relayAttemptId) {
@@ -1171,8 +1196,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
       releaseFeeder(relayFeeder);
       relayAttemptId = null;
+      globalThis.__empvRelayQueuedBytes = 0;
+      globalThis.__empvRelaySliceBytes?.clear();
     } else {
       relayAttemptId = typeof msg.attemptId === "string" ? msg.attemptId : null;
+      globalThis.__empvRelayQueuedBytes = 0;
+      globalThis.__empvRelaySliceBytes?.clear();
     }
     const hookArgs = {};
     if (msg.src) hookArgs.src = msg.src;

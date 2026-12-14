@@ -3161,7 +3161,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const active = entry && typeof msg.dataBase64 === "string" && Number.isInteger(entry.frameId) &&
       sender.frameId === entry.frameId &&
       (!entry.attemptId || msg.attemptId === entry.attemptId);
-    const chunk = { kind: msg.kind === "audio" ? "audio" : "video", dataBase64: msg.dataBase64, attemptId: msg.attemptId };
+    const chunk = {
+      kind: msg.kind === "audio" ? "audio" : "video", dataBase64: msg.dataBase64,
+      attemptId: msg.attemptId, append: msg.append, index: msg.index, count: msg.count,
+    };
     sendResponse({ ok: Boolean(active && forwardMseChunk(entry, chunk)) });
     return false;
   }
@@ -3170,6 +3173,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "cancelPlaybackHandoff") {
       const owner = pendingHandoffs.get(tabId);
       if (owner?.id === msg.id && owner.frameId === sender.frameId) owner.release("cancel");
+      const relayEntry = activeMseTabs.get(tabId);
+      if (relayEntry && relayEntry.frameId === sender.frameId) relayEntry.queue?.close();
       sendResponse({ ok: true }); return;
     }
     if (msg.type === "lateSubtitleWatchEnded") {
@@ -5699,13 +5704,9 @@ function hasRelayableCandidate(payload) {
 function forwardMseChunk(entry, chunk) {
   if (entry.attemptId && chunk.attemptId !== entry.attemptId) return false;
   if (entry.negotiatedPort) {
-    try {
-      entry.negotiatedPort.postMessage({
-        action: "mseChunk", attemptId: entry.attemptId,
-        kind: chunk.kind, dataBase64: chunk.dataBase64,
-      });
-      return true;
-    } catch { return false; }
+    if (!entry.queue) return false;
+    void entry.queue.accept({ ...chunk, attemptId: entry.attemptId }).catch(() => {});
+    return true;
   }
   if (!entry.token) {
     if (!Number.isInteger(entry.frameId) || !chunk.dataBase64 || entry.prefix.length >= 32 ||
@@ -5739,6 +5740,7 @@ function stopMseRelay(tabId, expected = null) {
   if (!entry) return;
   activeMseTabs.delete(tabId);
   entry.prefix.length = 0;
+  try { entry.queue?.close(); } catch { /* already closed */ }
   entry.cancelled = !expected;
   entry.abort();
   sendMseStop(tabId, entry.frameId, entry.attemptId || null);
@@ -5807,6 +5809,38 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null, bridgeSessio
       audioRelayUrl: opened.data.audioRelayUrl ? String(opened.data.audioRelayUrl) : "",
     };
     attempt.negotiatedPort = bridgeSession.port;
+    const appendHelper = globalThis.EnhancedMpvBridge;
+    if (appendHelper && typeof appendHelper.createAppendQueue === "function") {
+      attempt.queue = appendHelper.createAppendQueue({
+        ordered: false,
+        now: Date.now,
+        push: async (meta, buffer) => {
+          const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+          const sliceCount = Math.max(1, Math.ceil(bytes.length / (256 * 1024)));
+          let lastStatus = "accepted";
+          for (let index = 0; index < sliceCount; index++) {
+            const slice = bytes.subarray(index * 256 * 1024, (index + 1) * 256 * 1024);
+            let bin = "";
+            for (let off = 0; off < slice.length; off += 0x8000) {
+              bin += String.fromCharCode.apply(null, slice.subarray(off, off + 0x8000));
+            }
+            const r = await bridgeSession.client.request("relayPart", {
+              attemptId: attempt.attemptId, kind: meta.kind, append: meta.append,
+              index, count: sliceCount, dataBase64: btoa(bin),
+            }, 5000).catch(() => null);
+            const status = r?.data?.status || (r?.ok ? "buffered" : "dropped");
+            try {
+              await chrome.tabs.sendMessage(tabId, {
+                type: "mseCredit", kind: meta.kind, append: meta.append, index, status,
+              }, { frameId: attempt.frameId });
+            } catch { /* frame gone */ }
+            lastStatus = r?.ok ? status : "dropped";
+            if (!r?.ok) break;
+          }
+          return { status: lastStatus === "dropped" ? "dropped" : "accepted" };
+        },
+      });
+    }
     attempt.closeRelay = () => {
       try {
         bridgeSession.port.postMessage({

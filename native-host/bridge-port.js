@@ -7,9 +7,9 @@
 // terminal result keep flowing untouched through the normal emit path.
 
 const { validBridgeId, sanitizeEvent, bindRelay } = require("./protocol");
-const { startMseStreamRelay } = require("./mse-relay");
+const { startMseStreamRelay, createAppendQueue } = require("./mse-relay");
 
-const BRIDGE_FEATURES = ["events", "trace", "mse2"];
+const BRIDGE_FEATURES = ["events", "trace", "mse2", "flow"];
 const PLAN_ACTIONS = new Set(["launchPlan", "launchHandoff"]);
 const RELAY_UNCLAIMED_MS = 5000;
 const RELAY_MAX_INIT_BYTES = 128 * 1024;
@@ -63,6 +63,7 @@ function createBridgePort(deps = {}) {
     const current = lease;
     lease = null;
     if (current.timer) clearTimeout(current.timer);
+    try { current.queue?.close(); } catch { /* already closed */ }
     try { current.relay.close(); } catch { /* already closed */ }
   }
 
@@ -99,6 +100,22 @@ function createBridgePort(deps = {}) {
       return null;
     }
     const action = msg.action;
+    if (action === "relayPart") {
+      if (!validBridgeId(msg.requestId)) {
+        return emit(replyTo("relayPart", "invalid", false, "BAD_MESSAGE", null));
+      }
+      if (!lease || lease.attemptId !== msg.attemptId) {
+        return emit(replyTo("relayPart", msg.requestId, false, "BAD_RELAY", null));
+      }
+      if (!lease.queue) {
+        const activeLease = lease;
+        activeLease.queue = createAppendQueue({
+          ordered: true,
+          push: (meta, buffer) => ({ status: activeLease.relay.pushAppend(meta.kind, buffer) }),
+        });
+      }
+      return emit(await lease.queue.accept(msg));
+    }
     if (action === "mseChunk") {
       // Checked-lease data plane until WP-06 flow wiring: only the exact
       // lease attempt may feed its relay, on this same port.
