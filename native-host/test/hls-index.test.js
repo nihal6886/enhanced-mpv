@@ -106,4 +106,25 @@ describe("hls index", () => {
     assert.deepEqual(coldReads, [], "without canWarm the old first-segment fetch is skipped");
     cold.close();
   });
+
+  it("unsupported text under a denying warm gate performs zero reads", async () => {
+    const live = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:4,\nseg10.ts\n#EXTINF:4,\nseg11.ts\n";
+    assert.equal(indexVod(live, BASE, {}), null, "live text does not index");
+    const deniedReads = [];
+    const denied = createRelayWindow(BASE, live, async (url) => {
+      deniedReads.push(url);
+      return { url, statusCode: 200, body: Buffer.from("bytes") };
+    }, Date.now, false, { targetSec: 0, canWarm: () => false });
+    assert.deepEqual(deniedReads, [], "a denying V2 gate means zero speculative reads");
+    denied.close();
+
+    const allowedReads = [];
+    const allowed = createRelayWindow(BASE, live, async (url) => {
+      allowedReads.push(url);
+      return { url, statusCode: 200, body: Buffer.from("bytes") };
+    }, Date.now, false, { targetSec: 0, canWarm: () => true });
+    assert.deepEqual(allowedReads, ["https://cdn.example.test/show/seg10.ts"],
+      "an allowing gate keeps the legacy first-segment warm");
+    allowed.close();
+  });
 });

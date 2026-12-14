@@ -42,6 +42,10 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
   const targetSec = Number.isFinite(Number(options.targetSec)) && Number(options.targetSec) > 0
     ? Number(options.targetSec) : 0;
   const canWarm = typeof options.canWarm === "function" ? options.canWarm : () => false;
+  const warmGateSupplied = typeof options.canWarm === "function";
+  const warmAllowed = () => {
+    try { return canWarm() === true; } catch { return false; }
+  };
   const externalSignal = options.signal && typeof options.signal.addEventListener === "function"
     ? options.signal : null;
   if (externalSignal) {
@@ -67,9 +71,7 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
       // target (and its matching map) — never the old automatic first
       // segment, and never unrelated segments. Two reads max, 4 MiB each,
       // 8 MiB total, each aborted after 800 ms, expiring after 5 s.
-      let allowed = false;
-      try { allowed = canWarm() === true; } catch { allowed = false; }
-      if (allowed) {
+      if (warmAllowed()) {
         const at = locate(index, targetSec);
         if (at !== null) {
           const row = index.rows[at];
@@ -102,8 +104,11 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
           }
         }
       }
-    } else {
-      // Legacy non-indexed initial bodies keep the first-segment warm.
+    } else if (!warmGateSupplied || warmAllowed()) {
+      // Legacy non-indexed initial bodies keep the first-segment warm, but
+      // an explicitly denying canWarm gate (V2) means zero speculative
+      // reads on unsupported/live text. Relay callers that pass no gate
+      // keep the legacy warm; stream-relay passes () => true for legacy.
       const init = /^#EXT-X-MAP:URI="([^"]+)"\s*$/m.exec(initial)?.[1];
       const first = current.values().next().value;
       const targets = new Set([first.href]);
