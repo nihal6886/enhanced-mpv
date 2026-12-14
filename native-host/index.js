@@ -1965,19 +1965,35 @@ async function prewarmedPage(msg, validated, deps) {
     return null;
   };
   if (!msg.usePrewarm) return miss("not-requested");
-  if (explicitAudioSelection(msg.selectedAudioTrack)) return miss("explicit-audio");
+  const hasLeaseTake = deps.bridge && typeof deps.bridge.takeWarm === "function";
+  if (explicitAudioSelection(msg.selectedAudioTrack) && !hasLeaseTake) return miss("explicit-audio");
   if (validated.ladder.length !== 1) return miss("ladder" + validated.ladder.length);
   if (page.kind !== "page" || page.url !== validated.intent.pageUrl) return miss("not-page");
   const cacheKey = resolveCache.prewarmKey(page.url);
   if (!cacheKey) return miss("no-key");
   try {
-    const read = deps.readPrewarm || resolveCache.readEntry;
-    const cacheOptions = deps.cacheOptions || {};
-    let cached = read(cacheKey, cacheOptions);
+    let cached = null;
+    if (hasLeaseTake) {
+      const taken = await deps.bridge.takeWarm({
+        pageUrl: page.url,
+        selectedAudioTrack: msg.selectedAudioTrack || null,
+        height: validated.prefs.maxHeight || 0,
+        holderId: msg.bridge?.attemptId || "shared",
+      }, 8500);
+      if ((taken.state === "hit" || taken.state === "joined") && taken.entry?.videoUrl) {
+        cached = taken.entry;
+      }
+      // miss/expired/failed: retain the existing sealed-cache/page route.
+    }
     if (!cached) {
-      const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
-      if (wait) cached = await wait(page.url, { ...cacheOptions, inFlightWaitMs: 2000 });
-      if (!cached) return miss("cold");
+      const read = deps.readPrewarm || resolveCache.readEntry;
+      const cacheOptions = deps.cacheOptions || {};
+      cached = read(cacheKey, cacheOptions);
+      if (!cached) {
+        const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
+        if (wait) cached = await wait(page.url, { ...cacheOptions, inFlightWaitMs: 2000 });
+        if (!cached) return miss("cold");
+      }
     }
     const headers = cached.headers || {};
     const videoId = resolveCache.extractVideoId(page.url);
@@ -3429,6 +3445,27 @@ function main() {
     send: writeOut,
     close: () => {},
     now: Date.now,
+    resolvePage: async (input, signal) => {
+      const resolved = await resolveCache.resolveWithYtDlp(input.pageUrl, {
+        signal,
+        timeoutMs: 10000,
+        maxOutputBytes: 4 * 1024 * 1024,
+        selectedAudioTrack: input.selectedAudioTrack || undefined,
+        height: input.height || undefined,
+      });
+      if (!resolved?.videoUrl) return null;
+      let expiresAtMs = 0;
+      const urls = [resolved.videoUrl, resolved.audioUrl,
+        ...(Array.isArray(resolved.subtitles) ? resolved.subtitles.map((s) => s?.url) : [])].filter(Boolean);
+      for (const value of urls) {
+        try {
+          const exp = Number(new URL(value).searchParams.get("expire"));
+          if (exp > 0) expiresAtMs = expiresAtMs ? Math.min(expiresAtMs, exp * 1000) : exp * 1000;
+        } catch { /* url without expiry params */ }
+      }
+      // Memory-only lease path: never writeEntry, never a detached worker.
+      return { ...resolved, expiresAtMs: expiresAtMs || undefined };
+    },
   });
   const framer = createFramer(async (msg) => {
     inFlight += 1;

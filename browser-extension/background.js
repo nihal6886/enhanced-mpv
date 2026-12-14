@@ -803,6 +803,9 @@ function updateFrameGraphFromTracks(state, msg, sender) {
 const LAUNCH_TELEMETRY_TTL_MS = 90_000;
 function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   if (warmLease) warmLease.release(tabId);
+  try {
+    negotiatedBridgePort?.postMessage({ action: "dropWarm", requestId: generateId(), holderId: tabId });
+  } catch { /* negotiated port already closed */ }
   pendingHandoffs.get(tabId)?.release("cancel");
   forgetBrowserReturn(tabId);
   const prev = tabState.get(tabId);
@@ -923,6 +926,7 @@ const playbackAdvanceByState = new WeakMap();
 let cachedHostConfig = null;
 const warmLease = globalThis.EnhancedMpvIntent && typeof globalThis.EnhancedMpvIntent.createWarmLease === "function"
   ? globalThis.EnhancedMpvIntent.createWarmLease(Date.now) : null;
+let negotiatedBridgePort = null;
 
 function visibleForState(state) {
   const node = state && frameGraphFor(state, (state.nowPlaying && state.nowPlaying.frameId) ?? 0);
@@ -6192,10 +6196,21 @@ async function launch(tab, url, action, extra) {
     const negotiatedHello = hello && hello.reply === "bridgeHello" && hello.ok === true &&
       hello.data && hello.data.version === 2 && Array.isArray(hello.data.features) &&
       hello.data.features.includes("events");
-    if (negotiatedHello) return {
-      port: sessionPort, client: sessionClient, negotiated: true, adopted: false,
-      features: Array.isArray(hello.data.features) ? hello.data.features.slice() : [],
-    };
+    if (negotiatedHello) {
+      const session = {
+        port: sessionPort, client: sessionClient, negotiated: true, adopted: false,
+        features: Array.isArray(hello.data.features) ? hello.data.features.slice() : [],
+      };
+      negotiatedBridgePort = sessionPort;
+      const warmPageUrl = extra?.pageUrl || tab?.url || url;
+      if (session.features.includes("resolve2") && warmPageUrl) {
+        void sessionClient.request("warmPage", {
+          pageUrl: warmPageUrl, selectedAudioTrack: extra?.selectedAudioTrack || null,
+          height: 0, holderId: tab?.id ?? "shared",
+        }, 500).catch(() => null);
+      }
+      return session;
+    }
     try { sessionClient.dispose(); } catch { /* already closed */ }
     try { sessionPort.disconnect(); } catch { /* already closed */ }
     let legacyPort;
@@ -6205,6 +6220,7 @@ async function launch(tab, url, action, extra) {
   })() : null;
   const discardBridgeSession = async () => {
     const session = bridgeSession ? await bridgeSession.catch(() => null) : null;
+    if (session && negotiatedBridgePort === session.port) negotiatedBridgePort = null;
     if (!session || session.adopted) return;
     try { session.client?.dispose(); } catch { /* already closed */ }
     try { session.port?.disconnect(); } catch { /* already closed */ }

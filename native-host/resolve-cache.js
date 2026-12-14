@@ -1034,27 +1034,44 @@ function runSingleYtDlp(pageUrl, rawArgs, options = {}) {
     let stdout = "";
     let stderr = "";
     let settled = false;
-    const finish = (err, parsed) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) reject(err);
-      else resolve(parsed);
-    };
-
+    const maxOutputBytes = Number(options.maxOutputBytes) > 0
+      ? Number(options.maxOutputBytes) : MAX_OUTPUT_BYTES;
     const timer = setTimeout(() => {
       killProcessTree(child);
       const err = new Error("yt-dlp prewarm timed out after " + timeoutMs + " ms");
       err.code = "YTDLP_TIMEOUT";
       finish(err);
     }, timeoutMs);
+    const finish = (err, parsed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (options.signal) options.signal.removeEventListener?.("abort", onAbort);
+      if (err) reject(err);
+      else resolve(parsed);
+    };
+    const onAbort = () => {
+      killProcessTree(child);
+      const err = new Error("yt-dlp aborted");
+      err.code = "ABORTED";
+      finish(err);
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal.addEventListener?.("abort", onAbort, { once: true });
+    }
 
     if (child.stdout) {
       child.stdout.on("data", (chunk) => {
         stdout += chunk.toString("utf8");
-        if (Buffer.byteLength(stdout) > MAX_OUTPUT_BYTES) {
+        if (Buffer.byteLength(stdout) > maxOutputBytes) {
           killProcessTree(child);
-          finish(new Error("yt-dlp output exceeded limit"));
+          const err = new Error("yt-dlp output exceeded limit");
+          err.code = "YTDLP_OVERFLOW";
+          finish(err);
         }
       });
     }
@@ -1106,6 +1123,18 @@ async function resolveWithYtDlp(pageUrl, options = {}) {
       });
     } catch (err) {
       lastErr = err;
+      if (/429|too many requests|throttl|rate.?limit/i.test(String(err?.message || ""))) {
+        const throttled = new Error("extract throttled");
+        throttled.code = "EXTRACT_FAILED";
+        throttled.throttled = true;
+        throw throttled;
+      }
+      if (err?.code === "YTDLP_OVERFLOW") {
+        const overflow = new Error("extract output overflow");
+        overflow.code = "EXTRACT_FAILED";
+        overflow.overflow = true;
+        throw overflow;
+      }
       if (extractorArgs && err.code !== "LANGUAGE_INFO_LOST") {
         recordExtractorFailure(extractorArgs, options);
       }

@@ -8,6 +8,8 @@
 
 const { validBridgeId, sanitizeEvent, bindRelay } = require("./protocol");
 const { startMseStreamRelay, createAppendQueue } = require("./mse-relay");
+const { createResolveLease } = require("./resolve-lease");
+const resolveCache = require("./resolve-cache");
 
 const BRIDGE_FEATURES = ["events", "trace", "mse2", "flow"];
 const PLAN_ACTIONS = new Set(["launchPlan", "launchHandoff"]);
@@ -53,6 +55,15 @@ function createBridgePort(deps = {}) {
   const close = typeof deps.close === "function" ? deps.close : () => {};
   const now = typeof deps.now === "function" ? deps.now : Date.now;
   const startRelay = typeof deps.startRelay === "function" ? deps.startRelay : startMseStreamRelay;
+  let resolveLease = null;
+  function getResolveLease() {
+    if (!resolveLease && typeof deps.resolvePage === "function") {
+      resolveLease = createResolveLease({
+        resolve: deps.resolvePage, now, abort: deps.abortResolve,
+      });
+    }
+    return resolveLease;
+  }
   let disposed = false;
   let negotiatedAt = null;
   let claimedAttemptId = null;
@@ -100,6 +111,37 @@ function createBridgePort(deps = {}) {
       return null;
     }
     const action = msg.action;
+    if (action === "warmPage") {
+      if (!validBridgeId(msg.requestId)) {
+        return emit(replyTo("warmPage", "invalid", false, "BAD_MESSAGE", null));
+      }
+      const lease = getResolveLease();
+      const height = msg.height === undefined ? 0 : msg.height;
+      const track = msg.selectedAudioTrack ?? null;
+      const trackOk = track === null || (typeof track === "object" && !Array.isArray(track) &&
+        Object.keys(track).every((k) => k === "id" || k === "language" || k === "isDefault") &&
+        (track.id === undefined || validBridgeId(track.id)) &&
+        (track.language === undefined ||
+          (typeof track.language === "string" && track.language.length <= 20)) &&
+        (track.isDefault === undefined || typeof track.isDefault === "boolean"));
+      if (!lease || typeof msg.pageUrl !== "string" || !resolveCache.prewarmKey(msg.pageUrl) ||
+          !Number.isInteger(height) || height < 0 || height > 8640 || !trackOk) {
+        return emit(replyTo("warmPage", msg.requestId, false,
+          lease ? "BAD_MESSAGE" : "UNSUPPORTED", null));
+      }
+      const started = await lease.start({
+        pageUrl: msg.pageUrl, selectedAudioTrack: track, height,
+        holderId: msg.holderId ?? "shared", requestId: msg.requestId,
+      });
+      return emit(started);
+    }
+    if (action === "dropWarm") {
+      if (!validBridgeId(msg.requestId)) {
+        return emit(replyTo("dropWarm", "invalid", false, "BAD_MESSAGE", null));
+      }
+      getResolveLease()?.leave(msg.holderId ?? "shared");
+      return emit(replyTo("dropWarm", msg.requestId, true, "OK", { state: "skipped" }));
+    }
     if (action === "relayPart") {
       if (!validBridgeId(msg.requestId)) {
         return emit(replyTo("relayPart", "invalid", false, "BAD_MESSAGE", null));
@@ -141,7 +183,8 @@ function createBridgePort(deps = {}) {
       if (negotiatedAt === null) negotiatedAt = now();
       return emit(replyTo("bridgeHello", msg.requestId, true, "OK", {
         version: 2,
-        features: BRIDGE_FEATURES.slice(),
+        features: typeof deps.resolvePage === "function"
+          ? [...BRIDGE_FEATURES, "resolve2"] : BRIDGE_FEATURES.slice(),
       }));
     }
     if (action === "relayOpen") {
@@ -216,9 +259,16 @@ function createBridgePort(deps = {}) {
     return null;
   }
 
+  async function takeWarm(input, ms) {
+    const activeLease = getResolveLease();
+    if (!activeLease) return { state: "miss", entry: null };
+    return activeLease.take(input, ms);
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
+    try { resolveLease?.close(); } catch { /* already closed */ }
     closeLease();
     try {
       close();
@@ -227,7 +277,7 @@ function createBridgePort(deps = {}) {
     }
   }
 
-  return { receive, claim, dispose, leaseFor };
+  return { receive, claim, dispose, leaseFor, takeWarm };
 }
 
 module.exports = { createBridgePort };

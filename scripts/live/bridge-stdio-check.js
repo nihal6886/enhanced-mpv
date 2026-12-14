@@ -46,6 +46,41 @@ function cleanupIsolation() {
   isolation = null;
 }
 
+// Injected-resolver adapter for the lease fixture: a real framed bridge-port
+// lifecycle in a child process, with the resolver substituted in-process
+// (never an environment bypass against the production host).
+function defaultLeaseSpawnHost() {
+  ensureIsolation();
+  const portPath = JSON.stringify(path.join(__dirname, "../../native-host/bridge-port.js"));
+  const protocolPath = JSON.stringify(path.join(__dirname, "../../native-host/protocol.js"));
+  const script = [
+    "const { createBridgePort } = require(" + portPath + ");",
+    "const { createFramer, encodeMessage } = require(" + protocolPath + ");",
+    "let resolveCalls = 0;",
+    "const write = (obj) => process.stdout.write(encodeMessage(obj));",
+    "const port = createBridgePort({ send: write, close: () => {}, now: Date.now,",
+    "  resolvePage: async () => { resolveCalls++; await new Promise((r) => setTimeout(r, 30));",
+    "    return { videoUrl: 'https://cdn.example.test/v.mp4', audioUrl: null, headers: {},",
+    "      audioHeaders: {}, subtitles: [], expiresAtMs: Date.now() + 60000 }; } });",
+    "const framer = createFramer(async (msg) => {",
+    "  if (msg && msg.action === 'countResolve') { write({ count: resolveCalls }); return; }",
+    "  await port.receive(msg);",
+    "});",
+    "process.stdin.on('data', (chunk) => framer.push(chunk));",
+    "process.stdin.on('end', () => { port.dispose(); process.exit(0); });",
+  ].join("\n");
+  return spawn(process.execPath, ["-e", script], {
+    env: {
+      ...process.env,
+      ENHANCED_MPV_CONFIG_DIR: process.env.ENHANCED_MPV_CONFIG_DIR,
+      ENHANCED_MPV_CACHE_DIR: process.env.ENHANCED_MPV_CACHE_DIR,
+    },
+    windowsHide: true,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
 function defaultSpawnHost() {
   ensureIsolation();
   return spawn(process.execPath, [path.join(__dirname, "../../native-host/index.js")], {
@@ -65,8 +100,9 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow") return { ok: false, code: "BAD_MESSAGE" };
-  const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost : defaultSpawnHost;
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease") return { ok: false, code: "BAD_MESSAGE" };
+  const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost
+    : (name === "lease" ? defaultLeaseSpawnHost : defaultSpawnHost);
   const now = typeof options.now === "function" ? options.now : Date.now;
   const deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
     ? options.deadlineMs : 10000;
@@ -482,6 +518,74 @@ async function runCase(name, options = {}) {
       }
       return { ok: true, code: "OK" };
     }
+    if (name === "lease") {
+      const replyFor = (requestId) => messages.find((m) => m && m.requestId === requestId && typeof m.reply === "string");
+      const pageMessage = (requestId, holderId) => encodeMessage({
+        action: "warmPage", requestId, holderId,
+        pageUrl: "https://www.youtube.com/watch?v=abcdefghijk",
+        selectedAudioTrack: null, height: 0,
+      });
+      child.stdin.write(encodeMessage({ action: "bridgeHello", requestId: "lease-hello", version: 2 }));
+      if (!(await waitUntil(() => replyFor("lease-hello") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(pageMessage("lease-w1", 1));
+      if (!(await waitUntil(() => replyFor("lease-w1") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(pageMessage("lease-w2", 2));
+      if (!(await waitUntil(() => replyFor("lease-w2") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(encodeMessage({ action: "countResolve", requestId: "lease-count-1" }));
+      const gotCount = await waitUntil(
+        () => messages.some((m) => m && typeof m.count === "number") || exited, deadlineMs);
+      if (!gotCount || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      await delay(120);
+      child.stdin.write(pageMessage("lease-w3", 1));
+      if (!(await waitUntil(() => replyFor("lease-w3") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(encodeMessage({ action: "dropWarm", requestId: "lease-d1", holderId: 1 }));
+      child.stdin.write(encodeMessage({ action: "dropWarm", requestId: "lease-d2", holderId: 2 }));
+      if (!(await waitUntil(() => replyFor("lease-d2") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(encodeMessage({ action: "countResolve", requestId: "lease-count-2" }));
+      const gotCount2 = await waitUntil(
+        () => messages.filter((m) => m && typeof m.count === "number").length >= 2 || exited, deadlineMs);
+      try {
+        child.stdin.end();
+      } catch {
+        // stdin already closed
+      }
+      if (!(await waitForExit())) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+      const counts = messages.filter((m) => m && typeof m.count === "number").map((m) => m.count);
+      const hello = replyFor("lease-hello");
+      const w1 = replyFor("lease-w1");
+      const w2 = replyFor("lease-w2");
+      const w3 = replyFor("lease-w3");
+      const claimOk = hello?.data?.features?.includes("resolve2") &&
+        w1?.data?.state === "running" && w2?.data?.state === "running" &&
+        w3?.data?.state === "ready" &&
+        replyFor("lease-d1")?.ok === true && replyFor("lease-d2")?.ok === true &&
+        gotCount && gotCount2 && counts.length >= 2 && counts.every((c) => c === 1) &&
+        frameErrors === 0 && rawBytes === framedBytes;
+      if (!claimOk) return { ok: false, code: "BAD_MESSAGE" };
+      return { ok: true, code: "OK" };
+    }
     if (name === "smoke") {
       const configFrame = encodeMessage({ action: "getConfig" });
       child.stdin.write(configFrame.subarray(0, 2));
@@ -546,8 +650,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })
