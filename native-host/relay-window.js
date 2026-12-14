@@ -37,8 +37,20 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
   const started = now();
   let current = mediaWindow(initial, base, allowLoopback);
   let pending;
+  let pendingIndex = null;
   let refreshed;
   let lastRefresh = -Infinity;
+  let generation = 0;
+  let currentIndex = null;
+  const adoptIndex = (text) => {
+    const idx = text ? indexVod(text, base, { allowLoopback }) : null;
+    if (idx) {
+      currentIndex = idx;
+      generation += 1;
+    }
+    return idx;
+  };
+  adoptIndex(initial);
   const targetSec = Number.isFinite(Number(options.targetSec)) && Number(options.targetSec) > 0
     ? Number(options.targetSec) : 0;
   const canWarm = typeof options.canWarm === "function" ? options.canWarm : () => false;
@@ -141,6 +153,10 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
     observe(text) {
       current = mediaWindow(text, base, allowLoopback);
       refreshed = null;
+      adoptIndex(text);
+    },
+    generationNow() {
+      return generation;
     },
     replacement(url) {
       return refreshed?.get(url) || url;
@@ -170,6 +186,90 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
       }
       refreshed = changes;
       return changes.get(url) || null;
+    },
+    // WP-13: classified renewal for one rejected resource. Only a byte-less
+    // 401/403/410 on the current generation may spend the one shared,
+    // rate-limited parent fetch; a partial body is never replayed.
+    async renewChecked(input = {}) {
+      const denied = { url: null, code: "RENEW_DENIED" };
+      const { url, status, generation: gen, bytesSent } = input || {};
+      if (![401, 403, 410].includes(status)) return denied;
+      if (Number(bytesSent) > 0) return denied;
+      if (controller.signal.aborted) return denied;
+      if (gen != null && gen !== generation) return denied;
+      if (typeof url !== "string" || !url) return denied;
+      if (currentIndex) {
+        const row = currentIndex.rows.find((item) => item.url === url);
+        if (!row) return { url: null, code: "INDEX_MISS" };
+        if (!pendingIndex) {
+          if (now() - lastRefresh < 1000) return denied;
+          lastRefresh = now();
+          pendingIndex = (async () => {
+            const readController = new AbortController();
+            const onAbort = () => readController.abort();
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            const timer = setTimeout(() => readController.abort(), 900);
+            if (typeof timer.unref === "function") timer.unref();
+            try {
+              const response = await read(base, 1024 * 1024, readController.signal);
+              if (controller.signal.aborted) return { code: "RENEW_DENIED" };
+              if (!response || response.statusCode !== 200 || response.url !== base || !response.body) {
+                return { code: "PARENT_EXPIRED" };
+              }
+              const text = response.body.toString("utf8");
+              const idx = indexVod(text, base, { allowLoopback });
+              if (!idx) return { code: "PARENT_EXPIRED" };
+              return { code: "OK", index: idx, text };
+            } catch {
+              return { code: controller.signal.aborted ? "RENEW_DENIED" : "UPSTREAM_FAILED" };
+            } finally {
+              clearTimeout(timer);
+              controller.signal.removeEventListener("abort", onAbort);
+              pendingIndex = null;
+            }
+          })();
+        }
+        const fetched = await pendingIndex;
+        if (!fetched || fetched.code === "RENEW_DENIED") return denied;
+        if (fetched.code !== "OK") return { url: null, code: fetched.code };
+        const identity = (item) => {
+          let parsed;
+          try { parsed = new URL(item.url); } catch { return ""; }
+          return parsed.origin + parsed.pathname;
+        };
+        const mapIdentity = (map) => {
+          if (!map) return "";
+          try {
+            const parsed = new URL(map);
+            return parsed.origin + parsed.pathname;
+          } catch { return map; }
+        };
+        const candidates = fetched.index.rows.filter((item) => item.seq === row.seq);
+        const candidate = candidates.length === 1 ? candidates[0] : null;
+        const duplicate = candidate &&
+          fetched.index.rows.filter((item) => item.url === candidate.url).length > 1;
+        if (!candidate || duplicate ||
+            candidate.disc !== row.disc ||
+            candidate.startUs !== row.startUs ||
+            (candidate.endUs - candidate.startUs) !== (row.endUs - row.startUs) ||
+            identity(candidate) !== identity(row) ||
+            mapIdentity(candidate.map) !== mapIdentity(row.map) ||
+            candidate.url === row.url) {
+          return { url: null, code: "TIMELINE_CHANGED" };
+        }
+        currentIndex = fetched.index;
+        generation += 1;
+        current = mediaWindow(fetched.text, base, allowLoopback);
+        refreshed = new Map([[row.url, candidate.url]]);
+        return { url: candidate.url, code: "RENEWED" };
+      }
+      // Live rolling windows keep the existing exact overlap checks.
+      const matches = [...current].filter(([, item]) => item.href === url);
+      if (matches.length !== 1) return { url: null, code: "INDEX_MISS" };
+      const renewed = await this.renew(url);
+      return renewed
+        ? { url: renewed, code: "RENEWED" }
+        : { url: null, code: "PARENT_EXPIRED" };
     },
     close() { controller.abort(); warm.clear(); current.clear(); refreshed?.clear(); },
   };

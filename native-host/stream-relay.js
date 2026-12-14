@@ -711,14 +711,23 @@ async function relayResource(req, res, resourceUrl, headers, base, entry, master
     try {
       opened = await openUpstream(requestUrl, upstreamHeaders);
     } catch (error) {
-      // Only replay an interrupted GET before forwarding any bytes.
-      if (!masterUrl || res.destroyed || !["ECONNRESET", "ETIMEDOUT"].includes(error.code)) throw error;
+      // Only replay an interrupted known-repeatable full read before any
+      // bytes are forwarded; partial-range and unknown reads never retry.
+      if (!masterUrl || !fullRead || res.destroyed || !["ECONNRESET", "ETIMEDOUT"].includes(error.code)) throw error;
       opened = await openUpstream(requestUrl, upstreamHeaders);
     }
     if (masterUrl && [401, 403, 410].includes(opened.res.statusCode)) {
       opened.res.resume();
-      const renewed = await entry.window?.renew(resourceUrl);
-      if (renewed && renewed !== requestUrl && !res.destroyed) opened = await openUpstream(renewed, upstreamHeaders);
+      const renewal = await entry.window?.renewChecked?.({
+        url: resourceUrl, status: opened.res.statusCode,
+        generation: typeof entry.window?.generationNow === "function"
+          ? entry.window.generationNow() : undefined,
+        range: req.headers.range || null, bytesSent: 0,
+      }) || { url: null, code: "INDEX_MISS" };
+      try { entry.onRenewal?.(renewal.code); } catch { /* reporting never blocks recovery */ }
+      if (renewal.url && renewal.url !== requestUrl && !res.destroyed) {
+        opened = await openUpstream(renewal.url, upstreamHeaders);
+      }
     }
   }
   const { res: upstream, finalUrl } = opened;
@@ -773,7 +782,8 @@ function needsHeaderRelay(headers, promotedValues = {}) {
 function createPlaylistRelay(manifestUrl, headers, token, prefix, key, options = {}) {
   return new Promise((resolve, reject) => {
     const entry = { manifestUrl, headers, createdAt: Date.now(), lastAccess: Date.now(),
-      preserveTimeline: options.preserveTimeline === true };
+      preserveTimeline: options.preserveTimeline === true,
+      onRenewal: typeof options.onRenewal === "function" ? options.onRenewal : null };
     let initial = options.initial;
     if (!initial?.startsWith("#EXTM3U") || initial.length > 65536) initial = null;
     entry.window = createRelayWindow(manifestUrl, initial || "", (url, limit, signal) =>

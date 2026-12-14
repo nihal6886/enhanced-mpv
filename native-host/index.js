@@ -2419,6 +2419,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     ...(msg.bridge?.attemptId
       ? { canWarm: () => Boolean(handoff && relayTarget && provenChildRead(plan.primary, relayTarget)) }
       : {}),
+    onRenewal: (code) => { try { sendTrace("renewal", code); } catch { /* trace is best-effort */ } },
   };
   const primaryNeedsManifestRelay = Boolean(proof) ||
     plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true;

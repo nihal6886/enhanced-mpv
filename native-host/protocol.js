@@ -123,7 +123,7 @@ async function readExact(stream, n) {
 const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage"]);
 const BRIDGE_STAGES = new Set([
   "received", "plan", "spawn", "loaded", "seekSent", "seekSettled", "audioReady",
-  "captionReady", "motion", "revealed", "ended",
+  "captionReady", "motion", "revealed", "ended", "renewal",
   "gesture", "discovery", "hold", "sent", "revealAck", "returned",
 ]);
 const BRIDGE_STAGE_CODES = new Set([
@@ -132,6 +132,8 @@ const BRIDGE_STAGE_CODES = new Set([
   "UNAVAILABLE", "BAD_PLAN", "BAD_URL", "NO_PLAYABLE_STREAM", "PLAN_NO_FRAME",
   "LAUNCH_FAILED", "LAUNCH_SUPERSEDED", "MPV_NOT_FOUND", "HANDOFF_CANCELLED",
   "HOST_TIMEOUT", "HOST_ERROR", "DRM", "EXPIRED",
+  "RENEWED", "INDEX_MISS", "PARENT_EXPIRED", "TIMELINE_CHANGED", "RENEW_DENIED",
+  "UPSTREAM_FAILED",
 ]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
