@@ -1989,6 +1989,14 @@ describe("Popup UI polish", () => {
     assert.deepEqual(recovered.announcementChanges, []);
   });
 
+  it("restores errors from the five-field launch summary shape", async () => {
+    const summary = createPopupHarness({
+      lastLaunch: { at: 10, tabId: 7, ok: false, code: "HOST_DISCONNECTED", stage: "sent" },
+    });
+    await summary.popup.load();
+    assert.equal(summary.elements.get("errorText").textContent, "Player controls disconnected. Use the player window.");
+  });
+
   it("announces failover, first frame and errors once despite telemetry and repeated events", async () => {
     const p = createPopupHarness({
       launchStatus: { tabId: 7, state: "failover", firstFrameMs: null, updatedAt: 10 },
@@ -3061,7 +3069,7 @@ describe("frame-owned launches from capture to native commit", () => {
         (event) => events.push(event), { config: {}, buildPlan: async () => null,
           launchThin: () => assert.fail("detached launch"), spawn: () => assert.fail("empty plan") });
         assert.equal(out.ok, false);
-        assert.equal(events.at(-1).event, "failed");
+        assert.equal(events.filter((event) => event.event !== "bridge-stage").at(-1).event, "failed");
         assert.ok(events.every((event) => !event.thin));
       }
     }

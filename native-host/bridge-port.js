@@ -6,9 +6,9 @@
 // R shape {reply,requestId,ok,code,data}; lifecycle events and the legacy
 // terminal result keep flowing untouched through the normal emit path.
 
-const { validBridgeId } = require("./protocol");
+const { validBridgeId, sanitizeEvent } = require("./protocol");
 
-const BRIDGE_FEATURES = ["events"];
+const BRIDGE_FEATURES = ["events", "trace"];
 const PLAN_ACTIONS = new Set(["launchPlan", "launchHandoff"]);
 
 function replyTo(action, requestId, ok, code, data) {
@@ -28,6 +28,9 @@ function createBridgePort(deps = {}) {
   let disposed = false;
   let negotiatedAt = null;
   let claimedAttemptId = null;
+  // Browser-side marks for this port: bounded, deduplicated by epoch+stage.
+  const browserMarks = [];
+  const browserMarkKeys = new Set();
 
   function emit(reply) {
     send(reply);
@@ -42,6 +45,17 @@ function createBridgePort(deps = {}) {
 
   async function receive(msg) {
     if (disposed || !msg || typeof msg !== "object") return null;
+    if (msg.event === "bridge-stage") {
+      const clean = sanitizeEvent(msg);
+      if (clean) {
+        const key = clean.epoch + ":" + clean.stage;
+        if (!browserMarkKeys.has(key) && browserMarks.length < 32) {
+          browserMarkKeys.add(key);
+          browserMarks.push(clean);
+        }
+      }
+      return null;
+    }
     const action = msg.action;
     if (action === "bridgeHello") {
       if (!validBridgeId(msg.requestId)) {

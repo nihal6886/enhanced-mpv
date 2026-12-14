@@ -213,12 +213,22 @@ function showError(result) {
     return;
   }
   const why = result.code === "DRM"
-    ? "This stream looks DRM-protected or the token was rejected. Enhanced MPV cannot decrypt Widevine/PlayReady."
+    ? "Protected video stays in the browser."
     : result.code === "EXPIRED"
-      ? "The media URL or cookie expired. Refresh the page and launch again."
+      ? "The video changed. Select it again."
       : result.code === "MPV_NOT_FOUND"
         ? "mpv is not installed or not on PATH. Run the installer script."
-        : String(result.error || "mpv failed to open the stream.");
+        : result.code === "HOST_DISCONNECTED" || result.code === "HOST_TIMEOUT"
+          ? "Player controls disconnected. Use the player window."
+          : result.code === "CAPTION_UNAVAILABLE" || result.code === "CAPTIONS_UNAVAILABLE"
+            ? "Selected captions are unavailable."
+            : result.code === "UNSUPPORTED"
+              ? "This player cannot apply that change."
+              : result.code === "BAD_PLAN" || result.code === "BAD_URL" || result.code === "NO_PLAYABLE_STREAM"
+                ? "Transfer failed. Check browser playback."
+                : result.code === "UNAVAILABLE"
+                  ? "Playback needs attention. Open the player."
+                  : String(result.error || "mpv failed to open the stream.");
   $("errorText").textContent = why;
   $("errorBox").hidden = false;
   announceLaunch(why);
@@ -321,14 +331,17 @@ async function restoreLaunchFeedback() {
 
   const last = local?.lastLaunch;
   const status = launchStatusBelongsToTab(session?.launchStatus) ? session.launchStatus : null;
-  if (last?.payload?.tabId === popupTabId && last.result && (!status || last.at >= status.updatedAt)) {
+  const summaryTabId = Number.isInteger(last?.tabId) ? last.tabId : last?.payload?.tabId;
+  const summaryResult = last?.result ||
+    (last && typeof last.ok === "boolean" ? { ok: last.ok, code: last.code } : null);
+  if (summaryTabId === popupTabId && summaryResult && (!status || last.at >= status.updatedAt)) {
     launchFeedbackAt = last.at || 0;
     if (status && status.state !== "failed") {
       liveLaunchStatus = status;
       renderLaunchStatus(status);
     }
-    if (last.result.ok && liveLaunchStatus) announceLaunch(launchStatusLabel(liveLaunchStatus));
-    showError(last.result);
+    if (summaryResult.ok && liveLaunchStatus) announceLaunch(launchStatusLabel(liveLaunchStatus));
+    showError(summaryResult);
   } else if (status) {
     applyLaunchStatus(status);
   }
@@ -838,7 +851,12 @@ $("copyCmd").addEventListener("click", async () => {
   const cmd = last && last.result && last.result.command
     ? last.result.command.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ")
     : "";
-  if (!cmd) return;
+  if (!cmd) {
+    if (last?.code === "UNAVAILABLE") {
+      showError({ ok: false, code: "HOST_DISCONNECTED", error: "No launch command is available." });
+    }
+    return;
+  }
   await navigator.clipboard.writeText(cmd);
   $("copyCmd").textContent = "Copied";
   setTimeout(() => { $("copyCmd").textContent = "Copy command"; }, 1500);

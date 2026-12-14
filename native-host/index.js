@@ -4,8 +4,9 @@ const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan,
-  cleanPlanSubtitle, synthesizedMasterPath } = require("./protocol");
+  cleanPlanSubtitle, synthesizedMasterPath, validBridgeId } = require("./protocol");
 const { createBridgePort } = require("./bridge-port");
+const { createTrace } = require("./bridge-trace");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
@@ -2003,15 +2004,46 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const planLaunchNumber = ++launchSeq;
   const plannedId = recovery?.id || "planned-" + process.pid + "-" + planLaunchNumber;
   const events = recovery?.events || [];
+  // Milestone trace measured from local receipt; frames go straight through
+  // the sanitized emitter, outside the legacy events array.
+  const trace = createTrace(Date.now);
+  const traceAttemptId = validBridgeId(msg.bridge?.attemptId) ? msg.bridge.attemptId : null;
+  const sendTrace = (stage, code = "OK") => {
+    // Trace frames belong to the negotiated V2 session; a legacy launch
+    // keeps its exact legacy event stream untouched.
+    if (!traceAttemptId) return;
+    const before = trace.snapshot().length;
+    trace.mark(stage, code);
+    const snap = trace.snapshot();
+    if (snap.length === before) return;
+    const last = snap[snap.length - 1];
+    const frame = sanitizeEvent({
+      event: "bridge-stage",
+      ...(traceAttemptId ? { attemptId: traceAttemptId } : {}),
+      launchId: plannedId,
+      epoch: 1,
+      stage: last.stage,
+      ms: last.ms,
+      code: last.code,
+    }, { allowLoopback: validated.allowLoopback });
+    if (frame) {
+      try { emit(frame); } catch { /* a closed port must not stop playback */ }
+    }
+  };
   const emitEvent = (event) => {
     if (!event) return;
     events.push(event);
     try { emit(event); } catch { /* a closed port must not stop playback */ }
+    if (event.event === "ended") sendTrace("ended", "OK");
+    else if (event.event === "failed") {
+      sendTrace("ended", typeof event.code === "string" ? event.code : "UNAVAILABLE");
+    }
   };
   const send = (name, data) => emitEvent(sanitizeEvent(
     { event: name, launchId: plannedId, ...(data || {}) },
     { allowLoopback: validated.allowLoopback },
   ));
+  sendTrace("received");
   // Every plan fallback is a fresh player: no player.json attach/handoff, and
   // the port stays open for as long as that player runs.
   const handoff = msg.action === "launchHandoff";
@@ -2033,11 +2065,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   };
 
   if (!validated.ok) {
+    sendTrace("plan", "BAD_PLAN");
     // Safety: even a rejected plan must not leave the user without a window.
     const fallbackMsg = thinFallbackMessage(msg, validated, null);
     if (fallbackMsg && !requirePlan) {
       const fallback = await startThinFallback(fallbackMsg);
       if (fallback.ok) {
+        sendTrace("spawn");
         send("started", { pid: fallback.pid, thin: true });
         await finishThinFallback(fallback);
         return { ...fallback, planned: false, events };
@@ -2047,6 +2081,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     return { ok: false, error: validated.error, code: "BAD_PLAN", events, command: [] };
   }
 
+  sendTrace("plan");
   let plan = null;
   let planSource = "probe";
   if (validated.ladder.length) {
@@ -2128,7 +2163,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
     const fallback = await startThinFallback(fallbackMsg);
     if (fallback.ok) {
-      send("started", { pid: fallback.pid, thin: true });
+      sendTrace("spawn");
+        send("started", { pid: fallback.pid, thin: true });
       await finishThinFallback(fallback);
     } else {
       send("failed", { reason: fallback.error, code: fallback.code, thin: true });
@@ -2824,6 +2860,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
     firstFrameMs = frameMs;
     firstFrameWinner = rung || null;
+    sendTrace("motion");
     send("first-frame", { ms: firstFrameMs });
   };
   const emitFailover = (from, to, reason, position) => {
@@ -2862,7 +2899,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (!marker || typeof marker !== "object") return;
     if (handoff && marker.event === "handoff") {
       if (marker.stage === "return" && !handoffSessions.get(plannedId)?.requestReturn()) return;
-      if (marker.stage === "committed") handoffSessions.get(plannedId)?.markCommitted();
+      if (marker.stage === "committed") {
+        handoffSessions.get(plannedId)?.markCommitted();
+        sendTrace("revealed");
+      }
       send("handoff", marker);
     } else if (marker.event === "first-frame") emitFirstFrame(marker.ms);
     else if (marker.event === "failover") emitFailover(marker.from, marker.to, marker.reason, marker.position);
@@ -2999,6 +3039,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     });
   }
   if (!childExited || firstFrameMs !== null) {
+    sendTrace("spawn");
     send("started", { pid: child.pid || null, thin: false,
       ...(plannedFrameId === null ? {} : { frameId: plannedFrameId }) });
   }
@@ -3023,6 +3064,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       },
     });
     if (attached.length) {
+      sendTrace("audioReady");
       rungs[index].audioAttached = true;
       const source = index === 0 ? "planned" : "failover rung " + index;
       appendLaunchLog("[" + new Date().toISOString() + "] " + source + " split audio attached=" + attached.length);
@@ -3037,17 +3079,19 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       try {
         const loaded = await waitForRungLoad(index, PLAN_AUDIO_WAIT_MS);
         if (!loaded) return;
+        sendTrace("loaded");
         const useOwnSubs = !selected && rungEntry.subs?.length;
         const subsForRung = useOwnSubs
           ? rungEntry.subs
           : (Array.isArray(plan.subs) ? plan.subs : []);
         const subDeps = useOwnSubs ? { ...loaded, preparedSubsPromise: null } : loaded;
-        await Promise.all([
+        const [, attachedSubs] = await Promise.all([
           attachRungAudio(index, loaded),
           subsForRung.length
             ? attachPlannedSubtitles(msg, subsForRung, ipcPipe, subDeps)
-            : Promise.resolve(),
+            : Promise.resolve([]),
         ]);
+        if (attachedSubs?.length) sendTrace("captionReady");
       } catch {
         // A missing audio or subtitle track must never disturb the video that is playing.
       }
@@ -3066,8 +3110,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       if (!needsSeek && !plan.subs?.length) return;
       const loaded = await getFileLoadedPromise();
       if (!loaded) return;
+      sendTrace("loaded");
+      const seekTask = (async () => {
+        if (!needsSeek) return { sought: false };
+        sendTrace("seekSent");
+        const result = await seekPlannedHlsStart(plan.primary, ipcPipe, loaded);
+        sendTrace("seekSettled", result?.sought ? "OK" : "UNAVAILABLE");
+        return result;
+      })();
       const [hlsSeek, attached] = await Promise.all([
-        seekPlannedHlsStart(plan.primary, ipcPipe, loaded),
+        seekTask,
         attachPlannedSubtitles(msg, plan.subs, ipcPipe, loaded),
       ]);
       if (hlsSeek.sought) {
@@ -3076,6 +3128,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=skipped (duration unknown)");
       }
       if (attached.length) {
+        sendTrace("captionReady");
         appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
       }
     } catch (error) {

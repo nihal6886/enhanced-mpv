@@ -147,5 +147,38 @@
     return { request, claim, dispose };
   }
 
-  return Object.freeze({ createClient, MAX_OUTSTANDING });
+  var HOST_STAGES = ["received", "plan", "spawn", "loaded", "seekSent", "seekSettled",
+    "audioReady", "captionReady", "motion", "revealed", "ended"];
+  var BROWSER_STAGES = ["gesture", "discovery", "hold", "sent", "revealAck", "returned"];
+  var TRACE_CODES = new Set(["OK", "BAD_MESSAGE", "UNSUPPORTED", "NOT_READY", "STALE_OWNER",
+    "WRONG_PHASE", "BUSY", "TIMEOUT", "CANCELLED", "HOST_DISCONNECTED", "LIMIT", "IPC_ERROR",
+    "UNAVAILABLE", "BAD_PLAN", "BAD_URL", "NO_PLAYABLE_STREAM", "PLAN_NO_FRAME",
+    "LAUNCH_FAILED", "LAUNCH_SUPERSEDED", "MPV_NOT_FOUND", "HANDOFF_CANCELLED",
+    "HOST_TIMEOUT", "HOST_ERROR", "DRM", "EXPIRED"]);
+
+  // Same bounded trace contract as the host helper (native-host/bridge-trace.js).
+  function createTrace(nowFn) {
+    var clock = typeof nowFn === "function" ? nowFn : Date.now;
+    var startedAt = clock();
+    var marks = [];
+    var seen = new Set();
+    return {
+      mark: function (stage, code) {
+        if (HOST_STAGES.indexOf(stage) < 0 && BROWSER_STAGES.indexOf(stage) < 0) return;
+        if (seen.has(stage) || marks.length >= 32) return;
+        seen.add(stage);
+        var elapsed = Math.round(Number(clock()) - Number(startedAt));
+        marks.push({
+          stage,
+          ms: Number.isFinite(elapsed) && elapsed > 0 ? elapsed : 0,
+          code: TRACE_CODES.has(code || "OK") ? (code || "OK") : "UNAVAILABLE",
+        });
+      },
+      snapshot: function () {
+        return marks.map(function (m) { return { stage: m.stage, ms: m.ms, code: m.code }; });
+      },
+    };
+  }
+
+  return Object.freeze({ createClient, createTrace, MAX_OUTSTANDING });
 });

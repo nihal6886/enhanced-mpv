@@ -65,7 +65,7 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost : defaultSpawnHost;
   const now = typeof options.now === "function" ? options.now : Date.now;
   const deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
@@ -245,6 +245,90 @@ async function runCase(name, options = {}) {
       }
       return { ok: true, code: "OK" };
     }
+    if (name === "trace") {
+      child.stdin.write(encodeMessage({ action: "bridgeHello", requestId: "trace-hello", version: 2 }));
+      if (!(await waitUntil(() => messages.length >= 1 || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(encodeMessage({
+        action: "launchPlan",
+        requestId: "trace-plan",
+        requirePlan: true,
+        bridge: { version: 2, attemptId: "trace-1", preMs: 0 },
+        intent: { candidates: [] },
+      }));
+      const isTerminal = (m) => m && m.ok === false && m.code === "BAD_PLAN" && !m.event;
+      if (!(await waitUntil(() => messages.some(isTerminal) || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      try {
+        child.stdin.end();
+      } catch {
+        // stdin already closed
+      }
+      if (!(await waitForExit())) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+      const failed = messages.filter((m) => m && m.event === "failed");
+      const terminals = messages.filter(isTerminal);
+      const stages = messages.filter((m) => m && m.event === "bridge-stage");
+      const serialized = JSON.stringify(messages);
+      const cleanSummary = !serialized.includes("://") &&
+        messages.every((m) => !Array.isArray(m.stderrTail) || m.stderrTail.length === 0) &&
+        terminals.every((m) => !Array.isArray(m.command) || m.command.length === 0);
+      if (failed.length !== 1 || failed[0].code !== "BAD_PLAN" || terminals.length !== 1 ||
+          !stages.some((m) => m.stage === "plan" && m.code === "BAD_PLAN") ||
+          !stages.some((m) => m.stage === "ended" && m.code === "BAD_PLAN") ||
+          frameErrors > 0 || rawBytes !== framedBytes || !cleanSummary) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      // Early disconnect on a fresh child: hello, two prefix bytes, EOF.
+      let fresh;
+      try {
+        fresh = spawnHost();
+      } catch {
+        return { ok: false, code: "HOST_DISCONNECTED" };
+      }
+      if (!fresh || !fresh.stdin || !fresh.stdout) return { ok: false, code: "HOST_DISCONNECTED" };
+      const freshMessages = [];
+      let freshExited = typeof fresh.exitCode === "number";
+      let freshExitCode = freshExited ? fresh.exitCode : null;
+      const onFreshExit = (code) => {
+        freshExited = true;
+        freshExitCode = typeof code === "number" ? code : null;
+      };
+      if (typeof fresh.once === "function") fresh.once("exit", onFreshExit);
+      else if (typeof fresh.on === "function") fresh.on("exit", onFreshExit);
+      if (fresh.stderr && typeof fresh.stderr.on === "function") fresh.stderr.on("data", () => {});
+      const freshFramer = createFramer((msg) => freshMessages.push(msg), () => {});
+      if (typeof fresh.stdout.on === "function") {
+        fresh.stdout.on("data", (chunk) => freshFramer.push(chunk));
+      }
+      fresh.stdin.write(encodeMessage({ action: "bridgeHello", requestId: "trace-hello-2", version: 2 }));
+      const gotHello = await waitUntil(() => freshMessages.length >= 1 || freshExited, 3000);
+      fresh.stdin.write(encodeMessage({
+        action: "launchPlan", requirePlan: true, intent: { candidates: [] },
+      }).subarray(0, 2));
+      try {
+        fresh.stdin.end();
+      } catch {
+        // stdin already closed
+      }
+      const exitedFresh = await waitUntil(() => freshExited, 3000);
+      if (!gotHello || !exitedFresh) {
+        try { if (!freshExited && typeof fresh.kill === "function") fresh.kill("SIGKILL"); } catch { /* gone */ }
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (freshExitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+      if (freshMessages.length !== 1 || freshMessages[0].reply !== "bridgeHello" || freshMessages[0].ok !== true) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      return { ok: true, code: "OK" };
+    }
     if (name === "smoke") {
       const configFrame = encodeMessage({ action: "getConfig" });
       child.stdin.write(configFrame.subarray(0, 2));
@@ -309,8 +393,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })

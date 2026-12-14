@@ -120,7 +120,19 @@ async function readExact(stream, n) {
 
 // Card S4a: launch-port events. The host emits these on the connectNative port;
 // they carry no header values, cookies or tokens.
-const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality"]);
+const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage"]);
+const BRIDGE_STAGES = new Set([
+  "received", "plan", "spawn", "loaded", "seekSent", "seekSettled", "audioReady",
+  "captionReady", "motion", "revealed", "ended",
+  "gesture", "discovery", "hold", "sent", "revealAck", "returned",
+]);
+const BRIDGE_STAGE_CODES = new Set([
+  "OK", "BAD_MESSAGE", "UNSUPPORTED", "NOT_READY", "STALE_OWNER", "WRONG_PHASE",
+  "BUSY", "TIMEOUT", "CANCELLED", "HOST_DISCONNECTED", "LIMIT", "IPC_ERROR",
+  "UNAVAILABLE", "BAD_PLAN", "BAD_URL", "NO_PLAYABLE_STREAM", "PLAN_NO_FRAME",
+  "LAUNCH_FAILED", "LAUNCH_SUPERSEDED", "MPV_NOT_FOUND", "HANDOFF_CANCELLED",
+  "HOST_TIMEOUT", "HOST_ERROR", "DRM", "EXPIRED",
+]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
 
@@ -243,6 +255,16 @@ function sanitizeEvent(event, options = {}) {
   } else if (name === "quality") {
     out.height = finite(event.height);
     out.bitrate = finite(event.bitrate);
+  } else if (name === "bridge-stage") {
+    // Closed-enum milestone frame: unknown stages drop the frame, unknown
+    // codes collapse to UNAVAILABLE, and no other field survives.
+    if (!BRIDGE_STAGES.has(event.stage)) return null;
+    out.stage = event.stage;
+    const ms = finite(event.ms);
+    out.ms = ms !== null && ms > 0 ? Math.floor(ms) : 0;
+    out.code = BRIDGE_STAGE_CODES.has(event.code) ? event.code : "UNAVAILABLE";
+    if (validBridgeId(event.attemptId)) out.attemptId = event.attemptId;
+    out.epoch = Number.isInteger(event.epoch) && event.epoch >= 1 ? event.epoch : 1;
   }
   return out;
 }
@@ -445,4 +467,6 @@ module.exports = {
   synthesizedMasterPath,
   validateLaunchPlan,
   validBridgeId,
+  BRIDGE_STAGES,
+  BRIDGE_STAGE_CODES,
 };

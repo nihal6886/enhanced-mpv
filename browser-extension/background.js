@@ -816,6 +816,7 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   fresh.mseFrameId = null;
   stopMseRelay(tabId);
   manifestBodyCache.delete(tabId);
+  traceHistories.delete(tabId);
   // Shared cleanup parity with tabs.onRemoved (lines 3547-3564):
   liveTraffic.delete(tabId); chunkManifestMap.delete(tabId); clearPrepareHint(tabId);
   for (const [k] of manifestResolution) if (k.startsWith(tabId + "|")) manifestResolution.delete(k);
@@ -1300,7 +1301,7 @@ function diagnosticLaunch(status) {
     error: status.error ? String(status.error).slice(0, 200) : null,
     code: status.code ? String(status.code).slice(0, 40) : null,
     stderrTail: diagnosticStderrTail(status.stderrTail),
-    events: (Array.isArray(status.events) ? status.events : []).slice(-20),
+    events: (Array.isArray(status.events) ? status.events : []).slice(-64),
   };
 }
 
@@ -3502,8 +3503,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "copyCommand") {
-      const last = (await chrome.storage.local.get("lastLaunch")).lastLaunch;
-      sendResponse(last || null);
+      if (copyCommandRam && Date.now() - copyCommandRam.at <= COPY_COMMAND_TTL_MS) {
+        sendResponse(copyCommandRam.data);
+      } else {
+        copyCommandRam = null;
+        sendResponse({ ok: false, error: "No launch command is available.", code: "UNAVAILABLE", command: [] });
+      }
       return;
     }
     if (msg.type === "extractedStreams") {
@@ -4805,7 +4810,77 @@ async function dispatchLateSubtitles(tabId, frameId) {
   }
 }
 
-const MAX_LAUNCH_EVENTS = 20;
+const MAX_LAUNCH_EVENTS = 64;
+
+// Worker-RAM trace display (WP-03): host bridge-stage marks for the attempt
+// currently on display, plus the last 8 attempts per tab. Stale or
+// out-of-order frames (older epoch, or a different attempt/launch than the
+// displayed one) never move the display.
+const HOST_TRACE_STAGES = new Set([
+  "received", "plan", "spawn", "loaded", "seekSent", "seekSettled", "audioReady",
+  "captionReady", "motion", "revealed", "ended",
+]);
+let displayedTrace = null;
+const traceHistories = new Map();
+let copyCommandRam = null;
+const COPY_COMMAND_TTL_MS = 60000;
+
+function beginDisplayedTrace(launchId) {
+  if (!launchId || !displayedTrace || displayedTrace.launchId === launchId) return;
+  displayedTrace = { attemptId: displayedTrace.attemptId, launchId, epoch: displayedTrace.epoch, marks: [] };
+}
+
+function recordHostTrace(frame) {
+  if (!frame || !HOST_TRACE_STAGES.has(frame.stage)) return;
+  const epoch = Number.isInteger(frame.epoch) && frame.epoch >= 1 ? frame.epoch : 1;
+  const attemptId = typeof frame.attemptId === "string" ? frame.attemptId : null;
+  const launchId = typeof frame.launchId === "string" ? frame.launchId : null;
+  const shown = displayedTrace;
+  if (shown) {
+    if (epoch < shown.epoch) return;
+    if (attemptId && shown.attemptId && attemptId !== shown.attemptId) return;
+    if (launchId && shown.launchId && launchId !== shown.launchId) return;
+  }
+  const current = shown || { attemptId, launchId, epoch, marks: [] };
+  if (shown && epoch > shown.epoch) current.epoch = epoch;
+  if (!current.attemptId && attemptId) current.attemptId = attemptId;
+  if (!current.launchId && launchId) current.launchId = launchId;
+  displayedTrace = current;
+  if (current.marks.some((m) => m.stage === frame.stage) || current.marks.length >= 32) return;
+  const mark = {
+    stage: frame.stage,
+    ms: Number.isFinite(Number(frame.ms)) && Number(frame.ms) > 0 ? Math.floor(Number(frame.ms)) : 0,
+    code: typeof frame.code === "string" ? frame.code : "UNAVAILABLE",
+  };
+  current.marks.push(mark);
+  const tabId = launchStatus && Number.isInteger(launchStatus.tabId) ? launchStatus.tabId : null;
+  if (tabId !== null) {
+    let hist = traceHistories.get(tabId);
+    if (!hist) { hist = []; traceHistories.set(tabId, hist); }
+    const key = (current.attemptId || "") + "|" + (current.launchId || "") + "|" + current.epoch;
+    let attempt = hist.find((a) => a.key === key);
+    if (!attempt) {
+      attempt = { key, marks: [] };
+      hist.push(attempt);
+      while (hist.length > 8) hist.shift();
+    }
+    if (!attempt.marks.some((m) => m.stage === mark.stage) && attempt.marks.length < 32) {
+      attempt.marks.push({ ...mark });
+    }
+  }
+  emitLaunchStatus({
+    ...launchStatus,
+    trace: {
+      attemptId: current.attemptId,
+      launchId: current.launchId,
+      epoch: current.epoch,
+      stage: mark.stage,
+      ms: mark.ms,
+      code: mark.code,
+      stages: current.marks.map((m) => m.stage),
+    },
+  });
+}
 const LAUNCH_PORT_TIMEOUT_MS = 8000;
 
 function launchStatusBase(planMessage) {
@@ -5351,6 +5426,11 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         // V2 replies were demultiplexed by the bridge client listener, which
         // registered first; they never settle the launch as legacy results.
         if (negotiated && typeof message.reply === "string") return;
+        if (message.event === "bridge-stage") {
+          recordHostTrace(message);
+          return;
+        }
+        if (message.event === "planned") beginDisplayedTrace(message.launchId);
         if (message.event === "planned") nativeLaunchId = message.launchId;
         if (message.event === "caption-request") {
           if (captionRequested || !nativeLaunchId || message.launchId !== nativeLaunchId) return;
@@ -5447,6 +5527,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           handleLateSubtitleLaunchEvent(lateWatch, port, message);
           const status = recordLaunchEvent(message);
           if (message.event === "started") {
+            session?.traceMark?.("revealAck");
             if (retryPayload?.loaderOnly && activeLaunchPort === port) void quietOtherMedia(plannedTabId);
             // A frame that never answered its hold must not keep streaming
             // behind the player that just started.
@@ -5534,9 +5615,21 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     if (timer && timer.unref) timer.unref();
     try {
       if (negotiated) {
-        planMessage.bridge = { version: 2, attemptId: generateId() };
+        const attemptId = generateId();
+        const preMs = Math.min(16000, Math.max(0,
+          Math.round(Date.now() - (Number(session.gestureAt) || Date.now()))));
+        planMessage.bridge = { version: 2, attemptId, preMs };
+        session.traceMark?.("sent");
+        if (Array.isArray(session.traceMarks)) {
+          for (const m of session.traceMarks) {
+            try {
+              port.postMessage({ event: "bridge-stage", attemptId, epoch: 1, stage: m.stage, ms: m.ms, code: m.code });
+            } catch { /* launch ended */ }
+          }
+        }
         bridgeClient.claim(planMessage);
       } else {
+        session?.traceMark?.("sent");
         port.postMessage(planMessage);
       }
     } catch (error) {
@@ -5828,6 +5921,7 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   // mpv for the whole plan.
   const ownsTab = launchOptions.takeOverTab !== false && mayPausePage(handoff, launchOptions);
   let pauseReason = await pausePageForLaunch(payload.tabId, handoff, launchOptions);
+  launchOptions.traceMark?.("hold");
   // A hold refused while the pause was running still paused the tab, so that
   // launch continues; only a handoff released by someone else is superseded.
   if (handoff && handoff.pagePaused === true) pauseReason = "tab-paused";
@@ -5997,6 +6091,7 @@ function selectPlayer(videos, selected, now) {
 }
 
 async function launch(tab, url, action, extra) {
+  const gestureAt = Date.now();
   cancelLateSubtitleWatch();
   await sessionRestorePromise;
   if (tab && Number.isInteger(tab.id)) flushPersist(tab.id);
@@ -6009,6 +6104,14 @@ async function launch(tab, url, action, extra) {
   // share the same in-flight lookup in cookiesForUrl.
   if (extra?.candidate?.url) void cookiesForUrl(extra.candidate.url).catch(() => {});
   const playing = action === "play" && Number.isInteger(tab?.id);
+  const browserTraceMarks = [];
+  const browserTraceSeen = new Set();
+  const markBrowserTrace = (stage, code = "OK") => {
+    if (browserTraceSeen.has(stage) || browserTraceMarks.length >= 32) return;
+    browserTraceSeen.add(stage);
+    browserTraceMarks.push({ stage, ms: Math.max(0, Math.round(Date.now() - gestureAt)), code });
+  };
+  if (playing) markBrowserTrace("gesture");
   const request = playing ? ++playRequest : playRequest;
   if (playing) forgetBrowserReturn(tab.id);
   if (playing) for (const pending of pendingHandoffs.values()) pending.release("cancel");
@@ -6065,6 +6168,7 @@ async function launch(tab, url, action, extra) {
   const takeover = (async () => {
     if (!playing) return null;
     const videos = (await discovery)?.videos || [];
+    if (discovery) markBrowserTrace("discovery");
     const now = state.nowPlaying;
     player = confirmedSample ? sampled : selectPlayer(videos, candidate, now) || selectPlayer(sampled ? [sampled] : [], candidate, now);
     // Context-menu links can target unrelated media. Only transfer a page or a
@@ -6213,9 +6317,15 @@ async function launch(tab, url, action, extra) {
 
   if (payload.action === "play") {
     try {
+      const resolvedSession = bridgeSession ? await bridgeSession.catch(() => null) : null;
+      if (resolvedSession) {
+        resolvedSession.traceMark = markBrowserTrace;
+        resolvedSession.traceMarks = browserTraceMarks;
+        resolvedSession.gestureAt = gestureAt;
+      }
       result = await launchPlanDispatch(payload, owner,
         { autoPlay: await autoPlayEnabled, takeOverTab: !independentLink,
-          bridgeSession: bridgeSession ? await bridgeSession.catch(() => null) : null });
+          bridgeSession: resolvedSession, traceMark: markBrowserTrace });
     }
     finally {
       if (owner?.current()) owner.release("cancel");
@@ -6231,7 +6341,21 @@ async function launch(tab, url, action, extra) {
     String(result && result.code || "unknown") + " elapsed=" + (Date.now() - dispatchStartedAt) + "ms");
   await takeover;
   if (result?.code === "LAUNCH_SUPERSEDED") return { payload, result };
-  await chrome.storage.local.set({ lastLaunch: { payload: redactPayload(payload), result, at: Date.now() } });
+  const summaryStage = browserTraceMarks.length
+    ? browserTraceMarks[browserTraceMarks.length - 1].stage
+    : (displayedTrace && displayedTrace.marks.length
+      ? displayedTrace.marks[displayedTrace.marks.length - 1].stage : "gesture");
+  const at = Date.now();
+  copyCommandRam = { at, data: { payload: redactPayload(payload), result, at } };
+  await chrome.storage.local.set({
+    lastLaunch: {
+      at,
+      tabId: Number.isInteger(payload.tabId) ? payload.tabId : (tab && Number.isInteger(tab.id) ? tab.id : null),
+      ok: Boolean(result && result.ok),
+      code: typeof (result && result.code) === "string" ? result.code : "UNAVAILABLE",
+      stage: summaryStage,
+    },
+  });
   if (!result.ok) {
     const msg = result.error || "Playback failed";
     try {
