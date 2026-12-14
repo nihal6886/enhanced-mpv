@@ -135,4 +135,33 @@ describe("relay renewal", () => {
     assert.equal(stage?.stage, "renewal");
     assert.equal(stage?.code, "PARENT_EXPIRED");
   });
+
+  it("opaque signed parent under a denying gate yields RENEW_DENIED with zero parent reads", async () => {
+    const signedBase = "https://cdn.example.test/show/index.m3u8?expire=9999999999&sig=opaque-token";
+    const initial = vodRows(3, () => "old");
+    const seg = "https://cdn.example.test/show/seg1.ts?sig=old";
+    let parentReads = 0;
+    const read = async (url) => {
+      if (url === signedBase) parentReads++;
+      return { url, statusCode: 200, body: Buffer.from(vodRows(3, () => "new")) };
+    };
+    const denied = createRelayWindow(signedBase, initial, read, Date.now, false,
+      { targetSec: 0, canWarm: () => false });
+    const deniedResult = await denied.renewChecked({
+      url: seg, status: 403, generation: denied.generationNow(), bytesSent: 0,
+    });
+    assert.equal(deniedResult.code, "RENEW_DENIED");
+    assert.equal(deniedResult.url, null);
+    assert.equal(parentReads, 0, "an opaque parent is never spent on a refresh");
+    denied.close();
+
+    const predicateDenied = createRelayWindow(BASE, initial, read, Date.now, false,
+      { targetSec: 0, canWarm: () => true, parentRepeatable: () => false });
+    const predicateResult = await predicateDenied.renewChecked({
+      url: seg, status: 403, generation: predicateDenied.generationNow(), bytesSent: 0,
+    });
+    assert.equal(predicateResult.code, "RENEW_DENIED");
+    assert.equal(parentReads, 0, "a false parentRepeatable predicate denies before any fetch");
+    predicateDenied.close();
+  });
 });

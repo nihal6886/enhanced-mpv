@@ -10,7 +10,7 @@ const { createTrace } = require("./bridge-trace");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { createMemoryMaster } = require("./memory-master");
 const { indexVod } = require("./hls-index");
-const { matchingChildTarget, provenChildRead } = require("./read-policy");
+const { matchingChildTarget, provenChildRead, classifyRead } = require("./read-policy");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
 const players = require("./players");
@@ -2417,7 +2417,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     // V2 seeds only on a held explicit click with an independently
     // reusable target; legacy relays keep the old automatic warm.
     ...(msg.bridge?.attemptId
-      ? { canWarm: () => Boolean(handoff && relayTarget && provenChildRead(plan.primary, relayTarget)) }
+      ? {
+        canWarm: () => Boolean(handoff && relayTarget && provenChildRead(plan.primary, relayTarget)),
+        parentRepeatable: () => classifyRead(plan.primary, { allowLoopback: validated.allowLoopback }) === "repeatable",
+      }
       : {}),
     onRenewal: (code) => { try { sendTrace("renewal", code); } catch { /* trace is best-effort */ } },
   };

@@ -58,6 +58,30 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
   const warmAllowed = () => {
     try { return canWarm() === true; } catch { return false; }
   };
+  // Parent-repeatability gate for renewal (WP-13 fix): an explicitly
+  // supplied parentRepeatable/canRefresh predicate decides; otherwise a
+  // supplied warm gate decides; otherwise a signed/opaque parent URL is
+  // denied by default so its token is never spent on a speculative refresh.
+  const parentRepeatable = typeof options.parentRepeatable === "function"
+    ? options.parentRepeatable
+    : typeof options.canRefresh === "function" ? options.canRefresh : null;
+  const parentGateDenied = () => {
+    if (parentRepeatable) {
+      try { return parentRepeatable() !== true; } catch { return true; }
+    }
+    if (warmGateSupplied) {
+      try { if (canWarm() !== true) return true; } catch { return true; }
+    }
+    try {
+      const parsed = new URL(base);
+      for (const key of parsed.searchParams.keys()) {
+        if (/^(?:key\d*|sign|signature|token|expires?|expiry|expire|hdnts|policy|sig|auth|auth_key|hash)$/i.test(key)) {
+          return true;
+        }
+      }
+    } catch { return true; }
+    return false;
+  };
   const externalSignal = options.signal && typeof options.signal.addEventListener === "function"
     ? options.signal : null;
   if (externalSignal) {
@@ -198,6 +222,7 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
       if (controller.signal.aborted) return denied;
       if (gen != null && gen !== generation) return denied;
       if (typeof url !== "string" || !url) return denied;
+      if (parentGateDenied()) return denied;
       if (currentIndex) {
         const row = currentIndex.rows.find((item) => item.url === url);
         if (!row) return { url: null, code: "INDEX_MISS" };
