@@ -34,12 +34,15 @@ local mp = {
     if k == "seeking" then return props.seeking end
     if k == "core-idle" then return props.core_idle end
     if k == "paused-for-cache" then return props.paused_for_cache end
+    if k == "eof-reached" then return props.eof end
     return nil
   end,
   get_property = function(k) if k == "aid" then return props.aid end return nil end,
   get_property_number = function(k)
     if k == "time-pos" then return props.pos end
     if k == "audio-params/samplerate" then return props.sr end
+    if k == "demuxer-cache-duration" then return props.cache_dur end
+    if k == "duration" then return props.duration end
     return nil
   end,
   get_time = function() return props.time end,
@@ -55,6 +58,7 @@ local function reset_props()
   props.vo, props.vfi, props.seeking = true, true, false
   props.core_idle, props.paused_for_cache = false, false
   props.pos, props.aid, props.sr, props.playing, props.time = 0, "no", 0, 7, 0
+  props.cache_dur, props.duration, props.eof = nil, nil, false
 end
 local function sample_at(t, pos)
   props.time, props.pos = t, pos
@@ -103,6 +107,23 @@ print("MARKER seek-sent")
 if handlers["playback-restart"] then handlers["playback-restart"]() end
 sample_at(0.3, 11.9); sample_at(0.4, 12.0); sample_at(0.5, 12.1)
 print("END seek-order")
+
+print("BEGIN vod-cache")
+reset_props()
+props.duration, props.cache_dur = 60, 0.1
+ready.arm(11, 7, 0, "no", "no")
+sample_at(0.0, 0.0); sample_at(0.1, 0.1); sample_at(0.2, 0.2)
+print("MARKER thin-cache")
+props.cache_dur = 0.5
+sample_at(0.3, 0.3)
+print("END vod-cache")
+
+print("BEGIN vod-eof")
+reset_props()
+props.duration, props.cache_dur, props.eof = 60, 0.1, true
+ready.arm(12, 7, 0, "no", "no")
+sample_at(0.0, 0.0); sample_at(0.1, 0.1)
+print("END vod-eof")
 ready.close()
 `;
 
@@ -199,6 +220,21 @@ describe("readiness gate", () => {
     assert.ok(s, "lua driver ran");
     assert.deepEqual(s.stages, ["armed", "motion", "ready"],
       "samples during the seek bank nothing and emit no timeout");
+  });
+
+  it("a VOD with thin cache stays unready until readahead or EOF", { skip: findLua() ? false : "no Lua interpreter" }, () => {
+    const thin = stages("vod-cache");
+    assert.ok(thin, "lua driver ran");
+    const before = thin.lines.slice(0, thin.at("thin-cache"));
+    assert.ok(before.some((l) => /\bmotion\b/.test(l)), "motion is proven while thin");
+    assert.ok(!before.some((l) => /\bready\b/.test(l)),
+      "100 ms of cache ahead is below the 250 ms VOD floor");
+    assert.deepEqual(thin.stages, ["armed", "motion", "ready"],
+      "500 ms of readahead releases ready");
+    const eof = stages("vod-eof");
+    assert.ok(eof, "lua driver ran");
+    assert.deepEqual(eof.stages, ["armed", "motion", "ready"],
+      "EOF satisfies the cache check even when thin");
   });
 
   it("a late marker for the previous epoch is inert", async () => {

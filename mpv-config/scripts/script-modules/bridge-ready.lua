@@ -139,7 +139,16 @@ function M.new(mp, emit)
         emit_stage("audioReady", pos)
       end
     end
-    if position_ok and audio_ok then
+    -- VOD readahead (SPEC §4 step 3): with a known cache duration the
+    -- playhead needs >= 250 ms buffered ahead, or EOF, before ready.
+    -- Unknown duration/cache (live or unreported) skips the check.
+    local cache_ok = true
+    local cache_dur = mp.get_property_number("demuxer-cache-duration")
+    local known_duration = mp.get_property_number("duration")
+    if cache_dur and cache_dur > 0 and known_duration and known_duration > 0 then
+      cache_ok = cache_dur >= 0.25 or mp.get_property_native("eof-reached") == true
+    end
+    if position_ok and audio_ok and cache_ok then
       decided = true
       emit_stage("ready", pos)
     end
