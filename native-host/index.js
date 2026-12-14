@@ -1122,9 +1122,10 @@ async function attachThinSubtitles(files, target, expected, deps) {
   const session = deps.ipcSession;
   if (session && typeof session.waitForFileLoadedEvent === "function") {
     const scope = createLoadScope({ session, expected });
+    let attached = null;
     try {
       if (await scope.loaded(waitMs)) {
-        return await attachSubtitleFiles(files, target, {
+        attached = await attachSubtitleFiles(files, target, {
           ...deps,
           canAttach: async () => scope.owns(),
         });
@@ -1132,7 +1133,9 @@ async function attachThinSubtitles(files, target, expected, deps) {
     } finally {
       scope.dispose();
     }
-    return 0;
+    if (attached !== null) return attached;
+    // Fast path missed: fall through to the preserved legacy poll guard
+    // instead of dropping the sidecar (WP-14 fix).
   }
   if (await waitForPlanFileLoaded(target, { ...deps, fileLoadedWaitMs: waitMs }, expected)) {
     return attachSubtitleFiles(files, target, { ...deps, canAttach: loadStillCurrent(target, expected, deps) });
@@ -3683,6 +3686,7 @@ module.exports = {
   planEntryOptions,
   planLaunchArgs,
   planPrimaryArgs,
+  attachThinSubtitles,
   waitForPlanFileLoaded,
   seekPlannedHlsStart,
   attachPlannedSubtitles,

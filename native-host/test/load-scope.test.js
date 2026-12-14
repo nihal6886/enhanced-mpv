@@ -151,4 +151,31 @@ describe("load scope", () => {
     await assert.rejects(scope.send(["seek", 10]), (err) => err.code === "LOAD_CHANGED");
     assert.equal(await scope.owns(), false);
   });
+
+  it("an event-wait miss falls back to the poll guard and still attaches", async () => {
+    const { attachThinSubtitles } = require("../index");
+    const commands = [];
+    const session = {
+      closed: false,
+      waitForFileLoadedEvent: async () => false,
+      ownsFileLoad: async () => true,
+      currentLoad: () => ({ id: 7, generation: 1, loaded: true }),
+      onEvent: () => () => {},
+      send: async (command) => { commands.push(command); return { error: "success", data: null }; },
+    };
+    const sendIpc = async (command) => {
+      commands.push(command);
+      if (command[1] === "playlist") {
+        return { error: "success", data: [{ id: 7, filename: URL, playing: true }] };
+      }
+      if (command[1] === "time-pos") return { error: "success", data: 12.5 };
+      return { error: "success", data: null };
+    };
+    const attached = await attachThinSubtitles(
+      ["media.en.srt"], "\\\\.\\pipe\\thin-test", { index: 0, url: URL },
+      { ipcSession: session, sendIpc, fileLoadedWaitMs: 200 });
+    assert.equal(attached, 1, "the legacy poll guard attaches after the scope miss");
+    assert.ok(commands.some((command) => command[0] === "sub-add"),
+      "the sidecar sub-add is issued through the fallback path");
+  });
 });
