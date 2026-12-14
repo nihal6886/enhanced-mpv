@@ -573,6 +573,59 @@ function readManifestBody(tabId, url) {
   return entry.body;
 }
 
+// Bounded cues-only cache (WP-15): living dialogue cues read in parallel
+// with planning, keyed by tab + doc + route + exact player + exact track
+// identity (never language or path alone). 8 entries, 1 MiB total, 60 s.
+const SUBTITLE_CUE_CACHE_MAX = 8;
+const SUBTITLE_CUE_CACHE_BYTES = 1024 * 1024;
+const SUBTITLE_CUE_CACHE_TTL_MS = 60000;
+const subtitleCueCache = new Map();
+
+function subtitleCueKey(tabId, sub) {
+  const state = tabState.get(tabId);
+  const node = state ? frameGraphFor(state, sub && sub.frameId) : null;
+  return [
+    tabId,
+    (node && node.doc) || "",
+    (node && Number.isInteger(node.route) ? node.route : ""),
+    (sub && (sub.playerSrc || sub.url)) || "",
+    (sub && sub.url) || "",
+    (sub && sub.language) || "",
+    (sub && sub.label) || "",
+  ].join("|");
+}
+
+async function cachedSubtitleCues(tabId, sub) {
+  const key = subtitleCueKey(tabId, sub);
+  const cached = subtitleCueCache.get(key);
+  if (cached && Date.now() - cached.at <= SUBTITLE_CUE_CACHE_TTL_MS) return cached.text;
+  if (cached) subtitleCueCache.delete(key);
+  const text = await globalThis.browserSubtitleCues(tabId, sub, { cuesOnly: true });
+  if (!text) return "";
+  const bytes = new TextEncoder().encode(text).length;
+  if (bytes > 262144) return "";
+  subtitleCueCache.set(key, { text, at: Date.now(), bytes, tabId });
+  let total = 0;
+  for (const entry of subtitleCueCache.values()) total += entry.bytes;
+  while (subtitleCueCache.size > SUBTITLE_CUE_CACHE_MAX || total > SUBTITLE_CUE_CACHE_BYTES) {
+    const oldestKey = subtitleCueCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    total -= subtitleCueCache.get(oldestKey).bytes;
+    subtitleCueCache.delete(oldestKey);
+  }
+  return text;
+}
+
+function clearSubtitleCueCache(tabId) {
+  if (tabId == null) {
+    subtitleCueCache.clear();
+    return;
+  }
+  for (const [key, entry] of [...subtitleCueCache]) {
+    if (entry.tabId === tabId) subtitleCueCache.delete(key);
+  }
+}
+
 function getState(tabId) {
   if (!tabState.has(tabId)) tabState.set(tabId, emptyState());
   return tabState.get(tabId);
@@ -837,6 +890,7 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   fresh.mseFrameId = null;
   stopMseRelay(tabId);
   manifestBodyCache.delete(tabId);
+  clearSubtitleCueCache(tabId);
   traceHistories.delete(tabId);
   // Shared cleanup parity with tabs.onRemoved (lines 3547-3564):
   liveTraffic.delete(tabId); chunkManifestMap.delete(tabId); clearPrepareHint(tabId);
@@ -4104,16 +4158,19 @@ async function buildPayload(tab, url, extra) {
   const subtitles = extra?.subtitlesDisabled === true ? [] : await Promise.all(orderedSubs.map(async (sub) => {
     const selected = sub.url === checkedUrl;
     if (sub.url.startsWith("blob:")) {
-      const inlineVtt = selected && !extra?.preparing
+      // V2 (WP-15): never block posting on a cues fetch; the host claims a
+      // cues-only read in parallel with planning instead.
+      const inlineVtt = selected && !extra?.preparing && extra?.bridgeV2 !== true
         ? await globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "";
-      if (selected && !extra?.preparing && !inlineVtt) bgLog("selected browser subtitle had no readable timed cues");
+      if (selected && !extra?.preparing && extra?.bridgeV2 !== true && !inlineVtt) bgLog("selected browser subtitle had no readable timed cues");
       return { ...sub, selected, inlineVtt };
     }
     const headers = backfillStreamHeaders(state.requestHeaders.get(sub.url) || sub.headers || {},
       sub.url, sub.frameUrl || frameGraphFor(state, sub.frameId)?.origin, pageUrl);
     const [cookieResult, inlineVtt] = await Promise.all([
       raceDeadline(credentialForUrl(sub.url), CREDENTIAL_DEADLINE_MS),
-      selected && !extra?.preparing ? globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "",
+      selected && !extra?.preparing && extra?.bridgeV2 !== true
+        ? globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "",
     ]);
     const cookie = cookieResult.settled ? cookieResult.value : "";
     return { ...sub, selected, headers: withCookie(headers, cookie), ...(inlineVtt ? { inlineVtt } : {}) };
@@ -5574,6 +5631,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     let sawEvent = false;
     let nativeLaunchId = null;
     let captionRequested = false;
+    const captionRequestIds = new Set();
     const page = Number.isInteger(plannedTabId) ? getState(plannedTabId) : null;
     let timer = null;
     const settle = (result) => {
@@ -5638,13 +5696,28 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         if (message.event === "planned") beginDisplayedTrace(message.launchId);
         if (message.event === "planned") nativeLaunchId = message.launchId;
         if (message.event === "caption-request") {
-          if (captionRequested || !nativeLaunchId || message.launchId !== nativeLaunchId) return;
-          captionRequested = true;
+          if (!nativeLaunchId || message.launchId !== nativeLaunchId) return;
+          const cuesOnly = message.mode === "cues-only";
+          if (cuesOnly) {
+            if (!message.requestId || captionRequestIds.has(message.requestId)) return;
+            captionRequestIds.add(message.requestId);
+          } else {
+            if (captionRequested) return;
+            captionRequested = true;
+          }
           const selected = (retryPayload?.subtitles || planMessage.intent?.tracks || []).find((track) => track.selected);
           const current = () => page && getState(plannedTabId) === page && activeLaunchPort === port;
           void (async () => {
-            const inlineVtt = selected && current() ? await globalThis.browserSubtitleCues(plannedTabId, selected) : "";
-            const reply = { action: "browserCaptionReply", launchId: nativeLaunchId, inlineVtt: current() ? inlineVtt : "" };
+            let inlineVtt = "";
+            if (selected && current()) {
+              inlineVtt = cuesOnly
+                ? await cachedSubtitleCues(plannedTabId, selected)
+                : await globalThis.browserSubtitleCues(plannedTabId, selected);
+            }
+            if (!current()) inlineVtt = "";
+            if (inlineVtt && new TextEncoder().encode(inlineVtt).length > 262144) inlineVtt = "";
+            const reply = { action: "browserCaptionReply", launchId: nativeLaunchId, inlineVtt };
+            if (cuesOnly) reply.requestId = message.requestId;
             if (new TextEncoder().encode(JSON.stringify(reply)).length > 1024 * 1024) reply.inlineVtt = "";
             try { port.postMessage(reply); } catch { /* launch ended */ }
           })().catch(() => {});
@@ -6627,8 +6700,10 @@ async function launch(tab, url, action, extra) {
         startTimeSource = "getVideoState";
       }
     }
+    const negotiatedForPayload = bridgeSession ? await bridgeSession.catch(() => null) : null;
     payload = await buildPayload(tab, url, {
       settings, action,
+      bridgeV2: Boolean(negotiatedForPayload?.negotiated),
       candidate, player,
       selectedAudioTrack: extra && extra.selectedAudioTrack,
       selectedSubtitleUrl: extra?.explicitSubtitle === false && player?.caption ? "" : extra?.selectedSubtitleUrl,

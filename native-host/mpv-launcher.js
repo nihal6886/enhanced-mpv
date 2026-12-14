@@ -150,7 +150,16 @@ function downloadBuffer(url, headers, timeoutMs, redirects = 0) {
         return;
       }
       const chunks = [];
-      res.on("data", (c) => chunks.push(c));
+      let total = 0;
+      res.on("data", (c) => {
+        total += c.length;
+        if (total > 2 * 1024 * 1024) {
+          req.destroy();
+          reject(new Error("subtitle response too large"));
+          return;
+        }
+        chunks.push(c);
+      });
       res.on("end", () => resolve(Buffer.concat(chunks)));
     });
     req.on("timeout", () => {

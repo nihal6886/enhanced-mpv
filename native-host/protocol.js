@@ -275,6 +275,10 @@ function sanitizeEvent(event, options = {}) {
   } else if (name === "quality") {
     out.height = finite(event.height);
     out.bitrate = finite(event.bitrate);
+  } else if (name === "caption-request") {
+    if (validBridgeId(event.requestId)) out.requestId = event.requestId;
+    if (event.mode === "cues-only") out.mode = "cues-only";
+    if (validBridgeId(event.attemptId)) out.attemptId = event.attemptId;
   } else if (name === "bridge-stage") {
     // Closed-enum milestone frame: unknown stages drop the frame, unknown
     // codes collapse to UNAVAILABLE, and no other field survives.

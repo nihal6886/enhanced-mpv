@@ -11,6 +11,7 @@ const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { createMemoryMaster } = require("./memory-master");
 const { indexVod } = require("./hls-index");
 const { createLoadScope } = require("./load-scope");
+const { createCaptionQueue } = require("./caption-queue");
 const { matchingChildTarget, provenChildRead, classifyRead } = require("./read-policy");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
@@ -50,6 +51,26 @@ function requestSelectedCues(launchId, send) {
     timer.unref?.();
     captionReads.set(launchId, finish);
     send("caption-request");
+  });
+}
+
+// V2 cues-only read (WP-15): separate from the V1 requestSelectedCues path
+// above. The reply carries bounded inlineVtt text only, keyed by requestId;
+// a late reply after timeout finds no entry and is dropped.
+const captionReadsV2 = new Map();
+let captionRequestSeq = 0;
+function requestCaptionCuesV2(launchId, send, timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    const requestId = "cap-" + (++captionRequestSeq);
+    const finish = (body) => {
+      clearTimeout(timer);
+      captionReadsV2.delete(requestId);
+      resolve(body);
+    };
+    const timer = setTimeout(() => finish(""), timeoutMs);
+    timer.unref?.();
+    captionReadsV2.set(requestId, { finish, launchId });
+    send("caption-request", { requestId, mode: "cues-only" });
   });
 }
 
@@ -153,9 +174,17 @@ async function handle(msg, deps = {}) {
     }
     case "launch":
       return launchThin(msg);
-    case "browserCaptionReply":
+    case "browserCaptionReply": {
+      const pendingV2 = msg.requestId ? captionReadsV2.get(msg.requestId) : null;
+      if (pendingV2) {
+        const bounded = typeof msg.inlineVtt === "string" &&
+          Buffer.byteLength(msg.inlineVtt, "utf8") <= 262144 && hasInlineVtt(msg);
+        pendingV2.finish(bounded ? msg.inlineVtt : "");
+        return { ok: true, captionReply: true };
+      }
       captionReads.get(msg.launchId)?.(hasInlineVtt(msg) ? msg.inlineVtt : "");
       return { ok: true, captionReply: true };
+    }
     case "handoffControl": {
       const session = handoffSessions.get(msg.launchId);
       const ok = session ? await session.control(msg).catch(() => false) : false;
@@ -1302,6 +1331,43 @@ async function preparePlannedSubtitles(msg, subs, deps = {}) {
     .sort((a, b) => subtitleRank(a, preferred) - subtitleRank(b, preferred))
     .slice(0, MAX_MATERIALIZE_SUBTITLES);
   const sequential = candidates.some((sub) => isYoutubeTimedtextUrl(sub.url));
+  if (deps.captionV2 === true) {
+    // Selected caption first, independently of the rest (WP-15): the
+    // returned promise resolves with the selected track only; remaining
+    // tracks attach later through onRemainingSubtitles.
+    const queue = createCaptionQueue(candidates, {
+      materialize: async (sub) => {
+        let skipReason = "";
+        const files = await materialize({
+          subtitles: [sub],
+          headers: sub.headers || {},
+          onSkip: (reason) => {
+            skipReason = reason;
+            const safe = /^(http-status \d{3}|timeout|unsafe-url|network [A-Z0-9_]{2,32}|network unknown|storyboard|empty)$/.test(reason);
+            (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=" + (safe ? reason : "unavailable"));
+          },
+        });
+        const list = Array.isArray(files) ? files : [];
+        if (!list.length && /^http-status (429|503)$/.test(skipReason)) {
+          throw Object.assign(new Error(skipReason), { code: "RATE_LIMITED" });
+        }
+        return list.map((file) => {
+          let lang = String(sub.language || "").trim();
+          if (!lang || lang.toLowerCase() === "und") lang = detectSubtitleLanguage(file);
+          return { file, sub: { ...sub, language: lang || "und" } };
+        });
+      },
+      requestCues: typeof deps.requestCues === "function" ? (sub) => deps.requestCues(sub) : undefined,
+      signal: deps.signal,
+      now: deps.now,
+    });
+    if (typeof deps.onRemainingSubtitles === "function") {
+      queue.remaining.then((items) => {
+        try { deps.onRemainingSubtitles(items); } catch { /* best effort */ }
+      }).catch(() => {});
+    }
+    return queue.selected;
+  }
   const materialized = await mapPool(candidates, sequential ? 1 : 4, async (sub) => {
     const files = await materialize({
       subtitles: [sub],
@@ -2397,12 +2463,22 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     })().catch(() => [])),
     onSelectedUnavailable: () => send("caption-unavailable"),
   } : {});
+  const remainingLoadHolder = { getLoaded: null };
   const preparedSubsPromise = recovery ? recovery.preparedSubsPromise
     : Array.isArray(plan.subs) && plan.subs.length
       ? preparePlannedSubtitles(msg, plan.subs, {
         materializeSubtitles: deps.materializeSubtitles,
         appendLaunchLog: deps.appendLaunchLog,
         subtitleLangs: cfg.subtitleLangs,
+        captionV2: Boolean(msg.bridge?.attemptId),
+        requestCues: msg.bridge?.attemptId
+          ? () => requestCaptionCuesV2(plannedId, send) : undefined,
+        onRemainingSubtitles: async (items) => {
+          if (!items?.length || !remainingLoadHolder.getLoaded) return;
+          const loaded = await remainingLoadHolder.getLoaded();
+          if (!loaded) return;
+          await attachSubtitleFiles(items.map((item) => item.file), ipcPipe, loaded);
+        },
       }).catch(() => [])
       : null;
 
@@ -3172,6 +3248,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   };
   let primaryLoad;
   const getFileLoadedPromise = () => primaryLoad ||= waitForRungLoad(0, PLAN_FILE_LOADED_TIMEOUT_MS);
+  remainingLoadHolder.getLoaded = getFileLoadedPromise;
 
   if (validated.intent.allowLateSubtitles && plannedFrameId !== null &&
       validated.intent.subs.length === 0 && currentRung === 0 && !rungs[0]?.failed) {
