@@ -777,7 +777,14 @@ function createPlaylistRelay(manifestUrl, headers, token, prefix, key, options =
     let initial = options.initial;
     if (!initial?.startsWith("#EXTM3U") || initial.length > 65536) initial = null;
     entry.window = createRelayWindow(manifestUrl, initial || "", (url, limit, signal) =>
-      fetchWithHeaders(url, headers, RELAY_TIMEOUT_MS, 0, { limit, signal }), Date.now, options.allowLoopback === true);
+      fetchWithHeaders(url, headers, RELAY_TIMEOUT_MS, 0, { limit, signal }), Date.now,
+    options.allowLoopback === true, {
+      targetSec: options.targetSec || 0,
+      // Legacy relays keep the old first-segment warm; V2 callers pass an
+      // explicit canWarm gate (held click + independently reusable target).
+      canWarm: typeof options.canWarm === "function" ? options.canWarm : () => true,
+      signal: options.signal || null,
+    });
     const server = http.createServer(async (req, res) => {
       entry.lastAccess = Date.now();
       if (entry.owner) entry.owner.lastAccess = entry.lastAccess;

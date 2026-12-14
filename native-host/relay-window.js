@@ -1,6 +1,7 @@
 "use strict";
 
 const { isSafePlanUrl } = require("./sanitizer");
+const { indexVod, locate } = require("./hls-index");
 
 // A refreshed signature is usable only for the same segment on the same
 // timeline. Ambiguous byte ranges, encryption and substitutions stay with mpv.
@@ -30,7 +31,7 @@ function mediaWindow(text, base, allowLoopback) {
 
 // Single-use prefetch and single-flight refresh are scoped to one listener.
 // No URL, response bytes or credentials cross launches.
-function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = false) {
+function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = false, options = {}) {
   const controller = new AbortController();
   const warm = new Map();
   const started = now();
@@ -38,27 +39,99 @@ function createRelayWindow(base, initial, read, now = Date.now, allowLoopback = 
   let pending;
   let refreshed;
   let lastRefresh = -Infinity;
+  const targetSec = Number.isFinite(Number(options.targetSec)) && Number(options.targetSec) > 0
+    ? Number(options.targetSec) : 0;
+  const canWarm = typeof options.canWarm === "function" ? options.canWarm : () => false;
+  const externalSignal = options.signal && typeof options.signal.addEventListener === "function"
+    ? options.signal : null;
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
+  }
   const fetchBody = async (url, limit) => {
     const response = await read(url, limit, controller.signal);
     return response.statusCode === 200 && response.url === url ? response.body : null;
   };
+  const seed = (url) => {
+    const entry = { claimed: false, settled: false, promise: null };
+    entry.promise = fetchBody(url, 4 * 1024 * 1024)
+      .catch(() => null)
+      .then((body) => { entry.settled = true; return body; });
+    warm.set(url, entry);
+    return entry;
+  };
   if (current.size) {
-    const init = /^#EXT-X-MAP:URI="([^"]+)"\s*$/m.exec(initial)?.[1];
-    const first = current.values().next().value;
-    const targets = new Set([first.href]);
-    if (init) {
-      try {
-        const url = new URL(init, base);
-        if (url.origin === first.origin && isSafePlanUrl(url.href, { allowLoopback })) targets.add(url.href);
-      } catch { /* let the demuxer handle a malformed map */ }
+    const index = initial ? indexVod(initial, base, { allowLoopback }) : null;
+    if (index) {
+      // Indexed complete VOD (WP-12): seed only the independently reusable
+      // target (and its matching map) — never the old automatic first
+      // segment, and never unrelated segments. Two reads max, 4 MiB each,
+      // 8 MiB total, each aborted after 800 ms, expiring after 5 s.
+      let allowed = false;
+      try { allowed = canWarm() === true; } catch { allowed = false; }
+      if (allowed) {
+        const at = locate(index, targetSec);
+        if (at !== null) {
+          const row = index.rows[at];
+          const targets = [];
+          if (row.map) targets.push(row.map);
+          targets.push(row.url);
+          let seededBytes = 0;
+          for (const url of targets.slice(0, 2)) {
+            const readController = new AbortController();
+            const onAbort = () => readController.abort();
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            const timer = setTimeout(() => readController.abort(), 800);
+            if (typeof timer.unref === "function") timer.unref();
+            const entry = { claimed: false, settled: false, promise: null };
+            entry.promise = (async () => {
+              try {
+                const response = await read(url, 4 * 1024 * 1024, readController.signal);
+                const body = response.statusCode === 200 && response.url === url
+                  ? response.body : null;
+                if (body && seededBytes + body.length > 8 * 1024 * 1024) return null;
+                if (body) seededBytes += body.length;
+                return body;
+              } catch { return null; } finally {
+                clearTimeout(timer);
+                controller.signal.removeEventListener("abort", onAbort);
+                entry.settled = true;
+              }
+            })();
+            warm.set(url, entry);
+          }
+        }
+      }
+    } else {
+      // Legacy non-indexed initial bodies keep the first-segment warm.
+      const init = /^#EXT-X-MAP:URI="([^"]+)"\s*$/m.exec(initial)?.[1];
+      const first = current.values().next().value;
+      const targets = new Set([first.href]);
+      if (init) {
+        try {
+          const url = new URL(init, base);
+          if (url.origin === first.origin && isSafePlanUrl(url.href, { allowLoopback })) targets.add(url.href);
+        } catch { /* let the demuxer handle a malformed map */ }
+      }
+      for (const url of targets) seed(url);
     }
-    for (const url of targets) warm.set(url, fetchBody(url, 4 * 1024 * 1024).catch(() => null));
   }
   return {
     take(url) {
-      const data = warm.get(url);
-      warm.delete(url);
-      return now() - started < 5000 ? data : null;
+      const entry = warm.get(url);
+      if (!entry) return undefined;
+      if (now() - started >= 5000) {
+        warm.delete(url);
+        return null;
+      }
+      if (entry.claimed && entry.settled) {
+        warm.delete(url);
+        return undefined;
+      }
+      // Concurrent full reads coalesce onto the seeded read; once it has
+      // been claimed and settled it is single-use.
+      entry.claimed = true;
+      return entry.promise;
     },
     observe(text) {
       current = mediaWindow(text, base, allowLoopback);

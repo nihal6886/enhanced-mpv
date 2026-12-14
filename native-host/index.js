@@ -9,6 +9,8 @@ const { createBridgePort } = require("./bridge-port");
 const { createTrace } = require("./bridge-trace");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
 const { createMemoryMaster } = require("./memory-master");
+const { indexVod } = require("./hls-index");
+const { matchingChildTarget, provenChildRead } = require("./read-policy");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
 const players = require("./players");
@@ -2392,7 +2394,32 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const mediaUrl = isSynthesizedEntry(plan.primary) ? plan.primary.sourceUrl : plan.primary.url;
   const proof = plan.probes?.find((item) => item.mediaVerified && item.segmentVerified &&
     (item.fetchedVariant?.url || item.candidate?.url) === mediaUrl);
-  const relayOptions = { initial: proof?.mediaManifestText, preserveTimeline: handoff };
+  const relayAbort = new AbortController();
+  // V2 may hand the relay captured media text even without a ranged proof,
+  // but only when it parses as a complete indexed VOD for this origin.
+  const capturedText = plan.primary.manifestBody;
+  const capturedInitial = !proof?.mediaManifestText && msg.bridge?.attemptId &&
+    typeof capturedText === "string" && capturedText &&
+    indexVod(capturedText, plan.primary.url || plan.primary.sourceUrl || "",
+      { allowLoopback: validated.allowLoopback })
+    ? capturedText : null;
+  const relayInitial = proof?.mediaManifestText || capturedInitial;
+  const relayTarget = relayInitial
+    ? matchingChildTarget(relayInitial, plan.primary.url || plan.primary.sourceUrl || "",
+      planEntryStartSeconds(plan.primary))
+    : null;
+  const relayOptions = {
+    initial: relayInitial,
+    preserveTimeline: handoff,
+    targetSec: planEntryStartSeconds(plan.primary),
+    allowLoopback: validated.allowLoopback,
+    signal: relayAbort.signal,
+    // V2 seeds only on a held explicit click with an independently
+    // reusable target; legacy relays keep the old automatic warm.
+    ...(msg.bridge?.attemptId
+      ? { canWarm: () => Boolean(handoff && relayTarget && provenChildRead(plan.primary, relayTarget)) }
+      : {}),
+  };
   const primaryNeedsManifestRelay = Boolean(proof) ||
     plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true;
   if (primaryNeedsManifestRelay && isSynthesizedEntry(plan.primary) &&
@@ -2441,6 +2468,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
   }
   const stopPrimaryRelay = () => {
+    try { relayAbort.abort(); } catch { /* already aborted */ }
     snapshot?.close();
     snapshot = null;
     if (!primaryRelayToken) return;
