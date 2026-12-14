@@ -3712,6 +3712,14 @@ function candidateFromVideo(state, video, pageTitle, selectedAudioTrack) {
     score: video.score || 0,
     liveBoosted: video.liveBoosted === true,
     verified: video.verified || false,
+    evidence: {
+      ageMs: Math.max(0, Date.now() - (Number(video.time) || Date.now())),
+      status: (video.response && video.response.status === 206) || video.status === 206 ? 206 : 200,
+      advancing: video.paused === false && Number(video.currentTime) > 0,
+      paired: Boolean(audio) || isMuxedCandidate(video),
+      qualityEpoch: Number(state.qualityEpoch) || 0,
+      origin: video.hookId != null || video.source === "graph" ? "graph" : video.response ? "response" : "element",
+    },
     qualities: buildQualityTiers(video, info),
   };
 }
@@ -3977,7 +3985,8 @@ async function buildPayload(tab, url, extra) {
   const subtitles = extra?.subtitlesDisabled === true ? [] : await Promise.all(orderedSubs.map(async (sub) => {
     const selected = sub.url === checkedUrl;
     if (sub.url.startsWith("blob:")) {
-      const inlineVtt = extra?.preparing ? "" : await globalThis.browserSubtitleCues(tab?.id, { ...sub, selected });
+      const inlineVtt = selected && !extra?.preparing
+        ? await globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "";
       if (selected && !extra?.preparing && !inlineVtt) bgLog("selected browser subtitle had no readable timed cues");
       return { ...sub, selected, inlineVtt };
     }
@@ -4482,6 +4491,21 @@ function buildLaunchPlanMessage(payload) {
       // is both live and already verified, so both verdicts must travel.
       liveBoosted: candidate.liveBoosted === true,
       verified: candidate.verified === true,
+      ...(candidate.evidence && typeof candidate.evidence === "object" &&
+        Number.isInteger(Number(candidate.evidence.ageMs)) && Number(candidate.evidence.ageMs) >= 0 &&
+        (candidate.evidence.status === 200 || candidate.evidence.status === 206) &&
+        Number.isInteger(Number(candidate.evidence.qualityEpoch)) &&
+        ["response", "element", "graph"].includes(candidate.evidence.origin)
+        ? {
+          evidence: {
+            ageMs: Number(candidate.evidence.ageMs),
+            status: candidate.evidence.status,
+            advancing: candidate.evidence.advancing === true,
+            paired: candidate.evidence.paired === true,
+            qualityEpoch: Number(candidate.evidence.qualityEpoch),
+            origin: candidate.evidence.origin,
+          },
+        } : {}),
     };
   };
   // Dispatch installs an explicit page rung when there is no usable capture.
@@ -5585,7 +5609,18 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         const attemptId = mseAttempt && mseAttempt.attemptId ? mseAttempt.attemptId : generateId();
         const preMs = Math.min(16000, Math.max(0,
           Math.round(Date.now() - (Number(session.gestureAt) || Date.now()))));
-        planMessage.bridge = { version: 2, attemptId, preMs };
+        const selectionFrameId = mseAttempt?.frameId ?? handoff?.frameId ??
+          planMessage.intent?.candidates?.[0]?.frameId ?? 0;
+        const selectionState = Number.isInteger(plannedTabId) ? getState(plannedTabId) : null;
+        const selectionNode = selectionState ? frameGraphFor(selectionState, selectionFrameId) : null;
+        planMessage.bridge = {
+          version: 2, attemptId, preMs,
+          selection: {
+            frameId: Number.isInteger(selectionFrameId) ? selectionFrameId : 0,
+            route: selectionNode && Number.isInteger(selectionNode.route) ? selectionNode.route : 1,
+            qualityEpoch: selectionState ? (Number(selectionState.qualityEpoch) || 0) : 0,
+          },
+        };
         session.traceMark?.("sent");
         if (Array.isArray(session.traceMarks)) {
           for (const m of session.traceMarks) {

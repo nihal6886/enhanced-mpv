@@ -2111,7 +2111,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     // Warm cache only supplies probe results; buildPlan is the sole planner.
     const prepared = prepareCache.preparedResults(validated.intent, validated.prefs, deps.prepareOptions || {});
     if (prepared.length) planSource = "prepare";
-    plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, {
+    plan = await (deps.buildPlan || buildPlan)(validated.intent, {
+      ...validated.prefs,
+      qualityEpoch: msg.bridge?.selection?.qualityEpoch ?? validated.intent.qualityEpoch,
+    }, {
       // config.pageRung only turns the last rung off; the planner defaults on.
       pageRung: cfg.pageRung !== false,
       allowLoopback: validated.allowLoopback,

@@ -150,6 +150,24 @@ function validBridgeId(value) {
   return typeof value === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(value);
 }
 
+// WP-09 candidate evidence is a freshness hint only; malformed shapes drop
+// the field entirely and the candidate falls back to normal planning.
+function cleanEvidence(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (!Number.isInteger(Number(raw.ageMs)) || Number(raw.ageMs) < 0) return null;
+  if (raw.status !== 200 && raw.status !== 206) return null;
+  if (!Number.isInteger(Number(raw.qualityEpoch)) || Number(raw.qualityEpoch) < 0) return null;
+  if (!["response", "element", "graph"].includes(raw.origin)) return null;
+  return {
+    ageMs: Number(raw.ageMs),
+    status: raw.status,
+    advancing: raw.advancing === true,
+    paired: raw.paired === true,
+    qualityEpoch: Number(raw.qualityEpoch),
+    origin: raw.origin,
+  };
+}
+
 // mpv stderr lines are already redacted by the host; this only bounds and
 // normalizes them so a failure event can carry an explanation safely.
 function cleanStderrTail(value) {
@@ -313,6 +331,19 @@ function validateLaunchPlan(msg, options = {}) {
     if (!bridge || bridge.version !== 2 || !validBridgeId(bridge.attemptId)) {
       return { ok: false, error: "unsupported bridge version" };
     }
+    if (bridge.selection !== undefined) {
+      const sel = bridge.selection;
+      if (!sel || typeof sel !== "object" ||
+          !Number.isInteger(sel.frameId) || sel.frameId < 0 ||
+          !Number.isInteger(sel.route) || sel.route < 1 ||
+          !Number.isInteger(sel.qualityEpoch) || sel.qualityEpoch < 0) {
+        return { ok: false, error: "unsupported bridge version" };
+      }
+    }
+    if (bridge.preMs !== undefined &&
+        (!Number.isInteger(bridge.preMs) || bridge.preMs < 0 || bridge.preMs > 16000)) {
+      return { ok: false, error: "unsupported bridge version" };
+    }
   }
 
   // Page tracks and late tracks share this URL, cue and header sanitizer.
@@ -393,6 +424,7 @@ function validateLaunchPlan(msg, options = {}) {
       // click-time probe race, so they have to survive sanitizing.
       liveBoosted: raw.liveBoosted === true,
       verified: raw.verified === true,
+      ...(cleanEvidence(raw.evidence) ? { evidence: cleanEvidence(raw.evidence) } : {}),
     };
   };
 
@@ -532,4 +564,5 @@ module.exports = {
   BRIDGE_STAGES,
   BRIDGE_STAGE_CODES,
   bindRelay,
+  cleanEvidence,
 };

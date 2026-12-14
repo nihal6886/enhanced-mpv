@@ -2524,7 +2524,7 @@ it("a browser-local caption reaches the planner as timed text without probing it
       track: { cues: { 0: { startTime: 445, endTime: 447, text: "You scum." }, length: 1 } } }] };
     return [{ result: await vm.runInNewContext("(" + func + ")", { document })(...args) }];
   };
-  const payload = await h.bg.buildPayload(tab, video.url, { action: "play" });
+  const payload = await h.bg.buildPayload(tab, video.url, { action: "play", selectedSubtitleUrl: url });
   const validated = validateLaunchPlan(h.bg.buildLaunchPlanMessage(payload));
   const plan = await buildPlan(validated.intent, {}, { probe: async (candidate) =>
     ({ ok: true, candidate, effectiveUrl: candidate.url, kind: "mp4" }) });

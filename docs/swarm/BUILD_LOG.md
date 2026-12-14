@@ -51,6 +51,17 @@
 - Rollback: revert only this WP commit on a clean branch after QA.
 - Completion: commit `9bfe085a13613701b57b6e1379f93737fd85204d` (`WP-04 Bind every browser mutation to a document`, parent `ba9fb1c`). Administrative update kept for the next authorized commit.
 - Completion: commit `6ade5cb0a54c89ea0df34cb6bc7aa9c1e9342273` (`WP-07 Centralize intent and retire passive probes`, parent `6b1ceb1`). Administrative update kept for the next authorized commit.
+- Completion: commit `6881ce759448a8c2aed5338449873caa7df23b18` (`WP-08 Lease a memory-only resolver on the launch port`, parent `6ade5cb`). Administrative update kept for the next authorized commit.
+
+## WP-09 — Take the shortest evidence-backed click path
+
+- Parent: `6881ce7` · Branch: `architecture/v1.9.0-swarm-spec` · Commit SHA: recorded in the next ledger entry after it exists. This entry also commits the WP-08 Completion entry above.
+- Files: `browser-extension/background.js`, `native-host/protocol.js`, `native-host/index.js`, `native-host/stream-plan.js`, `native-host/test/extension-thin-host.test.js`, `native-host/test/ready-selection.test.js`, `docs/swarm/BUILD_LOG.md`, `docs/PROGRESS.md` (updated on disk; local-only/git-excluded, not staged). `popup.js`, `content.js`, `content-extractor.js`, `bridge-session.js`, `click-latency.test.js`, `hls-shegu-regressions.test.js` needed no change.
+- Contract: negotiated plans carry `bridge.selection {frameId,route,qualityEpoch}` (validated in protocol.js, preMs range-checked); candidates carry sanitized `evidence {ageMs,status 200|206,advancing,paired,qualityEpoch,origin response|element|graph}` via candidateFromVideo, cleanCandidate and protocol entry — a freshness hint, never URL authorization. `pickReady(intent,prefs)` in stream-plan.js returns direct|paired|manifest only for fresh (at most 2000 ms), exact-epoch, height/audio-matching, audible candidates (silent rungs never bypass); buildPlan bypasses the probe race for a ready pick with zero probes and otherwise falls through to normal planning. Explicit page still beats a ready capture in buildPayload; unselected blob subtitle cues are no longer read on the posting path (selected descriptors preserved).
+- VERIFIED focused: `node --require ./native-host/test/setup-config-dir.js --test native-host/test/ready-selection.test.js` — 5 pass: `fresh muxed MP4 uses one targeted read and zero probes`, `a silent high rung loses to the audible master`, `an explicit page beats a ready capture`, `stale generation or audio mismatch cannot bypass extraction`, `a slow unselected subtitle cannot delay posting`.
+- VERIFIED G: tokens:check, lint:js, lint:lua 0/18, lint:manifest exit 0; `npm test` 946 pass / 0 fail / 0 cancelled (LUA_BIN=luajit); luajit loadfile + `-bl` 18 clean; `git diff --check` clean.
+- VERIFIED L: smoke/disconnect PASS; playback-handoff exit 0 (5 labels); browser-roundtrip 9 routes exit 0 finite returnFrameMs; `popup-rescan-check.js` exit 0 all four scales issues:[]. Physical browser/display: needs maintainer.
+- Rollback: revert only this WP commit on a clean branch after QA.
 
 ## WP-08 — Lease a memory-only resolver on the launch port
 

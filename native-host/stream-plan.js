@@ -1570,6 +1570,38 @@ function applyOriginStrategy(entries, strategy, intent, options = {}) {
 // Signed manifests are verified by default: verifyCandidate fetches the
 // playlist once and proves its first segment with a 2 KB ranged read, so mpv
 // is never the first client to touch a token whose state is unknown.
+// WP-09: a fresh, audible, exact-owner candidate with browser evidence may
+// skip the probe race entirely. Evidence is a hint only — every other gate
+// (DRM, preview, height, epoch, audio language) still applies, and a silent
+// rung never bypasses: it loses to a later audible master.
+function pickReady(intent, prefs = {}) {
+  const candidates = Array.isArray(intent?.candidates) ? intent.candidates : [];
+  for (let index = 0; index < candidates.length; index++) {
+    const c = candidates[index];
+    const ev = c?.evidence;
+    if (!c || !ev || typeof ev !== "object") continue;
+    const ageMs = Number(ev.ageMs);
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > 2000) continue;
+    if (ev.status !== 200 && ev.status !== 206) continue;
+    if (prefs.qualityEpoch != null && ev.qualityEpoch !== prefs.qualityEpoch) continue;
+    if (c.drm === true) continue;
+    const maxHeight = Number(prefs.maxHeight) || 0;
+    if (maxHeight && Number(c.height) > maxHeight) continue;
+    const wantedLanguage = prefs.selectedAudioTrack?.language;
+    if (wantedLanguage && c.audioLanguage &&
+        String(c.audioLanguage).toLowerCase() !== String(wantedLanguage).toLowerCase()) continue;
+    const paired = ev.paired === true || Boolean(c.audioUrl);
+    const kind = String(c.kind || "");
+    const muxed = c.hasAudio === true || c.isMuxedMaster === true ||
+      /^(mp4|webm|mov|mkv|progressive)$/i.test(kind) ||
+      (kind === "hls-master" && ev.paired === true);
+    if (!paired && !muxed) continue;
+    const reason = paired && !muxed ? "paired" : /hls|m3u8/i.test(kind) ? "manifest" : "direct";
+    return { index, reason };
+  }
+  return null;
+}
+
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // Prepared results (fresh prepare-cache entries) replace the probe race; they
   // are not a separate plan. Everything below builds the ladder identically.
@@ -1588,7 +1620,29 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   // split-video rungs in the same bounded race, leaving audio for pairing.
   const probePool = browserManifest ? candidates.filter((candidate) => candidate === candidates[0] ||
     (!isAudioOnlyCandidate(candidate) && (candidate.manifestBody || candidate.kind === "hls-video-only"))) : candidates;
-  const race = prepared.length
+  const readyPick = prepared.length === 0 && !browserManifest
+    ? pickReady(intent, {
+      qualityEpoch: prefs.qualityEpoch,
+      maxHeight: prefs.maxHeight,
+      selectedAudioTrack: options.selectedAudioTrack,
+    }) : null;
+  const readyResult = readyPick ? {
+    candidate: candidates[readyPick.index],
+    ok: true,
+    reason: "playable",
+    status: candidates[readyPick.index].evidence.status,
+    kind: candidates[readyPick.index].kind,
+    parsed: null,
+    manifestText: "",
+    headers: headerMap(candidates[readyPick.index].headers),
+    effectiveUrl: candidates[readyPick.index].url,
+    evidenceReady: true,
+    elapsedMs: 0,
+    completedAt: Date.now(),
+  } : null;
+  const race = readyResult
+    ? { results: [readyResult], winner: readyResult, elapsedMs: 0 }
+    : prepared.length
     ? { results: prepared.slice(), winner: prepared[0] }
     : browserManifest && probePool.length === 1
       ? { results: [browserManifest], winner: browserManifest.ok ? browserManifest : null, elapsedMs: 0 }
@@ -1828,6 +1882,7 @@ module.exports = {
   synthesizeMaster,
   sweepSynthesizedMasters,
   buildPlan,
+  pickReady,
   manifestResultFromBody,
   headersForUrl,
   pickAudioRendition,
