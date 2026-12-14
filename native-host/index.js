@@ -2194,6 +2194,28 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       try { emit(frame); } catch { /* a closed port must not stop playback */ }
     }
   };
+  // WP-15 §4 step 3: captionReady only after selected readback. An explicit
+  // empty readback gets one fresh attach; if it stays empty the launch emits
+  // exactly one caption-unavailable instead. A null (unknown) readback keeps
+  // the legacy count-based verdict.
+  async function settleCaptionReady(attachedItems, sender, retryAttach) {
+    if (!attachedItems?.length) return false;
+    let seen = await readSelectedExternalSub(sender);
+    if (seen === false && retryAttach) {
+      const retry = await retryAttach().catch(() => []);
+      if (retry?.length) attachedItems = retry;
+      seen = await readSelectedExternalSub(sender);
+    }
+    if (seen === false) {
+      if (!captionUnavailableSent) {
+        captionUnavailableSent = true;
+        send("caption-unavailable");
+      }
+      return false;
+    }
+    sendTrace("captionReady");
+    return true;
+  }
   const emitEvent = (event) => {
     if (!event) return;
     events.push(event);
@@ -2964,6 +2986,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let readyApproved = false;
   let heldHandoffOffer = null;
   let readyFailureSent = false;
+  let captionUnavailableSent = false;
   const earlyOutput = [];
   const earlyStdoutSink = (chunk) => earlyOutput.push(["stdout", chunk]);
   const earlyStderrSink = (chunk) => earlyOutput.push(["stderr", chunk]);
@@ -3384,7 +3407,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
             ? attachPlannedSubtitles(msg, subsForRung, ipcPipe, subDeps)
             : Promise.resolve([]),
         ]);
-        if (attachedSubs?.length) sendTrace("captionReady");
+        if (attachedSubs?.length) {
+          const captionSender = (command, timeout) =>
+            (subDeps.sendIpc || deps.sendIpc || sendIpc)(command, ipcPipe, timeout);
+          await settleCaptionReady(attachedSubs, captionSender, () =>
+            attachPlannedSubtitles(msg, subsForRung, ipcPipe, subDeps));
+        }
       } catch {
         // A missing audio or subtitle track must never disturb the video that is playing.
       }
@@ -3483,8 +3511,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned HLS start seek=skipped (duration unknown)");
       }
       if (attached.length) {
-        sendTrace("captionReady");
         appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
+        const captionSender = (command, timeout) =>
+          (loaded.sendIpc || deps.sendIpc || sendIpc)(command, ipcPipe, timeout);
+        await settleCaptionReady(attached, captionSender, () =>
+          attachPlannedSubtitles(msg, plan.subs, ipcPipe, loaded));
       }
       if (readyTask) await readyTask;
     } catch (error) {
@@ -3874,6 +3905,7 @@ module.exports = {
   planLaunchArgs,
   planPrimaryArgs,
   attachThinSubtitles,
+  readSelectedExternalSub,
   waitForPlanFileLoaded,
   seekPlannedHlsStart,
   attachPlannedSubtitles,

@@ -123,4 +123,30 @@ describe("caption queue", () => {
     assert.equal(materializeCalls, 0, "oversize inline text never reaches a temp file");
     queue.close();
   });
+
+  it("captionReady requires selected readback of an external sub", async () => {
+    const { readSelectedExternalSub } = require("../index");
+    const senderFor = (tracks) => async (command) => {
+      assert.equal(command[0], "get_property");
+      assert.equal(command[1], "track-list");
+      return { error: "success", data: tracks };
+    };
+    assert.equal(await readSelectedExternalSub(
+      senderFor([{ type: "sub", external: true, selected: true }])), true,
+      "an external selected sub proves the attach landed");
+    assert.equal(await readSelectedExternalSub(
+      senderFor([{ type: "sub", external: true, selected: false }])), false,
+      "an unselected external sub is not the selected caption");
+    assert.equal(await readSelectedExternalSub(
+      senderFor([{ type: "sub", external: false, selected: true }])), false,
+      "an embedded track does not prove the sidecar landed");
+    assert.equal(await readSelectedExternalSub(senderFor([])), false,
+      "an empty track-list after an accepted sub-add is a dropped caption");
+    assert.equal(await readSelectedExternalSub(
+      async () => ({ error: "success", data: null })), null,
+      "no track list at all is unknown, not proven absent");
+    assert.equal(await readSelectedExternalSub(
+      async () => { throw new Error("ipc gone"); }), null,
+      "a failed readback is unknown, never a crash");
+  });
 });

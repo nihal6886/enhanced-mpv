@@ -1573,6 +1573,7 @@ describe("launchPlanned ladder", () => {
       const url = kind === "page" ? pageUrl : "https://video.googlevideo.com/videoplayback";
       const track = { selected: true, url: "https://media.test/live.vtt", language: "en", label: "Live" };
       let loaded = false;
+      let subAdded = false;
       const pending = launchPlanned({
         intent: { pageUrl, candidates: [{ url, kind }], tracks: [track], requestSelectedCues: true },
         ladder: [{ url, kind }],
@@ -1588,9 +1589,12 @@ describe("launchPlanned ladder", () => {
         materializeSubtitles: async ({ subtitles }) => subtitles[0].inlineVtt ? ["live.srt"] : [],
         sendIpc: async (command) => {
           calls.push(command);
+          if (command[0] === "sub-add") subAdded = true;
           if (command[1] === "playlist") return playlistReply([url], loaded ? 0 : -1);
           if (command[1] === "idle-active") return { error: "success", data: !loaded };
-          if (command[1] === "track-list") return { error: "success", data: [{ type: "sub", lang: "en", id: 3 }] };
+          if (command[1] === "track-list") return { error: "success", data: [subAdded
+            ? { type: "sub", external: true, selected: true, lang: "en", id: 3 }
+            : { type: "sub", lang: "en", id: 3 }] };
           return { error: "success", data: 0 };
         },
       });
