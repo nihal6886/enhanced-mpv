@@ -1,0 +1,243 @@
+"use strict";
+
+// Real framed stdio driver for the native host (WP-01). The smoke case sends
+// getConfig with a fragmented prefix followed by a coalesced parseFilename
+// frame; disconnect sends two prefix bytes and then EOF. Both cases own the
+// child, drain stderr without echoing it, and require exit 0 within 3 s of
+// stdin EOF with no additional frames. Unit tests inject a fake spawnHost so
+// no real process is ever spawned there.
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+
+let isolation = null;
+let protocol = null;
+
+function ensureIsolation() {
+  if (isolation) return isolation;
+  const owned = [];
+  if (!process.env.ENHANCED_MPV_CONFIG_DIR) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-bridge-config-"));
+    process.env.ENHANCED_MPV_CONFIG_DIR = dir;
+    owned.push(dir);
+  }
+  if (!process.env.ENHANCED_MPV_CACHE_DIR) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-bridge-cache-"));
+    process.env.ENHANCED_MPV_CACHE_DIR = dir;
+    owned.push(dir);
+  }
+  // Host modules are required only after both isolation variables are set.
+  protocol = require("../../native-host/protocol");
+  isolation = { owned };
+  return isolation;
+}
+
+function cleanupIsolation() {
+  if (!isolation) return;
+  for (const dir of isolation.owned) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  }
+  isolation = null;
+}
+
+function defaultSpawnHost() {
+  ensureIsolation();
+  return spawn(process.execPath, [path.join(__dirname, "../../native-host/index.js")], {
+    env: {
+      ...process.env,
+      ENHANCED_MPV_CONFIG_DIR: process.env.ENHANCED_MPV_CONFIG_DIR,
+      ENHANCED_MPV_CACHE_DIR: process.env.ENHANCED_MPV_CACHE_DIR,
+    },
+    windowsHide: true,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runCase(name, options = {}) {
+  if (name !== "smoke" && name !== "disconnect") return { ok: false, code: "BAD_MESSAGE" };
+  const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost : defaultSpawnHost;
+  const now = typeof options.now === "function" ? options.now : Date.now;
+  const deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
+    ? options.deadlineMs : 10000;
+  ensureIsolation();
+  const { createFramer, encodeMessage } = protocol;
+  let child;
+  try {
+    child = spawnHost();
+  } catch {
+    return { ok: false, code: "HOST_DISCONNECTED" };
+  }
+  if (!child || !child.stdin || !child.stdout) return { ok: false, code: "HOST_DISCONNECTED" };
+
+  const startedAt = now();
+  const realStartedAt = Date.now();
+  let timedOut = false;
+  const deadlineTimer = setTimeout(() => { timedOut = true; }, deadlineMs);
+  let exited = typeof child.exitCode === "number";
+  let exitCode = exited ? child.exitCode : null;
+  let disposed = false;
+  const messages = [];
+  let framedBytes = 0;
+  let rawBytes = 0;
+  let frameErrors = 0;
+
+  const onExit = (code) => {
+    exited = true;
+    exitCode = typeof code === "number" ? code : null;
+  };
+  if (typeof child.once === "function") child.once("exit", onExit);
+  else if (typeof child.on === "function") child.on("exit", onExit);
+  if (child.stderr && typeof child.stderr.on === "function") {
+    child.stderr.on("data", () => {});
+  }
+  const framer = createFramer((msg) => {
+    messages.push(msg);
+    try {
+      framedBytes += encodeMessage(msg).length;
+    } catch {
+      frameErrors += 1;
+    }
+  }, () => { frameErrors += 1; });
+  if (typeof child.stdout.on === "function") {
+    child.stdout.on("data", (chunk) => {
+      rawBytes += chunk.length;
+      framer.push(chunk);
+    });
+  }
+
+  function dispose() {
+    if (disposed || exited) return;
+    disposed = true;
+    try {
+      if (typeof child.kill === "function") child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+    try {
+      if (child.stdin && typeof child.stdin.destroy === "function") child.stdin.destroy();
+    } catch {
+      // already closed
+    }
+  }
+
+  function deadlineExceeded() {
+    return timedOut || now() - startedAt >= deadlineMs || Date.now() - realStartedAt >= deadlineMs;
+  }
+
+  async function waitUntil(predicate, timeoutMs) {
+    const waitStart = Date.now();
+    while (!predicate()) {
+      if (deadlineExceeded()) return false;
+      if (Date.now() - waitStart >= timeoutMs) return false;
+      await delay(2);
+    }
+    return true;
+  }
+
+  async function waitForExit() {
+    const remaining = Math.max(0, deadlineMs - (Date.now() - realStartedAt));
+    const timeoutMs = Math.min(3000, remaining);
+    const done = await waitUntil(() => exited, timeoutMs);
+    if (!done) return false;
+    // Let buffered stdout chunks land before the final frame accounting.
+    await delay(0);
+    return true;
+  }
+
+  try {
+    if (name === "smoke") {
+      const configFrame = encodeMessage({ action: "getConfig" });
+      child.stdin.write(configFrame.subarray(0, 2));
+      await delay(0);
+      if (deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      const filenameFrame = encodeMessage({ action: "parseFilename", filename: "fixture.mp4" });
+      child.stdin.write(Buffer.concat([configFrame.subarray(2), filenameFrame]));
+      const got = await waitUntil(() => messages.length >= 2 || exited, deadlineMs);
+      if (!got || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (exited && messages.length < 2) return { ok: false, code: "HOST_DISCONNECTED" };
+      try {
+        child.stdin.end();
+      } catch {
+        // stdin already closed
+      }
+      if (!(await waitForExit())) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+      const configs = messages.filter((m) => m && typeof m.config === "object" && m.config !== null);
+      const parsed = messages.filter((m) => m && m.parsed !== undefined);
+      const wellFormed = messages.length === 2 && configs.length === 1 && parsed.length === 1
+        && messages.every((m) => m && m.ok === true);
+      if (!wellFormed || frameErrors > 0 || rawBytes !== framedBytes) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      return { ok: true, code: "OK" };
+    }
+    // disconnect: only two prefix bytes, then EOF.
+    child.stdin.write(encodeMessage({ action: "getConfig" }).subarray(0, 2));
+    try {
+      child.stdin.end();
+    } catch {
+      // stdin already closed
+    }
+    if (!(await waitForExit())) {
+      dispose();
+      return { ok: false, code: "TIMEOUT" };
+    }
+    if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+    if (messages.length !== 0 || rawBytes !== 0 || frameErrors > 0) {
+      return { ok: false, code: "BAD_MESSAGE" };
+    }
+    return { ok: true, code: "OK" };
+  } catch {
+    dispose();
+    return { ok: false, code: "HOST_DISCONNECTED" };
+  } finally {
+    clearTimeout(deadlineTimer);
+    if (!exited) dispose();
+  }
+}
+
+module.exports = { runCase };
+
+if (require.main === module) {
+  const name = process.argv[2];
+  if ((name !== "smoke" && name !== "disconnect") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect");
+    process.exitCode = 2;
+  } else {
+    runCase(name, { deadlineMs: 10000 })
+      .then((result) => {
+        cleanupIsolation();
+        if (result.ok) {
+          console.log("PASS " + name);
+        } else {
+          console.error("FAIL " + name + " " + result.code);
+          process.exitCode = 1;
+        }
+      })
+      .catch(() => {
+        cleanupIsolation();
+        console.error("FAIL " + name + " HOST_DISCONNECTED");
+        process.exitCode = 1;
+      });
+  }
+}
