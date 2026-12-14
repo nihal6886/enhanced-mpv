@@ -178,4 +178,40 @@ describe("load scope", () => {
     assert.ok(commands.some((command) => command[0] === "sub-add"),
       "the sidecar sub-add is issued through the fallback path");
   });
+
+  it("a zero attach from the fast path falls back to the poll guard and still attaches", async () => {
+    const { attachThinSubtitles } = require("../index");
+    const commands = [];
+    let currentLoadCalls = 0;
+    const session = {
+      closed: false,
+      waitForFileLoadedEvent: async () => true,
+      ownsFileLoad: async () => true,
+      // loaded() and its internal owns() checks see loaded:true (the first
+      // five reads); by the time attachSubtitleFiles asks canAttach, a
+      // demuxer restart has cleared `loaded`, so scope.owns() refuses and
+      // the fast path attaches zero sidecars.
+      currentLoad: () => {
+        currentLoadCalls++;
+        return { id: 7, generation: 1, loaded: currentLoadCalls <= 5 };
+      },
+      onEvent: () => () => {},
+      send: async (command) => { commands.push(command); return { error: "success", data: null }; },
+    };
+    const sendIpc = async (command) => {
+      commands.push(command);
+      if (command[1] === "playlist") {
+        return { error: "success", data: [{ id: 7, filename: URL, playing: true }] };
+      }
+      if (command[1] === "time-pos") return { error: "success", data: 12.5 };
+      return { error: "success", data: null };
+    };
+    const attached = await attachThinSubtitles(
+      ["media.en.srt"], "\\\\.\\pipe\\thin-test", { index: 0, url: URL },
+      { ipcSession: session, sendIpc, fileLoadedWaitMs: 200 });
+    assert.equal(attached, 1, "a zero-attach fast path is a miss, not a silent drop");
+    assert.equal(commands.filter((command) => command[0] === "sub-add").length, 1,
+      "only the legacy poll-guard leg issues the sidecar sub-add");
+    assert.ok(currentLoadCalls > 5, "scope.owns() saw the cleared loaded flag");
+  });
 });

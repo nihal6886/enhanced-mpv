@@ -1162,9 +1162,13 @@ async function attachThinSubtitles(files, target, expected, deps) {
     } finally {
       scope.dispose();
     }
-    if (attached !== null) return attached;
-    // Fast path missed: fall through to the preserved legacy poll guard
-    // instead of dropping the sidecar (WP-14 fix).
+    if (attached > 0) return attached;
+    // Fast path missed or attached zero sidecars: fall through to the
+    // preserved legacy poll guard instead of dropping the sidecar
+    // (WP-14 fix). scope.owns() is stricter than loadStillCurrent (it
+    // also requires currentLoad().loaded), so a demuxer restart between
+    // loaded() and the attach can refuse every sub-add; the poll guard
+    // only needs a live session owning the expected load.
   }
   if (await waitForPlanFileLoaded(target, { ...deps, fileLoadedWaitMs: waitMs }, expected)) {
     return attachSubtitleFiles(files, target, { ...deps, canAttach: loadStillCurrent(target, expected, deps) });
