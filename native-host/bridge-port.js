@@ -6,10 +6,37 @@
 // R shape {reply,requestId,ok,code,data}; lifecycle events and the legacy
 // terminal result keep flowing untouched through the normal emit path.
 
-const { validBridgeId, sanitizeEvent } = require("./protocol");
+const { validBridgeId, sanitizeEvent, bindRelay } = require("./protocol");
+const { startMseStreamRelay } = require("./mse-relay");
 
-const BRIDGE_FEATURES = ["events", "trace"];
+const BRIDGE_FEATURES = ["events", "trace", "mse2"];
 const PLAN_ACTIONS = new Set(["launchPlan", "launchHandoff"]);
+const RELAY_UNCLAIMED_MS = 5000;
+const RELAY_MAX_INIT_BYTES = 128 * 1024;
+
+function validateRelayTracks(tracks) {
+  if (!Array.isArray(tracks) || tracks.length < 1 || tracks.length > 2) return null;
+  let video = 0;
+  let audio = 0;
+  const out = [];
+  for (const t of tracks) {
+    if (!t || typeof t !== "object") return null;
+    const kind = t.kind;
+    if (kind !== "video" && kind !== "audio") return null;
+    if (kind === "video") video++; else audio++;
+    const mime = t.mime;
+    if (typeof mime !== "string" || mime.length > 128 || !/^[\x20-\x7e]+$/.test(mime)) return null;
+    if (!mime.startsWith(kind + "/")) return null;
+    if (typeof t.initBase64 !== "string") return null;
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(t.initBase64)) return null;
+    const buf = Buffer.from(t.initBase64, "base64");
+    if (buf.length > RELAY_MAX_INIT_BYTES) return null;
+    if (buf.toString("base64") !== t.initBase64) return null;
+    out.push({ kind, mime, initBase64: t.initBase64 });
+  }
+  if (video !== 1 || audio > 1) return null;
+  return out;
+}
 
 function replyTo(action, requestId, ok, code, data) {
   return {
@@ -25,9 +52,24 @@ function createBridgePort(deps = {}) {
   const send = typeof deps.send === "function" ? deps.send : () => {};
   const close = typeof deps.close === "function" ? deps.close : () => {};
   const now = typeof deps.now === "function" ? deps.now : Date.now;
+  const startRelay = typeof deps.startRelay === "function" ? deps.startRelay : startMseStreamRelay;
   let disposed = false;
   let negotiatedAt = null;
   let claimedAttemptId = null;
+  let lease = null;
+
+  function closeLease() {
+    if (!lease) return;
+    const current = lease;
+    lease = null;
+    if (current.timer) clearTimeout(current.timer);
+    try { current.relay.close(); } catch { /* already closed */ }
+  }
+
+  function leaseFor(attemptId) {
+    if (!lease || lease.attemptId !== attemptId) return null;
+    return { attemptId: lease.attemptId, videoRelayUrl: lease.videoRelayUrl, audioRelayUrl: lease.audioRelayUrl };
+  }
   // Browser-side marks for this port: bounded, deduplicated by epoch+stage.
   const browserMarks = [];
   const browserMarkKeys = new Set();
@@ -57,6 +99,17 @@ function createBridgePort(deps = {}) {
       return null;
     }
     const action = msg.action;
+    if (action === "mseChunk") {
+      // Checked-lease data plane until WP-06 flow wiring: only the exact
+      // lease attempt may feed its relay, on this same port.
+      if (lease && lease.attemptId === msg.attemptId && typeof msg.dataBase64 === "string" && msg.dataBase64) {
+        try {
+          lease.relay.pushChunk(msg.kind === "audio" ? "audio" : "video",
+            Buffer.from(msg.dataBase64, "base64"));
+        } catch { /* a bad slice never breaks the port */ }
+      }
+      return null;
+    }
     if (action === "bridgeHello") {
       if (!validBridgeId(msg.requestId)) {
         return emit(replyTo("bridgeHello", "invalid", false, "BAD_MESSAGE", null));
@@ -74,10 +127,66 @@ function createBridgePort(deps = {}) {
         features: BRIDGE_FEATURES.slice(),
       }));
     }
+    if (action === "relayOpen") {
+      if (!validBridgeId(msg.requestId)) {
+        return emit(replyTo("relayOpen", "invalid", false, "BAD_MESSAGE", null));
+      }
+      if (!validBridgeId(msg.attemptId)) {
+        return emit(replyTo("relayOpen", msg.requestId, false, "BAD_RELAY", null));
+      }
+      if (lease) return emit(replyTo("relayOpen", msg.requestId, false, "BUSY", null));
+      const tracks = validateRelayTracks(msg.tracks);
+      if (!tracks) return emit(replyTo("relayOpen", msg.requestId, false, "BAD_RELAY", null));
+      let relay;
+      try {
+        relay = await startRelay({ tracks });
+      } catch {
+        return emit(replyTo("relayOpen", msg.requestId, false, "UNAVAILABLE", null));
+      }
+      if (disposed) {
+        try { relay.close(); } catch { /* already closed */ }
+        return null;
+      }
+      lease = {
+        attemptId: msg.attemptId,
+        relay,
+        videoRelayUrl: relay.videoRelayUrl || "",
+        audioRelayUrl: relay.audioRelayUrl || null,
+        claimed: false,
+        timer: null,
+      };
+      const opening = lease;
+      lease.timer = setTimeout(() => {
+        if (lease === opening && !opening.claimed) closeLease();
+      }, RELAY_UNCLAIMED_MS);
+      if (lease.timer && typeof lease.timer.unref === "function") lease.timer.unref();
+      return emit(replyTo("relayOpen", msg.requestId, true, "OK", {
+        videoRelayUrl: lease.videoRelayUrl,
+        audioRelayUrl: lease.audioRelayUrl,
+      }));
+    }
+    if (action === "relayClose") {
+      if (!validBridgeId(msg.requestId)) {
+        return emit(replyTo("relayClose", "invalid", false, "BAD_MESSAGE", null));
+      }
+      if (!lease || lease.attemptId !== msg.attemptId) {
+        return emit(replyTo("relayClose", msg.requestId, false, "BAD_RELAY", null));
+      }
+      closeLease();
+      return emit(replyTo("relayClose", msg.requestId, true, "OK", null));
+    }
     if (PLAN_ACTIONS.has(action) && msg.bridge !== undefined) {
       const bridge = msg.bridge && typeof msg.bridge === "object" ? msg.bridge : null;
       if (!bridge || bridge.version !== 2 || !validBridgeId(bridge.attemptId)) {
         return emit(replyTo(action, msg.requestId, false, "UNSUPPORTED", null));
+      }
+      const attemptLease = leaseFor(bridge.attemptId);
+      if (!bindRelay(msg, attemptLease).ok) {
+        return emit(replyTo(action, msg.requestId, false, "BAD_RELAY", null));
+      }
+      if (attemptLease && lease) {
+        lease.claimed = true;
+        if (lease.timer) { clearTimeout(lease.timer); lease.timer = null; }
       }
       if (!claim(bridge.attemptId)) {
         return emit(replyTo(action, msg.requestId, false, "BUSY", null));
@@ -93,6 +202,7 @@ function createBridgePort(deps = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    closeLease();
     try {
       close();
     } catch {
@@ -100,7 +210,7 @@ function createBridgePort(deps = {}) {
     }
   }
 
-  return { receive, claim, dispose };
+  return { receive, claim, dispose, leaseFor };
 }
 
 module.exports = { createBridgePort };

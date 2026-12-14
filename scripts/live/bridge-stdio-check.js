@@ -65,7 +65,7 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost : defaultSpawnHost;
   const now = typeof options.now === "function" ? options.now : Date.now;
   const deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
@@ -329,6 +329,74 @@ async function runCase(name, options = {}) {
       }
       return { ok: true, code: "OK" };
     }
+    if (name === "relay") {
+      const replyFor = (requestId) => messages.find((m) => m && m.requestId === requestId && typeof m.reply === "string");
+      child.stdin.write(encodeMessage({ action: "bridgeHello", requestId: "relay-hello", version: 2 }));
+      if (!(await waitUntil(() => replyFor("relay-hello") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      const initBase64 = Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]).toString("base64");
+      child.stdin.write(encodeMessage({
+        action: "relayOpen", requestId: "relay-open", attemptId: "relay-1",
+        tracks: [{ kind: "video", mime: "video/mp4", initBase64 }],
+      }));
+      if (!(await waitUntil(() => replyFor("relay-open") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      const opened = replyFor("relay-open");
+      const videoRelayUrl = opened && opened.data && typeof opened.data.videoRelayUrl === "string"
+        ? opened.data.videoRelayUrl : "";
+      if (!opened || opened.ok !== true || !/^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]+\/video$/.test(videoRelayUrl)) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      child.stdin.write(encodeMessage({
+        action: "launchPlan", requestId: "relay-plan", requirePlan: true,
+        bridge: { version: 2, attemptId: "relay-1" },
+        intent: { candidates: [{ url: "http://127.0.0.1:9/nope.mp4", kind: "progressive", headers: {} }] },
+      }));
+      if (!(await waitUntil(() => replyFor("relay-plan") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(encodeMessage({ action: "relayClose", requestId: "relay-close-x", attemptId: "relay-other" }));
+      if (!(await waitUntil(() => replyFor("relay-close-x") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      child.stdin.write(encodeMessage({ action: "relayClose", requestId: "relay-close", attemptId: "relay-1" }));
+      if (!(await waitUntil(() => replyFor("relay-close") || exited, deadlineMs)) || deadlineExceeded()) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      try {
+        child.stdin.end();
+      } catch {
+        // stdin already closed
+      }
+      if (!(await waitForExit())) {
+        dispose();
+        return { ok: false, code: "TIMEOUT" };
+      }
+      if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+      const wrongPlan = replyFor("relay-plan");
+      const wrongClose = replyFor("relay-close-x");
+      const closed = replyFor("relay-close");
+      if (!wrongPlan || wrongPlan.code !== "BAD_RELAY" || wrongPlan.ok !== false ||
+          !wrongClose || wrongClose.code !== "BAD_RELAY" ||
+          !closed || closed.ok !== true || frameErrors > 0 || rawBytes !== framedBytes) {
+        return { ok: false, code: "BAD_MESSAGE" };
+      }
+      const listenerClosed = await new Promise((resolve) => {
+        const http = require("node:http");
+        const req = http.get(videoRelayUrl, (res) => { res.resume(); resolve(false); });
+        req.on("error", () => resolve(true));
+        req.setTimeout(1000, () => { req.destroy(); resolve(false); });
+      });
+      if (!listenerClosed) return { ok: false, code: "BAD_MESSAGE" };
+      return { ok: true, code: "OK" };
+    }
     if (name === "smoke") {
       const configFrame = encodeMessage({ action: "getConfig" });
       child.stdin.write(configFrame.subarray(0, 2));
@@ -393,8 +461,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })

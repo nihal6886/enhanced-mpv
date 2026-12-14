@@ -3433,9 +3433,19 @@ function main() {
   const framer = createFramer(async (msg) => {
     inFlight += 1;
     try {
+      // Production stdio boundary: a caller flag never grants loopback. Only
+      // the checked relay lease for this attempt (below) may admit its exact
+      // host-generated endpoints.
+      if (msg && typeof msg === "object") delete msg.allowLoopback;
       const bridgeReply = await bridgePort.receive(msg);
       if (bridgeReply) return;
-      const result = await handle(msg, { bridge: bridgePort, emit: writeOut, writeTelemetry: true, isLaunchDisconnected: () => stdinEnded });
+      const relayLease = msg && typeof msg.bridge?.attemptId === "string"
+        ? bridgePort.leaseFor(msg.bridge.attemptId) : null;
+      const result = await handle(msg, {
+        bridge: bridgePort, emit: writeOut, writeTelemetry: true,
+        allowLoopback: Boolean(relayLease),
+        isLaunchDisconnected: () => stdinEnded,
+      });
       writeOut(result);
       if (["launchPlan", "launchHandoff"].includes(msg?.action)) stdinEnded = true;
     } catch (err) {

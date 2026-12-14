@@ -5435,6 +5435,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
       if (lateWatch && activeLateSubtitleWatch === lateWatch) cancelLateSubtitleWatch(lateWatch);
       if (activeLaunchPort === port) activeLaunchPort = null;
       if (handoff && returnOwners.get(plannedTabId) === handoff) forgetBrowserReturn(plannedTabId);
+      try { if (mseAttempt?.closeRelay) mseAttempt.closeRelay(); } catch { /* already closed */ }
       try { if (bridgeClient) bridgeClient.dispose(); } catch { /* already closed */ }
       try { if (port) port.disconnect(); } catch { /* already closed */ }
     };
@@ -5663,7 +5664,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     if (timer && timer.unref) timer.unref();
     try {
       if (negotiated) {
-        const attemptId = generateId();
+        const attemptId = mseAttempt && mseAttempt.attemptId ? mseAttempt.attemptId : generateId();
         const preMs = Math.min(16000, Math.max(0,
           Math.round(Date.now() - (Number(session.gestureAt) || Date.now()))));
         planMessage.bridge = { version: 2, attemptId, preMs };
@@ -5697,6 +5698,15 @@ function hasRelayableCandidate(payload) {
 // starting. Queue only a bounded prefix from the selected frame, in order.
 function forwardMseChunk(entry, chunk) {
   if (entry.attemptId && chunk.attemptId !== entry.attemptId) return false;
+  if (entry.negotiatedPort) {
+    try {
+      entry.negotiatedPort.postMessage({
+        action: "mseChunk", attemptId: entry.attemptId,
+        kind: chunk.kind, dataBase64: chunk.dataBase64,
+      });
+      return true;
+    } catch { return false; }
+  }
   if (!entry.token) {
     if (!Number.isInteger(entry.frameId) || !chunk.dataBase64 || entry.prefix.length >= 32 ||
         entry.prefixSize + chunk.dataBase64.length > 4 * 1024 * 1024) return false;
@@ -5740,7 +5750,7 @@ function stopMseRelay(tabId, expected = null) {
 // manifest at all. The hook hands over its init segments, mpv opens the loopback
 // relay as a progressive stream, and the tee stays armed until the port closes.
 // Returns null whenever the normal plan path should be used instead.
-async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
+async function tryMseFallbackLaunch(tabId, payload, handoff = null, bridgeSession = null) {
   if (!Number.isInteger(tabId) || tabId < 0) return null;
   if (!payload || (payload.action && payload.action !== "play")) return null;
   stopMseRelay(tabId);
@@ -5778,6 +5788,34 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     cleanup();
     return null;
   }
+  const negotiatedRelay = Boolean(bridgeSession && bridgeSession.negotiated && bridgeSession.client &&
+    Array.isArray(bridgeSession.features) && bridgeSession.features.includes("mse2"));
+  let ready = null;
+  if (negotiatedRelay) {
+    if (attempt.port && attempt.port !== bridgeSession.port) {
+      try { attempt.port.disconnect(); } catch { /* already closed */ }
+      attempt.port = null;
+    }
+    const opened = await bridgeSession.client.request("relayOpen",
+      { attemptId: attempt.attemptId, tracks }, 5000).catch(() => null);
+    if (!opened?.ok || !opened.data?.videoRelayUrl) {
+      cleanup();
+      return null;
+    }
+    ready = {
+      videoRelayUrl: String(opened.data.videoRelayUrl),
+      audioRelayUrl: opened.data.audioRelayUrl ? String(opened.data.audioRelayUrl) : "",
+    };
+    attempt.negotiatedPort = bridgeSession.port;
+    attempt.closeRelay = () => {
+      try {
+        bridgeSession.port.postMessage({
+          action: "relayClose", requestId: generateId(), attemptId: attempt.attemptId,
+        });
+      } catch { /* port already closed */ }
+    };
+  }
+  if (!ready) {
   try {
     attempt.port ||= chrome.runtime.connectNative(HOST);
   } catch {
@@ -5826,7 +5864,19 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
       finish(null);
     }
   });
-  const ready = await handshake;
+  ready = await handshake;
+  // Legacy two-port relay: only the narrow locally generated URL shape with
+  // endpoint equality to the handshake token is accepted.
+  const relayShape = /^http:\/\/127\.0\.0\.1:\d+\/([0-9a-f]+)\/(video|audio)$/;
+  const videoShape = ready?.videoRelayUrl ? relayShape.exec(ready.videoRelayUrl) : null;
+  const audioShape = ready?.audioRelayUrl ? relayShape.exec(ready.audioRelayUrl) : null;
+  if (!ready?.videoRelayUrl || !videoShape || videoShape[1] !== ready.token ||
+      (ready.audioRelayUrl && (!audioShape || audioShape[1] !== ready.token))) {
+    if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
+    cleanup();
+    return null;
+  }
+  }
   if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
   if (!ownsRelay() || !ready?.videoRelayUrl) {
     cleanup();
@@ -5857,8 +5907,10 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
       ...(ready.audioRelayUrl ? { audioUrl: ready.audioRelayUrl, audioHeaders: {} } : {}),
     }],
   };
-  // The relay lives on loopback, which plans reject unless they opt in.
-  const planMessage = { ...buildLaunchPlanMessage(relayPayload), requirePlan: true, allowLoopback: true };
+  // The relay lives on loopback: legacy plans opt in by shape (above), while
+  // a negotiated lease admits its exact endpoints host-side with no flag.
+  const planMessage = { ...buildLaunchPlanMessage(relayPayload), requirePlan: true,
+    ...(negotiatedRelay ? {} : { allowLoopback: true }) };
   if (!planMessage.intent || !planMessage.intent.candidates.length) {
     cleanup();
     return null;
@@ -5869,7 +5921,8 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     handoff.offset = Number.isFinite(hook.offset) ? hook.offset : 0;
     bindHandoffSource(planMessage, handoff, ready.videoRelayUrl);
   }
-  const outcome = await openLaunchPort(planMessage, payload, attempt, null, handoff);
+  const outcome = await openLaunchPort(planMessage, payload, attempt, null, handoff,
+    negotiatedRelay ? bridgeSession : null);
   if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
   if (!outcome || !outcome.result || !outcome.result.ok) {
     cleanup();
@@ -5907,7 +5960,8 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
   if (!pageRoute) payload = await recoverCapturedLadder(payload);
-  const mseResult = pageRoute || payload.loaderOnly ? null : await tryMseFallbackLaunch(payload && payload.tabId, payload, handoff);
+  const mseResult = pageRoute || payload.loaderOnly ? null
+    : await tryMseFallbackLaunch(payload && payload.tabId, payload, handoff, launchOptions.bridgeSession || null);
   if (mseResult === MSE_LAUNCH_CANCELLED) {
     handoff?.release("cancel");
     return { ok: false, error: "Launch superseded", code: "LAUNCH_SUPERSEDED", command: [] };
@@ -6195,7 +6249,10 @@ async function launch(tab, url, action, extra) {
     const negotiatedHello = hello && hello.reply === "bridgeHello" && hello.ok === true &&
       hello.data && hello.data.version === 2 && Array.isArray(hello.data.features) &&
       hello.data.features.includes("events");
-    if (negotiatedHello) return { port: sessionPort, client: sessionClient, negotiated: true, adopted: false };
+    if (negotiatedHello) return {
+      port: sessionPort, client: sessionClient, negotiated: true, adopted: false,
+      features: Array.isArray(hello.data.features) ? hello.data.features.slice() : [],
+    };
     try { sessionClient.dispose(); } catch { /* already closed */ }
     try { sessionPort.disconnect(); } catch { /* already closed */ }
     let legacyPort;

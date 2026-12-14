@@ -452,6 +452,68 @@ function validateLaunchPlan(msg, options = {}) {
   return { ok: true, allowLoopback, intent, prefs, ladder };
 }
 
+// WP-05 relay authority: a loopback URL may appear only at the exact
+// host-generated lease endpoints in the single progressive primary (and its
+// paired audio / handoffSource). Any other loopback position — extra
+// candidates, ladder rungs, subtitles, or headers — rejects the whole plan.
+function bindRelay(msg, lease) {
+  const fail = { ok: false, code: "BAD_RELAY" };
+  if (!msg || typeof msg !== "object") return fail;
+  const { isLoopbackUrl } = require("./sanitizer");
+  const isLoop = (u) => typeof u === "string" && u.length > 0 && isLoopbackUrl(u);
+  const videoUrl = lease && typeof lease.videoRelayUrl === "string" ? lease.videoRelayUrl : null;
+  const audioUrl = lease && typeof lease.audioRelayUrl === "string" && lease.audioRelayUrl
+    ? lease.audioRelayUrl : null;
+  const exactVideo = (u) => videoUrl !== null && u === videoUrl;
+  const exactAudio = (u) => audioUrl !== null && u === audioUrl;
+  const candidates = Array.isArray(msg.intent?.candidates) ? msg.intent.candidates : [];
+  const ladder = Array.isArray(msg.ladder) ? msg.ladder : [];
+  const headerLoopback = (headers) => headers && typeof headers === "object" &&
+    Object.values(headers).some((v) => typeof v === "string" && /127\.0\.0\.1|localhost|\[::1\]/i.test(v));
+
+  for (let i = 1; i < candidates.length; i++) {
+    if (isLoop(candidates[i]?.url) || isLoop(candidates[i]?.audioUrl)) return fail;
+  }
+  for (let i = 1; i < ladder.length; i++) {
+    if (isLoop(ladder[i]?.url)) return fail;
+    for (const audio of Array.isArray(ladder[i]?.audioFiles) ? ladder[i].audioFiles : []) {
+      if (isLoop(audio?.url)) return fail;
+    }
+  }
+  for (const sub of Array.isArray(msg.intent?.subs) ? msg.intent.subs : []) {
+    if (isLoop(sub?.url)) return fail;
+  }
+  for (const candidate of [...candidates, ...ladder]) {
+    if (headerLoopback(candidate?.headers) || headerLoopback(candidate?.audioHeaders)) return fail;
+    for (const sub of Array.isArray(candidate?.subs) ? candidate.subs : []) {
+      if (isLoop(sub?.url)) return fail;
+    }
+  }
+  const primary = candidates[0] || ladder[0] || null;
+  if (primary && isLoop(primary.url) && !exactVideo(primary.url)) return fail;
+  if (primary && isLoop(primary.audioUrl) && !exactAudio(primary.audioUrl)) return fail;
+  const ladderPrimary = ladder[0] || null;
+  if (ladderPrimary && isLoop(ladderPrimary.url) && !exactVideo(ladderPrimary.url)) return fail;
+  for (const audio of Array.isArray(ladderPrimary?.audioFiles) ? ladderPrimary.audioFiles : []) {
+    if (isLoop(audio?.url) && !exactAudio(audio.url)) return fail;
+  }
+  if (isLoop(msg.handoffSource) && !exactVideo(msg.handoffSource)) return fail;
+
+  // Reconstruct the permitted positions host-side from the lease itself.
+  const copy = { ...msg };
+  if (lease && exactVideo(primary?.url)) {
+    if (copy.intent && Array.isArray(copy.intent.candidates) && copy.intent.candidates[0]) {
+      copy.intent = { ...copy.intent, candidates: copy.intent.candidates.map((c, i) =>
+        i === 0 ? { ...c, url: videoUrl, ...(exactAudio(c.audioUrl) ? { audioUrl } : {}) } : c) };
+    }
+    if (Array.isArray(copy.ladder) && copy.ladder[0]) {
+      copy.ladder = copy.ladder.map((e, i) => (i === 0 ? { ...e, url: videoUrl } : e));
+    }
+    if (isLoop(copy.handoffSource)) copy.handoffSource = videoUrl;
+  }
+  return { ok: true, msg: copy };
+}
+
 module.exports = {
   encodeMessage,
   createFramer,
@@ -469,4 +531,5 @@ module.exports = {
   validBridgeId,
   BRIDGE_STAGES,
   BRIDGE_STAGE_CODES,
+  bindRelay,
 };
