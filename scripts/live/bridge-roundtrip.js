@@ -152,9 +152,44 @@ function createDeepSettle(targetSeconds) {
   };
 }
 
+// WP-27 bench stage timing capture on the adapter monotonic clock (ctx.now).
+// waitFor resolves immediately for stages already in the frame history, so a
+// present stage costs nothing; absent stages burn only their bounded timeout
+// and stay null (missing fields are reported, never fabricated).
+async function waitStageFrame(host, stage, timeoutMs) {
+  try {
+    return await host.waitFor(
+      (f) => f && f.event === "bridge-stage" && f.stage === stage, timeoutMs, stage);
+  } catch { return null; }
+}
+
+async function captureStageTimings(ctx, host, timeouts = {}) {
+  if (!ctx.withTimings || ctx.gestureAt === null) return;
+  const wanted = [
+    ["revealed", "gestureRevealMs"], ["audioReady", "audioReadyMs"],
+    ["seekSettled", "seekSettledMs"], ["captionReady", "captionReadyMs"],
+  ].filter(([, key]) => ctx.timings[key] === null);
+  // Concurrent waits: each stage is timestamped when its frame arrives, so an
+  // absent stage burns only its own timeout and never skews the others.
+  await Promise.all(wanted.map(async ([stage, key]) => {
+    const frame = await waitStageFrame(host, stage, timeouts[stage] ?? 600);
+    if (frame) {
+      ctx.timings[key] = Math.max(0, Math.round(ctx.now() - ctx.gestureAt));
+      if (key === "gestureRevealMs") ctx.timings.commitMs = ctx.timings[key];
+    }
+  }));
+}
+
+// WP-27 bench alias: the bench route "hls" drives the worker launch path with
+// the fixture HLS master as the element source. It is not a seventeenth
+// WP-26 route; ROUTES/EXPECTED_CODES keep their exact sixteen entries.
+const ROUTE_ALIASES = { hls: "direct" };
+
 function assertTerminal(route, result) {
-  if (!ROUTES.includes(route)) throw new DriverError("BAD_ROUTE", "unknown route " + route);
-  const expected = EXPECTED_CODES[route];
+  if (!ROUTES.includes(route) && !ROUTE_ALIASES[route]) {
+    throw new DriverError("BAD_ROUTE", "unknown route " + route);
+  }
+  const expected = ROUTE_ALIASES[route] ? "OK" : EXPECTED_CODES[route];
   if (!result || result.code !== expected) {
     throw new DriverError("TERMINAL_MISMATCH",
       route + " expected " + expected + " got " + (result && result.code));
@@ -172,7 +207,9 @@ function assertTerminal(route, result) {
 }
 
 async function runRoute(route, options = {}) {
-  if (!ROUTES.includes(route)) throw new DriverError("BAD_ROUTE", "unknown route " + route);
+  if (!ROUTES.includes(route) && !ROUTE_ALIASES[route]) {
+    throw new DriverError("BAD_ROUTE", "unknown route " + route);
+  }
   const counter = createOpenCounter();
   const tracker = createResourceTracker();
   const consumed = new Set();
@@ -183,6 +220,16 @@ async function runRoute(route, options = {}) {
     tracker,
     track(resource) { return tracker.add(resource); },
     now: typeof options.now === "function" ? options.now : () => performance.now(),
+    // WP-27 bench only: stage timings on the adapter monotonic clock. The
+    // default result shape is unchanged unless withTimings is requested.
+    withTimings: options.withTimings === true,
+    primeIntent: options.primeIntent === true,
+    intentAccepted: false,
+    gestureAt: null,
+    timings: {
+      firstFrameMs: null, commitMs: null, gestureRevealMs: null, gestureReturnMs: null,
+      audioReadyMs: null, seekSettledMs: null, captionReadyMs: null,
+    },
     deadlineMs: Number.isFinite(options.deadlineMs) ? options.deadlineMs : 90000,
     setExpectedFrame(frameId) { expectedFrameId = frameId; },
     consume(key, opts = {}) {
@@ -212,7 +259,7 @@ async function runRoute(route, options = {}) {
     if (timer) clearTimeout(timer);
     await tracker.teardownAll();
   }
-  return {
+  const result = {
     route,
     code,
     opens: outcome && Number.isFinite(outcome.opens) ? outcome.opens : counter.total(),
@@ -220,6 +267,10 @@ async function runRoute(route, options = {}) {
     offsetMs: outcome && "offsetMs" in outcome ? outcome.offsetMs : null,
     stalls: outcome && Number.isFinite(outcome.stalls) ? outcome.stalls : 0,
   };
+  if (ctx.withTimings) {
+    result.timings = { ...ctx.timings, intentAccepted: ctx.intentAccepted };
+  }
+  return result;
 }
 
 // --- framed host test entry -------------------------------------------------
@@ -1057,6 +1108,10 @@ async function workerLaunchRoute(ctx, route, fixture, temp) {
     // own isolated world, where the real arm checks it.
     await browser.evaluateIsolated(
       "Object.defineProperty(document.querySelector('video'), 'mediaKeys', { value: {}, configurable: true }); true", ownerFrame);
+  } else if (route === "hls") {
+    // Bench alias: same worker path as direct, element source is the master.
+    await browser.evaluateMain("(() => { const el = window.v || document.querySelector('video'); if (!el) return false; el.src = " + JSON.stringify(fixture.urls.master) + "; return el.play().then(() => true).catch(() => false); })()", ownerFrame).catch(() => {});
+    await waitPlaying(browser, ownerFrame, "v", 12000);
   } else if (route !== "mse") {
     await browser.evaluateMain("(() => { const el = window.v || document.querySelector('video'); return el ? el.play().then(() => true).catch(() => false) : false; })()", ownerFrame).catch(() => {});
     await waitPlaying(browser, ownerFrame, "v", 12000);
@@ -1075,10 +1130,21 @@ async function workerLaunchRoute(ctx, route, fixture, temp) {
   if (route === "caption") {
     await browser.evaluateMain("(() => { const el = window.v || document.querySelector('video'); const t = el && el.textTracks && el.textTracks[0]; if (t) t.mode = 'showing'; return Boolean(t); })()", 0).catch(() => {});
   }
+  if (ctx.primeIntent && route !== "mse") {
+    // WP-27 primed class: foreground intent (hover/prewarm hint) accepted by
+    // the real worker before the click. The hint only prepares; it never
+    // launches a player by itself. Acceptance is recorded for the bench row;
+    // a refused hint is a downgrade and cannot qualify as primed.
+    const hint = await worker.dispatchWorker(
+      { type: "prewarmHint", tabId: TAB_ID }, worker.popupSender, 3000).catch(() => null);
+    ctx.intentAccepted = Boolean(hint && hint.ok === true);
+    await sleep(300);
+  }
   ctx.counter.reset();
   ctx.setExpectedFrame(ownerFrame);
   ctx.consume("launch:" + route, { frameId: ownerFrame });
 
+  ctx.gestureAt = ctx.now();
   const launchPromise = worker.dispatchWorker({ type: "launch", action: "play" }, worker.popupSender, 30000);
   if (route === "protected") {
     const reply = await launchPromise;
@@ -1101,6 +1167,13 @@ async function workerLaunchRoute(ctx, route, fixture, temp) {
   if (firstFrame.event !== "first-frame") {
     throw new DriverError(firstFrame.code || "LAUNCH_FAILED", route + " launch failed before first frame");
   }
+  if (ctx.withTimings && ctx.gestureAt !== null) {
+    ctx.timings.firstFrameMs = Math.max(0, Math.round(ctx.now() - ctx.gestureAt));
+  }
+  await captureStageTimings(ctx, host, {
+    revealed: 3000, audioReady: route === "split" ? 6000 : 800,
+    seekSettled: 300, captionReady: route === "caption" ? 4000 : 300,
+  });
   const started = [...host.frames].reverse().find((f) => f && f.event === "started");
   const pid = started && started.pid;
   let pipe = null;
@@ -1128,6 +1201,9 @@ async function workerLaunchRoute(ctx, route, fixture, temp) {
     const tracks = reply && reply.error === "success" ? reply.data : [];
     const selected = (tracks || []).some((t) => t.type === "sub" && t.selected);
     if (!selected) throw new DriverError("TERMINAL_MISMATCH", "caption launch selected no subtitle track");
+    if (ctx.withTimings && ctx.timings.captionReadyMs === null && ctx.gestureAt !== null) {
+      ctx.timings.captionReadyMs = Math.max(0, Math.round(ctx.now() - ctx.gestureAt));
+    }
   }
 
   if (route === "return" || route === "lost-ack") {
@@ -1137,8 +1213,12 @@ async function workerLaunchRoute(ctx, route, fixture, temp) {
       const status = await worker.dispatchWorker({ type: "getStatus", tabId: TAB_ID }, worker.popupSender, 3000);
       process.stderr.write("getStatus probe: " + JSON.stringify(status && status.state ? { revision: status.state.revision, epoch: status.state.epoch } : status) + "\n");
     }
+    const returnAt = ctx.now();
     const reply = await worker.dispatchWorker(
       { type: "bridge:control", op: "return", value: null, tabId: TAB_ID }, worker.popupSender, 25000);
+    if (ctx.withTimings) {
+      ctx.timings.gestureReturnMs = Math.max(0, Math.round(ctx.now() - returnAt));
+    }
     const code = reply && reply.code;
     if (route === "lost-ack") {
       if (code !== "RETURN_UNCERTAIN") throw new DriverError("TERMINAL_MISMATCH", "lost-ack reply code=" + code);
@@ -1156,6 +1236,18 @@ async function workerLaunchRoute(ctx, route, fixture, temp) {
     return { code: "OK", opens: ctx.counter.total(), offsetMs, stalls };
   }
 
+  if (ctx.withTimings && ctx.gestureAt !== null && pipe) {
+    // Bench-only: measure gesture-to-confirmed-return on a route that would
+    // otherwise just quit the player. A refused return leaves the field null
+    // (missing, reported) without failing the launch that already succeeded.
+    const returnAt = ctx.now();
+    const reply = await worker.dispatchWorker(
+      { type: "bridge:control", op: "return", value: null, tabId: TAB_ID },
+      worker.popupSender, 10000).catch(() => null);
+    if (reply && reply.ok === true) {
+      ctx.timings.gestureReturnMs = Math.max(0, Math.round(ctx.now() - returnAt));
+    }
+  }
   await launchPromise.catch(() => {});
   await quitPlayer(pipe);
   return { code: "OK", opens: ctx.counter.total(), offsetMs: null, stalls };
@@ -1169,12 +1261,21 @@ async function hostDirectLaunch(ctx, route, fixture, temp, buildMessage, opts = 
   ctx.setExpectedFrame(0);
   ctx.consume("launch:" + route, { frameId: 0 });
   const msg = buildMessage();
+  const sentAt = ctx.now();
   host.send(msg);
   const terminal = await host.waitFor(
     (f) => f && (f.event === "first-frame" || f.event === "failed" || f.event === "ended"),
     opts.timeoutMs || 30000, route + " first frame");
   if (terminal.event !== "first-frame") {
     throw new DriverError(terminal.code || "LAUNCH_FAILED", route + " failed before first frame");
+  }
+  if (ctx.withTimings) {
+    ctx.timings.firstFrameMs = Math.max(0, Math.round(ctx.now() - sentAt));
+    // Framed planned launches may never emit a handoff `revealed` stage, and
+    // the dash fixture is short: history-only check (timeout 0 still resolves
+    // an arrived frame) so sampling runs against live playback, never EOF.
+    const revealed = await waitStageFrame(host, "revealed", 0);
+    if (revealed) ctx.timings.commitMs = Math.max(0, Math.round(ctx.now() - sentAt));
   }
   const started = [...host.frames].reverse().find((f) => f && f.event === "started");
   let pipe = null;
@@ -1347,6 +1448,7 @@ async function mseRoute(ctx, fixture, temp) {
   ctx.counter.reset();
   ctx.setExpectedFrame(0);
   ctx.consume("launch:mse", { frameId: 0 });
+  ctx.gestureAt = ctx.now();
   const launchPromise = worker.dispatchWorker({ type: "launch", action: "play" }, worker.popupSender, 30000);
   // Feed the remaining fragments once the relay is armed; the hook tees them.
   (async () => {
@@ -1362,6 +1464,12 @@ async function mseRoute(ctx, fixture, temp) {
   if (firstFrame.event !== "first-frame") {
     throw new DriverError(firstFrame.code || "LAUNCH_FAILED", "mse launch failed before first frame");
   }
+  if (ctx.withTimings && ctx.gestureAt !== null) {
+    ctx.timings.firstFrameMs = Math.max(0, Math.round(ctx.now() - ctx.gestureAt));
+  }
+  await captureStageTimings(ctx, host, {
+    revealed: 3000, audioReady: 800, seekSettled: 300, captionReady: 300,
+  });
   const started = [...host.frames].reverse().find((f) => f && f.event === "started");
   let pipe = null;
   const { cfg } = await setupEnv(temp);
@@ -1436,7 +1544,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  ROUTES, EXPECTED_CODES, DriverError,
+  ROUTES, ROUTE_ALIASES, EXPECTED_CODES, DriverError,
   createOpenCounter, createResourceTracker, createStallCounter, createDeepSettle,
   assertTerminal, runRoute,
 };
