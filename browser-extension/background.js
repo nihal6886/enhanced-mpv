@@ -5693,6 +5693,10 @@ function bindHandoffSource(message, handoff, source) {
   if (handoff.holdPaused === true) {
     message.handoffPaused = true;
     setLaunchHandoff({ reveal: "first-frame" });
+  } else if (handoff.holdDeferred) {
+    // The element is still playing; the loader reveal at the first ready
+    // frame pauses it at handoff instead of revealing beside live playback.
+    setLaunchHandoff({ reveal: "first-frame" });
   }
   message.handoffRate = handoff.rate;
   message.handoffSource = source;
@@ -5737,6 +5741,9 @@ function mayPausePage(handoff, options = {}) {
 async function pausePageForLaunch(tabId, handoff, options = {}) {
   if (!mayPausePage(handoff, options)) return "auto-play";
   if (handoff) {
+    // Deferred YouTube page launches stay unpaused until the first frame;
+    // the loader handoff pauses the element then, not at click time.
+    if (handoff.holdDeferred && !handoff.pageHold) return "deferred";
     if (handoff.holdPaused === true) return "acknowledged";
     if (handoff.pagePaused === true) return "tab-paused";
     // The hold handler pauses the tab itself when the frame refuses, so a
@@ -5770,6 +5777,9 @@ async function pausePageForLaunch(tabId, handoff, options = {}) {
 // its own sake is not), and Auto-Play off never pauses.
 async function pausePageAfterStart(tabId, handoff) {
   if (!Number.isInteger(tabId) || tabId < 0) return;
+  // A deferred YouTube page launch keeps playing until the first frame;
+  // spawning the player alone must not quiet the tab.
+  if (handoff?.holdDeferred && !handoff.pageHold) return;
   if (handoff && (handoff.holdPaused === true || handoff.pagePaused === true)) return;
   const planned = currentLaunchHandoff();
   if (!planned || planned.ownsTab !== true) return;
@@ -5784,6 +5794,10 @@ async function pausePageAfterStart(tabId, handoff) {
 // to its page or a direct URL never keeps streaming behind mpv. A muted relay
 // feeder is unmuted and paused by the same frame request.
 function holdPageHandoff(handoff, message, force = false) {
+  // A deferred YouTube page launch keeps the browser playing until mpv's
+  // first frame; only the first-frame handler may start the hold now. The
+  // loader sample at the host's unlocked offer reuses the same hold.
+  if (handoff.holdDeferred && message?.event !== "first-frame") return;
   const coldPage = force || (message.event === "planned" && !handoff.feeder);
   const pageFailover = message.event === "failover" && message.pageFallback && message.handoffEligible;
   if ((!coldPage && !pageFailover) || handoff.autoPlay === false || handoff.pageHold || handoff.sampled) {
@@ -6415,6 +6429,12 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             if (handoff.launchId && message.launchId && message.launchId !== handoff.launchId) return;
             holdPageHandoff(handoff, message);
             if (message.event === "first-frame") {
+              // Deferred YouTube page launches pause the armed element only
+              // now, at mpv's first frame; the loader sample reuses this hold.
+              if (handoff.holdDeferred && !handoff.pageHold && !handoff.sampled &&
+                  handoff.holdPaused !== true) {
+                holdPageHandoff(handoff, message, true);
+              }
               handleLateSubtitleLaunchEvent(lateWatch, port, message);
               if (activeLaunchPort === port) {
                 const framed = applyLaunchEvent(launchStatus, message, Date.now());
@@ -7287,6 +7307,15 @@ async function launch(tab, url, action, extra) {
       return { position: player.currentTime, duration: player.duration };
     }
     owner.loader = reserve || reply.loader === true || !owner.src;
+    // A YouTube page launch keeps the browser playing until mpv's first
+    // frame: the loader reveal pauses the armed element at handoff instead
+    // of freezing it at click time while extraction runs. The speculative
+    // background prewarm keeps its own paused gate; this only defers the
+    // click-time hold for the armed page route.
+    if (page && isYoutubeVideoPage(pageUrl)) {
+      owner.holdDeferred = true;
+      owner.loader = true;
+    }
     owner.autoPlay = config.autoPlay !== false;
     owner.src = reply.src || player.src;
     owner.rate = reply.rate;

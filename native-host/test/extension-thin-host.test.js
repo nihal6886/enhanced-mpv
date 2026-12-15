@@ -465,14 +465,64 @@ it("starts YouTube default Play through yt-dlp despite a late raw capture and pr
   assert.deepEqual(Array.from(intent.candidates, (item) => item.url), [tab.url]);
   assert.equal(intent.subs[0].url, caption);
   assert.equal(intent.subs[0].selected, true);
-  assert.equal(player.paused, true, "pause precedes all native launch replies");
-  assert.deepEqual(ops, ["arm", "hold"]);
+  assert.equal(player.paused, false, "the tab keeps playing until mpv's first frame");
+  assert.deepEqual(ops, ["arm"]);
   port.emit({ event: "planned", launchId: "test", primary: { kind: "page" } });
   port.emit({ event: "started", launchId: "test" });
+  assert.equal(player.paused, false, "planned/started alone must not pause the tab");
+  port.emit({ event: "first-frame", launchId: "test", ms: 15 });
+  assert.equal(player.paused, true, "the first frame pauses the element at handoff");
+  assert.deepEqual(ops, ["arm", "hold"]);
   port.emit({ event: "handoff", launchId: "test", stage: "unlocked" });
   await new Promise(setImmediate);
   assert.equal(port.posted.at(-1).op, "loader");
   port.emit({ event: "handoff", launchId: "test", stage: "committed" });
+  assert.equal((await run).result.ok, true);
+});
+
+it("keeps a playing YouTube tab unpaused until mpv first-frame, then pauses at handoff", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://youtu.be/abcdefghijk" };
+  const player = { src: "blob:https://player.test/video", frameId: 0, paused: false, duration: 80, currentTime: 7 };
+  const page = h.bg.viewState(tab.id, tab.url).videos[0];
+  const caption = "https://media.test/en.vtt";
+  const sent = [];
+  h.bg.addSub(tab.id, caption, { frameId: 0, language: "en", kind: "captions" });
+  h.bg.chrome.tabs.sendMessage = async (_tabId, msg, target) => {
+    sent.push({ type: msg.type, op: msg.op, frameId: target && target.frameId });
+    if (msg.type === "quietOtherMedia") return { ok: true, handled: true, paused: 1 };
+    if (msg.type === "playbackHandoff" && msg.op === "hold") player.paused = true;
+    return { ok: true, paused: player.paused, src: player.src, position: 7, duration: 80,
+      caption: { url: caption, language: "en" } };
+  };
+  const holds = () => sent.filter((item) => item.op === "hold").length;
+  const quiets = () => sent.filter((item) => item.type === "quietOtherMedia").length;
+  const run = h.bg.launch(tab, tab.url, "play",
+    { automaticVideo: true, candidate: page, sampledTabId: tab.id, player });
+  for (let i = 0; i < 50 && !h.ports[0]?.posted?.length; i++) await new Promise(setImmediate);
+  const wire = h.ports[0].posted[0];
+  assert.ok(wire, "the explicit launch posts its plan to the host");
+  assert.equal(wire.usePrewarm, true);
+  assert.equal(player.paused, false, "clicking Launch must not pause the playing tab");
+  assert.equal(holds(), 0, "no hold is sent before mpv is ready");
+  assert.equal(quiets(), 0, "the tab is not quieted before mpv is ready");
+
+  const port = h.ports[0];
+  port.emit({ event: "planned", launchId: "defer-1", primary: { kind: "page" } });
+  port.emit({ event: "started", launchId: "defer-1", pid: 4242 });
+  await new Promise(setImmediate);
+  assert.equal(player.paused, false, "spawn alone must not pause the tab");
+  assert.equal(holds(), 0);
+  assert.equal(quiets(), 0);
+
+  port.emit({ event: "first-frame", launchId: "defer-1", ms: 400 });
+  assert.equal(holds(), 1, "the first frame pauses the armed element at handoff");
+  assert.equal(player.paused, true);
+
+  port.emit({ event: "handoff", launchId: "defer-1", stage: "unlocked" });
+  await new Promise(setImmediate);
+  assert.equal(port.posted.at(-1).op, "loader", "the loader reveal follows the deferred pause");
+  port.emit({ event: "handoff", launchId: "defer-1", stage: "committed" });
   assert.equal((await run).result.ok, true);
 });
 
