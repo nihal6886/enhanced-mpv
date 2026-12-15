@@ -9,6 +9,8 @@
 // observes only — it never writes player state (WP-15 owns selection,
 // WP-19/20 own controls).
 
+const { projectTracks } = require("./track-choice");
+
 const OBSERVED_PROPERTIES = [
   ["time-pos", "position"],
   ["duration", "duration"],
@@ -88,6 +90,8 @@ function createMirror(scope, emit, clock) {
     vid: null,
     height: null,
     seekable: false,
+    tracks: [],
+    choices: [],
     phase: scope && PHASES.has(scope.phase) ? scope.phase : "aligning",
   };
   const fieldVersions = new Map();
@@ -109,7 +113,7 @@ function createMirror(scope, emit, clock) {
     return JSON.stringify([
       fields.phase, fields.duration, fields.paused, fields.seeking, fields.buffering,
       fields.rate, fields.muted, fields.volume, fields.aid, fields.sid, fields.vid,
-      fields.height, fields.seekable,
+      fields.height, fields.seekable, fields.tracks, fields.choices,
     ]);
   }
 
@@ -134,8 +138,8 @@ function createMirror(scope, emit, clock) {
       vid: fields.vid,
       height: fields.height,
       seekable: fields.seekable,
-      tracks: [],
-      choices: [],
+      tracks: fields.tracks.map((t) => ({ ...t })),
+      choices: fields.choices.map((c) => ({ ...c })),
     };
   }
 
@@ -189,7 +193,21 @@ function createMirror(scope, emit, clock) {
 
   function applyValue(prop, value) {
     const entry = OBSERVED_PROPERTIES.find(([name]) => name === prop);
-    if (!entry || !entry[1]) return { changed: false, discontinuous: false, advancing: false };
+    if (!entry) return { changed: false, discontinuous: false, advancing: false };
+    if (prop === "track-list") {
+      // WP-20: project the whitelisted public metadata; a selection change
+      // is discrete and therefore increments revision on the next emit.
+      const before = JSON.stringify([fields.tracks, fields.choices]);
+      const projected = projectTracks(Array.isArray(value) ? value : [], epoch);
+      fields.tracks = projected.tracks;
+      fields.choices = projected.choices;
+      return {
+        changed: JSON.stringify([fields.tracks, fields.choices]) !== before,
+        discontinuous: false,
+        advancing: false,
+      };
+    }
+    if (!entry[1]) return { changed: false, discontinuous: false, advancing: false };
     const field = entry[1];
     const beforeKey = discreteKey();
     let discontinuous = false;

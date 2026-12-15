@@ -6,7 +6,8 @@
 // before dispatch and again before confirming; success requires observed
 // state (mirror or one scoped readback) — never the IPC reply alone.
 
-const CONTROL_OPS = new Set(["pause", "mute", "position", "rate", "volume"]);
+const CONTROL_OPS = new Set(["pause", "mute", "position", "rate", "volume",
+  "audio", "caption", "quality"]);
 const CACHE_LIMIT = 32;
 const CACHE_TTL_MS = 10000;
 const QUEUE_LIMIT = 8;
@@ -15,6 +16,8 @@ const ORDINARY_DEADLINE_MS = 800;
 const SEEK_DEADLINE_MS = 2500;
 const CONFIRM_POLL_MS = 25;
 const READBACK_AT_MS = 100;
+const TRACK_CONFIRM_MS = 2000;
+const TRACK_ROLLBACK_MS = 800;
 
 function normalizeClock(clock) {
   if (typeof clock === "function") {
@@ -79,6 +82,12 @@ function createControls(deps = {}) {
   }
 
   function validateValue(op, value) {
+    if (op === "caption") {
+      return value === null || (Number.isSafeInteger(value) && value >= 0);
+    }
+    if (op === "audio" || op === "quality") {
+      return Number.isSafeInteger(value) && value >= 0;
+    }
     if (op === "pause" || op === "mute") return typeof value === "boolean";
     if (op === "position") return Number.isFinite(Number(value)) && Number(value) >= 0;
     if (op === "rate") {
@@ -135,6 +144,97 @@ function createControls(deps = {}) {
     return satisfied({ paused: data, muted: data, rate: data }, op, value);
   }
 
+  // WP-20 track operations: dispatch one set_property, confirm by observed
+  // selection (plus samplerate when audible, decoded height for quality
+  // while playing), and roll back once on failure — only on the same entry
+  // with no intervening manual change.
+  async function runTrackJob(job, snap0) {
+    const { msg } = job;
+    const requestId = msg.requestId;
+    const op = msg.op;
+    const tracks = Array.isArray(snap0.tracks) ? snap0.tracks : [];
+    const choices = Array.isArray(snap0.choices) ? snap0.choices : [];
+    const selectionOf = (snap) => (op === "audio" ? snap.aid ?? null
+      : op === "caption" ? snap.sid ?? null : snap.vid ?? null);
+    const oldSel = selectionOf(snap0);
+    let command;
+    let choice = null;
+    if (op === "audio") {
+      if (!tracks.some((t) => t.kind === "audio" && t.id === msg.value)) {
+        return reply(requestId, false, "TRACK_GONE", null);
+      }
+      command = ["set_property", "aid", msg.value];
+    } else if (op === "caption") {
+      if (msg.value === null) {
+        command = ["set_property", "sid", "no"];
+      } else {
+        if (!tracks.some((t) => t.kind === "sub" && t.id === msg.value)) {
+          return reply(requestId, false, "TRACK_GONE", null);
+        }
+        command = ["set_property", "sid", msg.value];
+      }
+    } else {
+      choice = choices.find((c) => c.id === msg.value) || null;
+      if (!choice) return reply(requestId, false, "QUALITY_UNAVAILABLE", null);
+      command = ["set_property", "vid", msg.value];
+    }
+    const startedAt = clk.now();
+    try { await session.send(command, 500); } catch { /* confirmation decides */ }
+    const satisfied = (snap) => {
+      if (op === "audio") return snap.aid === msg.value;
+      if (op === "caption") return msg.value === null ? snap.sid == null : snap.sid === msg.value;
+      return snap.vid === msg.value && (snap.paused === true || snap.height === choice.height);
+    };
+    let samplerateCheckedAt = -Infinity;
+    for (;;) {
+      if (ownEpoch() !== scopeEpoch || !(await ownsNow())) {
+        return reply(requestId, false, "SUPERSEDED", null);
+      }
+      const snap = mirror.read();
+      if (satisfied(snap)) {
+        if (op !== "audio" || snap.muted === true) {
+          return reply(requestId, true, "OK", { state: snap });
+        }
+        if (clk.now() - samplerateCheckedAt >= 100) {
+          samplerateCheckedAt = clk.now();
+          try {
+            const rb = await session.send(["get_property", "audio-params/samplerate"], 300);
+            if (rb && rb.error === "success" && Number(rb.data) > 0) {
+              return reply(requestId, true, "OK", { state: snap });
+            }
+          } catch { /* keep observing until the deadline */ }
+        }
+      }
+      if (clk.now() - startedAt >= TRACK_CONFIRM_MS) break;
+      await delay(clk, CONFIRM_POLL_MS);
+    }
+    const failureCode = op === "quality" ? "QUALITY_UNAVAILABLE" : "NOT_CONFIRMED";
+    if (ownEpoch() !== scopeEpoch || !(await ownsNow())) {
+      return reply(requestId, false, "SUPERSEDED", null);
+    }
+    const currentSel = selectionOf(mirror.read());
+    const intervening = currentSel !== msg.value && currentSel !== oldSel;
+    if (intervening || (op === "quality" && oldSel == null)) {
+      return reply(requestId, false, "TRACK_ROLLBACK", null);
+    }
+    const prop = op === "audio" ? "aid" : op === "caption" ? "sid" : "vid";
+    const restoreValue = op === "quality" ? oldSel : (oldSel ?? "no");
+    try { await session.send(["set_property", prop, restoreValue], 500); } catch { /* below decides */ }
+    const rollbackStart = clk.now();
+    for (;;) {
+      if (ownEpoch() !== scopeEpoch || !(await ownsNow())) {
+        return reply(requestId, false, "TRACK_ROLLBACK", null);
+      }
+      if (selectionOf(mirror.read()) === oldSel) {
+        return reply(requestId, false, failureCode, null);
+      }
+      if (clk.now() - rollbackStart >= TRACK_ROLLBACK_MS) {
+        return reply(requestId, false, "TRACK_ROLLBACK", null);
+      }
+      await delay(clk, CONFIRM_POLL_MS);
+    }
+  }
+
   async function runJob(job) {
     const { msg } = job;
     const requestId = msg.requestId;
@@ -158,6 +258,9 @@ function createControls(deps = {}) {
       }
       if (!(await ownsNow())) {
         return finish(reply(requestId, false, "SUPERSEDED", null));
+      }
+      if (msg.op === "audio" || msg.op === "caption" || msg.op === "quality") {
+        return finish(await runTrackJob(job, snap0));
       }
       if (msg.op === "position") {
         const duration = Number(snap0.duration);
@@ -314,4 +417,6 @@ module.exports = {
   SEEK_COLLAPSE_MS,
   ORDINARY_DEADLINE_MS,
   SEEK_DEADLINE_MS,
+  TRACK_CONFIRM_MS,
+  TRACK_ROLLBACK_MS,
 };

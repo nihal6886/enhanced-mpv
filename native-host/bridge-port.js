@@ -222,7 +222,7 @@ function createBridgePort(deps = {}) {
       const features = BRIDGE_FEATURES.slice();
       if (typeof deps.resolvePage === "function") features.push("resolve2");
       if (typeof deps.primePlayer === "function") features.push("prime2");
-      if (typeof deps.bridgeControl === "function") features.push("control2");
+      if (typeof deps.bridgeControl === "function") features.push("control2", "tracks2");
       return emit(replyTo("bridgeHello", msg.requestId, true, "OK", {
         version: 2,
         features,

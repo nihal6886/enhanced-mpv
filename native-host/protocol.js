@@ -136,6 +136,7 @@ const BRIDGE_STAGE_CODES = new Set([
   "UPSTREAM_FAILED",
   "AUDIO_MISSING", "SEEK_UNSETTLED", "NO_MOTION", "SCRIPT_MISMATCH",
   "CONFLICT", "UNSEEKABLE", "NOT_CONFIRMED", "SUPERSEDED",
+  "TRACK_GONE", "QUALITY_UNAVAILABLE", "TRACK_ROLLBACK",
 ]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
@@ -271,7 +272,8 @@ function sanitizeEvent(event, options = {}) {
     if (!s || typeof s !== "object" || !Number.isSafeInteger(Number(s.seq)) || Number(s.seq) < 1) {
       return null;
     }
-    const uintOrNull = (v) => (Number.isSafeInteger(Number(v)) && Number(v) >= 0 ? Number(v) : null);
+    const uintOrNull = (v) => (v == null || v === "" || !Number.isSafeInteger(Number(v)) ||
+      Number(v) < 0 ? null : Number(v));
     const numOrNull = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null);
     out.state = {
       launchId: typeof s.launchId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(s.launchId) ? s.launchId : null,
@@ -293,8 +295,27 @@ function sanitizeEvent(event, options = {}) {
       vid: uintOrNull(s.vid),
       height: uintOrNull(s.height),
       seekable: s.seekable === true,
-      tracks: [],
-      choices: [],
+      tracks: (Array.isArray(s.tracks) ? s.tracks : []).slice(0, 32).flatMap((t) => {
+        if (!t || typeof t !== "object") return [];
+        const id = uintOrNull(t.id);
+        if (id == null || !["audio", "sub", "video"].includes(t.kind)) return [];
+        return [{
+          id,
+          kind: t.kind,
+          language: typeof t.language === "string" && t.language.length <= 20
+            ? t.language : "und",
+          height: uintOrNull(t.height),
+          selected: t.selected === true,
+          external: t.external === true,
+        }];
+      }),
+      choices: (Array.isArray(s.choices) ? s.choices : []).slice(0, 12).flatMap((c) => {
+        if (!c || typeof c !== "object") return [];
+        const id = uintOrNull(c.id);
+        const height = uintOrNull(c.height);
+        if (id == null || height == null || height <= 0) return [];
+        return [{ id, height, aid: uintOrNull(c.aid) }];
+      }),
     };
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);

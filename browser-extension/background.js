@@ -3535,7 +3535,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             ? Number.isFinite(Number(value)) && Number(value) > 0 && Number(value) <= 16
             : op === "volume"
               ? Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 1
-              : false;
+              : op === "caption"
+                ? value === null || (Number.isSafeInteger(value) && value >= 0)
+                : op === "audio" || op === "quality"
+                  ? Number.isSafeInteger(value) && value >= 0
+                  : false;
       if (!bridgeControlSenderOk(sender) || controlTabId == null || controlTabId < 0 ||
           !valueOk) {
         sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
@@ -3559,6 +3563,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === "player:switch-quality") {
       const id = Number.isInteger(tabId) ? tabId : Number(msg.tabId);
+      // WP-20: an explicit choice ID is an acknowledged bridge control;
+      // without one the message stays passive capture evidence below.
+      if (Number.isSafeInteger(Number(msg.choiceId)) && Number(msg.choiceId) >= 0) {
+        if (!bridgeControlSenderOk(sender) || !Number.isInteger(id) || id < 0) {
+          sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+          return;
+        }
+        const snapshot = bridgeStateCache && bridgeStateCache.state
+          ? bridgeStateCache.state : null;
+        const revision = Number.isSafeInteger(Number(msg.revision)) ? Number(msg.revision)
+          : (snapshot && Number.isSafeInteger(Number(snapshot.revision))
+            ? Number(snapshot.revision) : null);
+        if (revision == null) {
+          sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+          return;
+        }
+        sendResponse(await runBridgeControl({
+          tabId: id,
+          requestId: typeof msg.requestId === "string" &&
+            /^[A-Za-z0-9._:-]{1,64}$/.test(msg.requestId) ? msg.requestId : generateId(),
+          revision,
+          op: "quality",
+          value: Number(msg.choiceId),
+        }));
+        return;
+      }
       if (!Number.isInteger(id) || id < 0) {
         sendResponse({ ok: false, error: "no tab for quality switch" });
         return;
@@ -5136,7 +5166,10 @@ function bridgeControlSenderOk(sender) {
 }
 
 function runBridgeControl(request) {
-  const timeoutMs = (request.op === "position" ? 2500 : 800) + 250;
+  const hostDeadlineMs = request.op === "position" ? 2500
+    : request.op === "audio" || request.op === "caption" || request.op === "quality" ? 3200
+      : 800;
+  const timeoutMs = hostDeadlineMs + 250;
   const port = activeLaunchPort;
   if (!port || typeof port.postMessage !== "function") {
     return Promise.resolve({ ok: false, code: "SUPERSEDED", data: null });

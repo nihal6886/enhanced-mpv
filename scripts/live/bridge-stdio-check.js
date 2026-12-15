@@ -345,6 +345,112 @@ function defaultControlsSpawnHost() {
   });
 }
 
+// Injected tracks adapter for the WP-20 fixture: generates a two-audio-
+// language MP4 with an embedded subtitle, serves it on loopback, then drives
+// production controls against the real player.
+function defaultTracksSpawnHost() {
+  ensureIsolation();
+  const indexPath = JSON.stringify(path.join(__dirname, "../../native-host/index.js"));
+  const launcherPath = JSON.stringify(path.join(__dirname, "../../native-host/mpv-launcher.js"));
+  const protocolPath = JSON.stringify(path.join(__dirname, "../../native-host/protocol.js"));
+  const playersPath = JSON.stringify(path.join(__dirname, "../../native-host/players.js"));
+  const mpvConfig = JSON.stringify(path.join(__dirname, "../../mpv-config"));
+  const script = [
+    "const fs = require('fs'); const os = require('os'); const path = require('path');",
+    "const http = require('http'); const { spawnSync } = require('child_process');",
+    "const { launchPlanned, getActiveControls } = require(" + indexPath + ");",
+    "const { sendIpc } = require(" + launcherPath + ");",
+    "const { encodeMessage } = require(" + protocolPath + ");",
+    "const players = require(" + playersPath + ");",
+    "const write = (obj) => process.stdout.write(encodeMessage(obj));",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "async function main() {",
+    "  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'empv-tracks-'));",
+    "  const srt = path.join(dir, 'subs.srt');",
+    "  fs.writeFileSync(srt, '1\\n00:00:00,500 --> 00:00:02,000\\nHello tracks\\n\\n2\\n00:00:03,000 --> 00:00:05,000\\nSecond line\\n');",
+    "  const mp4 = path.join(dir, 'two-audio.mp4');",
+    "  const gen = spawnSync('ffmpeg', ['-hide_banner','-loglevel','error','-y',",
+    "    '-f','lavfi','-i','testsrc2=size=320x180:rate=30',",
+    "    '-f','lavfi','-i','sine=frequency=880:sample_rate=48000',",
+    "    '-f','lavfi','-i','sine=frequency=660:sample_rate=48000',",
+    "    '-i', srt, '-t','6','-map','0:v','-map','1:a','-map','2:a','-map','3:s',",
+    "    '-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-c:s','mov_text',",
+    "    '-metadata:s:a:0','language=eng','-metadata:s:a:1','language=spa',",
+    "    '-metadata:s:s:0','language=eng', mp4], { encoding: 'utf8', timeout: 60000 });",
+    "  if (gen.status !== 0) throw new Error('ffmpeg generate failed: ' + String(gen.stderr || '').slice(0, 200));",
+    "  const server = http.createServer((req, res) => {",
+    "    const data = fs.readFileSync(mp4);",
+    "    const m = /^bytes=(\\d*)-(\\d*)$/.exec(req.headers.range || '');",
+    "    if (!m) { res.writeHead(200, {'content-type':'video/mp4','content-length':data.length}).end(data); return; }",
+    "    const start = m[1] ? Number(m[1]) : 0; const end = m[2] ? Number(m[2]) : data.length - 1;",
+    "    res.writeHead(206, {'content-type':'video/mp4','content-length':end-start+1,'content-range':'bytes '+start+'-'+end+'/'+data.length,'accept-ranges':'bytes'});",
+    "    res.end(data.subarray(start, end + 1)); });",
+    "  await new Promise((r) => server.listen(0, '127.0.0.1', r));",
+    "  const base = 'http://127.0.0.1:' + server.address().port + '/two-audio.mp4';",
+    "  let lastState = null;",
+    "  const pending = launchPlanned({",
+    "    action: 'launchHandoff', bridge: { version: 2, attemptId: 'tracks-fix-1' }, handoffSource: base,",
+    "    intent: { pageUrl: 'http://127.0.0.1:9000/watch', currentTime: 0, candidates: [{ url: base, kind: 'mp4', frameId: 0 }] },",
+    "  }, (e) => { if (e.event === 'bridge-state' && e.state) lastState = e.state; },",
+    "  { allowLoopback: true, config: { keepWarm: false, pageRung: false }, extraMpvArgs: ['--config-dir=' + " + mpvConfig + "] });",
+    "  const registryFile = players.registryPath({});",
+    "  let pipe = null; const pipeEnd = Date.now() + 10000;",
+    "  while (Date.now() < pipeEnd && !pipe) {",
+    "    const live = players.newestLive(players.readRegistry(registryFile));",
+    "    if (live && live.pipe) pipe = live.pipe; else await sleep(100); }",
+    "  if (!pipe) throw new Error('planned pipe never registered');",
+    "  const readyEnd = Date.now() + 10000;",
+    "  while (Date.now() < readyEnd && !(getActiveControls() && lastState && lastState.phase === 'playing' && (lastState.tracks || []).filter((t) => t.kind === 'audio').length >= 2)) await sleep(100);",
+    "  const controls = getActiveControls();",
+    "  if (!controls) throw new Error('controls never became active');",
+    "  const results = []; let seq = 0;",
+    "  async function apply(op, value) {",
+    "    seq++; const baseState = lastState || {};",
+    "    const result = await controls.apply({ requestId: 'trk-' + seq, revision: baseState.revision ?? 0,",
+    "      epoch: baseState.epoch ?? 1, attemptId: baseState.attemptId, op, value });",
+    "    results.push({ op, value, ok: result.ok === true, code: result.code });",
+    "    await sleep(200); return result; }",
+    "  async function readback(prop) {",
+    "    const rb = await sendIpc(['get_property', prop], pipe, 600).catch(() => null);",
+    "    return rb && rb.error === 'success' ? rb.data : null; }",
+    "  const audios = lastState.tracks.filter((t) => t.kind === 'audio').map((t) => t.id);",
+    "  const subTrack = (lastState.tracks.find((t) => t.kind === 'sub') || {}).id ?? null;",
+    "  await apply('audio', audios[1]);",
+    "  const aidAfter = await readback('aid');",
+    "  if (subTrack != null) await apply('caption', subTrack);",
+    "  const sidAfter = await readback('sid');",
+    "  await apply('caption', null);",
+    "  const sidOff = await readback('sid');",
+    "  await apply('pause', true);",
+    "  const posBefore = await readback('time-pos');",
+    "  await apply('audio', audios[0]);",
+    "  const posAfter = await readback('time-pos');",
+    "  const drift = Number.isFinite(Number(posBefore)) && Number.isFinite(Number(posAfter))",
+    "    ? Math.abs(Number(posAfter) - Number(posBefore)) : null;",
+    "  await apply('quality', 999);",
+    "  await sendIpc(['quit'], pipe, 600).catch(() => {});",
+    "  const result = await pending;",
+    "  server.close();",
+    "  write({ step: 'tracks', ok: result.ok === true, audios, subTrack, aidAfter,",
+    "    sidAfter: sidAfter === 'no' || sidAfter === false ? null : sidAfter,",
+    "    sidOff: sidOff === 'no' || sidOff === false ? null : sidOff,",
+    "    drift, results });",
+    "  fs.rmSync(dir, { recursive: true, force: true });",
+    "  process.exit(0); }",
+    "main().catch((err) => { write({ step: 'error', message: String((err && err.message) || err) }); process.exit(1); });",
+  ].join("\n");
+  return spawn(process.execPath, ["-e", script], {
+    env: {
+      ...process.env,
+      ENHANCED_MPV_CONFIG_DIR: process.env.ENHANCED_MPV_CONFIG_DIR,
+      ENHANCED_MPV_CACHE_DIR: process.env.ENHANCED_MPV_CACHE_DIR,
+    },
+    windowsHide: true,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
 function defaultSpawnHost() {
   ensureIsolation();
   return spawn(process.execPath, [path.join(__dirname, "../../native-host/index.js")], {
@@ -364,11 +470,12 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state" && name !== "controls") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state" && name !== "controls" && name !== "tracks") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost
     : (name === "lease" ? defaultLeaseSpawnHost : name === "reuse" ? defaultReuseSpawnHost
       : name === "prime" ? defaultPrimeSpawnHost : name === "state" ? defaultStateSpawnHost
-        : name === "controls" ? defaultControlsSpawnHost : defaultSpawnHost);
+        : name === "controls" ? defaultControlsSpawnHost
+          : name === "tracks" ? defaultTracksSpawnHost : defaultSpawnHost);
   const now = typeof options.now === "function" ? options.now : Date.now;
   let deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
     ? options.deadlineMs : 10000;
@@ -1039,6 +1146,41 @@ async function runCase(name, options = {}) {
         await stopControlsFixture();
       }
     }
+    if (name === "tracks") {
+      try {
+        const gotTracks = await waitUntil(
+          () => messages.some((m) => m && m.step === "tracks") ||
+            messages.some((m) => m && m.step === "error") || exited, deadlineMs);
+        if (!gotTracks || deadlineExceeded()) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (!(await waitForExit())) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+        const report = messages.find((m) => m && m.step === "tracks");
+        const results = Array.isArray(report?.results) ? report.results : [];
+        const byOp = (op) => results.find((r) => r.op === op);
+        const qualityResult = results.find((r) => r.op === "quality");
+        const tracksOk = report && report.ok === true &&
+          Array.isArray(report.audios) && report.audios.length >= 2 &&
+          report.aidAfter === report.audios[1] &&
+          report.subTrack != null && report.sidAfter === report.subTrack &&
+          (report.sidOff === null || report.sidOff === "no") &&
+          Number.isFinite(Number(report.drift)) && Math.abs(Number(report.drift)) <= 0.45 &&
+          qualityResult && qualityResult.ok === false &&
+          qualityResult.code === "QUALITY_UNAVAILABLE" &&
+          results.filter((r) => r.op === "audio").every((r) => r.ok === true) &&
+          byOp("caption")?.ok === true &&
+          frameErrors === 0 && rawBytes === framedBytes;
+        if (!tracksOk) return { ok: false, code: "BAD_MESSAGE" };
+        return { ok: true, code: "OK" };
+      } finally {
+        await stopControlsFixture();
+      }
+    }
     if (name === "reuse") {
       try {
         const gotRegistry = await waitUntil(
@@ -1142,8 +1284,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state" && name !== "controls") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse|prime|state|controls");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state" && name !== "controls" && name !== "tracks") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse|prime|state|controls|tracks");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })
