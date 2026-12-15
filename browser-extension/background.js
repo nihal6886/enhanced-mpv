@@ -937,6 +937,7 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   // Speculative extraction is page-scoped too: stop the worker (and its
   // yt-dlp child) and drop the completed entry before the new route warms.
   void cancelPrewarmForTab(tabId, { invalidate: true });
+  clearYoutubePrewarmTimer(tabId);
   clearTimeout(persistTimers.get(tabId)); persistTimers.delete(tabId);
   persist(tabId);
   return fresh;
@@ -1104,6 +1105,31 @@ function advancedMsForState(state) {
   if (Number(np.decodedByteGrowth) > 0) return 750;
   const sample = playbackAdvanceByState.get(state);
   return sample ? Math.max(0, Date.now() - sample.firstAt) : 0;
+}
+
+const youtubePrewarmTimers = new Map();
+
+function clearYoutubePrewarmTimer(tabId) {
+  const timer = youtubePrewarmTimers.get(tabId);
+  if (timer) clearTimeout(timer);
+  youtubePrewarmTimers.delete(tabId);
+}
+
+function scheduleYoutubePrewarm(tabId, state, url) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !isYoutubeVideoPage(url)) return;
+  if (youtubePrewarmTimers.has(tabId)) return;
+  const delay = Math.max(0, 750 - advancedMsForState(state));
+  const timer = setTimeout(() => {
+    youtubePrewarmTimers.delete(tabId);
+    const current = tabState.get(tabId);
+    if (!current || !isYoutubeVideoPage(url) || current.nowPlaying?.paused !== false) return;
+    if (advancedMsForState(current) < 750) {
+      scheduleYoutubePrewarm(tabId, current, url);
+      return;
+    }
+    void maybePrewarmPageUrl(tabId, url);
+  }, delay);
+  youtubePrewarmTimers.set(tabId, timer);
 }
 
 function intentPrefs() {
@@ -3338,9 +3364,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, ignored: true }); return;
       }
       observePlayback(state, msg.nowPlaying, sender);
-      if (msg.nowPlaying?.paused === false && advancedMsForState(state) >= 750 &&
-          isYoutubeVideoPage(sender.tab?.url)) {
-        void maybePrewarmPageUrl(tabId, sender.tab.url);
+      if (msg.nowPlaying?.paused === false && isYoutubeVideoPage(sender.tab?.url)) {
+        scheduleYoutubePrewarm(tabId, state, sender.tab.url);
       }
       if (msg.page && (sender.frameId ?? 0) === 0) {
         state.page = {
@@ -7450,6 +7475,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   liveTraffic.delete(tabId);
   chunkManifestMap.delete(tabId);
   clearPrepareHint(tabId);
+  clearYoutubePrewarmTimer(tabId);
   const timer = liveBoostTimers.get(tabId);
   if (timer) clearTimeout(timer);
   liveBoostTimers.delete(tabId);
