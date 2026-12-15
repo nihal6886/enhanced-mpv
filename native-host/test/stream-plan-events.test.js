@@ -1614,6 +1614,72 @@ describe("launchPlanned ladder", () => {
     }
   });
 
+  it("empty browser cues fall back to cached extractor subtitles on a prewarmed YouTube launch", async () => {
+    const child = new FakeChild();
+    const events = [];
+    const calls = [];
+    const spawnArgs = [];
+    const pageUrl = "https://youtu.be/abcdefghijk";
+    const directUrl = "https://video.googlevideo.com/videoplayback";
+    const browserUrl = "https://www.youtube.com/api/timedtext?lang=en";
+    const extractorUrl = "https://www.youtube.com/api/timedtext?lang=en&kind=asr";
+    const track = { selected: true, url: browserUrl, language: "en", label: "English" };
+    let loaded = false;
+    let subAdded = false;
+    let selectedSid = null;
+    const pending = launchPlanned({
+      usePrewarm: true,
+      intent: { pageUrl, candidates: [{ url: pageUrl, kind: "page", frameId: 0 }], tracks: [track], requestSelectedCues: true },
+      ladder: [{ url: pageUrl, kind: "page" }],
+    }, (event) => {
+      events.push(event.event);
+      if (event.event === "caption-request") {
+        // The owning frame still has no readable cues on the retry read.
+        void require("../index").handle({ action: "browserCaptionReply", launchId: event.launchId, inlineVtt: "" });
+      }
+    }, {
+      config: {}, findMpv: () => "mpv",
+      spawn: (_bin, args) => { spawnArgs.push(...args); return child; },
+      fileLoadedWaitMs: 1000, fileLoadedPollMs: 10, ipcWaitMs: 50,
+      readPrewarm: () => ({
+        videoUrl: directUrl,
+        subtitles: [{ url: extractorUrl, language: "en", name: "English" }],
+      }),
+      materializeSubtitles: async ({ subtitles }) => {
+        const [sub] = subtitles;
+        return sub && sub.url === extractorUrl ? ["extractor.en.srt"] : [];
+      },
+      sendIpc: async (command) => {
+        calls.push(command);
+        if (command[0] === "sub-add") subAdded = true;
+        if (command[0] === "set_property" && command[1] === "sid") selectedSid = command[2];
+        if (command[1] === "playlist") return playlistReply([directUrl], loaded ? 0 : -1);
+        if (command[1] === "idle-active") return { error: "success", data: !loaded };
+        if (command[1] === "sid") return { error: "success", data: selectedSid == null ? "no" : selectedSid };
+        if (command[1] === "track-list") return { error: "success", data: subAdded
+          ? [{ type: "sub", external: true, selected: selectedSid === 7, lang: "en", id: 7, "external-filename": "extractor.en.srt" }]
+          : [] };
+        return { error: "success", data: 0 };
+      },
+    });
+    try {
+      await until(() => calls.some((cmd) => cmd[1] === "idle-active"));
+      assert.ok(!calls.some((cmd) => cmd[0] === "sub-add"), "no sub-add before file-loaded");
+      assert.ok(spawnArgs.includes(directUrl), "the prewarmed direct URL plays");
+      assert.ok(spawnArgs.includes("--ytdl=no"), "YouTube direct playback is preserved");
+      loaded = true;
+      await until(() => calls.some((cmd) => cmd[0] === "sub-add" && cmd[1] === "extractor.en.srt"));
+      await until(() => calls.some((cmd) => cmd[0] === "set_property" && cmd[1] === "sid"));
+      assert.equal(events.filter((event) => event === "caption-request").length, 1,
+        "the selected track is retried through the owning frame once");
+      assert.ok(!events.includes("caption-unavailable"),
+        "the extractor fallback attaches instead of reporting unavailable");
+    } finally {
+      child.emit("exit", 0);
+      await pending;
+    }
+  });
+
   it("waits for file-loaded before sub-add so the track can be selected", async () => {
     const child = new FakeChild();
     const calls = [];

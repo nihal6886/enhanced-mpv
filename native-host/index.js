@@ -23,7 +23,7 @@ const { isSafeUrl, launchHeaders, sharedHeaderPromotion, promotedHeaderValues, g
 const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, buildYtdlRawOptions,
   readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
-const { convertSubtitle, hasInlineVtt } = require("./vtt-converter");
+const { convertSubtitle, hasInlineVtt, parseVttCues } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
 const resolveCache = require("./resolve-cache");
 const prepareCache = require("./prepare-cache");
@@ -638,9 +638,7 @@ async function launchThin(msg, deps = {}) {
   // A warm YouTube cache hit carries the caption tracks captured with the
   // prewarmed media URL, so the fast direct-URL launch keeps automatic
   // English subtitles without making mpv re-run yt-dlp.
-  const candidateSubtitles = Array.isArray(msg.subtitles) && msg.subtitles.length
-    ? msg.subtitles
-    : (Array.isArray(resolved.subtitles) ? resolved.subtitles : []);
+  const candidateSubtitles = mergeSubtitleFallbacks(msg.subtitles, resolved.subtitles);
   const thinPreferred = preferredSubLangSet({ prefs: { subtitleLangs: cfg.subtitleLangs } });
   const pendingSubtitles = candidateSubtitles
     .filter((sub) => sub && typeof sub.url === "string" && sub.url)
@@ -1518,6 +1516,49 @@ function isYoutubeTimedtextUrl(value) {
   }
 }
 
+function hasValidatedBrowserCues(sub) {
+  return hasInlineVtt(sub) && parseVttCues(sub.inlineVtt).length > 0;
+}
+
+function subtitleLanguageKey(sub) {
+  return String((sub && sub.language) || "").trim().toLowerCase().split(/[-_]/)[0];
+}
+
+// Browser tracks keep priority when their cues are readable. Extractor
+// tracks from a prewarm stay as independent fallbacks for matching
+// languages whose browser cues are empty or unusable; they are never
+// marked selected here, so the frame retry and alternate promotion in
+// attachPlannedSubtitles still decide what actually plays.
+function mergeSubtitleFallbacks(browserSubs, extractorSubs) {
+  const browser = (Array.isArray(browserSubs) ? browserSubs : [])
+    .filter((sub) => sub && typeof sub.url === "string" && sub.url);
+  const extractor = (Array.isArray(extractorSubs) ? extractorSubs : [])
+    .filter((sub) => sub && typeof sub.url === "string" && sub.url);
+  const validatedLangs = new Set(browser
+    .filter(hasValidatedBrowserCues)
+    .map(subtitleLanguageKey)
+    .filter(Boolean));
+  const browserLangs = new Set(browser
+    .map(subtitleLanguageKey)
+    .filter((lang) => lang && lang !== "und"));
+  const seen = new Set();
+  const out = [];
+  const push = (sub) => {
+    if (seen.has(sub.url)) return;
+    seen.add(sub.url);
+    out.push(sub);
+  };
+  for (const sub of browser) if (hasValidatedBrowserCues(sub)) push(sub);
+  for (const sub of extractor) {
+    const lang = subtitleLanguageKey(sub);
+    if (lang && validatedLangs.has(lang)) continue;
+    if (lang && lang !== "und" && browserLangs.size && !browserLangs.has(lang)) continue;
+    push(sub);
+  }
+  for (const sub of browser) push(sub);
+  return out;
+}
+
 async function preparePlannedSubtitles(msg, subs, deps = {}) {
   if (!Array.isArray(subs) || !subs.length) return [];
   const materialize = deps.materializeSubtitles || materializeSubtitles;
@@ -1618,7 +1659,12 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
           if (!match.selected) await ipcSend(["set_property", "sid", match.id], target, 500);
           return [];
         }
-        const alternate = files.find((item) => matchesLanguage(item.sub.language));
+        const alternate = files.find((item) => matchesLanguage(item.sub.language))
+          || files.find((item) => {
+            const lang = String(item.sub.language || "").toLowerCase();
+            return Boolean(lang && lang !== "und" &&
+              (preferred.has(lang) || preferred.has(lang.split(/[-_]/)[0])));
+          });
         if (alternate) {
           files = files.map((item) => item === alternate ? { ...item, sub: { ...item.sub, selected: true } } : item);
         } else deps.onSelectedUnavailable?.();
@@ -2315,7 +2361,9 @@ async function prewarmedPage(msg, validated, deps) {
     }] });
     const direct = checked.ladder?.[0];
     if (!direct || (cached.audioUrl && !direct.audioFiles.length)) return miss("plan-rejected");
-    if (validated.intent.subs.length || validated.intent.pendingCaption) direct.subs = validated.intent.subs;
+    direct.subs = msg.subtitlesDisabled
+      ? []
+      : mergeSubtitleFallbacks(validated.intent.subs, direct.subs);
     return direct;
   } catch (err) {
     if (err && err.code === "EXTRACT_BUSY") throw err;
