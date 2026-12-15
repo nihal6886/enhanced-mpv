@@ -4,6 +4,7 @@ local M = {}
 function M.start(mp, emit)
   local entry, loaded, active = nil, false, true
   local returning, was_paused, requested = false, false, false
+  local was_muted, was_volume = nil, nil
   local permitted, offered = nil, false
   local function playing_item()
     local playlist = mp.get_property_native("playlist") or {}
@@ -45,10 +46,12 @@ function M.start(mp, emit)
   -- Offer the first ready frame instead of waiting for an advancing time-pos.
   local held = os.getenv("ENHANCED_MPV_HANDOFF_PAUSED") == "1"
   local generation, pacing = 0, false
-  local sample_timer, request_timer, pace_timer
+  local sample_timer, request_timer, pace_timer, return_timer
   local function cancel_timers()
-    for _, timer in pairs({ sample_timer, request_timer, pace_timer }) do timer:kill() end
-    sample_timer, request_timer, pace_timer = nil, nil, nil
+    for _, timer in pairs({ sample_timer, request_timer, pace_timer, return_timer }) do
+      if timer then timer:kill() end
+    end
+    sample_timer, request_timer, pace_timer, return_timer = nil, nil, nil, nil
   end
   mp.register_event("shutdown", cancel_timers)
   -- Check inside one 60 Hz refresh interval. Use a time budget so a
@@ -108,19 +111,48 @@ function M.start(mp, emit)
     if requested and op == "beginReturn" and same_entry() then
       requested = false
       request_timer:kill()
+      request_timer = nil
       local pts = mp.get_property_number("time-pos")
+      -- WP-22: reject an actively seeking entry before capturing or pausing.
       if not pts or pts < 0 or mp.get_property_native("seeking") then return end
+      -- Capture the reversible state atomically, then pause exactly once.
       returning, was_paused = true, mp.get_property_native("pause")
+      was_muted = mp.get_property_native("mute")
+      was_volume = mp.get_property_number("volume")
+      local rate = mp.get_property_number("speed", 1)
       mp.set_property_native("pause", true)
-      emit("handoff", { stage = "return", position = pts, rate = mp.get_property_number("speed", 1) })
+      if return_timer then return_timer:kill() end
+      return_timer = mp.add_timeout(5, function()
+        if returning and same_entry() then
+          returning = false
+          return_timer = nil
+          if was_muted ~= nil then mp.set_property_native("mute", was_muted) end
+          if was_volume ~= nil then mp.set_property_number("volume", was_volume) end
+          mp.set_property_native("pause", was_paused)
+          mp.osd_message("Browser playback unavailable", 2)
+        end
+      end)
+      emit("handoff", { stage = "return", position = pts, rate = rate, paused = was_paused })
       return
     end
     if returning and same_entry() then
       if op == "returned" then
         returning = false
+        if return_timer then return_timer:kill(); return_timer = nil end
         mp.commandv("quit")
+      elseif op == "returnAccepted" then
+        -- WP-22: verify the exact entry stayed paused, report, then quit.
+        if mp.get_property_native("pause") then
+          returning = false
+          if return_timer then return_timer:kill(); return_timer = nil end
+          emit("return-accepted", { epoch = generation, entryId = entry })
+          mp.commandv("quit")
+        end
       elseif op == "returnFailed" then
         returning = false
+        if return_timer then return_timer:kill(); return_timer = nil end
+        if was_muted ~= nil then mp.set_property_native("mute", was_muted) end
+        if was_volume ~= nil then mp.set_property_number("volume", was_volume) end
         mp.set_property_native("pause", was_paused)
         mp.osd_message("Browser playback unavailable", 2)
       end

@@ -8,7 +8,7 @@ const path = require("node:path");
 const { spawn, execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const { start, stop } = require("../fixtures/server");
-const { launchPlanned, handle } = require("../../native-host/index");
+const { launchPlanned, handle, getActiveControls } = require("../../native-host/index");
 const { sendIpc } = require("../../native-host/mpv-launcher");
 const { uniqueIpcPipe } = require("../../native-host/resolve-cache");
 
@@ -114,8 +114,8 @@ async function main() {
     : process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "chromium");
   const fixture = await start();
   const route = process.argv[2] || "mp4";
-  assert.ok(["page", "mp4", "mse", "failover", "recovery", "seek", "loader", "drift", "paused"]
-    .includes(route));
+  assert.ok(["page", "mp4", "mse", "failover", "recovery", "seek", "loader", "drift", "paused",
+    "return-paused", "return-reject"].includes(route));
   // Drive the production worker's decision instead of copying its timing
   // thresholds into this benchmark. Only the transport is substituted.
   const worker = fs.readFileSync(path.join(root, "browser-extension/background.js"), "utf8");
@@ -128,6 +128,7 @@ async function main() {
     "async function quietOtherMedia() {}\nfunction bgLog() {}\n" + handoffSource +
     "\n({ holdPageHandoff, sampleHandoff })");
   const liveCaption = route === "page" || route === "loader" || route === "drift" || route === "recovery";
+  const returnRoute = route === "return-paused" || route === "return-reject";
   const pageUrl = fixture.appOrigin + "/roundtrip.html";
   const child = spawn(browser, ["--headless", "--remote-debugging-pipe", "--no-first-run", "--disable-background-networking",
     "--autoplay-policy=no-user-gesture-required", "--user-data-dir=" + path.join(temp, "profile")],
@@ -185,6 +186,9 @@ async function main() {
     const armedAt = performance.now();
     const armed = await evaluate(route === "loader" ? 'request("reserve")' : 'request("arm")');
     assert.equal(armed.ok, true);
+    await evaluate(`window.requestReturnOp = (op, state, returnId) => new Promise(resolve =>
+      receive({ type: "playbackHandoff", id: "fixture", op, src: v.currentSrc, returnId, state,
+        doc: ${JSON.stringify(armed.doc || null)}, route: ${JSON.stringify(armed.route ?? null)} }, {}, resolve));`);
     const pageTracks = [];
     if (liveCaption) {
       assert.equal(armed.caption.language, "en");
@@ -210,6 +214,32 @@ async function main() {
       frame: (op, target) => evaluate("request(" + JSON.stringify(op) + "," + JSON.stringify(target) + ")"),
     };
     const watchdog = setTimeout(() => { void sendIpc(["quit"], pipe); }, 15000);
+    let bridgeState = null;
+    async function waitBridgeState(predicate, label) {
+      const end = performance.now() + 8000;
+      while (performance.now() < end) {
+        if (bridgeState && predicate(bridgeState)) return bridgeState;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.fail("bridge state not ready: " + label);
+      return null;
+    }
+    async function startReturnAttempt(label) {
+      const controls = getActiveControls();
+      assert.ok(controls, "active controls exist for the return route");
+      const needPaused = route === "return-paused";
+      const st = await waitBridgeState(
+        (s) => s.phase === "playing" && (!needPaused || s.paused === true), label);
+      measured.returnAttempts = (measured.returnAttempts || 0) + 1;
+      const attempt = measured.returnAttempts;
+      const result = await controls.apply({
+        requestId: "roundtrip-return-" + attempt + "-" + label,
+        revision: st.revision, epoch: st.epoch, attemptId: st.attemptId,
+        op: "return", value: null,
+      });
+      measured["returnResult" + attempt] = result;
+      return result;
+    }
     async function checkCaption() {
       const deadline = performance.now() + 3000;
       do {
@@ -252,6 +282,49 @@ async function main() {
         await handle({ action: "browserCaptionReply", launchId: event.launchId, inlineVtt: cues });
         return;
       }
+      if (event.event === "bridge-state") { bridgeState = event.state; return; }
+      if (event.event === "return-start" && returnRoute) {
+        const at = performance.now();
+        const state = { ...event.state, position: event.state.position + offset };
+        const prep = await evaluate(`requestReturnOp("prepareReturn", ${JSON.stringify(state)}, ${JSON.stringify(event.returnId)})`);
+        assert.equal(prep.ok, true, "prepareReturn accepted");
+        const applied = await evaluate(`requestReturnOp("applyReturn", ${JSON.stringify(state)}, ${JSON.stringify(event.returnId)})`);
+        if (!applied.ok) {
+          measured.firstApplyCode = applied.code;
+          const aborted = await evaluate(`requestReturnOp("abortReturn", ${JSON.stringify(state)}, ${JSON.stringify(event.returnId)})`);
+          assert.equal(aborted.ok, true);
+          const fin = await handle({
+            action: "finishReturn", requestId: "fr-" + event.returnId + "-rejected",
+            launchId: event.launchId, attemptId: event.attemptId, epoch: event.epoch,
+            returnId: event.returnId, outcome: "rejected",
+          });
+          assert.equal(fin.ok, true);
+          return;
+        }
+        measured.returnFrameMs = Math.round(performance.now() - at);
+        if (route === "return-paused") {
+          measured.returnPaused = await evaluate("v.paused === true && v.muted === true");
+          measured.returnErrorMs = Math.round(
+            Math.abs((await evaluate("v.currentTime")) - state.position) * 1000);
+        } else {
+          const framePosition = await evaluate(
+            "new Promise(r => v.requestVideoFrameCallback((_, f) => r(f.mediaTime)))").catch(() => null);
+          const pos = Number.isFinite(framePosition) ? framePosition : await evaluate("v.currentTime");
+          measured.returnErrorMs = Math.round(Math.abs(pos - state.position) * 1000);
+        }
+        assert.ok(measured.returnErrorMs <= 450, "return position error within 450 ms");
+        const fin = await handle({
+          action: "finishReturn", requestId: "fr-" + event.returnId + "-applied",
+          launchId: event.launchId, attemptId: event.attemptId, epoch: event.epoch,
+          returnId: event.returnId, outcome: "applied",
+        });
+        assert.equal(fin.ok, true);
+        assert.equal(fin.code, "OK");
+        const conf = await evaluate(`requestReturnOp("confirmReturn", ${JSON.stringify(state)}, ${JSON.stringify(event.returnId)})`);
+        assert.equal(conf.ok, true);
+        measured.returnConfirmed = true;
+        return;
+      }
       if (event.event !== "handoff") return;
       const control = (op, extra) => handle({ action: "handoffControl", op, launchId: event.launchId, ...extra });
       if (event.stage === "position" || event.stage === "unlocked") {
@@ -279,6 +352,24 @@ async function main() {
         }
         assert.equal((await sendIpc(["get_property", "speed"], pipe)).data, 1.25);
         await sendIpc(["set_property", "speed", 1.5], pipe);
+        if (returnRoute) {
+          if (route === "return-paused") {
+            await sendIpc(["set_property", "pause", true], pipe);
+          }
+          if (route === "return-reject") {
+            await evaluate('window.__origPlay = v.play.bind(v); v.play = async () => { throw new Error("denied by return-reject route"); };');
+            const refused = await startReturnAttempt("reject");
+            assert.equal(refused.ok, false);
+            assert.equal(refused.code, "RETURN_REFUSED");
+            measured.firstReturnCode = refused.code;
+            assert.equal((await sendIpc(["get_property", "pause"], pipe)).data, false,
+              "mpv pause restored after the refusal");
+            await evaluate("v.play = window.__origPlay;");
+          }
+          const done = await startReturnAttempt("main");
+          assert.equal(done.ok, true, "return transaction applied and confirmed");
+          return;
+        }
         if (stalled) return;
         await sendIpc(["script-message", "enhanced-mpv-browser-return"], pipe);
       } else if (event.stage === "recovered" && stalled) {
@@ -304,7 +395,9 @@ async function main() {
     }
     try {
       if (route === "seek") await evaluate("v.currentTime = 3");
-      await launchPlanned({ action: "launchHandoff", handoffSource: src, handoffLoader: armed.loader,
+      await launchPlanned({ action: "launchHandoff",
+        ...(returnRoute ? { bridge: { version: 2, attemptId: "roundtrip-return-1" } } : {}),
+        handoffSource: src, handoffLoader: armed.loader,
         handoffFeeder: Boolean(relay), handoffRate: armed.rate,
         // The extension acknowledges the pre-spawn pause, so the player must
         // reveal at its first ready frame instead of aligning to a stopped page.
@@ -335,6 +428,16 @@ async function main() {
         assert.ok(measured.loader, "a paused handoff must reveal at its first ready frame");
         assert.ok(measured.motionMs >= measured.frameMs - 400, "the reveal must follow the ready frame");
       }
+      if (route === "return-paused") {
+        assert.equal(measured.returnPaused, true, "paused return stayed paused and muted until confirm");
+        assert.equal(measured.returnConfirmed, true);
+        assert.ok(Number.isFinite(measured.returnErrorMs) && measured.returnErrorMs <= 450);
+      }
+      if (route === "return-reject") {
+        assert.equal(measured.firstReturnCode, "RETURN_REFUSED");
+        assert.equal(measured.returnConfirmed, true);
+        assert.equal(await evaluate("!v.paused && !v.muted && v.playbackRate === 1.5"), true);
+      }
       console.log(JSON.stringify({ route, ...measured }));
     } finally { clearTimeout(watchdog); }
   } finally {
@@ -347,4 +450,4 @@ async function main() {
   }
 }
 
-main().catch((error) => { console.error(error.message); process.exitCode = 1; });
+main().catch((error) => { console.error(error.stack || error.message); process.exitCode = 1; });

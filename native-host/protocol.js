@@ -120,7 +120,7 @@ async function readExact(stream, n) {
 
 // Card S4a: launch-port events. The host emits these on the connectNative port;
 // they carry no header values, cookies or tokens.
-const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage", "readiness", "bridge-state"]);
+const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage", "readiness", "bridge-state", "return-start"]);
 const BRIDGE_STAGES = new Set([
   "received", "plan", "spawn", "loaded", "seekSent", "seekSettled", "audioReady",
   "captionReady", "motion", "revealed", "ended", "renewal",
@@ -137,6 +137,7 @@ const BRIDGE_STAGE_CODES = new Set([
   "AUDIO_MISSING", "SEEK_UNSETTLED", "NO_MOTION", "SCRIPT_MISMATCH",
   "CONFLICT", "UNSEEKABLE", "NOT_CONFIRMED", "SUPERSEDED",
   "TRACK_GONE", "QUALITY_UNAVAILABLE", "TRACK_ROLLBACK",
+  "RETURN_BUSY", "OUT_OF_RANGE", "RETURN_REFUSED", "RETURN_TIMEOUT", "RETURN_UNCERTAIN",
 ]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
@@ -223,59 +224,16 @@ function sanitizeEvent(event, options = {}) {
   if (typeof event.launchId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(event.launchId)) {
     out.launchId = event.launchId;
   }
-  if (name === "planned") {
-    const primary = event.primary;
-    const kind = primary && typeof primary === "object" ? cleanText(primary.kind, 40) : "";
-    // A synthesized primary's url is a local os.tmpdir() master; surface its
-    // remote sourceUrl in planned events so diagnostics keep the kind without
-    // ever leaking a local filesystem path.
-    const url = primary && typeof primary === "object"
-      ? (kind === "hls-synthesized" ? (primary.sourceUrl || primary.effectiveUrl || "") : primary.url)
-      : "";
-    out.primary = url && isSafePlanUrl(url, options)
-      ? { url: String(url), kind }
-      : null;
-    out.fallbackCount = Math.max(0, Math.min(MAX_LADDER, Number(event.fallbackCount) || 0));
-    out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => cleanText(r, 200));
-  } else if (name === "started") {
-    out.pid = finite(event.pid);
-    if (Number.isInteger(event.frameId) && event.frameId >= 0) out.frameId = event.frameId;
-    // Only a host-internal retry says so; a planned player keeps the old shape.
-    if (event.thin === true) out.thin = true;
-    // A launch served by a pre-warmed standby player, so the extension can
-    // tell a warm reveal from a cold start.
-    if (event.standbyReused === true) out.standbyReused = true;
-  } else if (name === "handoff") {
-    if (!["recovered", "committed", "position", "unlocked", "cancelled", "return-request", "return"].includes(event.stage)) return null;
-    out.stage = event.stage;
-    if (event.stage === "position" || event.stage === "return") {
-      if (!Number.isFinite(event.position) || event.position < 0) return null;
-      out.position = event.position;
-      if (event.advancing === true) out.advancing = true;
-      if (event.stage === "return" && Number.isFinite(event.rate) && event.rate > 0 && event.rate <= 16) out.rate = event.rate;
-    }
-  } else if (name === "readiness") {
-    // WP-16: sanitized marks only — epoch/entry identity, one stage, one
-    // position. Nothing else from the Lua marker survives.
-    if (!["armed", "motion", "audioReady", "ready", "timeout"].includes(event.stage)) return null;
-    if (!Number.isFinite(event.epoch) || !Number.isFinite(event.entryId)) return null;
-    if (!Number.isFinite(event.position) || event.position < 0) return null;
-    out.epoch = Math.trunc(Number(event.epoch));
-    out.entryId = Math.trunc(Number(event.entryId));
-    out.stage = event.stage;
-    out.position = Number(event.position);
-  } else if (name === "bridge-state") {
-    // WP-18: whitelisted snapshot only. Track metadata stays projected
-    // empty until WP-20; nothing supplied from the wire survives beyond
-    // the fields below.
-    const s = event.state;
+  // WP-18/WP-20/WP-22: one strict snapshot projection shared by bridge-state
+  // events and the return-start state. Nothing beyond these fields survives.
+  const cleanSnapshotState = (s) => {
     if (!s || typeof s !== "object" || !Number.isSafeInteger(Number(s.seq)) || Number(s.seq) < 1) {
       return null;
     }
     const uintOrNull = (v) => (v == null || v === "" || !Number.isSafeInteger(Number(v)) ||
       Number(v) < 0 ? null : Number(v));
     const numOrNull = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null);
-    out.state = {
+    return {
       launchId: typeof s.launchId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(s.launchId) ? s.launchId : null,
       attemptId: typeof s.attemptId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(s.attemptId) ? s.attemptId : null,
       epoch: uintOrNull(s.epoch) ?? 0,
@@ -318,6 +276,67 @@ function sanitizeEvent(event, options = {}) {
         return [{ id, height, aid: uintOrNull(c.aid) }];
       }),
     };
+  };
+  if (name === "planned") {
+    const primary = event.primary;
+    const kind = primary && typeof primary === "object" ? cleanText(primary.kind, 40) : "";
+    // A synthesized primary's url is a local os.tmpdir() master; surface its
+    // remote sourceUrl in planned events so diagnostics keep the kind without
+    // ever leaking a local filesystem path.
+    const url = primary && typeof primary === "object"
+      ? (kind === "hls-synthesized" ? (primary.sourceUrl || primary.effectiveUrl || "") : primary.url)
+      : "";
+    out.primary = url && isSafePlanUrl(url, options)
+      ? { url: String(url), kind }
+      : null;
+    out.fallbackCount = Math.max(0, Math.min(MAX_LADDER, Number(event.fallbackCount) || 0));
+    out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => cleanText(r, 200));
+  } else if (name === "started") {
+    out.pid = finite(event.pid);
+    if (Number.isInteger(event.frameId) && event.frameId >= 0) out.frameId = event.frameId;
+    // Only a host-internal retry says so; a planned player keeps the old shape.
+    if (event.thin === true) out.thin = true;
+    // A launch served by a pre-warmed standby player, so the extension can
+    // tell a warm reveal from a cold start.
+    if (event.standbyReused === true) out.standbyReused = true;
+  } else if (name === "handoff") {
+    if (!["recovered", "committed", "position", "unlocked", "cancelled", "return-request", "return"].includes(event.stage)) return null;
+    out.stage = event.stage;
+    if (event.stage === "position" || event.stage === "return") {
+      if (!Number.isFinite(event.position) || event.position < 0) return null;
+      out.position = event.position;
+      if (event.advancing === true) out.advancing = true;
+      if (event.stage === "return" && Number.isFinite(event.rate) && event.rate > 0 && event.rate <= 16) out.rate = event.rate;
+      if (event.stage === "return" && typeof event.paused === "boolean") out.paused = event.paused;
+    }
+  } else if (name === "readiness") {
+    // WP-16: sanitized marks only — epoch/entry identity, one stage, one
+    // position. Nothing else from the Lua marker survives.
+    if (!["armed", "motion", "audioReady", "ready", "timeout"].includes(event.stage)) return null;
+    if (!Number.isFinite(event.epoch) || !Number.isFinite(event.entryId)) return null;
+    if (!Number.isFinite(event.position) || event.position < 0) return null;
+    out.epoch = Math.trunc(Number(event.epoch));
+    out.entryId = Math.trunc(Number(event.entryId));
+    out.stage = event.stage;
+    out.position = Number(event.position);
+  } else if (name === "bridge-state") {
+    // WP-18: whitelisted snapshot only (shared strict projection above).
+    const cleaned = cleanSnapshotState(event.state);
+    if (!cleaned) return null;
+    out.state = cleaned;
+  } else if (name === "return-start") {
+    // WP-22: host-owned identity + returnId + the same strict snapshot.
+    const cleaned = cleanSnapshotState(event.state);
+    if (!cleaned) return null;
+    if (typeof event.returnId !== "string" || !/^[A-Za-z0-9._:-]{1,64}$/.test(event.returnId)) {
+      return null;
+    }
+    out.attemptId = typeof event.attemptId === "string" &&
+      /^[A-Za-z0-9._:-]{1,64}$/.test(event.attemptId) ? event.attemptId : null;
+    out.epoch = Number.isSafeInteger(Number(event.epoch)) && Number(event.epoch) >= 0
+      ? Number(event.epoch) : cleaned.epoch;
+    out.returnId = event.returnId;
+    out.state = cleaned;
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);
   } else if (name === "failover") {

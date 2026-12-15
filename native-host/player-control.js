@@ -7,7 +7,7 @@
 // state (mirror or one scoped readback) — never the IPC reply alone.
 
 const CONTROL_OPS = new Set(["pause", "mute", "position", "rate", "volume",
-  "audio", "caption", "quality"]);
+  "audio", "caption", "quality", "return"]);
 const CACHE_LIMIT = 32;
 const CACHE_TTL_MS = 10000;
 const QUEUE_LIMIT = 8;
@@ -50,10 +50,12 @@ function createControls(deps = {}) {
   const session = scope.session || null;
   const mirror = deps.mirror || null;
   const clk = normalizeClock(deps.now);
+  const startReturn = typeof deps.startReturn === "function" ? deps.startReturn : null;
   const scopeEpoch = Number.isSafeInteger(Number(scope.epoch)) ? Number(scope.epoch) : 1;
 
   let closed = false;
   let busy = false;
+  let returnInFlight = false;
   const queue = [];
   const cache = new Map();
 
@@ -82,6 +84,7 @@ function createControls(deps = {}) {
   }
 
   function validateValue(op, value) {
+    if (op === "return") return value === null;
     if (op === "caption") {
       return value === null || (Number.isSafeInteger(value) && value >= 0);
     }
@@ -269,10 +272,36 @@ function createControls(deps = {}) {
     }
   }
 
+  // WP-22: browser return is one transaction owned by the host handoff
+  // session (index wires deps.startReturn). The original request resolves
+  // only on its outcome; controls stay frozen behind the one mutator.
+  async function runReturnJob(requestId) {
+    if (!startReturn) return reply(requestId, false, "RETURN_REFUSED", null);
+    let outcome = null;
+    try {
+      outcome = await startReturn({
+        requestId, epoch: scopeEpoch,
+        attemptId: scope.attemptId ?? null, launchId: scope.launchId ?? null,
+      });
+    } catch {
+      outcome = { outcome: "timeout", code: "RETURN_TIMEOUT" };
+    }
+    if (outcome && outcome.outcome === "applied") {
+      return reply(requestId, true, "OK", { state: mirror.read() });
+    }
+    const code = outcome && typeof outcome.code === "string" ? outcome.code
+      : outcome && outcome.outcome === "busy" ? "RETURN_BUSY"
+        : outcome && outcome.outcome === "uncertain" ? "RETURN_UNCERTAIN"
+          : outcome && outcome.outcome === "timeout" ? "RETURN_TIMEOUT"
+            : "RETURN_REFUSED";
+    return reply(requestId, false, code, null);
+  }
+
   async function runJob(job) {
     const { msg } = job;
     const requestId = msg.requestId;
     const finish = (result) => {
+      if (msg.op === "return") returnInFlight = false;
       const entry = cache.get(requestId);
       if (entry) {
         entry.settled = true;
@@ -292,6 +321,9 @@ function createControls(deps = {}) {
       }
       if (!(await ownsNow())) {
         return finish(reply(requestId, false, "SUPERSEDED", null));
+      }
+      if (msg.op === "return") {
+        return finish(await runReturnJob(requestId));
       }
       if (msg.op === "audio" || msg.op === "caption" || msg.op === "quality") {
         return finish(await runTrackJob(job, snap0));
@@ -393,6 +425,9 @@ function createControls(deps = {}) {
     if (Number(msg.revision) < Number(snap.revision || 0)) {
       return Promise.resolve(reply(requestId, false, "CONFLICT", null));
     }
+    if (msg.op === "return" && returnInFlight) {
+      return Promise.resolve(reply(requestId, false, "RETURN_BUSY", null));
+    }
     if (queue.length >= QUEUE_LIMIT) {
       return Promise.resolve(reply(requestId, false, "BUSY", null));
     }
@@ -402,6 +437,7 @@ function createControls(deps = {}) {
     cache.set(requestId, {
       key, promise, settled: false, result: null, expiresAt: clk.now() + CACHE_TTL_MS,
     });
+    if (msg.op === "return") returnInFlight = true;
     pruneCache();
     if (msg.op === "position") {
       const waitingSeek = queue.find((queued) => queued.msg.op === "position" &&
@@ -426,6 +462,7 @@ function createControls(deps = {}) {
   function close() {
     if (closed) return;
     closed = true;
+    returnInFlight = false;
     try {
       if (mirror && typeof mirror.discardPendingRenderedChange === "function") {
         mirror.discardPendingRenderedChange();

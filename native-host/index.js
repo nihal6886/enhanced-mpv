@@ -50,6 +50,9 @@ let primeReservationId = null;
 let primeAbort = null;
 let primeSeq = 0;
 let activeControls = null;
+// WP-22: the live return transaction finisher for the current launch.
+let activeFinishReturn = null;
+let activeFinishReturnOwner = null;
 
 function primeMarkerBus() {
   const subs = new Set();
@@ -336,6 +339,15 @@ async function handle(msg, deps = {}) {
           requestId: msg.requestId };
       }
       return { ...controlResult, bridgeControl: true };
+    }
+    case "finishReturn": {
+      const finishResult = activeFinishReturn
+        ? await activeFinishReturn(msg).catch(() => null) : null;
+      return {
+        reply: "finishReturn", requestId: msg.requestId,
+        ok: finishResult?.ok === true,
+        code: finishResult?.code || "RETURN_REFUSED", data: null,
+      };
     }
     case "handoffControl": {
       const session = handoffSessions.get(msg.launchId);
@@ -2323,6 +2335,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   // the sanitized emitter, outside the legacy events array.
   const trace = createTrace(Date.now);
   const traceAttemptId = validBridgeId(msg.bridge?.attemptId) ? msg.bridge.attemptId : null;
+  const v2Return = Boolean(msg.bridge?.version === 2 && traceAttemptId);
   const sendTrace = (stage, code = "OK") => {
     // Trace frames belong to the negotiated V2 session; a legacy launch
     // keeps its exact legacy event stream untouched.
@@ -2400,6 +2413,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       },
       mirror: mirrorHandle,
       now: Date.now,
+      startReturn: v2Return ? () => startBrowserReturn() : null,
     });
   }
   function restartStateMirror(session) {
@@ -2408,6 +2422,82 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     activeControls = null;
     mirrorEpoch += 1;
     startStateMirror(session, "recovering");
+  }
+  // WP-22: one return transaction per launch. The browser invocation sends
+  // the same Lua script message as the hotkey; the return-request marker is
+  // its acknowledgment (2 s), then beginReturn pauses mpv exactly once.
+  let pendingBrowserReturn = null;
+  function beginReturnFlow() {
+    const session = handoffSessions.get(plannedId);
+    if (!session) return false;
+    const pending = pendingBrowserReturn;
+    pendingBrowserReturn = null;
+    if (pending) clearTimeout(pending.timer);
+    const begun = session.beginReturnTxn(pending ? (info) => pending.resolve(info) : null);
+    if (!begun) {
+      if (pending) pending.resolve({ outcome: "busy", code: "RETURN_BUSY" });
+      return false;
+    }
+    void session.control({ op: "beginReturn" }).catch(() => {});
+    return true;
+  }
+  function handleV2ReturnRequest() {
+    const session = handoffSessions.get(plannedId);
+    if (!session) return;
+    if (pendingBrowserReturn) { beginReturnFlow(); return; }
+    if (session.currentReturn?.()) return;
+    beginReturnFlow();
+  }
+  function startBrowserReturn() {
+    const session = handoffSessions.get(plannedId);
+    if (!session) return Promise.resolve({ outcome: "refused", code: "RETURN_REFUSED" });
+    if (pendingBrowserReturn || session.currentReturn?.()) {
+      return Promise.resolve({ outcome: "busy", code: "RETURN_BUSY" });
+    }
+    return new Promise((resolve) => {
+      const pending = { resolve, timer: null };
+      pending.timer = setTimeout(() => {
+        if (pendingBrowserReturn === pending) {
+          pendingBrowserReturn = null;
+          resolve({ outcome: "timeout", code: "RETURN_TIMEOUT" });
+        }
+      }, 2000);
+      pendingBrowserReturn = pending;
+      const sendCmd = deps.sendIpc || sendIpc;
+      Promise.resolve(sendCmd(["script-message", "enhanced-mpv-browser-return"], ipcPipe, 650))
+        .catch(() => {
+          if (pendingBrowserReturn === pending) {
+            clearTimeout(pending.timer);
+            pendingBrowserReturn = null;
+            resolve({ outcome: "refused", code: "RETURN_REFUSED" });
+          }
+        });
+    });
+  }
+  function handleV2ReturnMarker(marker) {
+    const session = handoffSessions.get(plannedId);
+    if (!session) return;
+    if (!session.requestReturn()) return;
+    if (!session.markReturnBegun()) return;
+    mirrorHandle?.setPhase("returning");
+    const txn = session.currentReturn();
+    if (!txn) return;
+    const base = mirrorHandle?.read() || {};
+    const state = {
+      ...base,
+      position: marker.position,
+      paused: marker.paused === true,
+      phase: "returning",
+      ...(Number.isFinite(Number(marker.rate)) ? { rate: Number(marker.rate) } : {}),
+    };
+    const duration = Number(state.duration);
+    if (Number.isFinite(duration) && duration > 0 && marker.position > duration) {
+      session.failReturn(txn.returnId, "OUT_OF_RANGE");
+      return;
+    }
+    send("return-start", {
+      attemptId: traceAttemptId, epoch: mirrorEpoch, returnId: txn.returnId, state,
+    });
   }
   const emitEvent = (event) => {
     if (!event) return;
@@ -3254,6 +3344,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     mirrorHandle?.close();
     mirrorHandle = null;
     readinessGate?.close();
+    if (activeFinishReturnOwner === plannedId) {
+      activeFinishReturn = null;
+      activeFinishReturnOwner = null;
+    }
     handoffSessions.get(plannedId)?.close();
     handoffSessions.delete(plannedId);
     if (childExited) return;
@@ -3280,11 +3374,29 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         handoffCancelled = true;
         if (!childExited) child.kill();
       },
+      {
+        onReturnSettled: (info) => {
+          if (info.outcome !== "applied") mirrorHandle?.setPhase("playing");
+        },
+      },
     ));
+    if (v2Return) {
+      activeFinishReturn = (msg) => {
+        if (msg.epoch != null && Number(msg.epoch) !== mirrorEpoch) {
+          return Promise.resolve({ ok: false, code: "SUPERSEDED" });
+        }
+        const session = handoffSessions.get(plannedId);
+        return session
+          ? session.finishReturnTxn(msg.returnId, msg.outcome)
+          : Promise.resolve({ ok: false, code: "RETURN_REFUSED" });
+      };
+      activeFinishReturnOwner = plannedId;
+    }
   }
   child.once("exit", (code) => {
     observedExit = true;
     flushOutput();
+    try { handoffSessions.get(plannedId)?.onChildExit?.(); } catch { /* already settled */ }
     releaseOwned();
     resolveExit(code);
   });
@@ -3447,7 +3559,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (!marker || typeof marker !== "object") return;
     if (marker.event === "readiness") {
       if (readinessGate?.onMarker(marker)) send("readiness", marker);
+    } else if (marker.event === "return-accepted") {
+      handoffSessions.get(plannedId)?.onReturnAcceptedMarker?.(marker.entryId, marker.epoch);
     } else if (handoff && marker.event === "handoff") {
+      if (v2Return && marker.stage === "return-request") { handleV2ReturnRequest(); return; }
+      if (v2Return && marker.stage === "return") { handleV2ReturnMarker(marker); return; }
       if (marker.stage === "return" && !handoffSessions.get(plannedId)?.requestReturn()) return;
       if (marker.stage === "committed") {
         handoffSessions.get(plannedId)?.markCommitted();
@@ -4085,6 +4201,9 @@ function main() {
       ? activeControls.apply(msg)
       : Promise.resolve({ reply: "bridgeControl", requestId: msg.requestId,
         ok: false, code: "SUPERSEDED", data: null })),
+    finishReturn: (msg) => (activeFinishReturn
+      ? activeFinishReturn(msg)
+      : Promise.resolve({ ok: false, code: "RETURN_REFUSED" })),
     resolvePage: async (input, signal) => {
       const resolved = await resolveCache.resolveWithYtDlp(input.pageUrl, {
         signal,

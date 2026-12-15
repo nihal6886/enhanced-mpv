@@ -182,6 +182,29 @@ function createBridgePort(deps = {}) {
         result.ok === true, typeof result.code === "string" ? result.code : "NOT_CONFIRMED",
         data));
     }
+    if (action === "finishReturn") {
+      // WP-22: browser-to-host transaction finish {...I,returnId,outcome}.
+      if (!validBridgeId(msg.requestId) || !validBridgeId(msg.returnId) ||
+          (msg.outcome !== "applied" && msg.outcome !== "rejected") ||
+          (msg.attemptId != null && !validBridgeId(msg.attemptId)) ||
+          (msg.epoch != null && !Number.isSafeInteger(Number(msg.epoch)))) {
+        return emit(replyTo("finishReturn", validBridgeId(msg.requestId) ? msg.requestId : "invalid",
+          false, "BAD_MESSAGE", null));
+      }
+      if (typeof deps.finishReturn !== "function") {
+        return emit(replyTo("finishReturn", msg.requestId, false, "UNSUPPORTED", null));
+      }
+      if (claimedAttemptId !== null && msg.attemptId != null &&
+          msg.attemptId !== claimedAttemptId) {
+        return emit(replyTo("finishReturn", msg.requestId, false, "SUPERSEDED", null));
+      }
+      const result = await deps.finishReturn(msg).catch(() => null);
+      if (!result || typeof result !== "object") {
+        return emit(replyTo("finishReturn", msg.requestId, false, "RETURN_UNCERTAIN", null));
+      }
+      return emit(replyTo("finishReturn", msg.requestId, result.ok === true,
+        typeof result.code === "string" ? result.code : "RETURN_REFUSED", null));
+    }
     if (action === "dropWarm") {
       if (!validBridgeId(msg.requestId)) {
         return emit(replyTo("dropWarm", "invalid", false, "BAD_MESSAGE", null));
@@ -231,7 +254,7 @@ function createBridgePort(deps = {}) {
       const features = BRIDGE_FEATURES.slice();
       if (typeof deps.resolvePage === "function") features.push("resolve2");
       if (typeof deps.primePlayer === "function") features.push("prime2");
-      if (typeof deps.bridgeControl === "function") features.push("control2", "tracks2");
+      if (typeof deps.bridgeControl === "function") features.push("control2", "tracks2", "return2");
       return emit(replyTo("bridgeHello", msg.requestId, true, "OK", {
         version: 2,
         features,

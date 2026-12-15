@@ -101,6 +101,32 @@ test("starting and stopping an MSE reader leaves the live producer running", asy
   assert.doesNotMatch(listenerBody(), /TAKEOVER_PAUSE|TAKEOVER_RESUME|mseFeed/);
 });
 
+test("WP-22 return ops keep the message channel open and carry doc and route", async () => {
+  const seen = [];
+  const context = {
+    chrome: { runtime: { onMessage: { addListener(fn) { context.listener = fn; } } } },
+    hookRequest: async () => ({ ok: true }),
+  };
+  require("node:vm").runInNewContext(
+    "let relayFeeder = null; let relayAttemptId = null;" +
+    "function empvIdentity() { return { doc: 'd1', route: 3 }; }" +
+    "function returnReply(ok, code, position, paused, unmapped) { return { ok, code, position, paused, unmapped }; }" +
+    "async function returnTxnOp(msg) { globalThis.__seen.push(msg.op); return { ok: true, code: 'OK' }; }" +
+    "\n" + listenerBody(), { ...context, __seen: seen });
+  for (const op of ["prepareReturn", "applyReturn", "abortReturn", "confirmReturn"]) {
+    let reply = null;
+    const keptOpen = context.listener(
+      { type: "playbackHandoff", op, id: "a", returnId: "return-1" }, {},
+      (value) => { reply = value; });
+    assert.equal(keptOpen, true, op + " must return true synchronously");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(reply.ok, true);
+    assert.equal(reply.doc, "d1", op + " reply carries the document identity");
+    assert.equal(reply.route, 3);
+  }
+  assert.deepEqual(seen, ["prepareReturn", "applyReturn", "abortReturn", "confirmReturn"]);
+});
+
 test("return playback requires the original element and a seekable timestamp, and survives play rejection", async () => {
   const video = Object.assign(new EventTarget(), { currentSrc: "https://media.test/movie.mp4",
     isConnected: true, currentTime: 12, duration: 60, playbackRate: 1, readyState: 4,
