@@ -1334,7 +1334,6 @@
 
     input[type="radio"]:checked { animation: empv-ping 460ms ease-out; }
     .copy-url.copied { animation: empv-pop 320ms var(--spring); }
-    .terminal-body:has(#videos input) #count.badge { animation: empv-pop 300ms var(--spring); }
     #linkDot.connected { animation: empv-pop 300ms var(--spring); }
 
     /* Feedback arrives when it is needed */
@@ -1515,15 +1514,8 @@
       transform: translate(-1px, -2px) rotate(calc(var(--tilt) * -1)) scale(1.12);
     }
 
-    /* Keep pills level throughout the staggered entrance. */
-    @keyframes empv-pill {
-      0% { opacity: 0; transform: translateY(-8px) scale(1.8); }
-      50% { opacity: 1; transform: scale(0.88); }
-      72% { transform: scale(1.07); }
-      100% { opacity: 1; transform: scale(1); }
-    }
     .folder-glyph { --tilt: -3deg; --s: 0; }
-    #linkStatus { transform-origin: right center; --tilt: 1.5deg; --s: 1; }
+    #linkStatus { transform-origin: right center; --tilt: 0deg; --s: 1; }
     #count.badge { --tilt: 0deg; --s: 2; }
     .card strong::after { --tilt: 0deg; --s: 3; }
     .card + .card strong::after { --tilt: 0deg; --s: 4; }
@@ -1532,10 +1524,9 @@
       animation: empv-slap 460ms var(--out) backwards;
       animation-delay: calc(180ms + var(--s, 0) * 80ms);
     }
-    #count.badge, .card strong::after { animation-name: empv-pill; transform-origin: right center; }
+    #count.badge, .card strong::after { --slam-scale: 1.2; transform-origin: right center; }
     .folder-glyph:hover { transform: translate(-1px, -1px) rotate(calc(var(--tilt) * -1)) scale(1.08); box-shadow: 2px 2px 0 var(--empv-outline); }
     .folder-glyph:active { transform: translate(1px, 1px) rotate(0deg) scale(0.96); box-shadow: none; }
-    .terminal-body:has(#videos input) #count.badge { animation: empv-pill 380ms var(--out); }
 
     .capture-deck .term-header {
       background-image: linear-gradient(90deg, var(--empv-surface-subtle) 28%, transparent 90%), radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--empv-muted) 8%, transparent) 0.9px, transparent 1.3px);
