@@ -23,12 +23,13 @@ const snap = (over = {}) => ({
   ...over,
 });
 
-function makeRecovery() {
+function makeRecovery(extra = {}) {
   let t = 0;
   const scopes = [];
   const recovery = createRecovery({
     now: () => t,
     closeScope: (info) => scopes.push(info),
+    ...extra,
   });
   return { recovery, scopes, tick: (ms) => { t += ms; } };
 }
@@ -128,6 +129,26 @@ describe("recovery state", () => {
     assert.equal(after.code, "PORT_LOST");
     assert.ok(scopes.some((s) => s.finished === "PORT_LOST"),
       "finish closes the scope exactly once");
+  });
+
+  it("control-lost during an in-flight return does not advance or close scope", () => {
+    let returnActive = true;
+    const { recovery, scopes } = makeRecovery({ isReturnActive: () => returnActive });
+    recovery.checkpoint(snap());
+    const suppressed = recovery.advance("control-lost", rung("1:" + SOURCE));
+    assert.equal(suppressed.allowed, false);
+    assert.equal(suppressed.code, "CONTROL_LOST");
+    assert.equal(suppressed.epoch, 1, "epoch is not advanced by a return's own exit");
+    assert.equal(scopes.length, 0, "closeScope (and its failReturn) never fires");
+    // The return then completes on its own terms at the same epoch.
+    assert.equal(recovery.advance("failover", rung("1:" + SOURCE)).epoch, 2);
+    assert.equal(scopes.at(-1).reason, "failover", "failover still closes scope");
+    // A genuine loss with no return in flight still surfaces CONTROL_LOST.
+    returnActive = false;
+    const lost = recovery.advance("control-lost", rung("1:" + SOURCE));
+    assert.equal(lost.epoch, 3);
+    assert.equal(lost.code, "CONTROL_LOST");
+    assert.equal(scopes.at(-1).reason, "control-lost");
   });
 
   it("three distinct rungs and one page grant cap recovery", () => {

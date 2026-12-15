@@ -2439,11 +2439,19 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (v2Return && !recoveryMachine) {
       recoveryMachine = createRecovery({
         now: Date.now,
-        closeScope: () => {
+        closeScope: (info) => {
           cancelLateSubtitleSession(plannedId);
+          // WP-23 fix: a control-lost closeScope must never fail an in-flight
+          // return; failover/entry-change scope closes still cancel it.
+          if (info?.reason === "control-lost") return;
           const handoffSession = handoffSessions.get(plannedId);
           const active = handoffSession?.currentReturn?.();
           if (active) handoffSession.failReturn(active.returnId, "RETURN_REFUSED");
+        },
+        isReturnActive: () => {
+          const handoffSession = handoffSessions.get(plannedId);
+          return Boolean(handoffSession?.currentReturn?.() ||
+            handoffSession?.currentPhase?.() === "returning");
         },
       });
     }
@@ -2451,6 +2459,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       session.__empvControlLostWatched = true;
       session.onEvent("close", () => {
         if (!recoveryMachine || controlLostSent || childExited || firstFrameMs == null) return;
+        // WP-23 fix: the intentional mpv quit of a return transaction closes
+        // the owned session before childExited flips. That is the return's
+        // own exit confirmation, not lost control — suppress CONTROL_LOST
+        // (and its closeScope failReturn) while a return is in flight.
+        const handoffSession = handoffSessions.get(plannedId);
+        if (handoffSession?.currentReturn?.() ||
+            handoffSession?.currentPhase?.() === "returning") return;
         controlLostSent = true;
         const decision = recoveryMachine.advance("control-lost", {
           key: rungKeyFor(currentRung), sourceKey: rungSourceKey(currentRung),

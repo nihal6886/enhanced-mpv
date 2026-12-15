@@ -15,6 +15,7 @@ const MAX_DISTINCT_RUNGS = 3;
 function createRecovery(options = {}) {
   const now = typeof options.now === "function" ? options.now : Date.now;
   const closeScope = typeof options.closeScope === "function" ? options.closeScope : null;
+  const isReturnActive = typeof options.isReturnActive === "function" ? options.isReturnActive : null;
   let epoch = 1;
   let checkpointState = null;
   let pendingRestore = null;
@@ -49,6 +50,15 @@ function createRecovery(options = {}) {
     if (finishedCode) {
       return {
         epoch, allowed: false, restore: null, code: finishedCode, returnable: false,
+      };
+    }
+    // WP-23 fix: a deliberate return exit closes the owned session exactly
+    // like a lost control. While a return transaction is in flight that
+    // close must not advance the epoch, close the scope, or settle the
+    // return as refused — the transaction's own exit confirmation decides.
+    if (reason === "control-lost" && isReturnActive && isReturnActive()) {
+      return {
+        epoch, allowed: false, restore: null, code: "CONTROL_LOST", returnable: false,
       };
     }
     const previousEpoch = epoch;
