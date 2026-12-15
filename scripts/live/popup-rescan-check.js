@@ -112,13 +112,35 @@ function measureLayout() {
     { connected: true, state: { ...baseState, tracks: [], choices: [] }, ageMs: 12, code: "OK" },
     { connected: true, state: { ...baseState, tracks: manyTracks }, ageMs: 12, code: "OK" },
     { connected: true, state: { ...baseState, paused: true, position: 0 }, ageMs: 12, code: "OK" },
+    // WP-23 return affordances: eligible, uncertain (with and without a live
+    // snapshot), then revoked. _label/_disabled are harness expectations.
+    { connected: true, state: baseState, ageMs: 12, code: "OK", return2: true, returnUncertain: false,
+      _label: "Back to browser", _disabled: false },
+    { connected: true, state: baseState, ageMs: 12, code: "OK", return2: true, returnUncertain: true,
+      resume: { launchId: "l1", attemptId: "a1", epoch: 1, returnId: "return-1" },
+      _label: "Resume here", _disabled: false },
+    { connected: false, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE", return2: true,
+      returnUncertain: true, resume: { launchId: "l1", attemptId: "a1", epoch: 1, returnId: "return-1" },
+      _label: "Resume here", _disabled: false, _shown: true },
+    { connected: false, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE", return2: true,
+      returnUncertain: false, _label: "Back to browser", _disabled: true },
+    { connected: true, state: baseState, ageMs: 12, code: "STATE_UNAVAILABLE", return2: false,
+      _label: "Back to browser", _disabled: true },
   ];
   let bridgeBottom = 0;
   for (const view of bridgeViews) {
     window.__empBridgeRenderView(view);
     const shownSection = !bridge.hidden && document.body.classList.contains("bridge-active");
     if (view.state && !shownSection) issues.push(["bridge-hidden", view.code]);
-    if (view.state) {
+    if (view._shown && !shownSection) issues.push(["bridge-uncertain-hidden", view.code]);
+    const ret = el("bridgeReturn");
+    if (view._label != null && ret.textContent !== view._label) {
+      issues.push(["bridge-return-label", ret.textContent, view._label]);
+    }
+    if (view._disabled != null && ret.disabled !== view._disabled) {
+      issues.push(["bridge-return-disabled", ret.disabled, view._disabled]);
+    }
+    if (view.state || shownSection) {
       const bottom = bridge.getBoundingClientRect().bottom;
       bridgeBottom = Math.max(bridgeBottom, bottom);
       if (bottom > 580) issues.push(["bridge-height", bottom]);

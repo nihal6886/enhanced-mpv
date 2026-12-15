@@ -418,6 +418,10 @@ function createControls(deps = {}) {
       }
       return cached.settled ? Promise.resolve(cached.result) : cached.promise;
     }
+    // WP-23: a new return never queues behind another mutator.
+    if (msg.op === "return" && busy) {
+      return Promise.resolve(reply(requestId, false, "RETURN_BUSY", null));
+    }
     const snap = mirror && typeof mirror.read === "function" ? mirror.read() : null;
     if (!snap || snap.phase !== "playing") {
       return Promise.resolve(reply(requestId, false, "CONFLICT", null));

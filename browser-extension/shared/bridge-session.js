@@ -394,6 +394,28 @@
     if (epoch === cache.epoch && seq <= cache.seq) return cache;
     return { launchId: launchId, epoch: epoch, seq: seq, state: state, receivedAt: now };
   }
+  // WP-23: accept a bridge-reset only for the bound epoch advancing by one.
+  // Returns {accepted, returnable, epoch, cache} where cache is the cleared
+  // sentinel for the new epoch (or the untouched cache when rejected).
+  function acceptBridgeReset(cache, message, nowMs) {
+    var rejected = { accepted: false, returnable: false, epoch: cache ? cache.epoch : null, cache: cache || null };
+    if (!message || message.event !== "bridge-reset") return rejected;
+    var epoch = Number(message.epoch);
+    var previousEpoch = Number(message.previousEpoch);
+    if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(previousEpoch) ||
+        epoch !== previousEpoch + 1) return rejected;
+    var launchId = typeof message.launchId === "string" ? message.launchId
+      : (cache ? cache.launchId : null);
+    if (cache && cache.launchId !== launchId) return rejected;
+    if (cache && cache.epoch !== previousEpoch) return rejected;
+    var now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    return {
+      accepted: true,
+      returnable: message.returnable === true,
+      epoch: epoch,
+      cache: { launchId: launchId, epoch: epoch, seq: 0, state: null, receivedAt: now },
+    };
+  }
   function stateSnapshotAgeMs(cache, nowMs) {
     if (!cache || !cache.state) return null;
     var now = Number.isFinite(nowMs) ? nowMs : Date.now();
@@ -423,7 +445,7 @@
 
   return Object.freeze({
     createClient, createTrace, createAppendQueue, sendOwned, MAX_OUTSTANDING,
-    acceptStateSnapshot, stateSnapshotAgeMs, freshStateSnapshot, extrapolateStatePosition,
+    acceptStateSnapshot, acceptBridgeReset, stateSnapshotAgeMs, freshStateSnapshot, extrapolateStatePosition,
     STATE_STALE_MS, STATE_EXTRAPOLATE_MS,
   });
 });

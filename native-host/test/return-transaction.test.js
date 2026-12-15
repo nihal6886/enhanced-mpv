@@ -679,6 +679,9 @@ describe("return transaction worker", () => {
     const status = h.bg.bridgeStatusFor(12);
     assert.equal(status.returnUncertain, true);
     assert.equal(status.return2, true);
+    assert.deepEqual({ ...status.resume }, {
+      launchId: "planned-test-1", attemptId: "att-1", epoch: 1, returnId: "return-1",
+    });
     const resumed = await new Promise((resolve) => {
       h.onMessageListeners[0]({
         type: "bridgeIntent", doc: owner.doc, route: owner.route, id: owner.id,
@@ -689,5 +692,221 @@ describe("return transaction worker", () => {
     await flush();
     assert.ok(returnOps.slice(before).some((m) => m.op === "confirmReturn"),
       "Resume here confirms the return locally");
+  });
+});
+
+// --- WP-23 timing amendment (injected clocks) -------------------------------
+
+function swapFakeTimers(bg) {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  const advance = (ms) => {
+    const end = now + ms;
+    for (;;) {
+      let dueId = null;
+      let due = null;
+      for (const [id, t] of timers) {
+        if (t.at <= end && (!due || t.at < due.at || (t.at === due.at && id < dueId))) {
+          dueId = id;
+          due = t;
+        }
+      }
+      if (!due) break;
+      timers.delete(dueId);
+      now = due.at;
+      due.fn(...due.args);
+    }
+    now = end;
+  };
+  bg.setTimeout = (fn, ms, ...args) => {
+    const id = nextId++;
+    timers.set(id, { at: now + ms, fn, args });
+    return id;
+  };
+  bg.clearTimeout = (id) => { timers.delete(id); };
+  return { advance, now: () => now };
+}
+
+function trackCall(promise) {
+  const box = { settled: 0, result: null };
+  promise.then((r) => { box.settled += 1; box.result = r; });
+  return box;
+}
+
+describe("return timing amendment", () => {
+  it("a busy mutator refuses a new return without queuing it", async () => {
+    const clock = makeFakeClock();
+    let starts = 0;
+    const snap = {
+      epoch: 1, seq: 1, revision: 1, phase: "playing", paused: false,
+      position: 12, duration: 60, vid: 1, height: 720, seekable: true,
+      tracks: [], choices: [],
+    };
+    const controls = createControls({
+      scope: {
+        session: {
+          send: async () => ({ error: "success", data: null }),
+          currentLoad: () => ({ loaded: true, id: 1 }),
+        },
+        epoch: 1, feeder: false, attemptId: "att-1", launchId: "launch-1",
+        owns: async () => true,
+      },
+      mirror: { read: () => ({ ...snap }) },
+      now: clock,
+      startReturn: async () => {
+        starts += 1;
+        return { outcome: "applied", code: "OK" };
+      },
+    });
+    const msg = (requestId, op, value, over = {}) => ({
+      requestId, revision: 1, epoch: 1, attemptId: "att-1", op, value, ...over,
+    });
+    // A pause that never confirms keeps the single mutator busy.
+    const pausePromise = controls.apply(msg("busy-pause", "pause", true));
+    await flush();
+    const refused = await controls.apply(msg("busy-return", "return", null));
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "RETURN_BUSY");
+    assert.equal(starts, 0, "the return starter never ran behind the mutator");
+    const pauseResult = await settle(clock, pausePromise);
+    assert.equal(pauseResult.code, "NOT_CONFIRMED");
+    const returned = await settle(clock, controls.apply(msg("free-return", "return", null)));
+    assert.equal(returned.ok, true);
+    assert.equal(starts, 1);
+    controls.close();
+  });
+
+  it("missing exit stays muted and reports RETURN_UNCERTAIN after 700 ms", async () => {
+    const { clock, settled, session } = makeSession();
+    await drivePlaying(session);
+    const begun = session.beginReturnTxn();
+    session.requestReturn();
+    session.markReturnBegun();
+    const finishing = session.finishReturnTxn(begun.returnId, "applied");
+    await flush();
+    clock.advance(699);
+    assert.equal(session.currentReturn()?.stage, "applied", "still inside the confirm window");
+    clock.advance(1);
+    assert.deepEqual(await finishing, { ok: false, code: "RETURN_UNCERTAIN" });
+    assert.equal(settled.at(-1).code, "RETURN_UNCERTAIN");
+    session.close();
+
+    const video = makeVideo();
+    const ctx = makeContent(video);
+    ctx.prepareReturn({ id: "a", returnId: "return-1", state: returnState(false) });
+    assert.equal((await ctx.applyReturn({ id: "a", returnId: "return-1" })).ok, true);
+    assert.equal(video.muted, true, "no confirmReturn keeps the element muted");
+  });
+
+  it("late apply and exit complete without premature NOT_CONFIRMED", async () => {
+    // Host side: each pre-pause wait ends at 1999 ms, applied lands at
+    // pause+4499, the marker beats the Lua watchdog, exit at applied+699.
+    const { clock, session } = makeSession();
+    await drivePlaying(session);
+    const begun = session.beginReturnTxn();
+    clock.advance(1999);
+    assert.equal(session.currentReturn()?.stage, "beginning");
+    session.requestReturn();
+    assert.equal(session.markReturnBegun(), true);
+    clock.advance(4499);
+    let finishResult = null;
+    const finishing = session.finishReturnTxn(begun.returnId, "applied")
+      .then((r) => { finishResult = r; });
+    await flush();
+    assert.equal(finishResult, null, "applied is accepted inside the watchdog");
+    assert.equal(session.onReturnAcceptedMarker(3, 1), true);
+    clock.advance(699);
+    assert.equal(finishResult, null, "the 700 ms exit window has not expired");
+    session.onChildExit();
+    await finishing;
+    assert.deepEqual(finishResult, { ok: true, code: "OK" });
+    session.close();
+
+    // Worker side: the same late timeline joins native + local replies.
+    const h = await launchedReturnWorker();
+    const fake = swapFakeTimers(h.bg);
+    const caller = trackCall(h.bg.runBridgeControl({
+      tabId: 12, requestId: "ret-late-1", revision: 1, op: "return", value: null,
+    }));
+    await flush();
+    fake.advance(1999);
+    fake.advance(1999);
+    await flush();
+    assert.equal(caller.settled, 0);
+    const before = h.returnOps.length;
+    h.port.emit({
+      event: "return-start", launchId: "planned-test-1", attemptId: "att-1", epoch: 1,
+      returnId: "return-1", state: returnStartState(),
+    });
+    await flush();
+    await flush();
+    const finish = h.port.posted.find((m) => m.action === "finishReturn");
+    assert.ok(finish, "applied finish is posted inside the host watchdog");
+    fake.advance(4499);
+    fake.advance(699);
+    await flush();
+    assert.equal(caller.settled, 0, "no premature NOT_CONFIRMED inside the budget");
+    // Native reply first this time: held until local confirmation lands.
+    h.port.emit({
+      reply: "bridgeControl", requestId: "ret-late-1", ok: true, code: "OK",
+      data: { state: returnStartState() },
+    });
+    await flush();
+    assert.equal(caller.settled, 0, "native OK alone does not settle the caller");
+    h.port.emit({
+      reply: "finishReturn", requestId: finish.requestId, ok: true, code: "OK", data: null,
+    });
+    await flush();
+    await flush();
+    fake.advance(999);
+    await flush();
+    assert.equal(caller.settled, 1, "joined native + local settles exactly once");
+    assert.equal(caller.result.ok, true);
+    assert.equal(h.returnOps.slice(before).filter((m) => m.op === "confirmReturn").length, 1);
+  });
+
+  it("the return client expires once at 10450 ms and ignores late replies", async () => {
+    const h = await launchedReturnWorker();
+    const fake = swapFakeTimers(h.bg);
+    const caller = trackCall(h.bg.runBridgeControl({
+      tabId: 12, requestId: "ret-expire-1", revision: 1, op: "return", value: null,
+    }));
+    await flush();
+    fake.advance(3998);
+    h.port.emit({
+      event: "return-start", launchId: "planned-test-1", attemptId: "att-1", epoch: 1,
+      returnId: "return-1", state: returnStartState(),
+    });
+    await flush();
+    await flush();
+    const finish = h.port.posted.find((m) => m.action === "finishReturn");
+    assert.ok(finish);
+    // Local confirmation completes; the native control reply is withheld.
+    h.port.emit({
+      reply: "finishReturn", requestId: finish.requestId, ok: true, code: "OK", data: null,
+    });
+    await flush();
+    await flush();
+    assert.ok(h.returnOps.some((m) => m.op === "confirmReturn"), "local confirmation landed");
+    assert.equal(caller.settled, 0, "caller still waits for the native reply");
+    fake.advance(10449 - fake.now());
+    await flush();
+    assert.equal(caller.settled, 0, "still pending at 10449 ms");
+    fake.advance(1);
+    await flush();
+    assert.equal(caller.settled, 1, "expires exactly once at 10450 ms");
+    assert.equal(caller.result.ok, false);
+    assert.equal(caller.result.code, "NOT_CONFIRMED");
+    h.port.emit({
+      reply: "bridgeControl", requestId: "ret-expire-1", ok: true, code: "OK",
+      data: { state: returnStartState() },
+    });
+    await flush();
+    assert.equal(caller.settled, 1, "late replies are ignored");
+    assert.equal(caller.result.code, "NOT_CONFIRMED");
+    assert.equal(
+      h.port.posted.filter((m) => m.action === "finishReturn").length, 1,
+      "no second handoff after expiry");
   });
 });

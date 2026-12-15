@@ -120,7 +120,7 @@ async function readExact(stream, n) {
 
 // Card S4a: launch-port events. The host emits these on the connectNative port;
 // they carry no header values, cookies or tokens.
-const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage", "readiness", "bridge-state", "return-start"]);
+const HOST_EVENTS = new Set(["caption-request", "caption-unavailable", "handoff", "planned", "started", "first-frame", "failover", "failed", "ended", "quality", "bridge-stage", "readiness", "bridge-state", "return-start", "bridge-reset"]);
 const BRIDGE_STAGES = new Set([
   "received", "plan", "spawn", "loaded", "seekSent", "seekSettled", "audioReady",
   "captionReady", "motion", "revealed", "ended", "renewal",
@@ -138,6 +138,7 @@ const BRIDGE_STAGE_CODES = new Set([
   "CONFLICT", "UNSEEKABLE", "NOT_CONFIRMED", "SUPERSEDED",
   "TRACK_GONE", "QUALITY_UNAVAILABLE", "TRACK_ROLLBACK",
   "RETURN_BUSY", "OUT_OF_RANGE", "RETURN_REFUSED", "RETURN_TIMEOUT", "RETURN_UNCERTAIN",
+  "SOURCE_CHANGED", "RETRY_EXHAUSTED", "PORT_LOST", "CONTROL_LOST", "RECOVERED",
 ]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
 const MAX_LADDER = 3;
@@ -337,6 +338,22 @@ function sanitizeEvent(event, options = {}) {
       ? Number(event.epoch) : cleaned.epoch;
     out.returnId = event.returnId;
     out.state = cleaned;
+  } else if (name === "bridge-reset") {
+    // WP-23: identity + previous/new epochs + one closed recovery code.
+    const code = ["SOURCE_CHANGED", "RETRY_EXHAUSTED", "PORT_LOST", "CONTROL_LOST", "RECOVERED"]
+      .includes(event.code) ? event.code : null;
+    if (!code) return null;
+    const epoch = Number.isSafeInteger(Number(event.epoch)) && Number(event.epoch) >= 1
+      ? Number(event.epoch) : null;
+    const previousEpoch = Number.isSafeInteger(Number(event.previousEpoch)) &&
+      Number(event.previousEpoch) >= 0 ? Number(event.previousEpoch) : null;
+    if (epoch == null || previousEpoch == null || epoch !== previousEpoch + 1) return null;
+    out.attemptId = typeof event.attemptId === "string" &&
+      /^[A-Za-z0-9._:-]{1,64}$/.test(event.attemptId) ? event.attemptId : null;
+    out.epoch = epoch;
+    out.previousEpoch = previousEpoch;
+    out.code = code;
+    out.returnable = event.returnable === true;
   } else if (name === "first-frame") {
     out.ms = Math.max(0, finite(event.ms) || 0);
   } else if (name === "failover") {

@@ -38,6 +38,7 @@ const { createHandoffSession } = require("./handoff-session");
 const { createReadiness } = require("./readiness");
 const { createPrime } = require("./prime-player");
 const { createMirror } = require("./state-mirror");
+const { createRecovery } = require("./recovery-state");
 const { createControls } = require("./player-control");
 const handoffSessions = new Map();
 const captionReads = new Map();
@@ -2336,6 +2337,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const trace = createTrace(Date.now);
   const traceAttemptId = validBridgeId(msg.bridge?.attemptId) ? msg.bridge.attemptId : null;
   const v2Return = Boolean(msg.bridge?.version === 2 && traceAttemptId);
+  let recoveryMachine = null;
+  let pendingRestore = null;
+  let recoveryRestoreApplying = false;
+  let controlLostSent = false;
   const sendTrace = (stage, code = "OK") => {
     // Trace frames belong to the negotiated V2 session; a legacy launch
     // keeps its exact legacy event stream untouched.
@@ -2382,8 +2387,81 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   }
   // WP-18: one observed-state mirror per owned entry. A new epoch starts on
   // failover so observations from different entries never combine.
+  function rungSourceKey(index) {
+    const entry = ladderEntries[index];
+    if (!entry) return null;
+    const raw = entry.url || entry.sourceUrl || entry.effectiveUrl || "";
+    try {
+      const parsed = new URL(raw);
+      return parsed.origin + parsed.pathname;
+    } catch { return String(entry.kind || index); }
+  }
+  function rungKeyFor(index) {
+    return index + ":" + rungSourceKey(index);
+  }
+  async function applyRecoveryRestore(session) {
+    if (!recoveryMachine || !pendingRestore || recoveryRestoreApplying) return;
+    if (!mirrorHandle || !session || typeof session.send !== "function") return;
+    recoveryRestoreApplying = true;
+    try {
+      const pending = pendingRestore;
+      const snap = mirrorHandle.read();
+      const restore = recoveryMachine.restoreFor(snap, pending.key);
+      if (!restore) return;
+      pendingRestore = null;
+      const commands = [];
+      if (restore.paused === true) commands.push(["set_property", "pause", true]);
+      if (Number.isFinite(Number(restore.rate))) commands.push(["set_property", "speed", Number(restore.rate)]);
+      if (typeof restore.muted === "boolean") commands.push(["set_property", "mute", restore.muted]);
+      if (Number.isFinite(Number(restore.volume))) {
+        commands.push(["set_property", "volume", Math.round(Number(restore.volume) * 100)]);
+      }
+      if (restore.aid != null) commands.push(["set_property", "aid", restore.aid]);
+      if (restore.captionOff === true) commands.push(["set_property", "sid", "no"]);
+      else if (restore.sid != null) commands.push(["set_property", "sid", restore.sid]);
+      if (restore.vid != null) commands.push(["set_property", "vid", restore.vid]);
+      const pos = Number(snap.position);
+      if (Number.isFinite(Number(restore.position)) &&
+          (!Number.isFinite(pos) || Math.abs(pos - Number(restore.position)) > 0.45)) {
+        commands.push(["seek", String(restore.position), "absolute+exact"]);
+      }
+      if (!commands.length) return;
+      if (typeof session.batchSend === "function") {
+        await session.batchSend(commands, 800);
+      } else {
+        for (const command of commands) await session.send(command, 800);
+      }
+    } catch { /* best effort: the ladder's own position restore stands */ }
+    finally { recoveryRestoreApplying = false; }
+  }
   function startStateMirror(session, phase) {
     if (!session || mirrorHandle) return;
+    if (v2Return && !recoveryMachine) {
+      recoveryMachine = createRecovery({
+        now: Date.now,
+        closeScope: () => {
+          cancelLateSubtitleSession(plannedId);
+          const handoffSession = handoffSessions.get(plannedId);
+          const active = handoffSession?.currentReturn?.();
+          if (active) handoffSession.failReturn(active.returnId, "RETURN_REFUSED");
+        },
+      });
+    }
+    if (v2Return && session && typeof session.onEvent === "function" && !session.__empvControlLostWatched) {
+      session.__empvControlLostWatched = true;
+      session.onEvent("close", () => {
+        if (!recoveryMachine || controlLostSent || childExited || firstFrameMs == null) return;
+        controlLostSent = true;
+        const decision = recoveryMachine.advance("control-lost", {
+          key: rungKeyFor(currentRung), sourceKey: rungSourceKey(currentRung),
+          isPage: ladderEntries[currentRung]?.kind === "page",
+        });
+        send("bridge-reset", {
+          attemptId: traceAttemptId, epoch: decision.epoch,
+          previousEpoch: decision.epoch - 1, code: "CONTROL_LOST", returnable: false,
+        });
+      });
+    }
     mirrorHandle = createMirror({
       session,
       launchId: plannedId,
@@ -2391,10 +2469,20 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       epoch: mirrorEpoch,
       phase,
     }, (frame) => {
-      try { send("bridge-state", { state: frame.state }); return true; } catch { return false; }
+      try {
+        recoveryMachine?.checkpoint({ ...frame.state, sourceKey: rungSourceKey(currentRung) });
+        send("bridge-state", { state: frame.state });
+        if (pendingRestore && frame.state?.epoch === pendingRestore.epoch) {
+          void applyRecoveryRestore(session);
+        }
+        return true;
+      } catch { return false; }
     });
     void mirrorHandle.start()
-      .then((ok) => { if (!ok && mirrorHandle) mirrorHandle = null; })
+      .then((ok) => {
+        if (!ok && mirrorHandle) mirrorHandle = null;
+        if (ok) void applyRecoveryRestore(session);
+      })
       .catch(() => { mirrorHandle = null; });
     activeControls?.close();
     activeControls = createControls({
@@ -2416,11 +2504,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       startReturn: v2Return ? () => startBrowserReturn() : null,
     });
   }
-  function restartStateMirror(session) {
+  function restartStateMirror(session, epochOverride) {
     if (mirrorHandle) { mirrorHandle.close(); mirrorHandle = null; }
     activeControls?.close();
     activeControls = null;
-    mirrorEpoch += 1;
+    mirrorEpoch = epochOverride != null ? epochOverride : mirrorEpoch + 1;
     startStateMirror(session, "recovering");
   }
   // WP-22: one return transaction per launch. The browser invocation sends
@@ -2501,6 +2589,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   }
   const emitEvent = (event) => {
     if (!event) return;
+    // WP-23: exactly one terminal failed frame per launch.
+    if (event.event === "failed" && recoveryMachine &&
+        !recoveryMachine.finish(typeof event.code === "string" ? event.code : "LAUNCH_FAILED")) {
+      return;
+    }
     events.push(event);
     try { emit(event); } catch { /* a closed port must not stop playback */ }
     if (event.event === "ended") sendTrace("ended", "OK");
@@ -3362,6 +3455,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     void forgetPlayer();
   };
   const killOnHostExit = () => {
+    recoveryMachine?.finish("PORT_LOST");
     if (Number.isInteger(child.pid) && child.pid > 0 && !observedExit) {
       try { (deps.killPid || players.killPid)(child.pid, deps); } catch { /* already gone */ }
     }
@@ -3518,6 +3612,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
     firstFrameMs = frameMs;
     firstFrameWinner = rung || null;
+    recoveryMachine?.markRendered(rungKeyFor(currentRung));
     mirrorHandle?.setPhase("playing");
     sendTrace("motion");
     send("first-frame", { ms: firstFrameMs });
@@ -3539,10 +3634,28 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       currentRung = toIndex;
       rungs[toIndex].attempted = true;
     }
+    // WP-23: advance the recovery epoch first, publish bridge-reset through
+    // the surviving port, then restart the mirror at the new epoch. The
+    // advance's closeScope cancels pending return/late-subtitle work.
+    let recoveryDecision = null;
+    if (recoveryMachine) {
+      recoveryDecision = recoveryMachine.advance("failover", {
+        key: rungKeyFor(toIndex),
+        sourceKey: rungSourceKey(toIndex),
+        isPage: ladderEntries[toIndex]?.kind === "page",
+      });
+      pendingRestore = recoveryDecision.restore
+        ? { epoch: recoveryDecision.epoch, key: rungKeyFor(toIndex) } : null;
+      send("bridge-reset", {
+        attemptId: traceAttemptId, epoch: recoveryDecision.epoch,
+        previousEpoch: recoveryDecision.epoch - 1,
+        code: recoveryDecision.code, returnable: recoveryDecision.returnable === true,
+      });
+    }
     // Rung 0's split audio never belongs to the rung mpv just moved to: bind the
     // new rung's own audioFiles (the raw hls-video-only fallback now carries
     // them) or the failover plays silent video.
-    if (mirrorHandle) restartStateMirror(plannedSession);
+    if (mirrorHandle) restartStateMirror(plannedSession, recoveryDecision?.epoch);
     if (attachFailoverAudio) attachFailoverAudio(currentRung);
     else pendingFailoverAudio = currentRung;
     send("failover", {

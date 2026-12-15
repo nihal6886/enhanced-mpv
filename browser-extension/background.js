@@ -209,6 +209,37 @@ function forgetBrowserReturn(tabId) {
   returnOwners.delete(tabId);
   void owner.frame("forget");
 }
+
+// WP-23: the explicit local takeover for a retained uncertain return. It
+// confirms through the stored owner identity only, releases the retained
+// transaction solely on the content reply, and never starts a native return.
+async function confirmUncertainOwner(tabId, owner) {
+  if (!owner || owner.returnUncertain !== true || !owner.returnResume) return false;
+  const msg = {
+    type: "playbackHandoff", op: "confirmReturn", id: owner.id,
+    returnId: owner.returnResume.returnId, state: owner.returnState || undefined,
+  };
+  let reply = null;
+  try {
+    const helper = globalThis.EnhancedMpvBridge;
+    if (owner.doc && helper && typeof helper.sendOwned === "function") {
+      const r = await helper.sendOwned(
+        { tabId, frameId: owner.frameId, doc: owner.doc, route: owner.route }, msg, 1000)
+        .catch(() => null);
+      reply = r && (r.ok || r.value) ? r.value : null;
+    } else {
+      reply = await chrome.tabs.sendMessage(tabId, msg, { frameId: owner.frameId });
+    }
+  } catch { reply = null; }
+  if (!reply || reply.ok !== true) return false;
+  delete owner.returnUncertain;
+  delete owner.returnResume;
+  delete owner.returnId;
+  delete owner.returnState;
+  if (returnOwners.get(tabId) === owner) returnOwners.delete(tabId);
+  notifyBridgeView(tabId);
+  return true;
+}
 let playRequest = 0;
 // A frame answers the pre-spawn hold in a few milliseconds, but the port must not
 // wait on a frame that never answers: the plan opens either way.
@@ -3235,21 +3266,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
       return;
     }
-    // WP-22: an uncertain finish keeps the element muted; the explicit
+    // WP-22/WP-23: an uncertain finish keeps the element muted; the explicit
     // Resume here intent is the user takeover that confirms it locally.
     if (msg.op === "return" && msg.value === null) {
       const resumeOwner = returnOwners.get(intentTabId);
       if (resumeOwner?.returnUncertain === true) {
-        resumeOwner.returnUncertain = false;
-        void chrome.tabs.sendMessage(intentTabId, {
-          type: "playbackHandoff", op: "confirmReturn", id: resumeOwner.id,
-          returnId: resumeOwner.returnId || undefined,
-          state: resumeOwner.returnState || undefined,
-        }, { frameId: resumeOwner.frameId }).catch(() => null);
-        if (returnOwners.get(intentTabId) === resumeOwner) returnOwners.delete(intentTabId);
-        notifyBridgeView(intentTabId);
-        sendResponse({ ok: true, code: "OK", data: { state: bridgeStateCache?.state || null } });
-        return;
+        void (async () => {
+          const confirmed = await confirmUncertainOwner(intentTabId, resumeOwner);
+          sendResponse(confirmed
+            ? { ok: true, code: "OK", data: { state: bridgeStateCache?.state || null } }
+            : { ok: false, code: "RETURN_UNCERTAIN", data: null });
+        })();
+        return true;
       }
     }
     void runBridgeControl({
@@ -3565,6 +3593,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!bridgeControlSenderOk(sender) || controlTabId == null || controlTabId < 0 ||
           !valueOk) {
         sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+        return;
+      }
+      // WP-23: the popup takeover echoes the view's resume identity. Validate
+      // it exactly against this tab's retained transaction; a mismatch never
+      // falls through to native dispatch, and resume is never forwarded.
+      if (msg.type === "bridge:control" && msg.resume != null) {
+        const resume = msg.resume;
+        const resumeOwner = returnOwners.get(controlTabId);
+        const resumeOk = op === "return" && value === null && resumeOwner?.returnUncertain === true &&
+          resumeOwner.returnResume &&
+          resume.launchId === resumeOwner.returnResume.launchId &&
+          resume.attemptId === resumeOwner.returnResume.attemptId &&
+          Number(resume.epoch) === Number(resumeOwner.returnResume.epoch) &&
+          resume.returnId === resumeOwner.returnResume.returnId;
+        if (!resumeOk) {
+          sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+          return;
+        }
+        const confirmed = await confirmUncertainOwner(controlTabId, resumeOwner);
+        sendResponse(confirmed
+          ? { ok: true, code: "OK", data: { state: bridgeStateCache?.state || null } }
+          : { ok: false, code: "RETURN_UNCERTAIN", data: null });
         return;
       }
       const snapshot = bridgeStateCache && bridgeStateCache.state
@@ -5213,6 +5263,8 @@ function bridgeStatusFor(tabId) {
     // an uncertain finish keeps the owner for the explicit Resume here.
     return2: Boolean(returnOwnerForTab?.return2 || bridgeReturn2Advertised),
     returnUncertain: returnOwnerForTab?.returnUncertain === true,
+    ...(returnOwnerForTab?.returnUncertain === true && returnOwnerForTab.returnResume
+      ? { resume: returnOwnerForTab.returnResume } : {}),
   };
 }
 
@@ -5221,23 +5273,35 @@ function notifyBridgeView(tabId) {
   const view = bridgeStatusFor(tabId);
   const snap = view.state;
   const nowMs = Date.now();
+  const resumeId = view.resume?.returnId || null;
+  const flagsChanged = (sub) => sub.lastReturn2 !== view.return2 ||
+    sub.lastReturnUncertain !== view.returnUncertain || sub.lastResumeId !== resumeId;
   for (const [port, sub] of bridgeViewSubscribers) {
     if (sub.tabId !== tabId) continue;
-    const isDiscrete = snap && snap.revision !== sub.lastRevision;
+    // WP-23: return flag changes publish immediately even at one revision.
+    const isDiscrete = (snap && snap.revision !== sub.lastRevision) || flagsChanged(sub);
     if (!isDiscrete && nowMs - sub.lastSentAt < 1000) continue;
     try {
       port.postMessage({ type: "view", ...view });
       sub.lastSentAt = nowMs;
       if (snap) sub.lastRevision = snap.revision;
+      sub.lastReturn2 = view.return2;
+      sub.lastReturnUncertain = view.returnUncertain;
+      sub.lastResumeId = resumeId;
     } catch { /* popup closed */ }
   }
   // Forward to the exact return-owner frame only (WP-21 step 2).
   const owner = returnOwners.get(tabId);
   if (owner && owner.doc && snap) {
     const last = bridgeViewTabState.get(tabId) || {};
-    const isDiscrete = snap.revision !== last.revision;
+    const isDiscrete = snap.revision !== last.revision ||
+      last.return2 !== view.return2 || last.returnUncertain !== view.returnUncertain ||
+      last.resumeId !== resumeId;
     if (isDiscrete || nowMs - (last.at || 0) >= 1000) {
-      bridgeViewTabState.set(tabId, { at: nowMs, revision: snap.revision });
+      bridgeViewTabState.set(tabId, {
+        at: nowMs, revision: snap.revision,
+        return2: view.return2, returnUncertain: view.returnUncertain, resumeId,
+      });
       try {
         const sent = chrome.tabs.sendMessage(tabId, {
           type: "bridgeMirror", doc: owner.doc, route: owner.route, id: owner.id, state: snap,
@@ -5267,8 +5331,10 @@ function runBridgeControl(request) {
   // inclusive of rollback — no extra 250 ms. Other ops keep WP-19 timing.
   const isTrackOp = request.op === "audio" || request.op === "caption" ||
     request.op === "quality";
-  // WP-22: the return transaction client deadline is 5000 ms.
-  const timeoutMs = request.op === "return" ? 5000
+  // WP-23 (WP-22 timing amendment): one 10450 ms outer deadline for return
+  // from dispatch — 4000 pre-pause + 4500 host watchdog + 700 exit + 1000
+  // local confirmation + 250 messaging margin, each phase failing promptly.
+  const timeoutMs = request.op === "return" ? 10450
     : isTrackOp ? 3200 : hostDeadlineMs + 250;
   const port = activeLaunchPort;
   if (!port || typeof port.postMessage !== "function") {
@@ -5288,15 +5354,24 @@ function runBridgeControl(request) {
     value: request.value,
   };
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
+    const startedAt = Date.now();
+    const entry = {
+      resolve, timer: null, op: request.op, requestId: request.requestId, startedAt,
+      deadlineAt: startedAt + timeoutMs,
+      nativeResult: null, localDone: false, appliedUnconfirmed: false, driverTxn: null,
+    };
+    entry.timer = setTimeout(() => {
+      if (pendingBridgeControls.get(request.requestId) !== entry) return;
       pendingBridgeControls.delete(request.requestId);
-      resolve({ ok: false, code: "NOT_CONFIRMED", data: null });
+      const code = entry.op === "return" && entry.appliedUnconfirmed && !entry.localDone
+        ? "RETURN_UNCERTAIN" : "NOT_CONFIRMED";
+      resolve({ ok: false, code, data: null });
     }, timeoutMs);
-    pendingBridgeControls.set(request.requestId, { resolve, timer });
+    pendingBridgeControls.set(request.requestId, entry);
     try {
       port.postMessage(hostMsg);
     } catch {
-      clearTimeout(timer);
+      clearTimeout(entry.timer);
       pendingBridgeControls.delete(request.requestId);
       resolve({ ok: false, code: "SUPERSEDED", data: null });
     }
@@ -5986,7 +6061,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           pendingFinishReturns.delete(requestId);
           resolve({ ok: false, code: "RETURN_UNCERTAIN", data: null });
         }
-      }, 6500);
+      }, txn.deadlineAt ? Math.max(1, txn.deadlineAt - Date.now()) : 6500);
       pendingFinishReturns.set(requestId, entry);
       txn.finishRequestId = requestId;
       try {
@@ -6017,10 +6092,20 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         return;
       }
       owner.return2 = true;
+      // WP-23: adopt the in-flight return caller (if any) so its 10450 ms
+      // outer deadline caps every later phase without restarting the clock.
+      let callerEntry = null;
+      for (const entry of pendingBridgeControls.values()) {
+        if (entry.op === "return" && !entry.driverTxn) { callerEntry = entry; break; }
+      }
       const txn = {
         returnId, state, owner, stage: "preparing", offsetApplied: false, finishRequestId: null,
-        launchId: message.launchId,
+        launchId: message.launchId, localDone: false,
+        deadlineAt: callerEntry ? callerEntry.deadlineAt : Date.now() + 10450,
+        callerEntry,
       };
+      if (callerEntry) callerEntry.driverTxn = txn;
+      const remainingMs = () => txn.deadlineAt - Date.now();
       returnTxnWorker = txn;
       const sendReturnOp = async (op, timeoutMs, opState) => {
         const msg = { type: "playbackHandoff", op, id: owner.id, returnId, state: opState };
@@ -6052,7 +6137,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
       };
       const settleReject = async () => {
         txn.stage = "aborting";
-        await sendReturnOp("abortReturn", 1000, state).catch(() => null);
+        await sendReturnOp("abortReturn", Math.max(1, Math.min(1000, remainingMs())), state).catch(() => null);
         txn.stage = "finishing";
         await finishReturnRequest(txn, "rejected");
         if (returnTxnWorker === txn) returnTxnWorker = null;
@@ -6069,18 +6154,50 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         if (returnTxnWorker !== txn) return;
         if (!prep?.ok) { await settleReject(); return; }
         txn.stage = "applying";
-        const applied = await sendReturnOp("applyReturn", 3400, prepState);
+        const applied = await sendReturnOp("applyReturn",
+          Math.max(1, Math.min(3400, remainingMs())), prepState);
         if (returnTxnWorker !== txn) return;
         if (!applied?.ok) { await settleReject(); return; }
         txn.stage = "finishing";
+        if (callerEntry) callerEntry.appliedUnconfirmed = true;
         const fin = await finishReturnRequest(txn, "applied");
         if (returnTxnWorker !== txn) return;
         if (fin?.ok) {
           txn.stage = "confirming";
-          await sendReturnOp("confirmReturn", 1000, prepState);
+          const remaining = remainingMs();
+          let localOk = false;
+          if (remaining > 0) {
+            const confirmedReply = await sendReturnOp("confirmReturn",
+              Math.min(1000, remaining), prepState);
+            localOk = confirmedReply?.ok === true;
+          }
+          txn.localDone = localOk;
+          if (callerEntry) {
+            callerEntry.localDone = localOk;
+            callerEntry.appliedUnconfirmed = false;
+            if (localOk && callerEntry.nativeResult?.ok) {
+              pendingBridgeControls.delete(callerEntry.requestId);
+              clearTimeout(callerEntry.timer);
+              callerEntry.resolve(callerEntry.nativeResult);
+            }
+          }
+          if (!localOk) {
+            owner.returnUncertain = true;
+            owner.returnId = returnId;
+            owner.returnState = prepState;
+            owner.returnResume = {
+              launchId: message.launchId, attemptId: state.attemptId || null,
+              epoch: state.epoch, returnId,
+            };
+            if (returnTxnWorker === txn) returnTxnWorker = null;
+            notifyBridgeView(plannedTabId);
+            if (portClosePending) { portClosePending = false; closePortNow(); }
+            return;
+          }
           delete owner.returnUncertain;
           delete owner.returnId;
           delete owner.returnState;
+          delete owner.returnResume;
           if (returnOwners.get(plannedTabId) === owner) returnOwners.delete(plannedTabId);
           if (returnTxnWorker === txn) returnTxnWorker = null;
           notifyBridgeView(plannedTabId);
@@ -6093,6 +6210,10 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         owner.returnUncertain = true;
         owner.returnId = returnId;
         owner.returnState = prepState;
+        owner.returnResume = {
+          launchId: message.launchId, attemptId: state.attemptId || null,
+          epoch: state.epoch, returnId,
+        };
         if (returnTxnWorker === txn) returnTxnWorker = null;
         notifyBridgeView(plannedTabId);
         if (portClosePending) { portClosePending = false; closePortNow(); }
@@ -6146,6 +6267,47 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           }
           return;
         }
+        if (message.event === "bridge-reset") {
+          // WP-23: accept only the bound epoch advancing by exactly one, from
+          // this launch. A non-returnable reset revokes return authority;
+          // CONTROL_LOST first quiets the parked element without unmuting it.
+          const expectedLaunchId = nativeLaunchId || (handoff && handoff.launchId);
+          if (expectedLaunchId && message.launchId === expectedLaunchId) {
+            const helper = globalThis.EnhancedMpvBridge;
+            let accepted = null;
+            if (helper && typeof helper.acceptBridgeReset === "function") {
+              accepted = helper.acceptBridgeReset(bridgeStateCache, message, Date.now());
+            } else {
+              const epoch = Number(message.epoch);
+              const previousEpoch = Number(message.previousEpoch);
+              const cacheOk = !bridgeStateCache || bridgeStateCache.epoch === previousEpoch;
+              accepted = cacheOk && Number.isSafeInteger(epoch) &&
+                Number.isSafeInteger(previousEpoch) && epoch === previousEpoch + 1
+                ? {
+                  accepted: true, returnable: message.returnable === true, epoch,
+                  cache: {
+                    launchId: message.launchId, epoch, seq: 0, state: null, receivedAt: Date.now(),
+                  },
+                }
+                : { accepted: false };
+            }
+            if (accepted && accepted.accepted) {
+              bridgeStateCache = accepted.cache;
+              const owner = returnOwners.get(plannedTabId);
+              if (owner && message.code === "CONTROL_LOST") {
+                try {
+                  void chrome.tabs.sendMessage(plannedTabId, { type: "quietOtherMedia" },
+                    { frameId: owner.frameId }).catch(() => null);
+                } catch { /* frame already gone */ }
+              }
+              if (!accepted.returnable && owner && owner.returnUncertain !== true) {
+                forgetBrowserReturn(plannedTabId);
+              }
+              notifyBridgeView(plannedTabId);
+            }
+          }
+          return;
+        }
         // V2 replies were demultiplexed by the bridge client listener, which
         // registered first; they never settle the launch as legacy results.
         // Raw bridgeControl posts (runBridgeControl) are not client requests,
@@ -6157,13 +6319,20 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           const pending = message.requestId
             ? pendingBridgeControls.get(message.requestId) : null;
           if (pending) {
-            pendingBridgeControls.delete(message.requestId);
-            clearTimeout(pending.timer);
-            pending.resolve({
+            const result = {
               ok: message.ok === true,
               code: typeof message.code === "string" ? message.code : "NOT_CONFIRMED",
               data: message.data ?? null,
-            });
+            };
+            // WP-23: a return caller succeeds only when the native result
+            // and the local confirmation have both landed, in either order.
+            if (pending.op === "return" && pending.driverTxn && result.ok && !pending.localDone) {
+              pending.nativeResult = result;
+            } else {
+              pendingBridgeControls.delete(message.requestId);
+              clearTimeout(pending.timer);
+              pending.resolve(result);
+            }
           }
           return;
         }

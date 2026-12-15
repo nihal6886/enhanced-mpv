@@ -76,6 +76,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
   const onConnectListeners = [];
   const ports = [];
   const viewPorts = [];
+  const tabMessages = [];
   const chrome = {
     runtime: {
       id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -118,7 +119,11 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
       query: async () => [],
       get: async () => null,
       sendMessage: async (tabId, msg) => {
+        tabMessages.push({ tabId, msg });
         if (msg && msg.type === "getVideoState") return videoState;
+        if (msg && msg.type === "playbackHandoff" && msg.op === "confirmReturn") {
+          return { ok: true, code: "OK", position: null, paused: true, unmapped: [] };
+        }
         if (msg && (msg.type === "startLateSubtitleCapture" ||
             msg.type === "extendLateSubtitleCapture" || msg.type === "stopLateSubtitleCapture")) {
           return { ok: true };
@@ -168,7 +173,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
     sandbox, { filename: "token-horizon.js" });
   vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/browser-subtitles.js"), "utf8"), sandbox);
   vm.runInContext(code, sandbox, { filename: file });
-  return { bg: sandbox, chrome, ports, viewPorts, onMessageListeners };
+  return { bg: sandbox, chrome, ports, viewPorts, onMessageListeners, tabMessages };
 }
 
 const TAB = { id: 12, url: "https://www.youtube.com/watch?v=O8yWDJDyu70" };
@@ -178,6 +183,80 @@ const SNAPSHOT = {
   buffering: false, rate: 1, muted: false, volume: 0.5, aid: 1, sid: null,
   vid: 1, height: 720, seekable: true, tracks: [], choices: [],
 };
+
+function makePopupHarness(responder) {
+  const elements = new Map();
+  const sent = [];
+  const makeEl = (id) => {
+    const el = {
+      id, children: [], listeners: {}, style: {}, dataset: {},
+      classList: { _set: new Set(),
+        add: (c) => el.classList._set.add(c),
+        remove: (c) => el.classList._set.delete(c),
+        toggle: (c, on) => { if (on) el.classList._set.add(c); else el.classList._set.delete(c); },
+        contains: (c) => el.classList._set.has(c) },
+      hidden: false, disabled: false, textContent: "", value: "", checked: false,
+      firstChild: null,
+      addEventListener(type, fn) { (el.listeners[type] ||= []).push(fn); },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      appendChild(child) { el.children.push(child); el.firstChild = child; return child; },
+      removeChild(child) {
+        el.children = el.children.filter((c) => c !== child);
+        el.firstChild = el.children[0] || null;
+      },
+      focus() {},
+      click() { for (const fn of el.listeners.click || []) fn({}); },
+    };
+    return el;
+  };
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    createElement: (tag) => Object.assign(makeEl("created:" + tag), { tagName: tag.toUpperCase() }),
+    addEventListener: () => {},
+    body: makeEl("body"),
+  };
+  document.body.classList = makeEl("body-classes").classList;
+  const sandbox = {
+    document,
+    window: null,
+    chrome: {
+      tabs: { query: async () => [{ id: 12 }] },
+      storage: { sync: { get: async () => ({}), set: async () => {} },
+        session: { get: async () => ({}), set: async () => {} },
+        local: { get: async () => ({}), set: async () => {} } },
+      runtime: {
+        id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        sendMessage: async (msg) => {
+          sent.push(msg);
+          return responder ? responder(msg) : null;
+        },
+        connect: () => { throw new Error("no port in this harness"); },
+      },
+    },
+    navigator: { userAgent: "test-agent" },
+    URL, TextEncoder, setTimeout, clearTimeout, console: { log() {}, warn() {}, error() {} },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.addEventListener = () => {};
+  // popup.html ships #bridgeReturn disabled; mirror that before init binds.
+  const presetReturn = makeEl("bridgeReturn");
+  presetReturn.disabled = true;
+  elements.set("bridgeReturn", presetReturn);
+  vm.createContext(sandbox);
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "..", "..", "browser-extension", "popup.js"), "utf8"),
+    sandbox, { filename: "popup.js" });
+  return { sandbox, elements, sent, renderView: sandbox.__empBridgeRenderView };
+}
+
+async function flushPopup() {
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+}
 
 async function launchedHarness() {
   const h = createBackgroundHarness();
@@ -379,5 +458,122 @@ describe("bridge view", () => {
     assert.equal(videoRadio.checked, true,
       "rendering a caption selection never touches the video radio group");
     assert.equal(elements.get("bridgeCaption").value, "4");
+  });
+
+  it("popup return sends one return with null only for a fresh eligible owner", async () => {
+    let releaseSend;
+    const h = makePopupHarness((msg) =>
+      msg.type === "bridge:control" ? new Promise((r) => { releaseSend = r; }) : null);
+    await flushPopup();
+    const ret = h.elements.get("bridgeReturn");
+    assert.equal(ret.disabled, true, "initially disabled before any eligible view");
+    h.renderView({
+      connected: true, code: "OK", ageMs: 0, return2: true, returnUncertain: false,
+      state: { ...SNAPSHOT, phase: "playing", revision: 7 },
+    });
+    assert.equal(ret.disabled, false);
+    assert.equal(ret.textContent, "Back to browser");
+    ret.click();
+    await flushPopup();
+    const controls = h.sent.filter((m) => m.type === "bridge:control");
+    assert.equal(controls.length, 1, "exactly one return control");
+    assert.equal(controls[0].op, "return");
+    assert.equal(controls[0].value, null);
+    assert.equal(controls[0].revision, 7);
+    assert.equal(controls[0].tabId, 12);
+    assert.equal("resume" in controls[0], false);
+    ret.click();
+    await flushPopup();
+    assert.equal(h.sent.filter((m) => m.type === "bridge:control").length, 1,
+      "duplicate clicks while pending send nothing");
+    releaseSend({ ok: true, code: "OK", data: { state: { ...SNAPSHOT, phase: "playing", revision: 8 } } });
+    await flushPopup();
+  });
+
+  it("pending, unsupported, stale and revoked views disable popup return", async () => {
+    let releaseSend;
+    const h = makePopupHarness((msg) =>
+      msg.type === "bridge:control" ? new Promise((r) => { releaseSend = r; }) : null);
+    await flushPopup();
+    const ret = h.elements.get("bridgeReturn");
+    const eligible = {
+      connected: true, code: "OK", ageMs: 0, return2: true, returnUncertain: false,
+      state: { ...SNAPSHOT, phase: "playing", revision: 3 },
+    };
+    h.renderView(eligible);
+    assert.equal(ret.disabled, false);
+    ret.click();
+    await flushPopup();
+    h.renderView(eligible);
+    assert.equal(ret.disabled, true, "pending control disables return");
+    releaseSend({ ok: true, code: "OK", data: { state: eligible.state } });
+    await flushPopup();
+    h.renderView({ ...eligible, return2: false });
+    assert.equal(ret.disabled, true, "unsupported (no return2) disables return");
+    h.renderView({ ...eligible, code: "STATE_UNAVAILABLE" });
+    assert.equal(ret.disabled, true, "stale view disables return");
+    h.renderView({ connected: false, code: "STATE_UNAVAILABLE", state: null, return2: true });
+    assert.equal(ret.disabled, true, "revoked/disconnected view disables return");
+  });
+
+  it("reopening an uncertain popup confirms locally once and rejects stale takeover", async () => {
+    const resume = {
+      launchId: "planned-test-1", attemptId: "att-1", epoch: 1, returnId: "return-1",
+    };
+    const popup = makePopupHarness(() => ({ ok: true, code: "OK", data: { state: null } }));
+    await flushPopup();
+    popup.renderView({
+      connected: false, code: "STATE_UNAVAILABLE", state: null,
+      return2: true, returnUncertain: true, resume,
+    });
+    const ret = popup.elements.get("bridgeReturn");
+    assert.equal(ret.disabled, false, "Resume here wins without a live snapshot");
+    assert.equal(ret.textContent, "Resume here");
+    assert.equal(popup.elements.get("bridgeToggle").disabled, true,
+      "other player controls are disabled while uncertain");
+    ret.click();
+    await flushPopup();
+    const controls = popup.sent.filter((m) => m.type === "bridge:control");
+    assert.equal(controls.length, 1);
+    assert.equal(controls[0].op, "return");
+    assert.equal(controls[0].value, null);
+    assert.equal("revision" in controls[0], false, "takeover carries no revision");
+    assert.deepEqual({ ...controls[0].resume }, resume);
+    ret.click();
+    await flushPopup();
+    assert.equal(popup.sent.filter((m) => m.type === "bridge:control").length, 1,
+      "the takeover confirms locally exactly once");
+
+    // Worker side: exact resume identity confirms; stale takeover is refused
+    // and never falls through to native dispatch.
+    const h = await launchedHarness();
+    const owner = h.bg.beginHandoff(12, 0, "https://media.example.test/movie.mp4");
+    owner.release("finish");
+    owner.returnUncertain = true;
+    owner.returnResume = { ...resume };
+    owner.returnState = { position: 30 };
+    const sender = {
+      id: h.chrome.runtime.id,
+      url: h.chrome.runtime.getURL("popup.html"),
+    };
+    const drive = (resumeValue) => new Promise((resolve) => {
+      h.onMessageListeners[0]({
+        type: "bridge:control", tabId: 12, requestId: "takeover-1",
+        op: "return", value: null, resume: resumeValue,
+      }, sender, resolve);
+    });
+    const confirmsBefore = h.tabMessages.filter((m) => m.msg.op === "confirmReturn").length;
+    const stale = await drive({ ...resume, returnId: "return-99" });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.code, "BAD_MESSAGE", "stale takeover is rejected");
+    assert.equal(h.tabMessages.filter((m) => m.msg.op === "confirmReturn").length, confirmsBefore,
+      "stale takeover never reaches the page");
+    assert.equal(h.ports[0].posted.some((m) => m.action === "bridgeControl"), false,
+      "takeover never falls through to native dispatch");
+    const matched = await drive(resume);
+    assert.equal(matched.ok, true);
+    assert.equal(h.tabMessages.filter((m) => m.msg.op === "confirmReturn").length, confirmsBefore + 1);
+    const again = await drive(resume);
+    assert.equal(again.ok, false, "a second takeover finds no retained transaction");
   });
 });

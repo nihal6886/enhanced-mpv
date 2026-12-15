@@ -950,6 +950,9 @@ bindList($("subs"));
   let viewTabId = null;
   let viewState = null;
   let pendingControl = false;
+  let savedReturn2 = false;
+  let savedReturnUncertain = false;
+  let savedResume = null;
   const byId = (id) => document.getElementById(id);
 
   function setNotice(text) {
@@ -970,16 +973,49 @@ bindList($("subs"));
   }
 
   function renderView(view) {
-    const connected = Boolean(view && view.connected && view.state);
+    // WP-23: preserve return flags across local redraws that omit them.
+    if (view && Object.prototype.hasOwnProperty.call(view, "return2")) {
+      savedReturn2 = view.return2 === true;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "returnUncertain")) {
+      savedReturnUncertain = view.returnUncertain === true;
+      if (!savedReturnUncertain) savedResume = null;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "resume")) {
+      savedResume = view.resume || null;
+    }
+    const uncertain = savedReturnUncertain && savedResume;
+    const connected = Boolean(view && view.connected && view.state) || Boolean(uncertain);
     document.body.classList.toggle("bridge-active", connected);
     section.hidden = !connected;
     if (!connected) {
+      const ret = byId("bridgeReturn");
+      if (ret) {
+        ret.disabled = true;
+        ret.textContent = "Back to browser";
+      }
       setNotice(view && view.code === "STATE_UNAVAILABLE" ? "Player state unavailable" : "");
+      return;
+    }
+    if (!view.state) {
+      // WP-23: Resume here wins even without a live native snapshot.
+      viewState = null;
+      for (const id of ["bridgeToggle", "bridgeSeek", "bridgeVolume", "bridgeMute",
+        "bridgeRate", "bridgeAudio", "bridgeCaption", "bridgeQuality"]) {
+        const el = byId(id);
+        if (el) el.disabled = true;
+      }
+      const ret = byId("bridgeReturn");
+      if (ret) {
+        ret.disabled = pendingControl;
+        ret.textContent = "Resume here";
+      }
+      setNotice("Back to browser needs your attention");
       return;
     }
     viewState = view.state;
     const state = view.state;
-    const disabled = pendingControl || view.code === "STATE_UNAVAILABLE";
+    const disabled = pendingControl || view.code === "STATE_UNAVAILABLE" || Boolean(uncertain);
     const toggle = byId("bridgeToggle");
     if (toggle) {
       toggle.textContent = state.paused ? "Play" : "Pause";
@@ -1027,8 +1063,21 @@ bindList($("subs"));
       if (el) el.disabled = disabled;
     }
     const ret = byId("bridgeReturn");
-    if (ret) ret.disabled = true; // return affordances stay disabled until WP-22 return2
-    setNotice(disabled && !pendingControl ? "Player state unavailable" : "");
+    if (ret) {
+      if (uncertain) {
+        ret.disabled = pendingControl;
+        ret.textContent = "Resume here";
+      } else if (savedReturn2 && view.code !== "STATE_UNAVAILABLE" &&
+          state.phase === "playing" && !pendingControl) {
+        ret.disabled = false;
+        ret.textContent = "Back to browser";
+      } else {
+        ret.disabled = true;
+        ret.textContent = "Back to browser";
+      }
+    }
+    setNotice(uncertain ? "Back to browser needs your attention"
+      : disabled && !pendingControl ? "Player state unavailable" : "");
   }
 
   async function sendControl(op, value) {
@@ -1051,6 +1100,41 @@ bindList($("subs"));
       }
       setNotice(res && res.code === "STATE_UNAVAILABLE"
         ? "Player state unavailable" : "Control not confirmed");
+    } catch {
+      setNotice("Control unavailable");
+    }
+    pendingControl = false;
+    if (viewState) renderView({ connected: true, state: viewState, code: "OK" });
+  }
+
+  async function sendReturnControl() {
+    if (pendingControl || viewTabId == null) return;
+    const resume = savedReturnUncertain ? savedResume : null;
+    if (!resume && !viewState) return;
+    pendingControl = true;
+    if (viewState) renderView({ connected: true, state: viewState, code: "OK" });
+    const base = {
+      type: "bridge:control",
+      tabId: viewTabId,
+      requestId: "ctl-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6),
+      op: "return",
+      value: null,
+    };
+    // WP-23: takeover echoes only the resume identity; a normal return
+    // carries the current revision and never a resume field.
+    const msg = resume ? { ...base, resume } : { ...base, revision: Number(viewState.revision) || 0 };
+    try {
+      const res = await chrome.runtime.sendMessage(msg);
+      if (res && res.ok === true) {
+        savedReturnUncertain = false;
+        savedResume = null;
+        pendingControl = false;
+        if (viewState) renderView({ connected: true, state: viewState, code: "OK" });
+        else renderView({ connected: false, code: "STATE_UNAVAILABLE" });
+        return;
+      }
+      setNotice(res && res.code === "RETURN_UNCERTAIN"
+        ? "Back to browser needs your attention" : "Control not confirmed");
     } catch {
       setNotice("Control unavailable");
     }
@@ -1090,6 +1174,10 @@ bindList($("subs"));
   const quality = byId("bridgeQuality");
   if (quality) quality.addEventListener("change", () => {
     void sendControl("quality", Number(quality.value));
+  });
+  const ret = byId("bridgeReturn");
+  if (ret) ret.addEventListener("click", () => {
+    void sendReturnControl();
   });
   const back = byId("bridgeBack");
   if (back) back.addEventListener("click", () => {
