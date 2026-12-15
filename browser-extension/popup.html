@@ -1514,17 +1514,22 @@
       transform: translate(-1px, -2px) rotate(calc(var(--tilt) * -1)) scale(1.12);
     }
 
-    .folder-glyph { --tilt: -3deg; --s: 0; }
-    #linkStatus { transform-origin: right center; --tilt: 0deg; --s: 1; }
-    #count.badge { --tilt: 0deg; --s: 2; }
-    .card strong::after { --tilt: 0deg; --s: 3; }
-    .card + .card strong::after { --tilt: 0deg; --s: 4; }
-    .folder-glyph, #linkStatus, #count.badge, .card strong::after {
-      transform: rotate(var(--tilt, 0deg));
-      animation: empv-slap 320ms var(--out) backwards;
-      animation-delay: calc(90ms + var(--s, 0) * 35ms);
+    @keyframes empv-snap { from { opacity: 0; transform: translateX(8px) scale(0.94); } }
+    @keyframes empv-fade-slide { from { opacity: 0; transform: translateX(6px); } }
+
+    .folder-glyph {
+      --tilt: -3deg;
+      transform: rotate(var(--tilt));
+      animation: empv-slap 320ms var(--out) 90ms backwards;
     }
-    #count.badge, .card strong::after { --slam-scale: 1.35; transform-origin: right center; }
+    #linkStatus, #count.badge, .card strong::after {
+      transform: rotate(0deg);
+      transform-origin: right center;
+    }
+    #linkStatus { animation: empv-snap 260ms var(--out) 125ms backwards; }
+    #count.badge { animation: empv-pop 260ms var(--out) 160ms backwards; }
+    .card strong::after { animation: empv-fade-slide 220ms var(--out) 195ms backwards; }
+    .card + .card strong::after { animation-delay: 230ms; }
     .folder-glyph:hover { transform: translate(-1px, -1px) rotate(calc(var(--tilt) * -1)) scale(1.08); box-shadow: 2px 2px 0 var(--empv-outline); }
     .folder-glyph:active { transform: translate(1px, 1px) rotate(0deg) scale(0.96); box-shadow: none; }
 
