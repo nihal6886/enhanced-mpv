@@ -16,6 +16,8 @@ const REQUIRED_SCRIPTS = [
   "scripts/loading-screen.lua",
   "scripts/enhanced-mpv.lua",
   "scripts/performance-governor.lua",
+  "scripts/script-modules/playback-handoff.lua",
+  "scripts/script-modules/bridge-ready.lua",
 ];
 // Script options the host and the scripts read at runtime.
 const REQUIRED_OPTS = [

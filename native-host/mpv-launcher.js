@@ -150,7 +150,16 @@ function downloadBuffer(url, headers, timeoutMs, redirects = 0) {
         return;
       }
       const chunks = [];
-      res.on("data", (c) => chunks.push(c));
+      let total = 0;
+      res.on("data", (c) => {
+        total += c.length;
+        if (total > 2 * 1024 * 1024) {
+          req.destroy();
+          reject(new Error("subtitle response too large"));
+          return;
+        }
+        chunks.push(c);
+      });
       res.on("end", () => resolve(Buffer.concat(chunks)));
     });
     req.on("timeout", () => {
@@ -480,6 +489,13 @@ function appendLaunchLog(text) {
 }
 
 function publicCommand(mpvBin, args) {
+  // Sensitive URL arguments keep only their path shape: query strings and
+  // fragments (where signed tokens live) never reach logs or copy output.
+  const stripUrlQuery = (value) => {
+    if (!/^[a-z][a-z\d+.-]*:\/\//i.test(value)) return value;
+    const cut = value.search(/[?#]/);
+    return cut > 0 ? value.slice(0, cut) : value;
+  };
   return [mpvBin].concat(args.map((a) => {
     if (typeof a !== "string") return a;
     const lower = a.toLowerCase();
@@ -491,7 +507,9 @@ function publicCommand(mpvBin, args) {
     if (lower.startsWith("--demuxer-lavf-o=headers=")) {
       return a.replace(/=headers=.*/, "=headers=<redacted>");
     }
-    return a;
+    const eq = a.indexOf("=");
+    if (a.startsWith("--") && eq > 2) return a.slice(0, eq + 1) + stripUrlQuery(a.slice(eq + 1));
+    return stripUrlQuery(a);
   }));
 }
 

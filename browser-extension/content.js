@@ -14,6 +14,16 @@ let speculativeTimer = null;
 let relayFeeder = null;
 let handoffOwner = null;
 let returnOwner = null;
+// Isolated-world document identity (WP-04): generated once here in the
+// isolated world (never MAIN), route increments on every empv-route.
+const empvDocId = (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function")
+  ? globalThis.crypto.randomUUID()
+  : "doc-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+let empvRoute = 1;
+let relayAttemptId = null;
+function empvIdentity() {
+  return { doc: empvDocId, route: empvRoute };
+}
 
 function releaseFeeder(owner) {
   if (!owner) return;
@@ -25,6 +35,7 @@ function releaseFeeder(owner) {
 function forgetReturn() {
   returnOwner?.events.abort();
   returnOwner = null;
+  if (typeof removeBridgeStrip === "function") removeBridgeStrip();
 }
 
 async function returnPlayback(msg) {
@@ -72,6 +83,321 @@ async function returnPlayback(msg) {
     }
     return { ok: false };
   } finally { clearTimeout(timer); owner.returning = false; }
+}
+
+// WP-22: reversible V2 return. prepare snapshots the parked values and the
+// desired selections without mutating the element; apply mutes first, seeks
+// only past 80 ms of drift, sets rate/volume, maps only unique-language
+// caption/audio tracks, then leaves a paused return paused or plays and
+// awaits the first frame (3000 ms abort, parked values restored on failure).
+// abort restores the parked snapshot; confirm (only after the host confirms
+// the mpv exit) restores the target mute, releases a feeder and forgets the
+// owner. An uncertain finish never reaches confirm: the element stays muted
+// until the explicit Resume here action sends confirmReturn locally.
+function returnReply(ok, code, position, paused, unmapped) {
+  return {
+    ok, code,
+    position: Number.isFinite(position) ? position : null,
+    paused: paused === true,
+    unmapped: Array.isArray(unmapped) ? unmapped : [],
+  };
+}
+
+function restoreParkedValues(owner, parked) {
+  const v = owner.v;
+  try { v.playbackRate = parked.rate; } catch { /* element gone */ }
+  try { v.volume = parked.volume; } catch { /* element gone */ }
+  for (const entry of parked.captionModes || []) {
+    try { entry.track.mode = entry.mode; } catch { /* track gone */ }
+  }
+  for (const entry of parked.audioEnabled || []) {
+    try { entry.track.enabled = entry.enabled; } catch { /* track gone */ }
+  }
+  if (parked.feeding) {
+    relayFeeder = owner;
+    owner.feeding = true;
+    owner.muteOwned = !parked.muted;
+    try { v.muted = true; } catch { /* element gone */ }
+    if (typeof v.play === "function") void v.play().catch(() => {});
+  } else {
+    try { v.muted = parked.muted; } catch { /* element gone */ }
+    if (parked.paused && typeof v.pause === "function") {
+      try { v.pause(); } catch { /* element gone */ }
+    }
+    if (Number.isFinite(parked.position)) {
+      try { v.currentTime = parked.position; } catch { /* element gone */ }
+      owner.stop = parked.position;
+    }
+  }
+}
+
+function parkedSnapshot(owner) {
+  const v = owner.v;
+  return {
+    position: v.currentTime,
+    paused: v.paused,
+    muted: v.muted,
+    volume: v.volume,
+    rate: v.playbackRate,
+    feeding: owner.feeding === true,
+    captionModes: Array.from(v.textTracks || []).map((track) => ({ track, mode: track.mode })),
+    audioEnabled: Array.from(v.audioTracks || []).map((track) => ({ track, enabled: track.enabled })),
+  };
+}
+
+function prepareReturn(msg) {
+  const owner = returnOwner;
+  const refused = (code, position) => returnReply(false, code,
+    Number.isFinite(position) ? position : null, owner ? owner.v.paused : false, []);
+  if (!owner || owner.id !== msg.id || owner.returning || owner.interrupted) {
+    return refused("RETURN_REFUSED", null);
+  }
+  if (typeof msg.returnId !== "string" || !msg.returnId) return refused("RETURN_REFUSED", null);
+  if (owner.returnTxn && owner.returnTxn.returnId !== msg.returnId) {
+    return refused("RETURN_REFUSED", null);
+  }
+  if (msg.doc && msg.doc !== empvDocId) return refused("RETURN_REFUSED", null);
+  if (Number.isInteger(msg.route) && msg.route !== empvRoute) return refused("RETURN_REFUSED", null);
+  const v = owner.v;
+  const feeder = owner.feeding === true;
+  const current = v.isConnected && (v.currentSrc || v.src) === owner.src && location.href === owner.href;
+  if (!current || v.mediaKeys || v.ended || v.seeking || v.volume !== owner.volume ||
+      (!feeder && (!v.paused || v.muted !== owner.muted || v.currentTime !== owner.stop))) {
+    return refused("RETURN_REFUSED", v.currentTime);
+  }
+  const state = msg.state && typeof msg.state === "object" ? msg.state : {};
+  const target = Number(state.position);
+  if (!Number.isFinite(target) || target < 0) return refused("OUT_OF_RANGE", null);
+  if (!Array.from({ length: v.seekable?.length || 0 }, (_, i) =>
+    target >= v.seekable.start(i) && target <= v.seekable.end(i)).some(Boolean)) {
+    return refused("OUT_OF_RANGE", v.currentTime);
+  }
+  const tracks = Array.isArray(state.tracks) ? state.tracks : [];
+  const metaOf = (kind, id) => tracks.find((t) => t.kind === kind && t.id === id) || null;
+  const unmapped = [];
+  let audioTrack = null;
+  if (state.aid != null) {
+    const meta = metaOf("audio", state.aid);
+    const list = v.audioTracks ? Array.from(v.audioTracks) : [];
+    if (meta && meta.language && meta.language !== "und") {
+      const matches = list.filter((t) => t.language === meta.language);
+      if (matches.length === 1) audioTrack = matches[0];
+    }
+    if (!audioTrack) unmapped.push("audio");
+  }
+  const captionOff = state.sid == null;
+  let captionTrack = null;
+  if (!captionOff) {
+    const meta = metaOf("sub", state.sid);
+    const list = (v.textTracks ? Array.from(v.textTracks) : [])
+      .filter((t) => t.kind === "subtitles" || t.kind === "captions");
+    if (meta) {
+      const matches = list.filter((t) => t.language === meta.language);
+      if (matches.length === 1) captionTrack = matches[0];
+    }
+    if (!captionTrack) unmapped.push("caption");
+  }
+  // No public quality selector exists: never guess or touch hidden APIs.
+  if (state.vid != null) unmapped.push("quality");
+  owner.returnTxn = {
+    returnId: msg.returnId,
+    target,
+    desiredPaused: state.paused === true,
+    rate: Number.isFinite(Number(state.rate)) && Number(state.rate) > 0 ? Number(state.rate) : owner.rate,
+    volume: Number.isFinite(Number(state.volume))
+      ? Math.min(1, Math.max(0, Number(state.volume))) : owner.volume,
+    feeder,
+    audioTrack,
+    captionTrack,
+    captionOff,
+    unmapped,
+    parked: null,
+  };
+  return returnReply(true, "OK", target, state.paused === true, unmapped);
+}
+
+async function applyReturn(msg) {
+  const owner = returnOwner;
+  if (!owner || owner.id !== msg.id || owner.returning || owner.interrupted || !owner.returnTxn ||
+      (typeof msg.returnId === "string" && msg.returnId && owner.returnTxn.returnId !== msg.returnId)) {
+    return returnReply(false, "RETURN_REFUSED", null, owner ? owner.v.paused : false,
+      owner?.returnTxn?.unmapped || []);
+  }
+  const v = owner.v;
+  const txn = owner.returnTxn;
+  const gen = (owner.returnGen = (owner.returnGen || 0) + 1);
+  const sameOwner = () => returnOwner === owner && owner.returnGen === gen && v.isConnected &&
+    (v.currentSrc || v.src) === owner.src && location.href === owner.href && !v.mediaKeys && !v.ended;
+  if (!sameOwner()) return returnReply(false, "RETURN_REFUSED", null, v.paused, txn.unmapped);
+  owner.returning = true;
+  const parked = parkedSnapshot(owner);
+  txn.parked = parked;
+  const deadlineAt = Date.now() + 3000;
+  const waitFor = async (predicate) => {
+    while (Date.now() < deadlineAt) {
+      if (!sameOwner() || owner.returnGen !== gen) return false;
+      if (predicate()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return predicate();
+  };
+  try {
+    v.muted = true;
+    if (Number.isFinite(txn.rate) && txn.rate > 0) v.playbackRate = txn.rate;
+    if (Number.isFinite(txn.volume)) v.volume = txn.volume;
+    if (Math.abs(v.currentTime - txn.target) > 0.08) {
+      v.currentTime = txn.target;
+      const settled = await waitFor(() => !v.seeking && Math.abs(v.currentTime - txn.target) <= 0.45);
+      if (!settled) throw new Error("Browser seek did not settle");
+    }
+    if (txn.captionOff) {
+      for (const track of Array.from(v.textTracks || [])) {
+        try { track.mode = "disabled"; } catch { /* track gone */ }
+      }
+    } else if (txn.captionTrack) {
+      for (const track of Array.from(v.textTracks || [])) {
+        try { track.mode = track === txn.captionTrack ? "showing" : "disabled"; } catch { /* track gone */ }
+      }
+    }
+    if (txn.audioTrack) {
+      for (const track of Array.from(v.audioTracks || [])) {
+        try { track.enabled = track === txn.audioTrack; } catch { /* track gone */ }
+      }
+    }
+    if (txn.desiredPaused) {
+      if (!v.paused) v.pause();
+      const settled = await waitFor(() => v.paused === true && !v.seeking &&
+        Math.abs(v.currentTime - txn.target) <= 0.45);
+      if (!settled) throw new Error("Paused return did not settle");
+    } else {
+      let playFailed = false;
+      Promise.resolve(v.play()).catch(() => { playFailed = true; });
+      const played = await waitFor(() => v.paused === false || playFailed);
+      if (playFailed || !played) throw new Error("Browser play did not start");
+      let frameTime = null;
+      if (typeof v.requestVideoFrameCallback === "function") {
+        frameTime = await new Promise((resolve) => {
+          let done = false;
+          const timer = setTimeout(() => {
+            if (!done) { done = true; resolve(null); }
+          }, Math.max(0, deadlineAt - Date.now()));
+          try {
+            v.requestVideoFrameCallback((_now, meta) => {
+              if (!done) {
+                done = true;
+                clearTimeout(timer);
+                resolve(meta && Number.isFinite(meta.mediaTime) ? meta.mediaTime : v.currentTime);
+              }
+            });
+          } catch {
+            clearTimeout(timer);
+            resolve(null);
+          }
+        });
+        if (frameTime == null || owner.returnGen !== gen) {
+          const advancing = await waitFor(() => v.currentTime > txn.target + 0.001);
+          if (!advancing) throw new Error("No first video frame");
+          frameTime = v.currentTime;
+        }
+      } else {
+        const advancing = await waitFor(() => v.currentTime > txn.target + 0.001);
+        if (!advancing) throw new Error("No advancing timeupdate");
+        frameTime = v.currentTime;
+      }
+      const observed = Number.isFinite(frameTime) ? frameTime : v.currentTime;
+      if (Math.abs(observed - txn.target) > 0.45) throw new Error("Browser position drift");
+    }
+    if (!sameOwner() || v.muted !== true) throw new Error("Return lost ownership or mute");
+    if (txn.desiredPaused && v.paused !== true) throw new Error("Paused return resumed");
+    if (!txn.desiredPaused && v.paused !== false) throw new Error("Playing return stayed paused");
+    return returnReply(true, "OK", v.currentTime, v.paused, txn.unmapped);
+  } catch {
+    if (returnOwner === owner && owner.returnGen === gen) {
+      restoreParkedValues(owner, parked);
+      // Let the restore's queued media events dispatch under the returning
+      // guard instead of tripping the interruption listener afterwards.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    return returnReply(false, "RETURN_REFUSED",
+      Number.isFinite(v.currentTime) ? v.currentTime : null, v.paused, txn.unmapped);
+  } finally {
+    if (owner.returnGen === gen) owner.returning = false;
+  }
+}
+
+async function abortReturn(msg) {
+  const owner = returnOwner;
+  if (!owner || owner.id !== msg.id) {
+    return returnReply(false, "RETURN_REFUSED", null, false, []);
+  }
+  if (msg.doc && msg.doc !== empvDocId) return returnReply(false, "RETURN_REFUSED", null, false, []);
+  if (Number.isInteger(msg.route) && msg.route !== empvRoute) {
+    return returnReply(false, "RETURN_REFUSED", null, false, []);
+  }
+  const txn = owner.returnTxn;
+  if (typeof msg.returnId === "string" && msg.returnId && txn && txn.returnId !== msg.returnId) {
+    return returnReply(false, "RETURN_REFUSED", owner.v.currentTime, owner.v.paused, txn.unmapped);
+  }
+  owner.returnGen = (owner.returnGen || 0) + 1;
+  // Our own restore writes (seek, rate, volume) must not trip the
+  // interruption listener; returning guards them exactly as in apply.
+  owner.returning = true;
+  const unmapped = txn ? txn.unmapped : [];
+  if (txn && txn.parked) {
+    restoreParkedValues(owner, txn.parked);
+  } else {
+    const v = owner.v;
+    try { v.playbackRate = owner.rate; } catch { /* element gone */ }
+    try { v.volume = owner.volume; } catch { /* element gone */ }
+    if (owner.feeding) {
+      relayFeeder = owner;
+      try { v.muted = true; } catch { /* element gone */ }
+    } else {
+      try { v.muted = owner.muted; } catch { /* element gone */ }
+      if (owner.paused && typeof v.pause === "function") {
+        try { v.pause(); } catch { /* element gone */ }
+      }
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  owner.returnTxn = null;
+  owner.returning = false;
+  return returnReply(true, "OK", owner.v.currentTime, owner.v.paused, unmapped);
+}
+
+function confirmReturn(msg) {
+  const owner = returnOwner;
+  if (!owner || owner.id !== msg.id) {
+    return returnReply(false, "RETURN_REFUSED", null, false, []);
+  }
+  if (msg.doc && msg.doc !== empvDocId) return returnReply(false, "RETURN_REFUSED", null, false, []);
+  if (Number.isInteger(msg.route) && msg.route !== empvRoute) {
+    return returnReply(false, "RETURN_REFUSED", null, false, []);
+  }
+  const txn = owner.returnTxn;
+  if (typeof msg.returnId === "string" && msg.returnId && txn && txn.returnId !== msg.returnId) {
+    return returnReply(false, "RETURN_REFUSED", owner.v.currentTime, owner.v.paused, txn.unmapped);
+  }
+  const v = owner.v;
+  if (owner.feeding) releaseFeeder(owner);
+  try { v.muted = owner.muted; } catch { /* element gone */ }
+  const reply = returnReply(true, "OK", v.currentTime, v.paused, []);
+  forgetReturn();
+  return reply;
+}
+
+async function returnTxnOp(msg) {
+  if (msg.doc && msg.doc !== empvDocId) {
+    return returnReply(false, "RETURN_REFUSED", null, false, []);
+  }
+  if (Number.isInteger(msg.route) && msg.route !== empvRoute) {
+    return returnReply(false, "RETURN_REFUSED", null, false, []);
+  }
+  if (msg.op === "prepareReturn") return prepareReturn(msg);
+  if (msg.op === "applyReturn") return applyReturn(msg);
+  if (msg.op === "abortReturn") return abortReturn(msg);
+  if (msg.op === "confirmReturn") return confirmReturn(msg);
+  return returnReply(false, "RETURN_REFUSED", null, false, []);
 }
 
 function showingCaption(video) {
@@ -431,16 +757,28 @@ document.addEventListener("__empv_mse_clock_changed", () => {
   const owner = handoffOwner || relayFeeder;
   if (owner) {
     owner.interrupted = true;
-    safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id });
+    safeRuntimeSendMessage({ type: "cancelPlaybackHandoff", id: owner.id, reason: "clock" });
   }
 });
 document.addEventListener("__empv_mse_chunk", (event) => {
   try {
     const detail = JSON.parse(String(event.detail || "{}"));
     if (!detail || typeof detail.dataBase64 !== "string" || !detail.dataBase64) return;
+    if (relayAttemptId && detail.attemptId !== relayAttemptId) return;
+    const sliceBytes = globalThis.__empvRelaySliceBytes || (globalThis.__empvRelaySliceBytes = new Map());
+    const approxBytes = Math.floor(detail.dataBase64.length * 3 / 4);
+    if ((globalThis.__empvRelayQueuedBytes || 0) + approxBytes > 8 * 1024 * 1024) return;
+    globalThis.__empvRelayQueuedBytes = (globalThis.__empvRelayQueuedBytes || 0) + approxBytes;
+    const sliceKey = detail.kind + ":" + detail.append + ":" + detail.index;
+    sliceBytes.set(sliceKey, approxBytes);
     safeRuntimeSendMessage({
       type: "mseChunk",
+      ...empvIdentity(),
+      attemptId: relayAttemptId,
       kind: detail.kind === "audio" ? "audio" : "video",
+      append: detail.append,
+      index: detail.index,
+      count: detail.count,
       dataBase64: detail.dataBase64,
     });
   } catch {
@@ -635,7 +973,7 @@ function postLateSubtitleCapture(watch) {
     })).filter((track) => track.src && /^(subtitles|captions)$/.test(track.kind)).slice(0, 20);
     const playerGraphs = await requestPlayerGraphs();
     if (watch !== lateSubtitleCapture || capture.route !== titleRoute || capture.url !== location.href) return;
-    safeRuntimeSendMessage({ type: "lateSubtitleCapture", watchId: watch.id, capture, tracks, playerGraphs });
+    safeRuntimeSendMessage({ type: "lateSubtitleCapture", ...empvIdentity(), watchId: watch.id, capture, tracks, playerGraphs });
   }, 35);
 }
 
@@ -700,13 +1038,6 @@ function startLateSubtitleCapture(watchId, durationMs) {
   void hookRequest("lateSubsStart");
   postLateSubtitleCapture(watch);
   return true;
-}
-
-async function pauseAllMedia() {
-  await hookRequest("pause");
-  for (const v of deepVideos()) {
-    try { v.pause(); } catch { /* ignore */ }
-  }
 }
 
 // Resume only from a real mid-playback position: > 3 s in, a finite duration
@@ -971,8 +1302,9 @@ async function collect() {
     ? titleForMedia(titlePlayer, capture.url, titlePlayers.length === 1) : "";
   return {
     type: "tracks",
+    ...empvIdentity(),
     capture,
-    page: { title: normalizeMediaTitle(document.title), url: capture.url, referer: document.referrer, userAgent: navigator.userAgent },
+    page: { title: normalizeMediaTitle(document.title), url: capture.url, referer: document.referrer, userAgent: navigator.userAgent, visible: document.visibilityState === "visible" },
     mediaTitle: { title, src: titlePlayer?.src || "", solePlayer: titlePlayers.length === 1, engine: titlePlayer?.engine },
     videos,
     tracks,
@@ -1009,6 +1341,7 @@ document.addEventListener(HOOK_MEDIA, (event) => {
     if (capture.route !== titleRoute || capture.url !== location.href) return;
     return safeRuntimeSendMessage({
       type: "mediaObserved",
+      ...empvIdentity(),
       capture,
       url: observation.url || "",
       kind: observation.kind,
@@ -1025,6 +1358,8 @@ function refreshMediaRoute() {
   stopLateSubtitleCapture(null, true);
   titleRouteUrl = url;
   titleRoute += 1;
+  empvRoute += 1;
+  relayAttemptId = null;
   previousMediaSrc = lastMediaSrc;
   lastMediaSrc = "";
   routeStartTime = performance.now();
@@ -1034,7 +1369,7 @@ function refreshMediaRoute() {
   forgetReturn();
   clearTimeout(speculativeTimer);
   speculativeTimer = null;
-  safeRuntimeSendMessage({ type: "spaNavigate", url, capture: mediaCapture() });
+  safeRuntimeSendMessage({ type: "spaNavigate", ...empvIdentity(), url, capture: mediaCapture() });
   scheduleSpeculativeScan();
 }
 window.addEventListener("empv-route", refreshMediaRoute);
@@ -1092,13 +1427,136 @@ document.addEventListener("visibilitychange", observeVideos);
 // returns `true` synchronously. An async listener returns a Promise, so the
 // async branches below run inside an IIFE and the synchronous `return true`
 // keeps the port open until sendResponse is called.
+// WP-21: one logical bridge mirror, kept separate from nowPlaying. Mirrored
+// state is display-only here — ticks never write currentTime on the element.
+let bridgeMirrorState = null;
+let bridgeStrip = null;
+let bridgeReturn2 = false;
+let bridgeReturnUncertain = false;
+
+function removeBridgeStrip() {
+  if (bridgeStrip) {
+    try { bridgeStrip.host.remove(); } catch { /* already gone */ }
+    bridgeStrip = null;
+  }
+  bridgeMirrorState = null;
+  bridgeReturn2 = false;
+  bridgeReturnUncertain = false;
+}
+
+function sendBridgeIntent(op, value) {
+  const owner = returnOwner || handoffOwner;
+  const state = bridgeMirrorState;
+  if (!owner || !state) return;
+  safeRuntimeSendMessage({
+    type: "bridgeIntent", doc: empvDocId, route: empvRoute, id: owner.id,
+    revision: Number.isSafeInteger(Number(state.revision)) ? Number(state.revision) : 0,
+    op, value,
+    requestId: "intent-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6),
+  });
+}
+
+function ensureBridgeStrip(owner) {
+  if (bridgeStrip && bridgeStrip.owner === owner) return bridgeStrip;
+  removeBridgeStrip();
+  try {
+    const host = document.createElement("div");
+    host.setAttribute("data-empv-bridge-strip", "");
+    host.hidden = true;
+    const root = typeof host.attachShadow === "function"
+      ? host.attachShadow({ mode: "open" }) : host;
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.textContent = "Pause";
+    toggle.setAttribute("aria-label", "Toggle playback in Enhanced MPV");
+    const seek = document.createElement("input");
+    seek.type = "range";
+    seek.min = "0";
+    seek.max = "1000";
+    seek.setAttribute("aria-label", "Seek in Enhanced MPV");
+    const ret = document.createElement("button");
+    ret.type = "button";
+    ret.textContent = "Back to browser";
+    ret.disabled = true; // return affordances stay disabled until WP-22 return2
+    toggle.addEventListener("click", () => {
+      if (bridgeMirrorState) sendBridgeIntent("pause", bridgeMirrorState.paused !== true);
+    });
+    ret.addEventListener("click", () => {
+      if (bridgeReturn2 || bridgeReturnUncertain) sendBridgeIntent("return", null);
+    });
+    seek.addEventListener("change", () => {
+      const state = bridgeMirrorState;
+      if (!state || !Number.isFinite(Number(state.duration))) return;
+      sendBridgeIntent("position", (Number(seek.value) / 1000) * Number(state.duration));
+    });
+    root.append(toggle, seek, ret);
+    (owner.v.parentNode || document.body).insertBefore(host, owner.v.nextSibling);
+    const show = () => { host.hidden = false; };
+    const hide = () => { host.hidden = true; };
+    owner.v.addEventListener("mouseenter", show);
+    owner.v.addEventListener("focusin", show);
+    owner.v.addEventListener("mouseleave", hide);
+    owner.v.addEventListener("focusout", hide);
+    bridgeStrip = { host, owner, toggle, seek, ret };
+    return bridgeStrip;
+  } catch {
+    return null;
+  }
+}
+
+function updateBridgeStrip(owner) {
+  try {
+    const src = String(owner.src || owner.v.currentSrc || owner.v.src || "");
+    if (owner.feeding || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(src)) {
+      removeBridgeStrip();
+      return;
+    }
+    const strip = ensureBridgeStrip(owner);
+    if (!strip) return;
+    const state = bridgeMirrorState;
+    strip.toggle.textContent = state && state.paused ? "Play" : "Pause";
+    strip.ret.disabled = !(bridgeReturn2 || bridgeReturnUncertain);
+    strip.ret.textContent = bridgeReturnUncertain ? "Resume here" : "Back to browser";
+    if (state && document.activeElement !== strip.seek &&
+        Number.isFinite(Number(state.position)) && Number.isFinite(Number(state.duration)) &&
+        Number(state.duration) > 0) {
+      strip.seek.value = String(Math.round((Number(state.position) / Number(state.duration)) * 1000));
+    }
+  } catch { /* a mirror tick must never break the page player */ }
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === "bridgeMirror") {
+    const owner = returnOwner || handoffOwner;
+    const ok = Boolean(owner && msg.id === owner.id &&
+      (!msg.doc || msg.doc === empvDocId) &&
+      (!Number.isInteger(msg.route) || msg.route === empvRoute) &&
+      msg.state && typeof msg.state === "object");
+    if (!ok) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    bridgeMirrorState = msg.state;
+    bridgeReturn2 = msg.return2 === true;
+    bridgeReturnUncertain = msg.returnUncertain === true;
+    updateBridgeStrip(owner);
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg.type === "playbackHandoff") {
-    if (msg.op === "return") {
-      void returnPlayback(msg).then(sendResponse, () => sendResponse({ ok: false }));
+    if (["prepareReturn", "applyReturn", "abortReturn", "confirmReturn"].includes(msg.op)) {
+      void returnTxnOp(msg).then(
+        (reply) => sendResponse({ ...(reply || returnReply(false, "RETURN_REFUSED", null, false, [])), ...empvIdentity() }),
+        () => sendResponse({ ...returnReply(false, "RETURN_REFUSED", null, false, []), ...empvIdentity() }));
       return true;
     }
-    sendResponse(handoffMessage(msg));
+    if (msg.op === "return") {
+      void returnPlayback(msg).then(
+        (reply) => sendResponse({ ...(reply || { ok: false }), ...empvIdentity() }),
+        () => sendResponse({ ok: false, ...empvIdentity() }));
+      return true;
+    }
+    sendResponse({ ...handoffMessage(msg), ...empvIdentity() });
     return false;
   }
   if (msg.type === "startLateSubtitleCapture") {
@@ -1151,19 +1609,47 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     })();
     return true;
   }
-  if (msg.type === "pauseVideos") {
-    pauseAllMedia().then(() => sendResponse({ ok: true }));
-    return true;
+  if (msg.type === "mseCredit") {
+    const sliceKey = msg.kind + ":" + msg.append + ":" + msg.index;
+    const sliceBytes = globalThis.__empvRelaySliceBytes;
+    const credited = sliceBytes ? sliceBytes.get(sliceKey) : undefined;
+    if (credited) {
+      sliceBytes.delete(sliceKey);
+      globalThis.__empvRelayQueuedBytes = Math.max(0, (globalThis.__empvRelayQueuedBytes || 0) - credited);
+    }
+    try {
+      document.dispatchEvent(new CustomEvent("__empv_mse_credit", {
+        detail: JSON.stringify({ kind: msg.kind, append: msg.append, index: msg.index, status: msg.status }),
+      }));
+    } catch { /* the hook is gone */ }
+    sendResponse({ ok: true });
+    return false;
   }
   if (msg.type === "mseStart" || msg.type === "mseStop") {
-    if (msg.type === "mseStop") releaseFeeder(relayFeeder);
-    void hookRequest(msg.type, msg.src ? { src: msg.src } : {}).then((res) => {
-      try { sendResponse(res || { ok: false }); } catch { /* channel closed */ }
+    if (msg.type === "mseStop") {
+      if (relayAttemptId && msg.attemptId !== relayAttemptId) {
+        sendResponse({ ok: false, ...empvIdentity() });
+        return false;
+      }
+      releaseFeeder(relayFeeder);
+      relayAttemptId = null;
+      globalThis.__empvRelayQueuedBytes = 0;
+      globalThis.__empvRelaySliceBytes?.clear();
+    } else {
+      relayAttemptId = typeof msg.attemptId === "string" ? msg.attemptId : null;
+      globalThis.__empvRelayQueuedBytes = 0;
+      globalThis.__empvRelaySliceBytes?.clear();
+    }
+    const hookArgs = {};
+    if (msg.src) hookArgs.src = msg.src;
+    if (relayAttemptId) hookArgs.attemptId = relayAttemptId;
+    void hookRequest(msg.type, hookArgs).then((res) => {
+      try { sendResponse({ ...(res || { ok: false }), ...empvIdentity() }); } catch { /* channel closed */ }
     });
     return true;
   }
   if (msg.type === "getVideoState") {
-    videoState().then(videos => sendResponse({ frameUrl: location.href,
+    videoState().then(videos => sendResponse({ frameUrl: location.href, ...empvIdentity(),
       videos: videos.filter((v) => v.src || v.hookId != null) }));
     return true;
   }

@@ -7,7 +7,8 @@ if (typeof globalThis.importScripts === "function") {
   // player-taxonomy and calibrated-weights must load before stream-score: the
   // scorer reads the taxonomy gates and the calibrated deltas at load time.
   globalThis.importScripts("shared/player-taxonomy.js", "shared/calibrated-weights.js",
-    "shared/stream-score.js", "shared/token-horizon.js", "shared/browser-subtitles.js");
+    "shared/stream-score.js", "shared/token-horizon.js", "shared/browser-subtitles.js",
+    "shared/bridge-session.js", "shared/intent-policy.js", "shared/launch-status.js");
 }
 const sharedStreamScore = globalThis.EnhancedMpvStreamScore || null;
 const sharedTokenHorizon = globalThis.EnhancedMpvTokenHorizon || null;
@@ -22,6 +23,10 @@ const isInitSegment = sharedStreamScore && typeof sharedStreamScore.isInitSegmen
   : (value) => /(?:^|[/_.-])init\.(?:mp4|m4s|cmfv|cmfa)$/.test(String(value || "").split(/[?#]/)[0].toLowerCase());
 
 const HOST = "com.enhanced.mpv.host";
+// WP-02 rollout: V2 negotiation is opt-in per install through the existing
+// storage.sync extension object (extension.bridgeV2 boolean). Missing or
+// invalid values use this constant, so the legacy path stays the default.
+const BRIDGE_V2_DEFAULT = false;
 const VIDEO_RE = /\.(m3u8|mpd|mp4|mkv|webm|mov)(?:$|[?#])/i;
 const AUDIO_RE = /\.(aac|m4a)(?:$|[?#])/i;
 const SUB_RE = /\.(vtt|srt|ass|ssa|dfxp|ttml)(?:$|[?#])/i;
@@ -55,7 +60,6 @@ const SEGMENT_HOST_RE = /(googlevideo\.com|\.m4s$|\.ts$)/i;
 const AUDIO_PLAYLIST_RE = /(?:^|\/)audio(?:[_\-.]|\/|$)|audio_only|audio-only|mp4a|aac|channels=|type=audio/i;
 const PROXY_VIDEO_RE = /m3u8_proxy\/video\//i;
 const PROXY_AUDIO_RE = /m3u8_proxy\/audio(?:\/|$)/i;
-const PROXY_PATTERNS = [/\/proxy\//i, /m3u8_proxy/i, /cors-anywhere/i, /\.proxy\./i, /\/proxy\./i];
 
 // Simple UUID generator that works in both browser and Node.js test environments
 function generateId() {
@@ -188,6 +192,8 @@ async function restoreSiteMemory() {
 }
 void restoreSiteMemory();
 let launchStatus = null;
+// WP-18: one observed-state snapshot for the current launch owner only.
+let bridgeStateCache = null;
 
 // Tabs with a live MSE relay: tabId -> { port, token }. The port carries the
 // SourceBuffer chunks to the host and stays open for as long as mpv plays.
@@ -202,6 +208,37 @@ function forgetBrowserReturn(tabId) {
   if (!owner) return;
   returnOwners.delete(tabId);
   void owner.frame("forget");
+}
+
+// WP-23: the explicit local takeover for a retained uncertain return. It
+// confirms through the stored owner identity only, releases the retained
+// transaction solely on the content reply, and never starts a native return.
+async function confirmUncertainOwner(tabId, owner) {
+  if (!owner || owner.returnUncertain !== true || !owner.returnResume) return false;
+  const msg = {
+    type: "playbackHandoff", op: "confirmReturn", id: owner.id,
+    returnId: owner.returnResume.returnId, state: owner.returnState || undefined,
+  };
+  let reply = null;
+  try {
+    const helper = globalThis.EnhancedMpvBridge;
+    if (owner.doc && helper && typeof helper.sendOwned === "function") {
+      const r = await helper.sendOwned(
+        { tabId, frameId: owner.frameId, doc: owner.doc, route: owner.route }, msg, 1000)
+        .catch(() => null);
+      reply = r && (r.ok || r.value) ? r.value : null;
+    } else {
+      reply = await chrome.tabs.sendMessage(tabId, msg, { frameId: owner.frameId });
+    }
+  } catch { reply = null; }
+  if (!reply || reply.ok !== true) return false;
+  delete owner.returnUncertain;
+  delete owner.returnResume;
+  delete owner.returnId;
+  delete owner.returnState;
+  if (returnOwners.get(tabId) === owner) returnOwners.delete(tabId);
+  notifyBridgeView(tabId);
+  return true;
 }
 let playRequest = 0;
 // A frame answers the pre-spawn hold in a few milliseconds, but the port must not
@@ -492,6 +529,7 @@ function emptyState() {
     cookies: "",
     requestHeaders: new Map(),
     requestMeta: new Map(),
+    childReadsObs: new Map(),
     segmentEvidence: new Map(),
     nowPlaying: null,
     mse: false,
@@ -568,6 +606,59 @@ function readManifestBody(tabId, url) {
   return entry.body;
 }
 
+// Bounded cues-only cache (WP-15): living dialogue cues read in parallel
+// with planning, keyed by tab + doc + route + exact player + exact track
+// identity (never language or path alone). 8 entries, 1 MiB total, 60 s.
+const SUBTITLE_CUE_CACHE_MAX = 8;
+const SUBTITLE_CUE_CACHE_BYTES = 1024 * 1024;
+const SUBTITLE_CUE_CACHE_TTL_MS = 60000;
+const subtitleCueCache = new Map();
+
+function subtitleCueKey(tabId, sub) {
+  const state = tabState.get(tabId);
+  const node = state ? frameGraphFor(state, sub && sub.frameId) : null;
+  return [
+    tabId,
+    (node && node.doc) || "",
+    (node && Number.isInteger(node.route) ? node.route : ""),
+    (sub && (sub.playerSrc || sub.url)) || "",
+    (sub && sub.url) || "",
+    (sub && sub.language) || "",
+    (sub && sub.label) || "",
+  ].join("|");
+}
+
+async function cachedSubtitleCues(tabId, sub) {
+  const key = subtitleCueKey(tabId, sub);
+  const cached = subtitleCueCache.get(key);
+  if (cached && Date.now() - cached.at <= SUBTITLE_CUE_CACHE_TTL_MS) return cached.text;
+  if (cached) subtitleCueCache.delete(key);
+  const text = await globalThis.browserSubtitleCues(tabId, sub, { cuesOnly: true });
+  if (!text) return "";
+  const bytes = new TextEncoder().encode(text).length;
+  if (bytes > 262144) return "";
+  subtitleCueCache.set(key, { text, at: Date.now(), bytes, tabId });
+  let total = 0;
+  for (const entry of subtitleCueCache.values()) total += entry.bytes;
+  while (subtitleCueCache.size > SUBTITLE_CUE_CACHE_MAX || total > SUBTITLE_CUE_CACHE_BYTES) {
+    const oldestKey = subtitleCueCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    total -= subtitleCueCache.get(oldestKey).bytes;
+    subtitleCueCache.delete(oldestKey);
+  }
+  return text;
+}
+
+function clearSubtitleCueCache(tabId) {
+  if (tabId == null) {
+    subtitleCueCache.clear();
+    return;
+  }
+  for (const [key, entry] of [...subtitleCueCache]) {
+    if (entry.tabId === tabId) subtitleCueCache.delete(key);
+  }
+}
+
 function getState(tabId) {
   if (!tabState.has(tabId)) tabState.set(tabId, emptyState());
   return tabState.get(tabId);
@@ -628,6 +719,9 @@ function touchFrameGraph(state, details) {
   if (Number.isInteger(details.parentFrameId) && details.parentFrameId >= 0) {
     node.parentFrameId = details.parentFrameId;
   }
+  // Isolated-world generation (WP-04): only content-supplied doc/route bind.
+  if (typeof details.doc === "string" && details.doc) node.doc = details.doc;
+  if (Number.isInteger(details.route)) node.route = details.route;
   node.updatedAt = Date.now();
   return node;
 }
@@ -724,6 +818,17 @@ function observePlayback(state, info, sender) {
   if (!info || typeof info !== "object") return;
   const frameId = captureFrameId(sender) ?? 0;
   touchFrameGraph(state, { frameId, documentUrl: sender.url });
+  if (!info.paused && Number.isFinite(Number(info.currentTime))) {
+    const prior = playbackAdvanceByState.get(state);
+    const current = Number(info.currentTime);
+    if (!prior || current < prior.currentTime) {
+      playbackAdvanceByState.set(state, { firstAt: Date.now(), currentTime: current });
+    } else {
+      prior.currentTime = current;
+    }
+  } else {
+    playbackAdvanceByState.delete(state);
+  }
   const current = state.nowPlaying;
   if (info.paused && current?.paused === false && current.frameId !== frameId &&
       frameGraphFor(state, current.frameId)) return;
@@ -773,6 +878,9 @@ function updateFrameGraphFromTracks(state, msg, sender) {
   if (msg.mediaTitle) setFrameMediaTitle(node, msg.mediaTitle, msg);
   const audioLanguage = String((msg.nowPlaying && msg.nowPlaying.audioLang) || (active && active.audioLang) || "");
   node.audioTrack = normalizeAudioTrack({ language: audioLanguage }) || node.audioTrack;
+  if (typeof msg.doc === "string" && msg.doc) node.doc = msg.doc;
+  if (Number.isInteger(msg.route)) node.route = msg.route;
+  if (msg.page && typeof msg.page.visible === "boolean") node.visible = msg.page.visible;
   node.updatedAt = Date.now();
   return node;
 }
@@ -781,6 +889,10 @@ function updateFrameGraphFromTracks(state, msg, sender) {
 // long as the popup would still consider it "the launch from this tab".
 const LAUNCH_TELEMETRY_TTL_MS = 90_000;
 function resetTabState(tabId, { preserveTelemetry = null } = {}) {
+  if (warmLease) warmLease.release(tabId);
+  try {
+    negotiatedBridgePort?.postMessage({ action: "dropWarm", requestId: generateId(), holderId: tabId });
+  } catch { /* negotiated port already closed */ }
   pendingHandoffs.get(tabId)?.release("cancel");
   forgetBrowserReturn(tabId);
   const prev = tabState.get(tabId);
@@ -811,6 +923,8 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   fresh.mseFrameId = null;
   stopMseRelay(tabId);
   manifestBodyCache.delete(tabId);
+  clearSubtitleCueCache(tabId);
+  traceHistories.delete(tabId);
   // Shared cleanup parity with tabs.onRemoved (lines 3547-3564):
   liveTraffic.delete(tabId); chunkManifestMap.delete(tabId); clearPrepareHint(tabId);
   for (const [k] of manifestResolution) if (k.startsWith(tabId + "|")) manifestResolution.delete(k);
@@ -823,6 +937,7 @@ function resetTabState(tabId, { preserveTelemetry = null } = {}) {
   // Speculative extraction is page-scoped too: stop the worker (and its
   // yt-dlp child) and drop the completed entry before the new route warms.
   void cancelPrewarmForTab(tabId, { invalidate: true });
+  clearYoutubePrewarmTimer(tabId);
   clearTimeout(persistTimers.get(tabId)); persistTimers.delete(tabId);
   persist(tabId);
   return fresh;
@@ -874,6 +989,83 @@ function captureResponseMetadata(details) {
   };
 }
 
+// Exact webRequest observations of complete child responses (WP-10): a
+// 200 with a length and no content-range is a full response; partials and
+// header-less guesses never count. Memory only, bounded per tab.
+function childReadObservations(state) {
+  if (!state.childReadsObs || typeof state.childReadsObs.get !== "function") {
+    state.childReadsObs = new Map();
+  }
+  return state.childReadsObs;
+}
+
+function recordChildReadObservation(tabId, url, response, frameId) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !url || !response) return;
+  const complete = Number(response.status) === 200 && Number(response.contentLength) > 0 &&
+    !response.contentRange;
+  if (!complete) return;
+  const state = getState(tabId);
+  const observations = childReadObservations(state);
+  const previous = observations.get(url);
+  observations.set(url, {
+    fullResponses: (previous ? previous.fullResponses : 0) + 1,
+    complete: true,
+    lastAt: Date.now(),
+    frameId: frameId == null ? null : frameId,
+    qualityEpoch: Number(state.qualityEpoch) || 0,
+  });
+  capMap(observations, 200);
+}
+
+function mediaPlaylistRows(text, baseUrl) {
+  if (typeof text !== "string" || !text || !/#EXT-X-ENDLIST/i.test(text)) return null;
+  const rows = [];
+  const seen = new Set();
+  let pendingDuration = null;
+  let start = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^#EXTINF:/i.test(line)) {
+      const duration = Number(line.slice(line.indexOf(":") + 1).split(",")[0]);
+      if (!Number.isFinite(duration) || duration <= 0) return null;
+      pendingDuration = duration;
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+    if (pendingDuration === null) return null;
+    let resolved;
+    try { resolved = new URL(line, baseUrl).toString(); } catch { return null; }
+    if (seen.has(resolved)) return null;
+    seen.add(resolved);
+    rows.push({ url: resolved, start, duration: pendingDuration });
+    start += pendingDuration;
+    pendingDuration = null;
+  }
+  if (pendingDuration !== null || !rows.length) return null;
+  return rows;
+}
+
+// Child evidence for one candidate: at most the EXTINF-matching target
+// segment, and only when it was independently captured complete at least
+// twice within 30 s in the current generation. In doubt, omit entirely.
+function childReadsForCandidate(state, candidate, manifestBody) {
+  if (!state || !candidate || !manifestBody) return null;
+  const rows = mediaPlaylistRows(manifestBody, candidate.url);
+  if (!rows) return null;
+  const at = Number(candidate.startTime) || Number(candidate.currentTime) || 0;
+  const target = rows.find((row) => at >= row.start && at < row.start + row.duration) || rows[0];
+  if (!target) return null;
+  const observation = childReadObservations(state).get(target.url);
+  if (!observation || observation.complete !== true || observation.fullResponses < 2) return null;
+  const ageMs = Date.now() - Number(observation.lastAt || 0);
+  if (!(ageMs >= 0 && ageMs <= 30000)) return null;
+  if ((Number(state.qualityEpoch) || 0) !== observation.qualityEpoch) return null;
+  if (candidate.frameId != null && observation.frameId != null &&
+      candidate.frameId !== observation.frameId) return null;
+  return [{ url: target.url, fullResponses: observation.fullResponses, complete: true, ageMs: Math.round(ageMs) }];
+}
+
 function recordSegmentEvidence(tabId, url, metadata, frameId) {
   const state = getState(tabId);
   const directory = segmentDirectory(url);
@@ -896,16 +1088,77 @@ function recordSegmentEvidence(tabId, url, metadata, frameId) {
   persist(tabId);
 }
 
-let lastWarmRequest = 0;
-let warmInFlight = null;
+const playbackAdvanceByState = new WeakMap();
+let cachedHostConfig = null;
+const warmLease = globalThis.EnhancedMpvIntent && typeof globalThis.EnhancedMpvIntent.createWarmLease === "function"
+  ? globalThis.EnhancedMpvIntent.createWarmLease(Date.now) : null;
+let negotiatedBridgePort = null;
 
-function scheduleWarmLaunch() {
-  const now = Date.now();
-  if (warmInFlight || now - lastWarmRequest < 60000) return;
-  lastWarmRequest = now;
-  warmInFlight = prewarmNative()
-    .catch(() => null)
-    .finally(() => { warmInFlight = null; });
+function visibleForState(state) {
+  const node = state && frameGraphFor(state, (state.nowPlaying && state.nowPlaying.frameId) ?? 0);
+  return !node || node.visible !== false;
+}
+
+function advancedMsForState(state) {
+  const np = state && state.nowPlaying;
+  if (!np || np.paused) return 0;
+  if (Number(np.decodedByteGrowth) > 0) return 750;
+  const sample = playbackAdvanceByState.get(state);
+  return sample ? Math.max(0, Date.now() - sample.firstAt) : 0;
+}
+
+const youtubePrewarmTimers = new Map();
+
+function clearYoutubePrewarmTimer(tabId) {
+  const timer = youtubePrewarmTimers.get(tabId);
+  if (timer) clearTimeout(timer);
+  youtubePrewarmTimers.delete(tabId);
+}
+
+function scheduleYoutubePrewarm(tabId, state, url) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !isYoutubeVideoPage(url)) return;
+  if (youtubePrewarmTimers.has(tabId)) return;
+  const delay = Math.max(0, 750 - advancedMsForState(state));
+  const timer = setTimeout(() => {
+    youtubePrewarmTimers.delete(tabId);
+    const current = tabState.get(tabId);
+    if (!current || !isYoutubeVideoPage(url) || current.nowPlaying?.paused !== false) return;
+    if (advancedMsForState(current) < 750) {
+      scheduleYoutubePrewarm(tabId, current, url);
+      return;
+    }
+    void maybePrewarmPageUrl(tabId, url);
+  }, delay);
+  youtubePrewarmTimers.set(tabId, timer);
+}
+
+function intentPrefs() {
+  return {
+    pointerPrewarm: cachedHostConfig?.pointerPrewarm === true,
+    prepareStreams: cachedHostConfig?.prepareStreams === true,
+    keepWarm: cachedHostConfig?.keepWarm === true,
+  };
+}
+
+async function intentDecision(tabId, extra = {}) {
+  const policy = globalThis.EnhancedMpvIntent;
+  if (!policy || typeof policy.decide !== "function") {
+    return { level: "warm", extract: true, prime: false };
+  }
+  let tab = null;
+  try { tab = await chrome.tabs.get?.(tabId); } catch { /* unknown tab */ }
+  const state = getState(tabId);
+  const np = state.nowPlaying;
+  return policy.decide({
+    active: tab ? tab.active === true : true,
+    visible: visibleForState(state),
+    playing: extra.playing === true || Boolean(np && !np.paused),
+    advancedMs: advancedMsForState(state),
+    hoverAgeMs: extra.hoverAgeMs != null ? extra.hoverAgeMs
+      : (recentHoverAt.has(tabId) ? Date.now() - recentHoverAt.get(tabId) : Infinity),
+    explicit: extra.explicit === true,
+    protectedMedia: Boolean(np && (np.protected === true || np.mediaKeys)),
+  }, intentPrefs());
 }
 
 // Card S5: prepare hints. The host probes the top candidates ahead of a click;
@@ -925,7 +1178,17 @@ function autoPrewarmIntent(tabId, tab, playingHint, now = Date.now()) {
     (Number(nowPlaying.decodedByteGrowth) > 0 || Number(nowPlaying.currentTime) > 0));
   const hover = now - (recentHoverAt.get(tabId) || 0) <= INTENT_HOVER_WINDOW_MS;
   const score = (active ? 0.45 : 0) + (playing ? 0.30 : 0) + (hover ? 0.25 : 0);
-  return { active, playing, hover, score, schedule: active && score >= INTENT_THRESHOLD };
+  const policy = globalThis.EnhancedMpvIntent;
+  const decision = policy && typeof policy.decide === "function"
+    ? policy.decide({
+      active, visible: visibleForState(state), playing,
+      advancedMs: advancedMsForState(state),
+      hoverAgeMs: recentHoverAt.has(tabId) ? now - recentHoverAt.get(tabId) : Infinity,
+      explicit: false, protectedMedia: Boolean(nowPlaying && (nowPlaying.protected === true || nowPlaying.mediaKeys)),
+    }, intentPrefs())
+    : null;
+  const schedule = decision ? decision.level === "warm" : (active && score >= INTENT_THRESHOLD);
+  return { active, playing, hover, score, schedule };
 }
 
 function schedulePrepareHint(tabId) {
@@ -955,6 +1218,8 @@ function clearPrepareHint(tabId) {
 
 async function sendPrepareHint(tabId) {
   try {
+    const decision = await intentDecision(tabId);
+    if (!decision.extract) return;
     const tab = await chrome.tabs.get(tabId);
     if (!tab || !tab.url || !/^https?:/i.test(tab.url)) return;
     const tabState = getState(tabId);
@@ -1295,7 +1560,7 @@ function diagnosticLaunch(status) {
     error: status.error ? String(status.error).slice(0, 200) : null,
     code: status.code ? String(status.code).slice(0, 40) : null,
     stderrTail: diagnosticStderrTail(status.stderrTail),
-    events: (Array.isArray(status.events) ? status.events : []).slice(-20),
+    events: (Array.isArray(status.events) ? status.events : []).slice(-64),
   };
 }
 
@@ -1431,10 +1696,6 @@ function parseManifestInfo(text, baseUrl) {
 
 function isAudioPlaylistUrl(url) {
   return AUDIO_PLAYLIST_RE.test(url.toLowerCase());
-}
-
-function isProxyUrl(url) {
-  return PROXY_PATTERNS.some(re => re.test(url));
 }
 
 const audioProbeDone = new Set();
@@ -1595,7 +1856,6 @@ function addAudioStream(tabId, url, extra) {
   pairAllVideoOnly(tabId);
   maybeHotAttachAudio(tabId);
   persist(tabId);
-  scheduleWarmLaunch();
 }
 
 function inferQualityLabel(url) {
@@ -1662,54 +1922,6 @@ function buildQualityTiers(video, info) {
     out[0].label = inferQualityLabel(baseUrl) || "Auto (Best)";
   }
   return out;
-}
-
-function schedulePreResolve(tabId, url, headers) {
-  if (tabId == null || tabId < 0 || !/\.m3u8(?:$|[?#])/i.test(url) || isAudioPlaylistUrl(url)) return;
-  // A signed manifest is resolved by mpv, not by an early manifest GET: the
-  // fetch can spend the signature and leaves the click with a 403.
-  if (skipPreLaunchProbe({ url, headers })) return;
-  const state = getState(tabId);
-  const entry = state.videos.find((v) => v.url.split("?")[0] === url.split("?")[0]);
-  if (entry && entry.preResolvedAt && Date.now() - entry.preResolvedAt < 60000) return;
-  const key = tabId + "|" + url;
-  if (preResolveInFlight.has(key) || manifestResolution.has(key)) return;
-  const promise = (async () => {
-    const text = await fetchManifestText(url, headers, 3000);
-    if (!text || !text.includes("#EXTM3U")) return;
-    const info = parseManifestInfo(text, url);
-    const currentState = getState(tabId);
-    const idx = currentState.videos.findIndex((v) => v.url.split("?")[0] === url.split("?")[0]);
-    if (idx < 0) return;
-    const video = currentState.videos[idx];
-    const next = {
-      ...video,
-      manifestInfo: info,
-      qualities: buildQualityTiers({ ...video, manifestInfo: info }, info),
-      preResolvedAt: Date.now(),
-    };
-    if (info.isMaster && info.hasAudio) {
-      next.kind = "hls-master";
-      next.isVerifiedMaster = true;
-      next.isMuxedMaster = info.isMuxed;
-      let baseScore = SCORE_HLS_MASTER;
-      if (info.isMuxed) baseScore = SCORE_MUXED_MASTER;
-      if (isProxyUrl(url)) baseScore += PROXY_PENALTY;
-      next.score = Math.max(next.score || 0, baseScore);
-      if (!next.liveBoosted && hasLiveTraffic(tabId, url)) {
-        next.liveBoosted = true;
-        next.score += LIVE_SIGNAL_SCORE;
-      }
-    }
-    currentState.videos[idx] = next;
-    currentState.videos.sort((a, b) => b.score - a.score);
-    persist(tabId);
-  })().catch(() => {
-    void 0;
-  }).finally(() => {
-    preResolveInFlight.delete(key);
-  });
-  preResolveInFlight.set(key, promise);
 }
 
 async function harvestFrameAudioResources(tabId) {
@@ -1913,109 +2125,6 @@ function applyQualityChange(tabId, width, height, src) {
   return state;
 }
 
-function parentMasterCandidates(videoUrl) {
-  const candidates = new Set();
-  try {
-    const u = new URL(videoUrl);
-    for (const name of ["master.m3u8", "index.m3u8"]) {
-      try { candidates.add(new URL("../" + name, u).toString()); } catch { void 0; }
-    }
-    const parts = u.pathname.split("/").filter(Boolean);
-    for (let cut = 1; cut <= 3; cut++) {
-      const keep = Math.max(1, parts.length - 1 - cut);
-      const basePath = "/" + parts.slice(0, keep).join("/") + "/";
-      for (const name of ["index.m3u8", "master.m3u8"]) {
-        try { candidates.add(new URL(u.origin + basePath + name).toString()); } catch { void 0; }
-      }
-    }
-  } catch {
-    void 0;
-  }
-  candidates.delete(videoUrl);
-  return [...candidates];
-}
-
-function manifestFetchHeaders(headers) {
-  // webRequest captures lowercase every header name, so read both shapes:
-  // `headers.userAgent` alone silently fell back to the browser default UA.
-  const src = headers || {};
-  const h = { "User-Agent": src.userAgent || src["user-agent"] || navigator.userAgent };
-  const referer = src.referer || src.Referer;
-  const origin = src.origin || src.Origin;
-  if (referer) h.Referer = referer;
-  if (origin) h.Origin = origin;
-  return h;
-}
-
-async function fetchManifestText(url, headers, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs || MANIFEST_PROBE_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      method: "GET",
-      credentials: "include",
-      headers: manifestFetchHeaders(headers),
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    return await res.text();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function looksLikeMasterManifest(text) {
-  if (!text || text.indexOf("#EXTM3U") === -1) return false;
-  return /#EXT-X-MEDIA:[^\n]*TYPE=AUDIO/i.test(text) || text.indexOf("#EXT-X-STREAM-INF") !== -1;
-}
-
-function promoteToMaster(tabId, videoUrl, masterUrl, text, headers) {
-  if (PROXY_VIDEO_RE.test(videoUrl)) return false;
-  const state = getState(tabId);
-  const idx = state.videos.findIndex(v => v.url.split("?")[0] === videoUrl.split("?")[0]);
-  if (idx < 0) return false;
-  const manifestInfo = parseManifestInfo(text, masterUrl);
-  const previousAudioUrl = state.videos[idx].audioUrl || null;
-    state.videos[idx] = {
-      ...state.videos[idx],
-      url: videoUrl,
-      playUrl: masterUrl,
-      kind: "hls-master",
-      verified: true,
-      isVerifiedMaster: true,
-      isMuxedMaster: manifestInfo.isMuxed,
-      relayReady: true,
-      manifestInfo,
-      audioUrl: manifestInfo.isMuxed === true ? null : previousAudioUrl,
-      score: Math.max(state.videos[idx].score || 0, manifestInfo.isMuxed ? SCORE_MUXED_MASTER : SCORE_HLS_MASTER),
-    headers: { ...(state.videos[idx].headers || {}), ...(headers || {}) },
-  };
-  state.videos.sort((a, b) => b.score - a.score);
-  persist(tabId);
-
-  return true;
-}
-
-async function probeAndPromoteParentMaster(tabId, url, headers) {
-  if (tabId == null || tabId < 0) return false;
-  const candidates = parentMasterCandidates(url).slice(0, 5);
-  if (!candidates.length) return false;
-  const probes = candidates.map(async (cand) => {
-    const text = await fetchManifestText(cand, headers);
-    if (text && looksLikeMasterManifest(text)) return { cand, text };
-    return null;
-  });
-  const settled = await Promise.allSettled(probes);
-  for (const r of settled) {
-    if (r.status === "fulfilled" && r.value) {
-      return promoteToMaster(tabId, url, r.value.cand, r.value.text, headers);
-    }
-  }
-  return false;
-}
-
 function ensureAudioRecovery(tabId, url, headers, frameId) {
   if (tabId == null || tabId < 0) return Promise.resolve();
   // Recovery is scoped to a quality epoch: after a 720p -> 1080p switch the
@@ -2042,9 +2151,9 @@ function ensureAudioRecovery(tabId, url, headers, frameId) {
           const sib = siblingAudioUrl(url);
           if (sib) {
             addAudioStream(tabId, sib, { frameId, headers });
-          } else if (!hasSignedQueryParams(url)) {
-            await probeAndPromoteParentMaster(tabId, url, headers);
           }
+          // No automatic parent-guess network probes (WP-07): recovery stays
+          // local harvesting plus exact sibling pairing.
         }
       }
       rekindleAudioPairing(tabId, url);
@@ -2335,6 +2444,7 @@ async function probeLivenessParallel(candidates) {
         const headers = { "Accept": "*/*" };
         for (const [name, value] of Object.entries(candidate.headers || {})) {
           if (/^(accept|range|authorization|x-[\w-]+)$/i.test(name) && typeof value === "string") headers[name] = value;
+          else if (/^user-agent$/i.test(name) && typeof value === "string") headers["User-Agent"] = value;
         }
         const res = await fetch(url, { method: "GET", credentials: "include", signal: controller.signal,
           headers: { ...headers, Range: "bytes=0-2047" } });
@@ -2600,7 +2710,6 @@ function addVideo(tabId, url, extra) {
     }
     maybeHotAttachAudio(tabId);
     persist(tabId);
-    scheduleWarmLaunch();
     return;
   }
 
@@ -2643,12 +2752,12 @@ function addVideo(tabId, url, extra) {
   logCapturedCandidate(videoItem);
 
   persist(tabId);
-  scheduleWarmLaunch();
-  schedulePreResolve(tabId, url, headers);
 
-  // Non-blocking liveness probe to enhance scores
+  // Liveness enhancement is an autonomous network probe: only under intent.
   void (async () => {
     try {
+      const decision = await intentDecision(tabId);
+      if (!decision.extract) return;
       const enhanced = await enhanceScoresWithLiveness(state.videos, tabId);
       if (enhanced && enhanced.length) {
         state.videos = enhanced;
@@ -2996,6 +3105,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     touchFrameGraph(state, details);
     const requestHeaders = state.requestHeaders.get(url) || {};
     recordSegmentEvidence(details.tabId, url, { requestHeaders, responseHeaders: headers }, details.frameId);
+    recordChildReadObservation(details.tabId, url, response, details.frameId);
     if (["hls", "dash", "progressive", "audio"].includes(classification)) {
       addVideo(details.tabId, url, { ...details, classification, response, responseHeaders: headers, headers: requestHeaders });
       if (classification === "hls" && details.tabId > 0 && !skipPreLaunchProbe({ url, headers: requestHeaders, response })) {
@@ -3003,11 +3113,14 @@ chrome.webRequest.onHeadersReceived.addListener(
         const requestHeaders = state.requestHeaders.get(url) || {};
         const pageUrl = state.page.url || url;
         const origin = requestHeaders.origin || (() => { try { return new URL(pageUrl).origin; } catch { return ""; } })();
-        resolveAndVerifyM3U8(details.tabId, url, {
-          referer: requestHeaders.referer || pageUrl,
-          origin,
-          userAgent: requestHeaders["user-agent"] || requestHeaders.userAgent || navigator.userAgent,
-          cookie: requestHeaders.cookie || state.cookies,
+        void intentDecision(details.tabId).then((decision) => {
+          if (!decision.extract) return null;
+          return resolveAndVerifyM3U8(details.tabId, url, {
+            referer: requestHeaders.referer || pageUrl,
+            origin,
+            userAgent: requestHeaders["user-agent"] || requestHeaders.userAgent || navigator.userAgent,
+            cookie: requestHeaders.cookie || state.cookies,
+          });
         }).then((result) => {
           if (result && result.verified) {
             const videoIdx = state.videos.findIndex(v => v.url.split("?")[0] === url.split("?")[0]);
@@ -3147,16 +3260,71 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "mseChunk") {
     const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
     const entry = tabId != null ? activeMseTabs.get(tabId) : null;
-    const active = entry && typeof msg.dataBase64 === "string" && (entry.frameId == null || sender.frameId === entry.frameId);
-    const chunk = { kind: msg.kind === "audio" ? "audio" : "video", dataBase64: msg.dataBase64 };
+    const active = entry && typeof msg.dataBase64 === "string" && Number.isInteger(entry.frameId) &&
+      sender.frameId === entry.frameId &&
+      (!entry.attemptId || msg.attemptId === entry.attemptId);
+    const chunk = {
+      kind: msg.kind === "audio" ? "audio" : "video", dataBase64: msg.dataBase64,
+      attemptId: msg.attemptId, append: msg.append, index: msg.index, count: msg.count,
+    };
     sendResponse({ ok: Boolean(active && forwardMseChunk(entry, chunk)) });
     return false;
+  }
+  if (msg.type === "getStatus") {
+    // WP-18: the observed snapshot for this tab's launch, or null when it
+    // is stale (>3500 ms: controls stay disabled until resynchronized).
+    sendResponse(bridgeStatusFor(msg.tabId));
+    return false;
+  }
+  if (msg.type === "bridgeIntent") {
+    // WP-21: content intents only from the exact owned parked frame with
+    // matching document identity, owner id and revision. The worker fills
+    // the host identity fields; page-synthetic events never reach here.
+    const intentTabId = sender && sender.tab && Number.isInteger(sender.tab.id)
+      ? sender.tab.id : null;
+    const owner = intentTabId != null ? returnOwners.get(intentTabId) : null;
+    const intentOk = Boolean(owner && intentTabId != null &&
+      sender.frameId === owner.frameId &&
+      msg.id === owner.id && msg.doc === owner.doc && msg.route === owner.route &&
+      Number.isSafeInteger(Number(msg.revision)) &&
+      typeof msg.op === "string" && ("value" in msg));
+    if (!intentOk) {
+      sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+      return;
+    }
+    // WP-22/WP-23: an uncertain finish keeps the element muted; the explicit
+    // Resume here intent is the user takeover that confirms it locally.
+    if (msg.op === "return" && msg.value === null) {
+      const resumeOwner = returnOwners.get(intentTabId);
+      if (resumeOwner?.returnUncertain === true) {
+        void (async () => {
+          const confirmed = await confirmUncertainOwner(intentTabId, resumeOwner);
+          sendResponse(confirmed
+            ? { ok: true, code: "OK", data: { state: bridgeStateCache?.state || null } }
+            : { ok: false, code: "RETURN_UNCERTAIN", data: null });
+        })();
+        return true;
+      }
+    }
+    void runBridgeControl({
+      tabId: intentTabId,
+      requestId: typeof msg.requestId === "string" &&
+        /^[A-Za-z0-9._:-]{1,64}$/.test(msg.requestId) ? msg.requestId : generateId(),
+      revision: Number(msg.revision),
+      op: msg.op,
+      value: msg.value,
+    }).then((result) => sendResponse(result));
+    return true;
   }
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   (async () => {
     if (msg.type === "cancelPlaybackHandoff") {
       const owner = pendingHandoffs.get(tabId);
       if (owner?.id === msg.id && owner.frameId === sender.frameId) owner.release("cancel");
+      const relayEntry = activeMseTabs.get(tabId);
+      if (relayEntry && relayEntry.frameId === sender.frameId) {
+        relayEntry.queue?.close(msg.reason === "clock" || msg.code === "MSE_CLOCK" ? "MSE_CLOCK" : undefined);
+      }
       sendResponse({ ok: true }); return;
     }
     if (msg.type === "lateSubtitleWatchEnded") {
@@ -3196,6 +3364,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, ignored: true }); return;
       }
       observePlayback(state, msg.nowPlaying, sender);
+      if (msg.nowPlaying?.paused === false && isYoutubeVideoPage(sender.tab?.url)) {
+        scheduleYoutubePrewarm(tabId, state, sender.tab.url);
+      }
       if (msg.page && (sender.frameId ?? 0) === 0) {
         state.page = {
           ...state.page,
@@ -3423,16 +3594,104 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse(out);
       return;
     }
-    if (msg.type === "player:seek") {
-      sendResponse({ ok: true });
-      return;
-    }
-    if (msg.type === "player:pause") {
-      sendResponse({ ok: true });
+    if (msg.type === "bridge:control" || msg.type === "player:pause" ||
+        msg.type === "player:seek") {
+      // WP-19: acknowledged transport controls. Only extension-owned UI
+      // senders (runtime.id + extension-origin path) may mutate; legacy
+      // player:pause/player:seek map onto the same validated operation.
+      const op = msg.type === "player:pause" ? "pause"
+        : msg.type === "player:seek" ? "position" : msg.op;
+      const value = msg.type === "player:pause" ? msg.paused
+        : msg.type === "player:seek" ? (msg.position ?? msg.timePos) : msg.value;
+      const controlTabId = Number.isInteger(msg.tabId) ? msg.tabId
+        : (sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null);
+      const valueOk = op === "return" ? value === null
+        : (op === "pause" || op === "mute")
+        ? typeof value === "boolean"
+        : op === "position"
+          ? Number.isFinite(Number(value)) && Number(value) >= 0
+          : op === "rate"
+            ? Number.isFinite(Number(value)) && Number(value) > 0 && Number(value) <= 16
+            : op === "volume"
+              ? Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 1
+              : op === "caption"
+                ? value === null || (Number.isSafeInteger(value) && value >= 0)
+                : op === "audio" || op === "quality"
+                  ? Number.isSafeInteger(value) && value >= 0
+                  : false;
+      if (!bridgeControlSenderOk(sender) || controlTabId == null || controlTabId < 0 ||
+          !valueOk) {
+        sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+        return;
+      }
+      // WP-23: the popup takeover echoes the view's resume identity. Validate
+      // it exactly against this tab's retained transaction; a mismatch never
+      // falls through to native dispatch, and resume is never forwarded.
+      if (msg.type === "bridge:control" && msg.resume != null) {
+        const resume = msg.resume;
+        const resumeOwner = returnOwners.get(controlTabId);
+        const resumeOk = op === "return" && value === null && resumeOwner?.returnUncertain === true &&
+          resumeOwner.returnResume &&
+          resume.launchId === resumeOwner.returnResume.launchId &&
+          resume.attemptId === resumeOwner.returnResume.attemptId &&
+          Number(resume.epoch) === Number(resumeOwner.returnResume.epoch) &&
+          resume.returnId === resumeOwner.returnResume.returnId;
+        if (!resumeOk) {
+          sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+          return;
+        }
+        const confirmed = await confirmUncertainOwner(controlTabId, resumeOwner);
+        sendResponse(confirmed
+          ? { ok: true, code: "OK", data: { state: bridgeStateCache?.state || null } }
+          : { ok: false, code: "RETURN_UNCERTAIN", data: null });
+        return;
+      }
+      const snapshot = (bridgeStateCache && bridgeStateCache.state &&
+        Date.now() - bridgeStateCache.receivedAt <= 3500)
+        ? bridgeStateCache.state : null;
+      const revision = Number.isSafeInteger(Number(msg.revision)) ? Number(msg.revision)
+        : (snapshot && Number.isSafeInteger(Number(snapshot.revision))
+          ? Number(snapshot.revision) : null);
+      if (revision == null) {
+        sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+        return;
+      }
+      const requestId = typeof msg.requestId === "string" &&
+        /^[A-Za-z0-9._:-]{1,64}$/.test(msg.requestId) ? msg.requestId : generateId();
+      sendResponse(await runBridgeControl({
+        tabId: controlTabId, requestId, revision, op, value,
+      }));
       return;
     }
     if (msg.type === "player:switch-quality") {
       const id = Number.isInteger(tabId) ? tabId : Number(msg.tabId);
+      // WP-20: an explicit choice ID is an acknowledged bridge control;
+      // without one the message stays passive capture evidence below.
+      if (Number.isSafeInteger(Number(msg.choiceId)) && Number(msg.choiceId) >= 0) {
+        if (!bridgeControlSenderOk(sender) || !Number.isInteger(id) || id < 0) {
+          sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+          return;
+        }
+        const snapshot = (bridgeStateCache && bridgeStateCache.state &&
+          Date.now() - bridgeStateCache.receivedAt <= 3500)
+          ? bridgeStateCache.state : null;
+        const revision = Number.isSafeInteger(Number(msg.revision)) ? Number(msg.revision)
+          : (snapshot && Number.isSafeInteger(Number(snapshot.revision))
+            ? Number(snapshot.revision) : null);
+        if (revision == null) {
+          sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+          return;
+        }
+        sendResponse(await runBridgeControl({
+          tabId: id,
+          requestId: typeof msg.requestId === "string" &&
+            /^[A-Za-z0-9._:-]{1,64}$/.test(msg.requestId) ? msg.requestId : generateId(),
+          revision,
+          op: "quality",
+          value: Number(msg.choiceId),
+        }));
+        return;
+      }
       if (!Number.isInteger(id) || id < 0) {
         sendResponse({ ok: false, error: "no tab for quality switch" });
         return;
@@ -3478,8 +3737,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       const reply = await nativeSend(payload);
-      if (payload.action === "getConfig" && Array.isArray(reply.config?.preferredSubtitleLanguages)) {
-        preferredLanguages = reply.config.preferredSubtitleLanguages.slice(0, 20);
+      if (payload.action === "getConfig" && reply.config && typeof reply.config === "object") {
+        cachedHostConfig = reply.config;
+        if (Array.isArray(reply.config.preferredSubtitleLanguages)) {
+          preferredLanguages = reply.config.preferredSubtitleLanguages.slice(0, 20);
+        }
       }
       sendResponse(reply);
       return;
@@ -3497,8 +3759,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "copyCommand") {
-      const last = (await chrome.storage.local.get("lastLaunch")).lastLaunch;
-      sendResponse(last || null);
+      if (copyCommandRam && Date.now() - copyCommandRam.at <= COPY_COMMAND_TTL_MS) {
+        sendResponse(copyCommandRam.data);
+      } else {
+        copyCommandRam = null;
+        sendResponse({ ok: false, error: "No launch command is available.", code: "UNAVAILABLE", command: [] });
+      }
       return;
     }
     if (msg.type === "extractedStreams") {
@@ -3777,6 +4043,21 @@ function candidateFromVideo(state, video, pageTitle, selectedAudioTrack) {
     score: video.score || 0,
     liveBoosted: video.liveBoosted === true,
     verified: video.verified || false,
+    evidence: {
+      ageMs: Math.max(0, Date.now() - (Number(video.time) || Date.now())),
+      status: (video.response && video.response.status === 206) || video.status === 206 ? 206 : 200,
+      advancing: video.paused === false && Number(video.currentTime) > 0,
+      paired: Boolean(audio) || isMuxedCandidate(video),
+      qualityEpoch: Number(state.qualityEpoch) || 0,
+      origin: video.hookId != null || video.source === "graph" ? "graph" : video.response ? "response" : "element",
+    },
+    ...(video.response ? {
+      readEvidence: {
+        fullResponses: 1,
+        complete: video.response.complete === true || Boolean(video.manifestBody),
+        ageMs: Math.max(0, Date.now() - (Number(video.time) || Date.now())),
+      },
+    } : {}),
     qualities: buildQualityTiers(video, info),
   };
 }
@@ -4010,28 +4291,59 @@ async function buildPayload(tab, url, extra) {
   // positions let two audio entries occupy slots 1-2 and starved every
   // fallback rung of its origin cookies.
   let cookieVideoSlots = 0;
+  // Per-click credential map (also supplied by launch()): exact URLs share
+  // one read started together with the other required reads above.
+  const CREDENTIAL_DEADLINE_MS = 250;
+  const credentialMap = new Map();
+  const credentialForUrl = (targetUrl) => {
+    const supplied = typeof extra?.credentialForUrl === "function" ? extra.credentialForUrl : null;
+    const key = String(targetUrl || "");
+    if (!key) return Promise.resolve("");
+    if (!credentialMap.has(key)) {
+      credentialMap.set(key, Promise.resolve()
+        .then(() => (supplied ? supplied(key) : cookiesForUrl(key))).catch(() => ""));
+    }
+    return credentialMap.get(key);
+  };
   const playCookiesPromise = requestHeaders.cookie
     ? Promise.resolve(requestHeaders.cookie)
-    : cookiesForUrl(playUrl).then((value) => value || (playUrl === pageUrl ? pageCookies || "" : ""));
+    : credentialForUrl(playUrl).then((value) => value || (playUrl === pageUrl ? pageCookies || "" : ""));
   const enrichedCandidatesPromise = Promise.all(candidates.map(async (c) => {
     const audioOnly = String(c.kind || "").toLowerCase() === "hls-audio-only";
     const lookupCookies = audioOnly ? cookieVideoSlots < 3 : cookieVideoSlots++ < 3;
     const [urlCookies, audioCookies] = await Promise.all([
-      c.cookies ? Promise.resolve(c.cookies) : (lookupCookies ? cookiesForUrl(c.url) : Promise.resolve("")),
-      c.audioUrl && lookupCookies ? cookiesForUrl(c.audioUrl) : Promise.resolve(""),
+      c.cookies ? Promise.resolve(c.cookies) : (lookupCookies ? credentialForUrl(c.url) : Promise.resolve("")),
+      c.audioUrl && lookupCookies ? credentialForUrl(c.audioUrl) : Promise.resolve(""),
     ]);
     const tabIdNum = tab && Number.isInteger(tab.id) ? tab.id : 0;
     const manifestBody = (!audioOnly && lookupCookies) ? readManifestBody(tabIdNum, c.url) : "";
+    const childReads = manifestBody ? childReadsForCandidate(state, c, manifestBody) : null;
     return {
       ...c,
       ...(manifestBody ? { manifestBody } : {}),
+      ...(childReads ? { childReads } : {}),
       headers: withCookie(c.headers, urlCookies),
       audioHeaders: c.audioUrl ? withCookie(c.audioHeaders, audioCookies) : (c.audioHeaders || {}),
     };
   }));
   // A stream captured before webRequest had headers may have none; backfill the
   // three always-safe values so the thin launch is not header-less.
-  const [enrichedCandidates, playCookies] = await Promise.all([enrichedCandidatesPromise, playCookiesPromise]);
+  const [enrichedResult, playResult] = await Promise.all([
+    raceDeadline(enrichedCandidatesPromise, CREDENTIAL_DEADLINE_MS),
+    raceDeadline(playCookiesPromise, CREDENTIAL_DEADLINE_MS),
+  ]);
+  let playCookies;
+  if (playResult.settled) {
+    playCookies = playResult.value;
+  } else if (playUrl === pageUrl && pageCookies) {
+    playCookies = pageCookies;
+  } else {
+    const unavailable = new Error("HEADER_UNAVAILABLE");
+    unavailable.code = "HEADER_UNAVAILABLE";
+    throw unavailable;
+  }
+  // Optional candidate credentials never delay posting past the deadline.
+  const enrichedCandidates = enrichedResult.settled ? enrichedResult.value : candidates;
   const launchHeaderMap = withCookie(
     backfillStreamHeaders(headers, playUrl, "", pageUrl),
     playCookies,
@@ -4042,16 +4354,21 @@ async function buildPayload(tab, url, extra) {
   const subtitles = extra?.subtitlesDisabled === true ? [] : await Promise.all(orderedSubs.map(async (sub) => {
     const selected = sub.url === checkedUrl;
     if (sub.url.startsWith("blob:")) {
-      const inlineVtt = extra?.preparing ? "" : await globalThis.browserSubtitleCues(tab?.id, { ...sub, selected });
-      if (selected && !extra?.preparing && !inlineVtt) bgLog("selected browser subtitle had no readable timed cues");
+      // V2 (WP-15): never block posting on a cues fetch; the host claims a
+      // cues-only read in parallel with planning instead.
+      const inlineVtt = selected && !extra?.preparing && extra?.bridgeV2 !== true
+        ? await globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "";
+      if (selected && !extra?.preparing && extra?.bridgeV2 !== true && !inlineVtt) bgLog("selected browser subtitle had no readable timed cues");
       return { ...sub, selected, inlineVtt };
     }
     const headers = backfillStreamHeaders(state.requestHeaders.get(sub.url) || sub.headers || {},
       sub.url, sub.frameUrl || frameGraphFor(state, sub.frameId)?.origin, pageUrl);
-    const [cookie, inlineVtt] = await Promise.all([
-      cookiesForUrl(sub.url),
-      selected && !extra?.preparing ? globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "",
+    const [cookieResult, inlineVtt] = await Promise.all([
+      raceDeadline(credentialForUrl(sub.url), CREDENTIAL_DEADLINE_MS),
+      selected && !extra?.preparing && extra?.bridgeV2 !== true
+        ? globalThis.browserSubtitleCues(tab?.id, { ...sub, selected }) : "",
     ]);
+    const cookie = cookieResult.settled ? cookieResult.value : "";
     return { ...sub, selected, headers: withCookie(headers, cookie), ...(inlineVtt ? { inlineVtt } : {}) };
   }));
 
@@ -4281,9 +4598,7 @@ function liveCandidateFromState(state, frameId) {
     })[0] || null;
 }
 
-async function getTabVideoState(tabId, preferredFrameId = null) {
-  if (!Number.isInteger(tabId) || tabId < 0) return null;
-  const state = getState(tabId);
+function knownFrameIds(state, preferredFrameId = null) {
   const frameIds = new Set([0]);
   const addFrame = (raw) => {
     const id = Number(raw);
@@ -4300,13 +4615,96 @@ async function getTabVideoState(tabId, preferredFrameId = null) {
   if (state.requestMeta && typeof state.requestMeta.values === "function") {
     for (const meta of state.requestMeta.values()) addFrame(meta && meta.frameId);
   }
+  return frameIds;
+}
+
+function raceDeadline(promise, ms) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise).then((value) => ({ settled: true, value }), () => ({ settled: true, value: null })),
+    new Promise((resolve) => { timer = setTimeout(() => resolve({ settled: false, value: null }), ms); }),
+  ]).then((result) => {
+    if (timer) clearTimeout(timer);
+    return result;
+  });
+}
+
+const CLICK_TARGETED_MS = 100;
+const CLICK_DISCOVERY_MS = 250;
+
+// Click-time discovery (WP-09): one targeted read within 100 ms when the
+// frame is known; on absence one bounded read-only 250 ms all-frame sweep.
+// Late replies from an expired phase are discarded, never pushed.
+async function discoverClickVideos(tabId, preferredFrameId = null) {
+  if (!Number.isInteger(tabId) || tabId < 0) return null;
+  const state = getState(tabId);
+  const frameIds = knownFrameIds(state, preferredFrameId);
+  const videos = [];
+  let phase = 0;
+  const readFrame = async (frameId, myPhase) => {
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }, { frameId });
+      if (myPhase !== phase || !Array.isArray(res?.videos)) return false;
+      if (typeof res.doc === "string" && res.doc) {
+        touchFrameGraph(state, { frameId, doc: res.doc, route: Number.isInteger(res.route) ? res.route : undefined });
+      }
+      for (const item of res.videos) {
+        if (item && typeof item === "object") {
+          videos.push({
+            ...item, frameUrl: res.frameUrl || item.frameUrl, frameId,
+            ...(res.doc ? { doc: res.doc, route: res.route } : {}),
+          });
+        }
+      }
+      return true;
+    } catch { return false; }
+  };
+  const runPhase = async (work, ms) => {
+    const myPhase = ++phase;
+    const result = await raceDeadline(work(myPhase), ms);
+    if (!result.settled) phase += 1;
+    return result.settled;
+  };
+  if (Number.isInteger(preferredFrameId) && preferredFrameId >= 0) {
+    await runPhase((myPhase) => readFrame(preferredFrameId, myPhase), CLICK_TARGETED_MS);
+    if (videos.length) return { videos };
+  }
+  // One bounded sweep: read every known frame, reconnect frames with no
+  // answering script once, and re-read — all inside the same 250 ms budget
+  // and still without any playback mutation.
+  await runPhase(async (myPhase) => {
+    const frames = [...frameIds];
+    const answered = await Promise.all(frames.map(async (frameId) => (await readFrame(frameId, myPhase)) ? frameId : null));
+    const missing = frames.filter((frameId) => !answered.includes(frameId));
+    if (!missing.length) return;
+    let injectedFrames = [];
+    try { injectedFrames = await injectTabContentScripts(tabId); } catch { injectedFrames = []; }
+    const retryFrames = new Set([...missing,
+      ...injectedFrames.filter((frameId) => !frameIds.has(frameId))]);
+    await Promise.all([...retryFrames].map((frameId) => readFrame(frameId, myPhase)));
+  }, CLICK_DISCOVERY_MS);
+  return videos.length ? { videos } : null;
+}
+
+async function getTabVideoState(tabId, preferredFrameId = null) {
+  if (!Number.isInteger(tabId) || tabId < 0) return null;
+  const state = getState(tabId);
+  const frameIds = knownFrameIds(state, preferredFrameId);
   const videos = [];
   const readFrame = async (frameId) => {
     try {
       const res = await chrome.tabs.sendMessage(tabId, { type: "getVideoState" }, { frameId });
       if (!Array.isArray(res?.videos)) return false;
+      if (typeof res.doc === "string" && res.doc) {
+        touchFrameGraph(state, { frameId, doc: res.doc, route: Number.isInteger(res.route) ? res.route : undefined });
+      }
       for (const item of res.videos) {
-        if (item && typeof item === "object") videos.push({ ...item, frameUrl: res.frameUrl || item.frameUrl, frameId });
+        if (item && typeof item === "object") {
+          videos.push({
+            ...item, frameUrl: res.frameUrl || item.frameUrl, frameId,
+            ...(res.doc ? { doc: res.doc, route: res.route } : {}),
+          });
+        }
       }
       return true;
     } catch { return false; }
@@ -4539,6 +4937,42 @@ function buildLaunchPlanMessage(payload) {
       // is both live and already verified, so both verdicts must travel.
       liveBoosted: candidate.liveBoosted === true,
       verified: candidate.verified === true,
+      ...(candidate.evidence && typeof candidate.evidence === "object" &&
+        Number.isInteger(Number(candidate.evidence.ageMs)) && Number(candidate.evidence.ageMs) >= 0 &&
+        (candidate.evidence.status === 200 || candidate.evidence.status === 206) &&
+        Number.isInteger(Number(candidate.evidence.qualityEpoch)) &&
+        ["response", "element", "graph"].includes(candidate.evidence.origin)
+        ? {
+          evidence: {
+            ageMs: Number(candidate.evidence.ageMs),
+            status: candidate.evidence.status,
+            advancing: candidate.evidence.advancing === true,
+            paired: candidate.evidence.paired === true,
+            qualityEpoch: Number(candidate.evidence.qualityEpoch),
+            origin: candidate.evidence.origin,
+          },
+        } : {}),
+      ...(candidate.readEvidence && typeof candidate.readEvidence === "object" &&
+        Number.isInteger(Number(candidate.readEvidence.fullResponses)) &&
+        Number.isInteger(Number(candidate.readEvidence.ageMs))
+        ? {
+          readEvidence: {
+            fullResponses: Number(candidate.readEvidence.fullResponses),
+            complete: candidate.readEvidence.complete === true,
+            ageMs: Number(candidate.readEvidence.ageMs),
+          },
+        } : {}),
+      ...(Array.isArray(candidate.childReads) ? {
+        childReads: candidate.childReads.slice(0, 2)
+          .filter((child) => child && typeof child.url === "string" && child.url &&
+            Number.isInteger(Number(child.fullResponses)) && Number.isInteger(Number(child.ageMs)))
+          .map((child) => ({
+            url: String(child.url),
+            fullResponses: Number(child.fullResponses),
+            complete: child.complete === true,
+            ageMs: Number(child.ageMs),
+          })),
+      } : {}),
     };
   };
   // Dispatch installs an explicit page rung when there is no usable capture.
@@ -4800,139 +5234,364 @@ async function dispatchLateSubtitles(tabId, frameId) {
   }
 }
 
-const MAX_LAUNCH_EVENTS = 20;
-const LAUNCH_PORT_TIMEOUT_MS = 8000;
+// WP-24: MAX_LAUNCH_EVENTS now lives in shared/launch-status.js with the reducer.
+
+// Worker-RAM trace display (WP-03): host bridge-stage marks for the attempt
+// currently on display, plus the last 8 attempts per tab. Stale or
+// out-of-order frames (older epoch, or a different attempt/launch than the
+// displayed one) never move the display.
+const HOST_TRACE_STAGES = new Set([
+  "received", "plan", "spawn", "loaded", "seekSent", "seekSettled", "audioReady",
+  "captionReady", "motion", "revealed", "ended",
+]);
+let displayedTrace = null;
+const traceHistories = new Map();
+let copyCommandRam = null;
+const COPY_COMMAND_TTL_MS = 60000;
+
+function beginDisplayedTrace(launchId) {
+  if (!launchId || !displayedTrace || displayedTrace.launchId === launchId) return;
+  displayedTrace = { attemptId: displayedTrace.attemptId, launchId, epoch: displayedTrace.epoch, marks: [] };
+}
+
+// WP-19: pending acknowledged controls by requestId, settled by the launch
+// port listener (negotiated replies and legacy bridgeControl results alike).
+const pendingBridgeControls = new Map();
+// WP-22: pending finishReturn requests by requestId, settled by the launch
+// port listener before the negotiated-reply skip (raw posts are not client
+// requests, so their replies must still settle here in both modes).
+const pendingFinishReturns = new Map();
+let bridgeReturn2Advertised = false;
+// Negotiated hello features for the current launch session. The V2 popup
+// panel, mirror forwarding and bridge controls exist only when the
+// matching feature was actually negotiated; a V1 (legacy) launch keeps
+// the V1 picker and return flow and never caches bridge-state snapshots.
+let bridgeNegotiatedFeatures = [];
+
+function setBridgeNegotiatedFeatures(features) {
+  bridgeNegotiatedFeatures = Array.isArray(features) ? features.slice() : [];
+  bridgeReturn2Advertised = bridgeNegotiatedFeatures.includes("return2");
+}
+
+function bridgeFeature(name) {
+  return bridgeNegotiatedFeatures.includes(name);
+}
+// WP-21: bridge-view subscribers (popup ports) and per-tab forward throttle.
+const bridgeViewSubscribers = new Map();
+const bridgeViewTabState = new Map();
+
+function bridgeStatusFor(tabId) {
+  const helper = globalThis.EnhancedMpvBridge;
+  const nowMs = Date.now();
+  const state2 = bridgeFeature("state2");
+  const fresh = state2
+    ? (helper && typeof helper.freshStateSnapshot === "function"
+      ? helper.freshStateSnapshot(bridgeStateCache, nowMs)
+      : (bridgeStateCache && nowMs - bridgeStateCache.receivedAt <= 3500 ? bridgeStateCache.state : null))
+    : null;
+  const ageMs = helper && typeof helper.stateSnapshotAgeMs === "function"
+    ? helper.stateSnapshotAgeMs(bridgeStateCache, nowMs)
+    : (bridgeStateCache ? Math.max(0, nowMs - bridgeStateCache.receivedAt) : null);
+  let candidateCount = 0;
+  try {
+    const tabState = getState(tabId);
+    candidateCount = tabState && Array.isArray(tabState.videos) ? tabState.videos.length : 0;
+  } catch { candidateCount = 0; }
+  if (!candidateCount && launchStatus && launchStatus.planned) {
+    candidateCount = 1 + (Number(launchStatus.planned.fallbackCount) || 0);
+  }
+  const returnOwnerForTab = returnOwners.get(tabId);
+  return {
+    connected: Boolean(state2 && (activeLaunchPort || fresh)),
+    candidateCount,
+    state: fresh,
+    ageMs,
+    state2,
+    control2: bridgeFeature("control2"),
+    tracks2: bridgeFeature("tracks2"),
+    code: fresh ? "OK" : "STATE_UNAVAILABLE",
+    // WP-22: return affordances enable only when return2 was advertised;
+    // an uncertain finish keeps the owner for the explicit Resume here.
+    return2: Boolean(returnOwnerForTab?.return2 || bridgeReturn2Advertised),
+    returnUncertain: returnOwnerForTab?.returnUncertain === true,
+    ...(returnOwnerForTab?.returnUncertain === true && returnOwnerForTab.returnResume
+      ? { resume: returnOwnerForTab.returnResume } : {}),
+  };
+}
+
+function notifyBridgeView(tabId, force = false) {
+  if (!Number.isInteger(tabId)) return;
+  const view = bridgeStatusFor(tabId);
+  const snap = view.state;
+  const nowMs = Date.now();
+  const resumeId = view.resume?.returnId || null;
+  const flagsChanged = (sub) => sub.lastReturn2 !== view.return2 ||
+    sub.lastReturnUncertain !== view.returnUncertain || sub.lastResumeId !== resumeId;
+  for (const [port, sub] of bridgeViewSubscribers) {
+    if (sub.tabId !== tabId) continue;
+    // WP-23: return flag changes publish immediately even at one revision.
+    // A forced publish (CONFLICT resync) bypasses the throttle entirely.
+    const isDiscrete = force || (snap && snap.revision !== sub.lastRevision) || flagsChanged(sub);
+    if (!isDiscrete && nowMs - sub.lastSentAt < 1000) continue;
+    try {
+      port.postMessage({ type: "view", ...view });
+      sub.lastSentAt = nowMs;
+      if (snap) sub.lastRevision = snap.revision;
+      sub.lastReturn2 = view.return2;
+      sub.lastReturnUncertain = view.returnUncertain;
+      sub.lastResumeId = resumeId;
+    } catch { /* popup closed */ }
+  }
+  // Forward to the exact return-owner frame only (WP-21 step 2).
+  const owner = returnOwners.get(tabId);
+  if (owner && owner.doc && snap) {
+    const last = bridgeViewTabState.get(tabId) || {};
+    const isDiscrete = snap.revision !== last.revision ||
+      last.return2 !== view.return2 || last.returnUncertain !== view.returnUncertain ||
+      last.resumeId !== resumeId;
+    if (isDiscrete || nowMs - (last.at || 0) >= 1000) {
+      bridgeViewTabState.set(tabId, {
+        at: nowMs, revision: snap.revision,
+        return2: view.return2, returnUncertain: view.returnUncertain, resumeId,
+      });
+      try {
+        const sent = chrome.tabs.sendMessage(tabId, {
+          type: "bridgeMirror", doc: owner.doc, route: owner.route, id: owner.id, state: snap,
+          return2: view.return2 === true, returnUncertain: view.returnUncertain === true,
+        }, { frameId: owner.frameId });
+        if (sent && typeof sent.catch === "function") sent.catch(() => {});
+      } catch { /* frame gone */ }
+    }
+  }
+}
+
+function bridgeControlSenderOk(sender) {
+  try {
+    return Boolean(sender && chrome.runtime && sender.id === chrome.runtime.id &&
+      typeof sender.url === "string" &&
+      sender.url.startsWith(chrome.runtime.getURL("")));
+  } catch {
+    return false;
+  }
+}
+
+function runBridgeControl(request) {
+  const hostDeadlineMs = request.op === "position" ? 2500
+    : request.op === "audio" || request.op === "caption" || request.op === "quality" ? 3200
+      : 800;
+  // WP-20 B1: track ops get one 3200 ms client deadline from dispatch,
+  // inclusive of rollback — no extra 250 ms. Other ops keep WP-19 timing.
+  const isTrackOp = request.op === "audio" || request.op === "caption" ||
+    request.op === "quality";
+  // WP-23 (WP-22 timing amendment): one 10450 ms outer deadline for return
+  // from dispatch — 4000 pre-pause + 4500 host watchdog + 700 exit + 1000
+  // local confirmation + 250 messaging margin, each phase failing promptly.
+  const timeoutMs = request.op === "return" ? 10450
+    : isTrackOp ? 3200 : hostDeadlineMs + 250;
+  if (!bridgeFeature("control2")) {
+    return Promise.resolve({ ok: false, code: "UNSUPPORTED", data: null });
+  }
+  const port = activeLaunchPort;
+  if (!port || typeof port.postMessage !== "function") {
+    return Promise.resolve({ ok: false, code: "SUPERSEDED", data: null });
+  }
+  const identity = bridgeStateCache && bridgeStateCache.state ? bridgeStateCache.state : {};
+  const hostMsg = {
+    action: "bridgeControl",
+    tabId: request.tabId,
+    launchId: bridgeStateCache?.launchId ||
+      (launchStatus && launchStatus.launchId) || undefined,
+    attemptId: identity.attemptId || undefined,
+    epoch: identity.epoch,
+    requestId: request.requestId,
+    revision: request.revision,
+    op: request.op,
+    value: request.value,
+  };
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const entry = {
+      resolve, timer: null, op: request.op, requestId: request.requestId, startedAt,
+      deadlineAt: startedAt + timeoutMs,
+      nativeResult: null, localDone: false, appliedUnconfirmed: false, driverTxn: null,
+    };
+    entry.timer = setTimeout(() => {
+      if (pendingBridgeControls.get(request.requestId) !== entry) return;
+      pendingBridgeControls.delete(request.requestId);
+      const code = entry.op === "return" && entry.appliedUnconfirmed && !entry.localDone
+        ? "RETURN_UNCERTAIN" : "NOT_CONFIRMED";
+      resolve({ ok: false, code, data: null });
+    }, timeoutMs);
+    pendingBridgeControls.set(request.requestId, entry);
+    try {
+      port.postMessage(hostMsg);
+    } catch {
+      clearTimeout(entry.timer);
+      pendingBridgeControls.delete(request.requestId);
+      resolve({ ok: false, code: "SUPERSEDED", data: null });
+    }
+  });
+}
+
+// WP-18: accept a bridge-state snapshot only for the current launch owner,
+// validated by identity, epoch and strictly increasing seq (bridge-session
+// helper when present, an inline equivalent otherwise).
+function recordBridgeState(message) {
+  if (!message || message.event !== "bridge-state") return;
+  // A V1 session never caches or forwards V2 snapshots, even if a stray
+  // frame arrives on the legacy port.
+  if (!bridgeFeature("state2")) return;
+  const currentLaunchId = launchStatus && typeof launchStatus.launchId === "string"
+    ? launchStatus.launchId : null;
+  if (currentLaunchId && message.launchId && message.launchId !== currentLaunchId) return;
+  const helper = globalThis.EnhancedMpvBridge;
+  if (helper && typeof helper.acceptStateSnapshot === "function") {
+    const before = bridgeStateCache;
+    bridgeStateCache = helper.acceptStateSnapshot(bridgeStateCache, message, Date.now());
+    if (bridgeStateCache !== before) {
+      notifyBridgeView(launchStatus && Number.isInteger(launchStatus.tabId)
+        ? launchStatus.tabId : bridgeStateCache?.state?.tabId);
+    }
+    return;
+  }
+  const state = message.state;
+  if (!state || typeof state !== "object") return;
+  // WP-20 B2: preserve the host-owned pending flag; missing/malformed is false.
+  state.pendingRenderedChange = state.pendingRenderedChange === true;
+  const launchId = typeof message.launchId === "string" ? message.launchId : state.launchId;
+  if (typeof launchId !== "string" || !launchId) return;
+  const epoch = Number(state.epoch);
+  const seq = Number(state.seq);
+  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(seq) || seq < 1) return;
+  if (bridgeStateCache && bridgeStateCache.launchId === launchId) {
+    if (epoch < bridgeStateCache.epoch) return;
+    if (epoch === bridgeStateCache.epoch && seq <= bridgeStateCache.seq) return;
+  }
+  bridgeStateCache = { launchId, epoch, seq, state, receivedAt: Date.now() };
+  notifyBridgeView(launchStatus && Number.isInteger(launchStatus.tabId)
+    ? launchStatus.tabId : undefined);
+}
+
+if (chrome.runtime && chrome.runtime.onConnect &&
+    typeof chrome.runtime.onConnect.addListener === "function") {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== "bridge-view") return;
+    let urlOk = false;
+    try {
+      urlOk = Boolean(port.sender && typeof port.sender.url === "string" &&
+        port.sender.url.startsWith(chrome.runtime.getURL("popup.html")));
+    } catch { urlOk = false; }
+    if (!urlOk) return;
+    if (port.onMessage && typeof port.onMessage.addListener === "function") {
+      port.onMessage.addListener((msg) => {
+        if (!msg || msg.type !== "watch" || !Number.isInteger(msg.tabId)) return;
+        const others = [...bridgeViewSubscribers.values()]
+          .filter((s) => s.tabId === msg.tabId && s.port !== port).length;
+        if (others >= 4) return;
+        const sub = { port, tabId: msg.tabId, lastSentAt: 0, lastRevision: null };
+        bridgeViewSubscribers.set(port, sub);
+        try {
+          port.postMessage({ type: "view", ...bridgeStatusFor(msg.tabId) });
+          sub.lastSentAt = Date.now();
+          sub.lastRevision = bridgeStateCache?.state?.revision ?? null;
+        } catch { /* popup closed */ }
+      });
+    }
+    if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+      port.onDisconnect.addListener(() => { bridgeViewSubscribers.delete(port); });
+    }
+  });
+}
+
+function recordHostTrace(frame) {
+  if (!frame || !HOST_TRACE_STAGES.has(frame.stage)) return;
+  const epoch = Number.isInteger(frame.epoch) && frame.epoch >= 1 ? frame.epoch : 1;
+  const attemptId = typeof frame.attemptId === "string" ? frame.attemptId : null;
+  const launchId = typeof frame.launchId === "string" ? frame.launchId : null;
+  const shown = displayedTrace;
+  if (shown) {
+    if (epoch < shown.epoch) return;
+    if (attemptId && shown.attemptId && attemptId !== shown.attemptId) return;
+    if (launchId && shown.launchId && launchId !== shown.launchId) return;
+  }
+  const current = shown || { attemptId, launchId, epoch, marks: [] };
+  if (shown && epoch > shown.epoch) current.epoch = epoch;
+  if (!current.attemptId && attemptId) current.attemptId = attemptId;
+  if (!current.launchId && launchId) current.launchId = launchId;
+  displayedTrace = current;
+  if (current.marks.some((m) => m.stage === frame.stage) || current.marks.length >= 32) return;
+  const mark = {
+    stage: frame.stage,
+    ms: Number.isFinite(Number(frame.ms)) && Number(frame.ms) > 0 ? Math.floor(Number(frame.ms)) : 0,
+    code: typeof frame.code === "string" ? frame.code : "UNAVAILABLE",
+  };
+  current.marks.push(mark);
+  const tabId = launchStatus && Number.isInteger(launchStatus.tabId) ? launchStatus.tabId : null;
+  if (tabId !== null) {
+    let hist = traceHistories.get(tabId);
+    if (!hist) { hist = []; traceHistories.set(tabId, hist); }
+    const key = (current.attemptId || "") + "|" + (current.launchId || "") + "|" + current.epoch;
+    let attempt = hist.find((a) => a.key === key);
+    if (!attempt) {
+      attempt = { key, marks: [] };
+      hist.push(attempt);
+      while (hist.length > 8) hist.shift();
+    }
+    if (!attempt.marks.some((m) => m.stage === mark.stage) && attempt.marks.length < 32) {
+      attempt.marks.push({ ...mark });
+    }
+  }
+  emitLaunchStatus({
+    ...launchStatus,
+    trace: {
+      attemptId: current.attemptId,
+      launchId: current.launchId,
+      epoch: current.epoch,
+      stage: mark.stage,
+      ms: mark.ms,
+      code: mark.code,
+      stages: current.marks.map((m) => m.stage),
+    },
+  });
+}
+// Coordinated with the host: an eligible YouTube launch may spend 8500 ms
+// joining an in-flight extraction before the player even spawns, so the
+// browser port timeout must outlive that permitted work plus the spawn and
+// started reply. The handoff variant additionally covers the host's
+// 12000 ms aligning watchdog (handoff-session ALIGNING_TIMEOUT_MS).
+const LAUNCH_PORT_TIMEOUT_MS = 10000;
+const LAUNCH_HANDOFF_TIMEOUT_MS = 16000;
+
+// WP-24: status projection/reduction lives in shared/launch-status.js,
+// loaded before this worker via importScripts (packaging) or preloaded by
+// VM harnesses. These same-name proxies delegate to it; there is no inline
+// duplicate reducer.
+let launchStatusHelper = null;
+function getLaunchStatusHelper() {
+  if (launchStatusHelper) return launchStatusHelper;
+  const api = globalThis.EnhancedMpvLaunchStatus;
+  if (!api || typeof api.create !== "function") {
+    throw new Error("EnhancedMpvLaunchStatus helper not loaded");
+  }
+  launchStatusHelper = api.create({
+    diagnosticUrlParts: typeof diagnosticUrlParts === "function" ? diagnosticUrlParts : undefined,
+    diagnosticStderrTail: typeof diagnosticStderrTail === "function" ? diagnosticStderrTail : undefined,
+  });
+  return launchStatusHelper;
+}
 
 function launchStatusBase(planMessage) {
-  const intent = (planMessage && planMessage.intent) || {};
-  const at = Date.now();
-  return {
-    state: "planning",
-    tabId: Number.isInteger(intent.tabId) ? intent.tabId : null,
-    startedAt: at,
-    updatedAt: at,
-    firstFrameMs: null,
-    failoverCount: 0,
-    planned: null,
-    quality: null,
-    error: null,
-    code: null,
-    events: [],
-  };
+  return getLaunchStatusHelper().launchStatusBase(planMessage);
 }
 
-// Normalizes one host event into a status patch. URLs are reduced to
-// host/path-shape/parameter-name parts so the stored status is safe to copy
-// into diagnostics.
+// Normalizes one host event into a status patch (shared/launch-status.js).
+// eslint-disable-next-line no-unused-vars -- retained same-name proxy (WP-24 contract).
 function launchStatusEvent(event, at) {
-  const time = Number.isFinite(Number(at)) ? Number(at) : Date.now();
-  const out = { event: String(event.event), at: time };
-  if (typeof event.launchId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(event.launchId)) {
-    out.launchId = event.launchId;
-  }
-  if (event.event === "planned") {
-    const primary = event.primary && typeof event.primary === "object" ? event.primary : null;
-    out.primary = primary ? {
-      kind: String(primary.kind || "").slice(0, 40),
-      ...(primary.url ? diagnosticUrlParts(primary.url) : {}),
-    } : null;
-    out.fallbackCount = Math.max(0, Number(event.fallbackCount) || 0);
-    out.reasons = (Array.isArray(event.reasons) ? event.reasons : []).slice(0, 6).map((r) => String(r).slice(0, 200));
-  } else if (event.event === "started") {
-    out.pid = Number.isFinite(Number(event.pid)) ? Number(event.pid) : null;
-    out.thin = event.thin === true;
-  } else if (event.event === "first-frame") {
-    out.ms = Math.max(0, Number(event.ms) || 0);
-  } else if (event.event === "failover") {
-    out.from = Number.isFinite(Number(event.from)) ? Number(event.from) : null;
-    out.to = Number.isFinite(Number(event.to)) ? Number(event.to) : null;
-    out.reason = String(event.reason || "error").slice(0, 120);
-    out.position = Math.max(0, Number(event.position) || 0);
-    out.stderrTail = diagnosticStderrTail(event.stderrTail);
-  } else if (event.event === "quality") {
-    out.height = Number.isFinite(Number(event.height)) ? Number(event.height) : null;
-    out.bitrate = Number.isFinite(Number(event.bitrate)) ? Number(event.bitrate) : null;
-  } else if (event.event === "failed") {
-    out.reason = String(event.reason || "launch failed").slice(0, 200);
-    out.code = String(event.code || "LAUNCH_FAILED").slice(0, 40);
-    out.stderrTail = diagnosticStderrTail(event.stderrTail);
-    out.thin = event.thin === true;
-  } else if (event.event === "ended") {
-    // A session that ends without a known exit code (thin fallback / port
-    // disconnect) must stay null, not become 0 via Number(null).
-    out.code = event.code === null || event.code === undefined ? null
-      : (Number.isFinite(Number(event.code)) ? Number(event.code) : null);
-    out.thin = event.thin === true;
-  }
-  return out;
+  return getLaunchStatusHelper().launchStatusEvent(event, at);
 }
-
-const LAUNCH_EVENT_NAMES = new Set(["caption-unavailable", "planned", "started", "first-frame", "failover", "quality", "failed", "ended"]);
 
 function applyLaunchEvent(status, event, at) {
-  const base = status && typeof status === "object" ? status : launchStatusBase();
-  if (!event || typeof event !== "object" || !LAUNCH_EVENT_NAMES.has(event.event)) return base;
-  const detail = launchStatusEvent(event, at);
-  // A late event from a superseded launch (the user clicked again, or a slow
-  // host answered after the port was replaced) must not move the live status.
-  // Only a new planned event may switch the session id.
-  const knownId = typeof base.launchId === "string" ? base.launchId : "";
-  if (detail.launchId && knownId && detail.launchId !== knownId && detail.event !== "planned") {
-    return base;
-  }
-  const next = {
-    ...base,
-    updatedAt: detail.at,
-    events: [...(Array.isArray(base.events) ? base.events : []), detail].slice(-MAX_LAUNCH_EVENTS),
-  };
-  if (detail.launchId) next.launchId = detail.launchId;
-  if (["planned", "ended", "failed", "failover"].includes(detail.event)) next.canReturn = false;
-  if (detail.event === "planned") {
-    next.state = "planned";
-    next.planned = {
-      kind: (detail.primary && detail.primary.kind) || "",
-      fallbackCount: detail.fallbackCount,
-      reasons: detail.reasons,
-      primary: detail.primary,
-    };
-  } else if (detail.event === "started") {
-    if (next.state !== "failed") next.state = "starting";
-    if (detail.thin) next.thinFallback = true;
-  } else if (detail.event === "caption-unavailable") {
-    next.captionUnavailable = true;
-  } else if (detail.event === "first-frame") {
-    if (next.state !== "failed") next.state = "playing";
-    next.firstFrameMs = detail.ms;
-  } else if (detail.event === "failover") {
-    if (next.state !== "failed") next.state = "failover";
-    next.failoverCount = (Number(next.failoverCount) || 0) + 1;
-    next.lastFailover = { from: detail.from, to: detail.to, reason: detail.reason };
-    if (detail.stderrTail.length) next.stderrTail = detail.stderrTail;
-  } else if (detail.event === "quality") {
-    next.quality = { height: detail.height, bitrate: detail.bitrate };
-  } else if (detail.event === "failed") {
-    next.state = "failed";
-    next.error = detail.reason;
-    next.code = detail.code;
-    if (detail.thin) next.thinFallback = true;
-    if (detail.stderrTail.length) next.stderrTail = detail.stderrTail;
-  } else if (detail.event === "ended") {
-    // A player that closes without ever rendering a frame did not play: it is
-    // a failure, not a clean end (the host's 403 ladder used to land here).
-    const played = Number(next.firstFrameMs) > 0;
-    if (next.state !== "failed") {
-      if (!played && next.state !== "ended") {
-        next.state = "failed";
-        if (!next.error) next.error = "the player closed without rendering a frame";
-        if (!next.code) next.code = "PLAN_NO_FRAME";
-      } else {
-        next.state = "ended";
-      }
-    }
-    if (detail.thin) next.thinFallback = true;
-    next.exitCode = detail.code;
-  }
-  return next;
+  return getLaunchStatusHelper().applyLaunchEvent(status, event, at);
 }
 
 function emitLaunchStatus(next) {
@@ -5034,6 +5693,10 @@ function bindHandoffSource(message, handoff, source) {
   if (handoff.holdPaused === true) {
     message.handoffPaused = true;
     setLaunchHandoff({ reveal: "first-frame" });
+  } else if (handoff.holdDeferred) {
+    // The element is still playing; the loader reveal at the first ready
+    // frame pauses it at handoff instead of revealing beside live playback.
+    setLaunchHandoff({ reveal: "first-frame" });
   }
   message.handoffRate = handoff.rate;
   message.handoffSource = source;
@@ -5078,6 +5741,9 @@ function mayPausePage(handoff, options = {}) {
 async function pausePageForLaunch(tabId, handoff, options = {}) {
   if (!mayPausePage(handoff, options)) return "auto-play";
   if (handoff) {
+    // Deferred YouTube page launches stay unpaused until the first frame;
+    // the loader handoff pauses the element then, not at click time.
+    if (handoff.holdDeferred && !handoff.pageHold) return "deferred";
     if (handoff.holdPaused === true) return "acknowledged";
     if (handoff.pagePaused === true) return "tab-paused";
     // The hold handler pauses the tab itself when the frame refuses, so a
@@ -5099,10 +5765,10 @@ async function pausePageForLaunch(tabId, handoff, options = {}) {
   // reports paused (the stale sample behind this report).
   if (options.takeOverTab === false) return "not-owning";
   if (!Number.isInteger(tabId) || tabId < 0) return "no-tab";
-  await quietOtherMedia(tabId);
-  setLaunchHandoff({ tabPaused: true });
+  const quieted = await quietOtherMedia(tabId);
+  setLaunchHandoff({ tabPaused: quieted });
   bgLog("launch pause fallback tab=" + tabId + " handoff=" + Boolean(handoff));
-  return "tab-paused";
+  return quieted ? "tab-paused" : "quiet-failed";
 }
 
 // A hold the frame never answers would otherwise leave the page running: once
@@ -5111,6 +5777,9 @@ async function pausePageForLaunch(tabId, handoff, options = {}) {
 // its own sake is not), and Auto-Play off never pauses.
 async function pausePageAfterStart(tabId, handoff) {
   if (!Number.isInteger(tabId) || tabId < 0) return;
+  // A deferred YouTube page launch keeps playing until the first frame;
+  // spawning the player alone must not quiet the tab.
+  if (handoff?.holdDeferred && !handoff.pageHold) return;
   if (handoff && (handoff.holdPaused === true || handoff.pagePaused === true)) return;
   const planned = currentLaunchHandoff();
   if (!planned || planned.ownsTab !== true) return;
@@ -5125,6 +5794,10 @@ async function pausePageAfterStart(tabId, handoff) {
 // to its page or a direct URL never keeps streaming behind mpv. A muted relay
 // feeder is unmuted and paused by the same frame request.
 function holdPageHandoff(handoff, message, force = false) {
+  // A deferred YouTube page launch keeps the browser playing until mpv's
+  // first frame; only the first-frame handler may start the hold now. The
+  // loader sample at the host's unlocked offer reuses the same hold.
+  if (handoff.holdDeferred && message?.event !== "first-frame") return;
   const coldPage = force || (message.event === "planned" && !handoff.feeder);
   const pageFailover = message.event === "failover" && message.pageFallback && message.handoffEligible;
   if ((!coldPage && !pageFailover) || handoff.autoPlay === false || handoff.pageHold || handoff.sampled) {
@@ -5226,10 +5899,33 @@ async function sampleHandoff(handoff, message, control) {
 
 function beginHandoff(tabId, frameId, src) {
   const id = generateId();
-  const frame = (op, position, rate) => chrome.tabs.sendMessage(tabId,
-    { type: "playbackHandoff", op, id, src: owner.src, position, rate }, { frameId }).catch(() => null);
+  const boundNode = frameGraphFor(getState(tabId), frameId);
+  const boundDoc = boundNode && typeof boundNode.doc === "string" && boundNode.doc ? boundNode.doc : null;
+  const boundRoute = boundNode && Number.isInteger(boundNode.route) ? boundNode.route : null;
+  const frame = async (op, position, rate) => {
+    // Validate the bound generation before dispatch: a reused frame with a
+    // new document must never receive a delayed hold for the old element.
+    if (boundDoc) {
+      const current = frameGraphFor(getState(tabId), frameId);
+      if (!current || current.doc !== boundDoc) return { ok: false, code: "FRAME_CHANGED" };
+    }
+    const msg = { type: "playbackHandoff", op, id, src: owner.src, position, rate };
+    const helper = globalThis.EnhancedMpvBridge;
+    if (boundDoc && helper && typeof helper.sendOwned === "function") {
+      const r = await helper.sendOwned(
+        { tabId, frameId, doc: boundDoc, route: boundRoute }, msg, 5000);
+      if (r.ok || r.value) return r.value;
+      return { ok: false, code: r.code };
+    }
+    const reply = await chrome.tabs.sendMessage(tabId, msg, { frameId }).catch(() => null);
+    if (reply && boundDoc && reply.doc && reply.doc !== boundDoc) {
+      return { ok: false, code: "FRAME_CHANGED" };
+    }
+    return reply;
+  };
   const owner = {
-    id, src, frameId, tabId, frame, corrections: 0, busy: false, committing: false,
+    id, src, frameId, tabId, doc: boundDoc, route: boundRoute,
+    frame, corrections: 0, busy: false, committing: false,
     current: () => pendingHandoffs.get(tabId) === owner,
     release(op) {
       if (!owner.current()) return;
@@ -5262,15 +5958,26 @@ async function quietOtherMedia(tabId) {
     (launching.handled === true || Number(launching.paused) > 0));
   if (handled) {
     // A subframe player (an embedded trailer or a floating preview) goes quiet
-    // too, but its answer never decides whether frame 0 stopped.
-    void quiet(undefined);
+    // too, but its answer never decides whether frame 0 stopped: enumerate the
+    // known sibling frames once, unique ascending, each targeted.
+    const state = getState(tabId);
+    const siblings = [...new Set(
+      [...state.frameGraph.keys()].map((key) => Number(key))
+        .filter((id) => Number.isInteger(id) && id > 0),
+    )].sort((a, b) => a - b).slice(0, 32);
+    for (const siblingId of siblings) void quiet({ frameId: siblingId });
     return true;
   }
   try {
+    const feeder = activeMseTabs.get(tabId);
     await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: () => {
-        for (const media of document.querySelectorAll("video, audio")) if (!media.paused && !media.muted) media.pause();
+      target: { tabId, frameIds: [0] },
+      args: [feeder && feeder.frameId === 0 ? (feeder.src || "") : ""],
+      func: (keepSrc) => {
+        for (const media of document.querySelectorAll("video, audio")) {
+          if (keepSrc && (media.currentSrc || media.src) === keepSrc) continue;
+          if (!media.paused && !media.muted) media.pause();
+        }
       },
     });
   } catch { /* Restricted frames cannot be controlled. */ }
@@ -5280,7 +5987,7 @@ async function quietOtherMedia(tabId) {
 // Opens the connectNative launch port and resolves as soon as playback has
 // started (or failed). The port stays open across playback so host events keep
 // updating the stored status, and is closed on ended/failed.
-function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lateWatch = null, handoff = null) {
+function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lateWatch = null, handoff = null, bridgeSession = null) {
   const plannedTabId = planMessage && planMessage.intent && Number.isInteger(planMessage.intent.tabId)
     ? planMessage.intent.tabId
     : null;
@@ -5290,6 +5997,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     let sawEvent = false;
     let nativeLaunchId = null;
     let captionRequested = false;
+    const captionRequestIds = new Set();
     const page = Number.isInteger(plannedTabId) ? getState(plannedTabId) : null;
     let timer = null;
     const settle = (result) => {
@@ -5298,14 +6006,203 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
       if (timer) clearTimeout(timer);
       resolve(result);
     };
-    const closePort = () => {
+    const session = bridgeSession && typeof bridgeSession === "object" && bridgeSession.port
+      ? bridgeSession : null;
+    if (session) session.adopted = true;
+    const negotiated = Boolean(session && session.negotiated && session.client);
+    const bridgeClient = negotiated ? session.client : null;
+    // The popup panel and controls follow this launch's negotiated
+    // features only; a legacy session clears any earlier advertisement.
+    setBridgeNegotiatedFeatures(negotiated ? session.features : []);
+    // WP-22: the reversible return driver for this launch. While a finish is
+    // in flight the port (and the return owner) are retained until its reply
+    // flushes; an uncertain finish keeps the owner for Resume here.
+    const return2 = Boolean(negotiated && session && Array.isArray(session.features) &&
+      session.features.includes("return2"));
+    let returnTxnWorker = null;
+    let portClosePending = false;
+    const closePortNow = () => {
       if (lateWatch && activeLateSubtitleWatch === lateWatch) cancelLateSubtitleWatch(lateWatch);
+      if (bridgeClient) setBridgeNegotiatedFeatures([]);
       if (activeLaunchPort === port) activeLaunchPort = null;
-      if (handoff && returnOwners.get(plannedTabId) === handoff) forgetBrowserReturn(plannedTabId);
+      if (handoff && returnOwners.get(plannedTabId) === handoff &&
+          handoff.returnUncertain !== true) forgetBrowserReturn(plannedTabId);
+      try { if (mseAttempt?.closeRelay) mseAttempt.closeRelay(); } catch { /* already closed */ }
+      try { if (bridgeClient) bridgeClient.dispose(); } catch { /* already closed */ }
       try { if (port) port.disconnect(); } catch { /* already closed */ }
     };
+    const closePort = () => {
+      if (returnTxnWorker?.stage === "finishing") { portClosePending = true; return; }
+      closePortNow();
+    };
+    const finishReturnRequest = (txn, outcome) => new Promise((resolve) => {
+      const requestId = generateId();
+      const entry = { resolve, timer: null };
+      entry.timer = setTimeout(() => {
+        if (pendingFinishReturns.get(requestId) === entry) {
+          pendingFinishReturns.delete(requestId);
+          resolve({ ok: false, code: "RETURN_UNCERTAIN", data: null });
+        }
+      }, txn.deadlineAt ? Math.max(1, txn.deadlineAt - Date.now()) : 6500);
+      pendingFinishReturns.set(requestId, entry);
+      txn.finishRequestId = requestId;
+      try {
+        port.postMessage({
+          action: "finishReturn", requestId,
+          launchId: txn.launchId || (handoff && handoff.launchId),
+          attemptId: txn.state?.attemptId || undefined,
+          epoch: txn.state?.epoch,
+          returnId: txn.returnId, outcome,
+        });
+      } catch {
+        clearTimeout(entry.timer);
+        pendingFinishReturns.delete(requestId);
+        resolve({ ok: false, code: "RETURN_UNCERTAIN", data: null });
+      }
+    });
+    const handleReturnStart = (message) => {
+      if (!return2) return;
+      const expectedLaunchId = nativeLaunchId || (handoff && handoff.launchId);
+      if (!message.launchId || !expectedLaunchId || message.launchId !== expectedLaunchId) return;
+      const returnId = message.returnId;
+      if (typeof returnId !== "string" || !returnId) return;
+      if (returnTxnWorker?.returnId === returnId) return;
+      const owner = returnOwners.get(plannedTabId);
+      const state = message.state && typeof message.state === "object" ? message.state : {};
+      if (!owner || (handoff && owner !== handoff)) {
+        void finishReturnRequest({ returnId, state, launchId: message.launchId }, "rejected");
+        return;
+      }
+      owner.return2 = true;
+      // WP-23: adopt the in-flight return caller (if any) so its 10450 ms
+      // outer deadline caps every later phase without restarting the clock.
+      let callerEntry = null;
+      for (const entry of pendingBridgeControls.values()) {
+        if (entry.op === "return" && !entry.driverTxn) { callerEntry = entry; break; }
+      }
+      const txn = {
+        returnId, state, owner, stage: "preparing", offsetApplied: false, finishRequestId: null,
+        launchId: message.launchId, localDone: false,
+        deadlineAt: callerEntry ? callerEntry.deadlineAt : Date.now() + 10450,
+        callerEntry,
+      };
+      if (callerEntry) callerEntry.driverTxn = txn;
+      const remainingMs = () => txn.deadlineAt - Date.now();
+      returnTxnWorker = txn;
+      const sendReturnOp = async (op, timeoutMs, opState) => {
+        const msg = { type: "playbackHandoff", op, id: owner.id, returnId, state: opState };
+        const helper = globalThis.EnhancedMpvBridge;
+        if (owner.doc && helper && typeof helper.sendOwned === "function") {
+          const r = await helper.sendOwned(
+            { tabId: plannedTabId, frameId: owner.frameId, doc: owner.doc, route: owner.route },
+            msg, timeoutMs).catch(() => null);
+          if (r && (r.ok || r.value)) return r.value;
+          return { ok: false, code: (r && r.code) || "RETURN_REFUSED" };
+        }
+        let timer = null;
+        try {
+          const reply = await Promise.race([
+            chrome.tabs.sendMessage(plannedTabId, msg, { frameId: owner.frameId }),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error("return op timeout")), timeoutMs);
+            }),
+          ]);
+          if (reply && owner.doc && reply.doc && reply.doc !== owner.doc) {
+            return { ok: false, code: "FRAME_CHANGED" };
+          }
+          return reply || { ok: false, code: "RETURN_REFUSED" };
+        } catch {
+          return { ok: false, code: "RETURN_TIMEOUT" };
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      const settleReject = async () => {
+        txn.stage = "aborting";
+        await sendReturnOp("abortReturn", Math.max(1, Math.min(1000, remainingMs())), state).catch(() => null);
+        txn.stage = "finishing";
+        await finishReturnRequest(txn, "rejected");
+        if (returnTxnWorker === txn) returnTxnWorker = null;
+        if (portClosePending) { portClosePending = false; closePortNow(); }
+      };
+      void (async () => {
+        const prepState = { ...state };
+        const offset = owner.feeding ? Number(owner.offset) || 0 : 0;
+        if (offset && !txn.offsetApplied) {
+          prepState.position = (Number(state.position) || 0) + offset;
+          txn.offsetApplied = true;
+        }
+        const prep = await sendReturnOp("prepareReturn", 300, prepState);
+        if (returnTxnWorker !== txn) return;
+        if (!prep?.ok) { await settleReject(); return; }
+        txn.stage = "applying";
+        const applied = await sendReturnOp("applyReturn",
+          Math.max(1, Math.min(3400, remainingMs())), prepState);
+        if (returnTxnWorker !== txn) return;
+        if (!applied?.ok) { await settleReject(); return; }
+        txn.stage = "finishing";
+        if (callerEntry) callerEntry.appliedUnconfirmed = true;
+        const fin = await finishReturnRequest(txn, "applied");
+        if (returnTxnWorker !== txn) return;
+        if (fin?.ok) {
+          txn.stage = "confirming";
+          const remaining = remainingMs();
+          let localOk = false;
+          if (remaining > 0) {
+            const confirmedReply = await sendReturnOp("confirmReturn",
+              Math.min(1000, remaining), prepState);
+            localOk = confirmedReply?.ok === true;
+          }
+          txn.localDone = localOk;
+          if (callerEntry) {
+            callerEntry.localDone = localOk;
+            callerEntry.appliedUnconfirmed = false;
+            if (localOk && callerEntry.nativeResult?.ok) {
+              pendingBridgeControls.delete(callerEntry.requestId);
+              clearTimeout(callerEntry.timer);
+              callerEntry.resolve(callerEntry.nativeResult);
+            }
+          }
+          if (!localOk) {
+            owner.returnUncertain = true;
+            owner.returnId = returnId;
+            owner.returnState = prepState;
+            owner.returnResume = {
+              launchId: message.launchId, attemptId: state.attemptId || null,
+              epoch: state.epoch, returnId,
+            };
+            if (returnTxnWorker === txn) returnTxnWorker = null;
+            notifyBridgeView(plannedTabId);
+            if (portClosePending) { portClosePending = false; closePortNow(); }
+            return;
+          }
+          delete owner.returnUncertain;
+          delete owner.returnId;
+          delete owner.returnState;
+          delete owner.returnResume;
+          if (returnOwners.get(plannedTabId) === owner) returnOwners.delete(plannedTabId);
+          if (returnTxnWorker === txn) returnTxnWorker = null;
+          notifyBridgeView(plannedTabId);
+          if (portClosePending) { portClosePending = false; closePortNow(); }
+          return;
+        }
+        // Uncertain: the element stays muted and the owner is retained for
+        // the explicit Resume here action; never confirmReturn into doubt.
+        txn.stage = "uncertain";
+        owner.returnUncertain = true;
+        owner.returnId = returnId;
+        owner.returnState = prepState;
+        owner.returnResume = {
+          launchId: message.launchId, attemptId: state.attemptId || null,
+          epoch: state.epoch, returnId,
+        };
+        if (returnTxnWorker === txn) returnTxnWorker = null;
+        notifyBridgeView(plannedTabId);
+        if (portClosePending) { portClosePending = false; closePortNow(); }
+      })().catch(() => {});
+    };
     try {
-      port = chrome.runtime.connectNative(HOST);
+      port = session ? session.port : chrome.runtime.connectNative(HOST);
     } catch (error) {
       settle({ portFailed: true, error: String((error && error.message) || error) });
       return;
@@ -5337,15 +6234,129 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     if (port.onMessage && typeof port.onMessage.addListener === "function") {
       port.onMessage.addListener((message) => {
         if (mseAttempt?.cancelled || !message || typeof message !== "object") return;
+        // WP-22: finishReturn replies are raw posts settled here first.
+        if (message.reply === "finishReturn") {
+          const pendingFinish = message.requestId
+            ? pendingFinishReturns.get(message.requestId) : null;
+          if (pendingFinish) {
+            pendingFinishReturns.delete(message.requestId);
+            clearTimeout(pendingFinish.timer);
+            pendingFinish.resolve({
+              ok: message.ok === true,
+              code: typeof message.code === "string" ? message.code : "RETURN_REFUSED",
+              data: message.data ?? null,
+            });
+          }
+          return;
+        }
+        if (message.event === "bridge-reset") {
+          // WP-23: accept only the bound epoch advancing by exactly one, from
+          // this launch. A non-returnable reset revokes return authority;
+          // CONTROL_LOST first quiets the parked element without unmuting it.
+          const expectedLaunchId = nativeLaunchId || (handoff && handoff.launchId);
+          if (expectedLaunchId && message.launchId === expectedLaunchId) {
+            const helper = globalThis.EnhancedMpvBridge;
+            let accepted = null;
+            if (helper && typeof helper.acceptBridgeReset === "function") {
+              accepted = helper.acceptBridgeReset(bridgeStateCache, message, Date.now());
+            } else {
+              const epoch = Number(message.epoch);
+              const previousEpoch = Number(message.previousEpoch);
+              const cacheOk = !bridgeStateCache || bridgeStateCache.epoch === previousEpoch;
+              accepted = cacheOk && Number.isSafeInteger(epoch) &&
+                Number.isSafeInteger(previousEpoch) && epoch === previousEpoch + 1
+                ? {
+                  accepted: true, returnable: message.returnable === true, epoch,
+                  cache: {
+                    launchId: message.launchId, epoch, seq: 0, state: null, receivedAt: Date.now(),
+                  },
+                }
+                : { accepted: false };
+            }
+            if (accepted && accepted.accepted) {
+              bridgeStateCache = accepted.cache;
+              const owner = returnOwners.get(plannedTabId);
+              if (owner && message.code === "CONTROL_LOST") {
+                try {
+                  void chrome.tabs.sendMessage(plannedTabId, { type: "quietOtherMedia" },
+                    { frameId: owner.frameId }).catch(() => null);
+                } catch { /* frame already gone */ }
+              }
+              if (!accepted.returnable && owner && owner.returnUncertain !== true) {
+                forgetBrowserReturn(plannedTabId);
+              }
+              notifyBridgeView(plannedTabId);
+            }
+          }
+          return;
+        }
+        // V2 replies were demultiplexed by the bridge client listener, which
+        // registered first; they never settle the launch as legacy results.
+        // Raw bridgeControl posts (runBridgeControl) are not client requests,
+        // so their pending entries still settle here in negotiated mode.
+        if (negotiated && typeof message.reply === "string" &&
+            !(message.reply === "bridgeControl" && message.requestId &&
+              pendingBridgeControls.has(message.requestId))) return;
+        if (message.bridgeControl || message.reply === "bridgeControl") {
+          const pending = message.requestId
+            ? pendingBridgeControls.get(message.requestId) : null;
+          if (pending) {
+            const result = {
+              ok: message.ok === true,
+              code: typeof message.code === "string" ? message.code : "NOT_CONFIRMED",
+              data: message.data ?? null,
+            };
+            // A revision CONFLICT means the caller's snapshot is stale:
+            // push the current view immediately so subscribers resync
+            // instead of steering from the old revision again.
+            if (result.code === "CONFLICT" && plannedTabId != null) {
+              notifyBridgeView(plannedTabId, true);
+            }
+            // WP-23: a return caller succeeds only when the native result
+            // and the local confirmation have both landed, in either order.
+            if (pending.op === "return" && pending.driverTxn && result.ok && !pending.localDone) {
+              pending.nativeResult = result;
+            } else {
+              pendingBridgeControls.delete(message.requestId);
+              clearTimeout(pending.timer);
+              pending.resolve(result);
+            }
+          }
+          return;
+        }
+        if (message.event === "bridge-stage") {
+          recordHostTrace(message);
+          return;
+        }
+        if (message.event === "bridge-state") {
+          recordBridgeState(message);
+          return;
+        }
+        if (message.event === "planned") beginDisplayedTrace(message.launchId);
         if (message.event === "planned") nativeLaunchId = message.launchId;
         if (message.event === "caption-request") {
-          if (captionRequested || !nativeLaunchId || message.launchId !== nativeLaunchId) return;
-          captionRequested = true;
+          if (!nativeLaunchId || message.launchId !== nativeLaunchId) return;
+          const cuesOnly = message.mode === "cues-only";
+          if (cuesOnly) {
+            if (!message.requestId || captionRequestIds.has(message.requestId)) return;
+            captionRequestIds.add(message.requestId);
+          } else {
+            if (captionRequested) return;
+            captionRequested = true;
+          }
           const selected = (retryPayload?.subtitles || planMessage.intent?.tracks || []).find((track) => track.selected);
           const current = () => page && getState(plannedTabId) === page && activeLaunchPort === port;
           void (async () => {
-            const inlineVtt = selected && current() ? await globalThis.browserSubtitleCues(plannedTabId, selected) : "";
-            const reply = { action: "browserCaptionReply", launchId: nativeLaunchId, inlineVtt: current() ? inlineVtt : "" };
+            let inlineVtt = "";
+            if (selected && current()) {
+              inlineVtt = cuesOnly
+                ? await cachedSubtitleCues(plannedTabId, selected)
+                : await globalThis.browserSubtitleCues(plannedTabId, selected);
+            }
+            if (!current()) inlineVtt = "";
+            if (inlineVtt && new TextEncoder().encode(inlineVtt).length > 262144) inlineVtt = "";
+            const reply = { action: "browserCaptionReply", launchId: nativeLaunchId, inlineVtt };
+            if (cuesOnly) reply.requestId = message.requestId;
             if (new TextEncoder().encode(JSON.stringify(reply)).length > 1024 * 1024) reply.inlineVtt = "";
             try { port.postMessage(reply); } catch { /* launch ended */ }
           })().catch(() => {});
@@ -5353,6 +6364,10 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         }
         if (handoff && message.handoffReply) {
           if (!message.ok) handoff.release("cancel");
+          return;
+        }
+        if (return2 && message.event === "return-start") {
+          handleReturnStart(message);
           return;
         }
         if (handoff && message.event === "handoff") {
@@ -5364,12 +6379,14 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             return;
           }
           if (message.stage === "return-request") {
+            if (return2) return; // WP-22: the host transaction drives beginReturn.
             if (returnOwners.get(plannedTabId) === handoff) {
               port.postMessage({ action: "handoffControl", op: "beginReturn", launchId: handoff.launchId });
             }
             return;
           }
           if (message.stage === "return") {
+            if (return2) return; // WP-22: return-start drives the content ops.
             const resume = returnOwners.get(plannedTabId) === handoff && Number.isFinite(message.position)
               ? handoff.frame("return", message.position + (handoff.offset || 0), message.rate) : Promise.resolve(null);
             void resume.then((state) => {
@@ -5412,6 +6429,12 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
             if (handoff.launchId && message.launchId && message.launchId !== handoff.launchId) return;
             holdPageHandoff(handoff, message);
             if (message.event === "first-frame") {
+              // Deferred YouTube page launches pause the armed element only
+              // now, at mpv's first frame; the loader sample reuses this hold.
+              if (handoff.holdDeferred && !handoff.pageHold && !handoff.sampled &&
+                  handoff.holdPaused !== true) {
+                holdPageHandoff(handoff, message, true);
+              }
               handleLateSubtitleLaunchEvent(lateWatch, port, message);
               if (activeLaunchPort === port) {
                 const framed = applyLaunchEvent(launchStatus, message, Date.now());
@@ -5433,6 +6456,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           handleLateSubtitleLaunchEvent(lateWatch, port, message);
           const status = recordLaunchEvent(message);
           if (message.event === "started") {
+            session?.traceMark?.("revealAck");
             if (retryPayload?.loaderOnly && activeLaunchPort === port) void quietOtherMedia(plannedTabId);
             // A frame that never answered its hold must not keep streaming
             // behind the player that just started.
@@ -5489,7 +6513,8 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
           cancelLateSubtitleWatch(lateWatch);
         }
         if (mseAttempt?.stopLaunch === stopOwnedLaunch) mseAttempt.stopLaunch = null;
-        if (handoff && returnOwners.get(plannedTabId) === handoff) forgetBrowserReturn(plannedTabId);
+        if (handoff && returnOwners.get(plannedTabId) === handoff &&
+            handoff.returnUncertain !== true) forgetBrowserReturn(plannedTabId);
         const lastError = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
         if (activeLaunchPort === port) activeLaunchPort = null;
         if (mseAttempt) stopMseRelay(plannedTabId, mseAttempt);
@@ -5516,10 +6541,38 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
       closePort();
       settle({ result: { ok: false, error: "native host did not respond", code: "HOST_TIMEOUT", command: [] } });
       handoff?.release("cancel");
-    }, handoff ? 16000 : LAUNCH_PORT_TIMEOUT_MS);
+    }, handoff ? LAUNCH_HANDOFF_TIMEOUT_MS : LAUNCH_PORT_TIMEOUT_MS);
     if (timer && timer.unref) timer.unref();
     try {
-      port.postMessage(planMessage);
+      if (negotiated) {
+        const attemptId = mseAttempt && mseAttempt.attemptId ? mseAttempt.attemptId : generateId();
+        const preMs = Math.min(16000, Math.max(0,
+          Math.round(Date.now() - (Number(session.gestureAt) || Date.now()))));
+        const selectionFrameId = mseAttempt?.frameId ?? handoff?.frameId ??
+          planMessage.intent?.candidates?.[0]?.frameId ?? 0;
+        const selectionState = Number.isInteger(plannedTabId) ? getState(plannedTabId) : null;
+        const selectionNode = selectionState ? frameGraphFor(selectionState, selectionFrameId) : null;
+        planMessage.bridge = {
+          version: 2, attemptId, preMs,
+          selection: {
+            frameId: Number.isInteger(selectionFrameId) ? selectionFrameId : 0,
+            route: selectionNode && Number.isInteger(selectionNode.route) ? selectionNode.route : 1,
+            qualityEpoch: selectionState ? (Number(selectionState.qualityEpoch) || 0) : 0,
+          },
+        };
+        session.traceMark?.("sent");
+        if (Array.isArray(session.traceMarks)) {
+          for (const m of session.traceMarks) {
+            try {
+              port.postMessage({ event: "bridge-stage", attemptId, epoch: 1, stage: m.stage, ms: m.ms, code: m.code });
+            } catch { /* launch ended */ }
+          }
+        }
+        bridgeClient.claim(planMessage);
+      } else {
+        session?.traceMark?.("sent");
+        port.postMessage(planMessage);
+      }
     } catch (error) {
       closePort();
       settle({ portFailed: true, error: String((error && error.message) || error) });
@@ -5536,6 +6589,12 @@ function hasRelayableCandidate(payload) {
 // The hook can append the first keyframe while the native pipe is still
 // starting. Queue only a bounded prefix from the selected frame, in order.
 function forwardMseChunk(entry, chunk) {
+  if (entry.attemptId && chunk.attemptId !== entry.attemptId) return false;
+  if (entry.negotiatedPort) {
+    if (!entry.queue) return false;
+    void entry.queue.accept({ ...chunk, attemptId: entry.attemptId }).catch(() => {});
+    return true;
+  }
   if (!entry.token) {
     if (!Number.isInteger(entry.frameId) || !chunk.dataBase64 || entry.prefix.length >= 32 ||
         entry.prefixSize + chunk.dataBase64.length > 4 * 1024 * 1024) return false;
@@ -5549,13 +6608,13 @@ function forwardMseChunk(entry, chunk) {
   } catch { return false; }
 }
 
-function sendMseStop(tabId, frameId) {
+function sendMseStop(tabId, frameId, attemptId = null) {
+  // Stops are always frame-targeted: an unresolved frame never broadcasts a
+  // mutation into sibling frames.
+  if (!Number.isInteger(frameId)) return;
   try {
-    // A frame-targeted stop keeps a hook armed in a sibling frame untouched.
-    // An unresolved frame uses the same broadcast as the start request.
-    const pending = Number.isInteger(frameId)
-      ? chrome.tabs.sendMessage(tabId, { type: "mseStop" }, { frameId })
-      : chrome.tabs.sendMessage(tabId, { type: "mseStop" });
+    const pending = chrome.tabs.sendMessage(tabId,
+      { type: "mseStop", ...(attemptId ? { attemptId } : {}) }, { frameId });
     if (pending && typeof pending.catch === "function") pending.catch(() => {});
   } catch { /* tab gone */ }
 }
@@ -5568,9 +6627,10 @@ function stopMseRelay(tabId, expected = null) {
   if (!entry) return;
   activeMseTabs.delete(tabId);
   entry.prefix.length = 0;
+  try { entry.queue?.close(); } catch { /* already closed */ }
   entry.cancelled = !expected;
   entry.abort();
-  sendMseStop(tabId, entry.frameId);
+  sendMseStop(tabId, entry.frameId, entry.attemptId || null);
   try { entry.port?.disconnect(); } catch { /* already closed */ }
   if (entry.cancelled) entry.stopLaunch?.();
 }
@@ -5579,7 +6639,7 @@ function stopMseRelay(tabId, expected = null) {
 // manifest at all. The hook hands over its init segments, mpv opens the loopback
 // relay as a progressive stream, and the tee stays armed until the port closes.
 // Returns null whenever the normal plan path should be used instead.
-async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
+async function tryMseFallbackLaunch(tabId, payload, handoff = null, bridgeSession = null) {
   if (!Number.isInteger(tabId) || tabId < 0) return null;
   if (!payload || (payload.action && payload.action !== "play")) return null;
   stopMseRelay(tabId);
@@ -5590,9 +6650,13 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
   const activeFrameId = handoff ? handoff.frameId : Number.isInteger(payload.frameId) ? payload.frameId
     : (Number.isInteger(state.mseFrameId) ? state.mseFrameId
       : (Array.isArray(state.videos) && state.videos[0] && Number.isInteger(state.videos[0].frameId) ? state.videos[0].frameId : null));
+  // An unknown MSE origin takes the ordinary ladder/page path: no relay is
+  // started, stopped, or fed from an unbound frame.
+  if (!Number.isInteger(activeFrameId)) return null;
   let abort;
   const aborted = new Promise((resolve) => { abort = () => resolve(null); });
   const attempt = { frameId: activeFrameId, port: null, token: null, cancelled: false, abort, prefix: [], prefixSize: 0,
+    attemptId: generateId(), src: handoff ? handoff.src : "",
     keepHandoff: Boolean(handoff), fallbackPending: false };
   activeMseTabs.set(tabId, attempt);
   const ownsRelay = () => activeMseTabs.get(tabId) === attempt;
@@ -5602,24 +6666,77 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     // Start the host process while the frame collects its init buffers.
     try { attempt.port = chrome.runtime.connectNative(HOST); } catch { cleanup(); return null; }
   }
-  if (Number.isInteger(activeFrameId)) {
-    hook = await Promise.race([
-      aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart", ...(handoff ? { src: handoff.src } : {}) }, { frameId: activeFrameId }).catch(() => null),
-    ]);
-  }
-  // A page may have armed its hook before the frame id was known; broadcast is
-  // the old behaviour and stays the fallback.
-  if (!handoff && !hook && ownsRelay()) {
-    attempt.frameId = null;
-    attempt.prefix.length = 0;
-    hook = await Promise.race([aborted, chrome.tabs.sendMessage(tabId, { type: "mseStart" }).catch(() => null)]);
-  }
+  hook = await Promise.race([
+    aborted, chrome.tabs.sendMessage(tabId,
+      { type: "mseStart", attemptId: attempt.attemptId, ...(handoff ? { src: handoff.src } : {}) },
+      { frameId: activeFrameId }).catch(() => null),
+  ]);
   if (!ownsRelay()) return MSE_LAUNCH_CANCELLED;
   const tracks = hook?.ok === true && hook.hasDrm !== true && Array.isArray(hook.tracks) ? hook.tracks.slice(0, 4) : [];
   if (!tracks.length) {
     cleanup();
     return null;
   }
+  const negotiatedRelay = Boolean(bridgeSession && bridgeSession.negotiated && bridgeSession.client &&
+    Array.isArray(bridgeSession.features) && bridgeSession.features.includes("mse2"));
+  let ready = null;
+  if (negotiatedRelay) {
+    if (attempt.port && attempt.port !== bridgeSession.port) {
+      try { attempt.port.disconnect(); } catch { /* already closed */ }
+      attempt.port = null;
+    }
+    const opened = await bridgeSession.client.request("relayOpen",
+      { attemptId: attempt.attemptId, tracks }, 5000).catch(() => null);
+    if (!opened?.ok || !opened.data?.videoRelayUrl) {
+      cleanup();
+      return null;
+    }
+    ready = {
+      videoRelayUrl: String(opened.data.videoRelayUrl),
+      audioRelayUrl: opened.data.audioRelayUrl ? String(opened.data.audioRelayUrl) : "",
+    };
+    attempt.negotiatedPort = bridgeSession.port;
+    const appendHelper = globalThis.EnhancedMpvBridge;
+    if (appendHelper && typeof appendHelper.createAppendQueue === "function") {
+      attempt.queue = appendHelper.createAppendQueue({
+        ordered: false,
+        now: Date.now,
+        push: async (meta, buffer) => {
+          const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+          const sliceCount = Math.max(1, Math.ceil(bytes.length / (256 * 1024)));
+          let lastStatus = "accepted";
+          for (let index = 0; index < sliceCount; index++) {
+            const slice = bytes.subarray(index * 256 * 1024, (index + 1) * 256 * 1024);
+            let bin = "";
+            for (let off = 0; off < slice.length; off += 0x8000) {
+              bin += String.fromCharCode.apply(null, slice.subarray(off, off + 0x8000));
+            }
+            const r = await bridgeSession.client.request("relayPart", {
+              attemptId: attempt.attemptId, kind: meta.kind, append: meta.append,
+              index, count: sliceCount, dataBase64: btoa(bin),
+            }, 5000).catch(() => null);
+            const status = r?.data?.status || (r?.ok ? "buffered" : "dropped");
+            try {
+              await chrome.tabs.sendMessage(tabId, {
+                type: "mseCredit", kind: meta.kind, append: meta.append, index, status,
+              }, { frameId: attempt.frameId });
+            } catch { /* frame gone */ }
+            lastStatus = r?.ok ? status : "dropped";
+            if (!r?.ok) break;
+          }
+          return { status: lastStatus === "dropped" ? "dropped" : "accepted" };
+        },
+      });
+    }
+    attempt.closeRelay = () => {
+      try {
+        bridgeSession.port.postMessage({
+          action: "relayClose", requestId: generateId(), attemptId: attempt.attemptId,
+        });
+      } catch { /* port already closed */ }
+    };
+  }
+  if (!ready) {
   try {
     attempt.port ||= chrome.runtime.connectNative(HOST);
   } catch {
@@ -5668,7 +6785,19 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
       finish(null);
     }
   });
-  const ready = await handshake;
+  ready = await handshake;
+  // Legacy two-port relay: only the narrow locally generated URL shape with
+  // endpoint equality to the handshake token is accepted.
+  const relayShape = /^http:\/\/127\.0\.0\.1:\d+\/([0-9a-f]+)\/(video|audio)$/;
+  const videoShape = ready?.videoRelayUrl ? relayShape.exec(ready.videoRelayUrl) : null;
+  const audioShape = ready?.audioRelayUrl ? relayShape.exec(ready.audioRelayUrl) : null;
+  if (!ready?.videoRelayUrl || !videoShape || videoShape[1] !== ready.token ||
+      (ready.audioRelayUrl && (!audioShape || audioShape[1] !== ready.token))) {
+    if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
+    cleanup();
+    return null;
+  }
+  }
   if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
   if (!ownsRelay() || !ready?.videoRelayUrl) {
     cleanup();
@@ -5699,8 +6828,10 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
       ...(ready.audioRelayUrl ? { audioUrl: ready.audioRelayUrl, audioHeaders: {} } : {}),
     }],
   };
-  // The relay lives on loopback, which plans reject unless they opt in.
-  const planMessage = { ...buildLaunchPlanMessage(relayPayload), requirePlan: true, allowLoopback: true };
+  // The relay lives on loopback: legacy plans opt in by shape (above), while
+  // a negotiated lease admits its exact endpoints host-side with no flag.
+  const planMessage = { ...buildLaunchPlanMessage(relayPayload), requirePlan: true,
+    ...(negotiatedRelay ? {} : { allowLoopback: true }) };
   if (!planMessage.intent || !planMessage.intent.candidates.length) {
     cleanup();
     return null;
@@ -5711,7 +6842,8 @@ async function tryMseFallbackLaunch(tabId, payload, handoff = null) {
     handoff.offset = Number.isFinite(hook.offset) ? hook.offset : 0;
     bindHandoffSource(planMessage, handoff, ready.videoRelayUrl);
   }
-  const outcome = await openLaunchPort(planMessage, payload, attempt, null, handoff);
+  const outcome = await openLaunchPort(planMessage, payload, attempt, null, handoff,
+    negotiatedRelay ? bridgeSession : null);
   if (attempt.cancelled) return MSE_LAUNCH_CANCELLED;
   if (!outcome || !outcome.result || !outcome.result.ok) {
     cleanup();
@@ -5749,7 +6881,8 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   // A signed URL captured earlier can already be dead: check it at click time
   // and swap in the tab's live copy before the plan is built.
   if (!pageRoute) payload = await recoverCapturedLadder(payload);
-  const mseResult = pageRoute || payload.loaderOnly ? null : await tryMseFallbackLaunch(payload && payload.tabId, payload, handoff);
+  const mseResult = pageRoute || payload.loaderOnly ? null
+    : await tryMseFallbackLaunch(payload && payload.tabId, payload, handoff, launchOptions.bridgeSession || null);
   if (mseResult === MSE_LAUNCH_CANCELLED) {
     handoff?.release("cancel");
     return { ok: false, error: "Launch superseded", code: "LAUNCH_SUPERSEDED", command: [] };
@@ -5809,6 +6942,7 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   // mpv for the whole plan.
   const ownsTab = launchOptions.takeOverTab !== false && mayPausePage(handoff, launchOptions);
   let pauseReason = await pausePageForLaunch(payload.tabId, handoff, launchOptions);
+  launchOptions.traceMark?.("hold");
   // A hold refused while the pause was running still paused the tab, so that
   // launch continues; only a handoff released by someone else is superseded.
   if (handoff && handoff.pagePaused === true) pauseReason = "tab-paused";
@@ -5824,7 +6958,8 @@ async function launchPlanDispatch(payload, handoff = null, launchOptions = {}) {
   // Bind after the pause outcome is known: an acknowledged hold tells the host
   // to reveal at the first ready frame instead of aligning to a stopped page.
   if (handoff && handoffCandidate) bindHandoffSource(planMessage, handoff, handoffCandidate.url);
-  const outcome = await openLaunchPort(planMessage, payload, null, lateWatch, handoff);
+  const outcome = await openLaunchPort(planMessage, payload, null, lateWatch, handoff,
+    launchOptions.bridgeSession || null);
   if (handoff) {
     if (!outcome?.result?.ok) handoff.release("cancel");
     return outcome.result || { ok: false, code: "HOST_DISCONNECTED", error: "Reconnect the native host and try again." };
@@ -5960,23 +7095,45 @@ function ownershipFailure() {
   return { ok: false, code: "HANDOFF_CANCELLED", error: "The selected browser player changed." };
 }
 
-function selectPlayer(videos, selected, now) {
+function playerScoreTuple(v, selected, now) {
+  return [!v.paused, v.src === selected?.url, v.frameId === selected?.frameId,
+    v.frameId === now?.frameId, !v.muted, Number(v.area) || 0, Number(v.readyState) || 0];
+}
+
+function rankPlayers(videos, selected, now) {
   const pool = videos.filter((v) => !v.ended && typeof v.paused === "boolean" &&
     !isProbeNoise(v.src) && !isAudioCandidateItem({ ...v, url: v.src }));
-  const score = (v) => [!v.paused, v.src === selected?.url, v.frameId === selected?.frameId,
-    v.frameId === now?.frameId, !v.muted, Number(v.area) || 0, Number(v.readyState) || 0];
   return pool.sort((a, b) => {
-    const left = score(a);
-    const right = score(b);
+    const left = playerScoreTuple(a, selected, now);
+    const right = playerScoreTuple(b, selected, now);
     for (let i = 0; i < left.length; i++) {
       const diff = Number(right[i]) - Number(left[i]);
       if (diff) return diff;
     }
     return a.frameId - b.frameId;
-  })[0];
+  });
+}
+
+function selectPlayer(videos, selected, now) {
+  return rankPlayers(videos, selected, now)[0];
+}
+
+// Two distinct elements with the same source in the same frame and identical
+// ranking criteria cannot be told apart: the click fails NO_PLAYER rather
+// than arming an arbitrary one.
+function tiedPlayers(videos, selected, now) {
+  const ranked = rankPlayers(videos, selected, now);
+  if (ranked.length < 2) return false;
+  const [first, second] = ranked;
+  if (!first.src || first.src !== second.src) return false;
+  if (first.frameId !== second.frameId) return false;
+  const left = playerScoreTuple(first, selected, now);
+  const right = playerScoreTuple(second, selected, now);
+  return left.every((value, index) => Number(value) === Number(right[index]));
 }
 
 async function launch(tab, url, action, extra) {
+  const gestureAt = Date.now();
   cancelLateSubtitleWatch();
   await sessionRestorePromise;
   if (tab && Number.isInteger(tab.id)) flushPersist(tab.id);
@@ -5985,10 +7142,27 @@ async function launch(tab, url, action, extra) {
   // needs the setting even when no handoff was armed for this click.
   const autoPlayEnabled = Promise.resolve(settings)
     .then((config) => !config || config.autoPlay !== false).catch(() => true);
-  // Prime the exact selected URL alongside frame discovery. Other candidates
-  // share the same in-flight lookup in cookiesForUrl.
-  if (extra?.candidate?.url) void cookiesForUrl(extra.candidate.url).catch(() => {});
+  // Per-click credential map: exact URLs coalesce to one read for this
+  // click, started together with discovery below.
+  const credentialMap = new Map();
+  const credentialForUrl = (targetUrl) => {
+    const key = String(targetUrl || "");
+    if (!key) return Promise.resolve("");
+    if (!credentialMap.has(key)) {
+      credentialMap.set(key, Promise.resolve().then(() => cookiesForUrl(key)).catch(() => ""));
+    }
+    return credentialMap.get(key);
+  };
+  if (extra?.candidate?.url) void credentialForUrl(extra.candidate.url);
   const playing = action === "play" && Number.isInteger(tab?.id);
+  const browserTraceMarks = [];
+  const browserTraceSeen = new Set();
+  const markBrowserTrace = (stage, code = "OK") => {
+    if (browserTraceSeen.has(stage) || browserTraceMarks.length >= 32) return;
+    browserTraceSeen.add(stage);
+    browserTraceMarks.push({ stage, ms: Math.max(0, Math.round(Date.now() - gestureAt)), code });
+  };
+  if (playing) markBrowserTrace("gesture");
   const request = playing ? ++playRequest : playRequest;
   if (playing) forgetBrowserReturn(tab.id);
   if (playing) for (const pending of pendingHandoffs.values()) pending.release("cancel");
@@ -6003,13 +7177,77 @@ async function launch(tab, url, action, extra) {
   let loaderOnly = false;
   const confirmedSample = sampled?.paused === false && sampled.src && captureFrameId(sampled) !== null &&
     !isProbeNoise(sampled.src) && !isAudioCandidateItem({ ...sampled, url: sampled.src });
-  const discovery = playing && !confirmedSample ? getTabVideoState(tab.id, candidate?.frameId).catch(() => null) : null;
+  const discovery = playing && !confirmedSample ? discoverClickVideos(tab.id, candidate?.frameId).catch(() => null) : null;
+  // V2 negotiation starts with the gesture, concurrently with discovery.
+  // Only an explicit boolean extension.bridgeV2 enables it (the constant
+  // above is the default), and a missing helper keeps the legacy path. A
+  // failed or old hello disconnects the unused port and downgrades to one
+  // fresh legacy port; a plan is never retried after it was posted.
+  const bridgeSession = playing ? (async () => {
+    const enabled = await Promise.resolve(settings)
+      .then((config) => typeof config?.extension?.bridgeV2 === "boolean"
+        ? config.extension.bridgeV2 : BRIDGE_V2_DEFAULT)
+      .catch(() => BRIDGE_V2_DEFAULT);
+    const helper = globalThis.EnhancedMpvBridge;
+    if (!enabled || !helper || typeof helper.createClient !== "function" ||
+        typeof chrome.runtime.connectNative !== "function") return null;
+    let sessionPort;
+    try { sessionPort = chrome.runtime.connectNative(HOST); } catch { return null; }
+    if (!sessionPort || typeof sessionPort.postMessage !== "function") return null;
+    let sessionClient;
+    try { sessionClient = helper.createClient(sessionPort); } catch { return null; }
+    const hello = await sessionClient.request("bridgeHello", { version: 2 }, 150).catch(() => null);
+    const negotiatedHello = hello && hello.reply === "bridgeHello" && hello.ok === true &&
+      hello.data && hello.data.version === 2 && Array.isArray(hello.data.features) &&
+      hello.data.features.includes("events");
+    if (negotiatedHello) {
+      const session = {
+        port: sessionPort, client: sessionClient, negotiated: true, adopted: false,
+        features: Array.isArray(hello.data.features) ? hello.data.features.slice() : [],
+      };
+      negotiatedBridgePort = sessionPort;
+      setBridgeNegotiatedFeatures(session.features);
+      const warmPageUrl = extra?.pageUrl || tab?.url || url;
+      if (session.features.includes("resolve2") && warmPageUrl) {
+        void sessionClient.request("warmPage", {
+          pageUrl: warmPageUrl, selectedAudioTrack: extra?.selectedAudioTrack || null,
+          height: 0, holderId: tab?.id ?? "shared",
+        }, 500).catch(() => null);
+      }
+      // WP-17: this launch gesture is the approved foreground intent; ask
+      // the host to prime one hidden idle player for the claim that follows.
+      // The host rechecks keepWarm and live-player state itself.
+      if (session.features.includes("prime2")) {
+        void sessionClient.request("primePlayer", {}, 500).catch(() => null);
+      }
+      return session;
+    }
+    setBridgeNegotiatedFeatures([]);
+    try { sessionClient.dispose(); } catch { /* already closed */ }
+    try { sessionPort.disconnect(); } catch { /* already closed */ }
+    let legacyPort;
+    try { legacyPort = chrome.runtime.connectNative(HOST); } catch { return null; }
+    return legacyPort && typeof legacyPort.postMessage === "function"
+      ? { port: legacyPort, client: null, negotiated: false, adopted: false } : null;
+  })() : null;
+  const discardBridgeSession = async () => {
+    const session = bridgeSession ? await bridgeSession.catch(() => null) : null;
+    if (session && negotiatedBridgePort === session.port) negotiatedBridgePort = null;
+    if (!session || session.adopted) return;
+    setBridgeNegotiatedFeatures([]);
+    try { session.client?.dispose(); } catch { /* already closed */ }
+    try { session.port?.disconnect(); } catch { /* already closed */ }
+  };
   let player;
   let independentLink = false;
   const takeover = (async () => {
     if (!playing) return null;
     const videos = (await discovery)?.videos || [];
+    if (discovery) markBrowserTrace("discovery");
     const now = state.nowPlaying;
+    if (!confirmedSample && tiedPlayers(videos, candidate, now)) {
+      return { ok: false, code: "NO_PLAYER", error: "Multiple matching players in one frame." };
+    }
     player = confirmedSample ? sampled : selectPlayer(videos, candidate, now) || selectPlayer(sampled ? [sampled] : [], candidate, now);
     // Context-menu links can target unrelated media. Only transfer a page or a
     // stream selected for this player, never an arbitrary link in its tab.
@@ -6020,11 +7258,17 @@ async function launch(tab, url, action, extra) {
     }
     if ((!player || player.paused && now?.frameId !== player.frameId) && now?.paused === false) {
       const src = now.playerSrc || frameGraphFor(state, now.frameId)?.activeVideo?.url;
-      player = { ...now, src, caption: now.caption, frameId: captureFrameId(now) ?? captureFrameId(candidate) ?? 0 };
+      player = { ...now, src, caption: now.caption, frameId: captureFrameId(now) ?? captureFrameId(candidate) };
     }
     if (request !== playRequest) return null;
     if (!player) return null;
-    if (captureFrameId(player) === null) player = { ...player, frameId: captureFrameId(now) ?? 0 };
+    if (captureFrameId(player) === null) {
+      // No fallback to frame zero for unknown ownership: without an exact
+      // frame there is nothing safe to arm or hold.
+      if (captureFrameId(now) !== null) player = { ...player, frameId: captureFrameId(now) };
+      else if (captureFrameId(candidate) !== null) player = { ...player, frameId: captureFrameId(candidate) };
+      else return null;
+    }
     if (player.paused !== false) {
       observePlayback(state, { currentTime: player.currentTime, duration: player.duration, paused: true,
         caption: player.caption, playerSrc: player.src, subLang: player.subLang, audioLang: player.audioLang }, player);
@@ -6063,6 +7307,15 @@ async function launch(tab, url, action, extra) {
       return { position: player.currentTime, duration: player.duration };
     }
     owner.loader = reserve || reply.loader === true || !owner.src;
+    // A YouTube page launch keeps the browser playing until mpv's first
+    // frame: the loader reveal pauses the armed element at handoff instead
+    // of freezing it at click time while extraction runs. The speculative
+    // background prewarm keeps its own paused gate; this only defers the
+    // click-time hold for the armed page route.
+    if (page && isYoutubeVideoPage(pageUrl)) {
+      owner.holdDeferred = true;
+      owner.loader = true;
+    }
     owner.autoPlay = config.autoPlay !== false;
     owner.src = reply.src || player.src;
     owner.rate = reply.rate;
@@ -6086,15 +7339,19 @@ async function launch(tab, url, action, extra) {
   const probeStart = startTime == null && (!extra || extra.start == null) && !startTimeSource &&
     tab && Number.isInteger(tab.id) && tab.id >= 0;
   const videoStateTask = probeStart && !confirmedSample
-    ? discovery || getTabVideoState(tab.id).catch(() => null)
+    ? discovery || discoverClickVideos(tab.id, candidate?.frameId).catch(() => null)
     : Promise.resolve(null);
   let payload;
   try {
     const [videoState, ack] = await Promise.all([videoStateTask, takeover]);
-    if ((playing && request !== playRequest) || (owner && !owner.current())) return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+    if ((playing && request !== playRequest) || (owner && !owner.current())) {
+      await discardBridgeSession();
+      return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+    }
     if (ack?.ok === false) {
       emitLaunchStatus({ ...launchStatusBase({ intent: { tabId: tab.id } }), state: "failed",
         error: ack.error, code: ack.code });
+      await discardBridgeSession();
       return { result: ack };
     }
     if ((owner || loaderOnly || !startTimeSource) && Number.isFinite(ack?.position)) {
@@ -6113,8 +7370,10 @@ async function launch(tab, url, action, extra) {
         startTimeSource = "getVideoState";
       }
     }
+    const negotiatedForPayload = bridgeSession ? await bridgeSession.catch(() => null) : null;
     payload = await buildPayload(tab, url, {
       settings, action,
+      bridgeV2: Boolean(negotiatedForPayload?.negotiated),
       candidate, player,
       selectedAudioTrack: extra && extra.selectedAudioTrack,
       selectedSubtitleUrl: extra?.explicitSubtitle === false && player?.caption ? "" : extra?.selectedSubtitleUrl,
@@ -6125,6 +7384,7 @@ async function launch(tab, url, action, extra) {
       duration,
       startTimeSource,
       userAgent: extra && extra.userAgent,
+      credentialForUrl,
     });
     // A muted preview may start between discovery and payload construction.
     if (playing && !owner && !independentLink && (loaderOnly || payload.nowPlaying?.paused === false)) {
@@ -6143,20 +7403,34 @@ async function launch(tab, url, action, extra) {
   } catch (err) {
     await takeover;
     owner?.release("cancel");
+    await discardBridgeSession();
     throw err;
   }
   if (state) state.lastLaunch = { time: Date.now(), url: payload.url };
-  if (playing && (request !== playRequest || (owner && !owner.current()))) return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+  if (playing && (request !== playRequest || (owner && !owner.current()))) {
+    await discardBridgeSession();
+    return { result: { ok: false, code: "LAUNCH_SUPERSEDED" } };
+  }
   const dispatchStartedAt = Date.now();
   bgLog("launch dispatch begin action=" + payload.action + " candidate=" + String(payload.candidateId || "unknown"));
   let result = null;
 
   if (payload.action === "play") {
     try {
+      const resolvedSession = bridgeSession ? await bridgeSession.catch(() => null) : null;
+      if (resolvedSession) {
+        resolvedSession.traceMark = markBrowserTrace;
+        resolvedSession.traceMarks = browserTraceMarks;
+        resolvedSession.gestureAt = gestureAt;
+      }
       result = await launchPlanDispatch(payload, owner,
-        { autoPlay: await autoPlayEnabled, takeOverTab: !independentLink });
+        { autoPlay: await autoPlayEnabled, takeOverTab: !independentLink,
+          bridgeSession: resolvedSession, traceMark: markBrowserTrace });
     }
-    finally { if (owner?.current()) owner.release("cancel"); }
+    finally {
+      if (owner?.current()) owner.release("cancel");
+      await discardBridgeSession();
+    }
   } else if (payload.action === "queue") {
     // The plan path always starts playback, so queueing keeps the thin host.
     result = await nativeSend(buildThinLaunchMessage(payload));
@@ -6167,7 +7441,21 @@ async function launch(tab, url, action, extra) {
     String(result && result.code || "unknown") + " elapsed=" + (Date.now() - dispatchStartedAt) + "ms");
   await takeover;
   if (result?.code === "LAUNCH_SUPERSEDED") return { payload, result };
-  await chrome.storage.local.set({ lastLaunch: { payload: redactPayload(payload), result, at: Date.now() } });
+  const summaryStage = browserTraceMarks.length
+    ? browserTraceMarks[browserTraceMarks.length - 1].stage
+    : (displayedTrace && displayedTrace.marks.length
+      ? displayedTrace.marks[displayedTrace.marks.length - 1].stage : "gesture");
+  const at = Date.now();
+  copyCommandRam = { at, data: { payload: redactPayload(payload), result, at } };
+  await chrome.storage.local.set({
+    lastLaunch: {
+      at,
+      tabId: Number.isInteger(payload.tabId) ? payload.tabId : (tab && Number.isInteger(tab.id) ? tab.id : null),
+      ok: Boolean(result && result.ok),
+      code: typeof (result && result.code) === "string" ? result.code : "UNAVAILABLE",
+      stage: summaryStage,
+    },
+  });
   if (!result.ok) {
     const msg = result.error || "Playback failed";
     try {
@@ -6222,6 +7510,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   liveTraffic.delete(tabId);
   chunkManifestMap.delete(tabId);
   clearPrepareHint(tabId);
+  clearYoutubePrewarmTimer(tabId);
   const timer = liveBoostTimers.get(tabId);
   if (timer) clearTimeout(timer);
   liveBoostTimers.delete(tabId);
@@ -6374,7 +7663,21 @@ async function maybePrewarmPageUrl(tabId, url, { force = false } = {}) {
     urls.add(page);
     while (urls.size > PREWARM_URLS_PER_TAB) urls.delete(urls.values().next().value);
   }
+  let leaseAcquired = false;
+  if (!force) {
+    const decision = await intentDecision(tabId);
+    if (decision.level !== "warm" && decision.level !== "click") {
+      return { ok: true, skipped: true, reason: "no_intent" };
+    }
+    if (warmLease) {
+      if (!warmLease.tryStart(key, owned ? tabId : "shared")) {
+        return { ok: true, skipped: true, reason: "warm_leased" };
+      }
+      leaseAcquired = true;
+    }
+  }
   if (!force && (prewarmPagesInFlight.has(key) || (prewarmedPages.get(key) || 0) > Date.now())) {
+    if (leaseAcquired) warmLease.release(owned ? tabId : "shared");
     return { ok: true, skipped: true, reason: "already_warm" };
   }
   const token = {};
@@ -6395,6 +7698,7 @@ async function maybePrewarmPageUrl(tabId, url, { force = false } = {}) {
     }
     return res;
   } finally {
+    if (leaseAcquired) warmLease.release(owned ? tabId : "shared");
     if (prewarmPageTokens.get(key) === token) {
       prewarmPageTokens.delete(key);
       prewarmPagesInFlight.delete(key);

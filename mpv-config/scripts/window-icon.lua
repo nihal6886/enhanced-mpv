@@ -367,7 +367,8 @@ local function force_foreground(hwnd)
 end
 
 -- Reveal window to foreground immediately: ShowWindow + SetWindowPos + SetForegroundWindow
-local handoff_hidden = os.getenv("ENHANCED_MPV_HANDOFF") == "1"
+local handoff_hidden = os.getenv("ENHANCED_MPV_HANDOFF") == "1" or
+  os.getenv("ENHANCED_MPV_PRIME") == "1"
 local function reveal_window(hwnd)
   if handoff_hidden or revealed_hwnd == hwnd then return end
   local h = ffi.cast("void*", hwnd)

@@ -124,6 +124,11 @@ function createBackgroundHarness() {
     sandbox,
     { filename: "token-horizon.js" },
   );
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "..", "..", "browser-extension", "shared", "launch-status.js"), "utf8"),
+    sandbox,
+    { filename: "launch-status.js" },
+  );
   vm.runInContext(code, sandbox, { filename: "background.js" });
 
   return {
@@ -161,11 +166,12 @@ describe("stale tab state lifecycle", () => {
     const sub = { url: "https://subs.test/en.vtt", language: "en" };
     h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, tracks: [{ mime: "video/mp4" }] });
     h.bg.getState(tabId).mse = true;
+    h.bg.getState(tabId).mseFrameId = 0;
     let message;
     h.bg.openLaunchPort = async (plan) => { message = plan; return { result: { ok: true } }; };
     const result = h.bg.tryMseFallbackLaunch(tabId, { action: "play", tabId, subtitles: [sub] });
     await flush();
-    h.ports[0].receive({ ok: true, token: String(tabId), videoRelayUrl: "http://127.0.0.1:11000/video" });
+    h.ports[0].receive({ ok: true, token: String(tabId), videoRelayUrl: "http://127.0.0.1:11000/91/video" });
     await result;
     assert.equal(message.intent.tracks[0]?.url, sub.url);
     h.bg.stopMseRelay(tabId);
@@ -191,7 +197,7 @@ describe("stale tab state lifecycle", () => {
     };
     const result = h.bg.tryMseFallbackLaunch(tabId, { tabId, startTime: 14, action: "play" }, owner);
     await flush();
-    h.ports[0].receive({ ok: true, token: require("node:crypto").randomUUID(), videoRelayUrl: "http://127.0.0.1:11000/video" });
+    h.ports[0].receive({ ok: true, token: "abcdef012345", videoRelayUrl: "http://127.0.0.1:11000/abcdef012345/video" });
     assert.equal((await result).ok, true);
     assert.equal(launch.handoffFeeder, true);
     assert.equal(launch.handoffRate, 1.25);
@@ -207,7 +213,11 @@ describe("stale tab state lifecycle", () => {
       const tabId = 51;
       const owner = h.bg.beginHandoff(tabId, frameId, "blob:https://media.test/source");
       h.bg.getState(tabId).mse = true;
-      h.bg.chrome.tabs.sendMessage = async () => ({ ok: true, tracks: [{ mime: "video/mp4" }] });
+      let relayAttemptId = null;
+      h.bg.chrome.tabs.sendMessage = async (_tab, msg) => {
+        if (msg && msg.type === "mseStart") relayAttemptId = msg.attemptId;
+        return { ok: true, tracks: [{ mime: "video/mp4" }] };
+      };
       h.bg.openLaunchPort = async () => ({ result: { ok: true } });
       const result = h.bg.tryMseFallbackLaunch(tabId, { tabId, action: "play" }, owner);
       const port = h.ports[0];
@@ -216,8 +226,8 @@ describe("stale tab state lifecycle", () => {
       const append = (id, kind) => {
         let accepted;
         for (const listener of h.onMessageListeners) {
-          listener({ type: "mseChunk", kind, dataBase64: "YQ==" }, { tab: { id: tabId }, frameId: id },
-            (reply) => { accepted = reply.ok; });
+          listener({ type: "mseChunk", kind, attemptId: relayAttemptId, dataBase64: "YQ==" },
+            { tab: { id: tabId }, frameId: id }, (reply) => { accepted = reply.ok; });
         }
         return accepted;
       };
@@ -226,7 +236,7 @@ describe("stale tab state lifecycle", () => {
       await flush();
       assert.equal(append(frameId, "audio"), true);
       assert.deepEqual(writes, ["start"]);
-      port.receive({ ok: true, token: require("node:crypto").randomUUID(), videoRelayUrl: "http://127.0.0.1:11000/video" });
+      port.receive({ ok: true, token: "abcdef012345", videoRelayUrl: "http://127.0.0.1:11000/abcdef012345/video" });
       assert.ok((await result).ok);
       assert.equal(append(frameId, "video"), true);
       h.bg.stopMseRelay(tabId);
@@ -248,12 +258,13 @@ describe("stale tab state lifecycle", () => {
       };
       h.bg.openLaunchPort = async (plan) => { plans.push(plan); return { result: { ok: true } }; };
       h.bg.getState(tabId).mse = true;
+      h.bg.getState(tabId).mseFrameId = 0;
       const launch = h.bg.tryMseFallbackLaunch(tabId, message);
       await flush();
       const old = h.ports[0];
       assert.equal(typeof old.receive, "function");
       const sendReady = (port) => port.receive({
-        ok: true, token: "relay", videoRelayUrl: "http://127.0.0.1:11000/video",
+        ok: true, token: "abcdef012345", videoRelayUrl: "http://127.0.0.1:11000/abcdef012345/video",
       });
       let replacement;
       if (invalidate === "removed") h.onRemovedListeners[0](tabId);

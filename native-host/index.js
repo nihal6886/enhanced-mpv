@@ -4,8 +4,15 @@ const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { encodeMessage, createFramer, sanitizeEvent, validateLaunchPlan,
-  cleanPlanSubtitle, synthesizedMasterPath } = require("./protocol");
+  cleanPlanSubtitle, synthesizedMasterPath, validBridgeId } = require("./protocol");
+const { createBridgePort } = require("./bridge-port");
+const { createTrace } = require("./bridge-trace");
 const { buildPlan, sweepSynthesizedMasters } = require("./stream-plan");
+const { createMemoryMaster } = require("./memory-master");
+const { indexVod } = require("./hls-index");
+const { createLoadScope } = require("./load-scope");
+const { createCaptionQueue } = require("./caption-queue");
+const { matchingChildTarget, provenChildRead, classifyRead } = require("./read-policy");
 const { findMpv, appendLaunchLog, publicCommand, resolveYtdlFormat, sendIpc, isProcessAlive, processLooksLikeMpv,
   loadFileIpc, loadfilePlan, materializeSubtitles, cleanStaleTempSubs, mediaDisplayTitle } = require("./mpv-launcher");
 const players = require("./players");
@@ -16,7 +23,7 @@ const { isSafeUrl, launchHeaders, sharedHeaderPromotion, promotedHeaderValues, g
 const { LAVF_IO_OPTION_LIST, buildScriptOptsValue, buildYtdlRawOptions,
   readaheadRampSeconds } = require("./mpv-options");
 const { parseFilename } = require("./filename-parser");
-const { convertSubtitle, hasInlineVtt } = require("./vtt-converter");
+const { convertSubtitle, hasInlineVtt, parseVttCues } = require("./vtt-converter");
 const { isWindows, isMacOS } = require("./platform");
 const resolveCache = require("./resolve-cache");
 const prepareCache = require("./prepare-cache");
@@ -28,8 +35,153 @@ const LATE_SUBTITLE_SESSION_MS = 18000;
 const lateSubtitleSessions = new Map();
 const { createAudioRelays } = require("./audio-relays");
 const { createHandoffSession } = require("./handoff-session");
+const { createReadiness } = require("./readiness");
+const { createPrime } = require("./prime-player");
+const { createMirror } = require("./state-mirror");
+const { createRecovery } = require("./recovery-state");
+const { createLaunchEvents } = require("./launch-events");
+const { createControls } = require("./player-control");
 const handoffSessions = new Map();
 const captionReads = new Map();
+
+// WP-17: one supervised idle prime player, held between the browser's
+// foreground intent (primePlayer) and a negotiated handoff claim. The V1
+// standby above is a separate, detached path and is never claimed here.
+let primeHandle = null;
+let primeReservationId = null;
+let primeAbort = null;
+let primeSeq = 0;
+let activeControls = null;
+// WP-22: the live return transaction finisher for the current launch.
+let activeFinishReturn = null;
+let activeFinishReturnOwner = null;
+
+function primeMarkerBus() {
+  const subs = new Set();
+  return {
+    subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+    emit(marker) { for (const fn of [...subs]) fn(marker); },
+  };
+}
+
+function primeSessionAdapter(pipe, bus) {
+  let current = null;
+  const ensure = () => {
+    if (!current || current.closed) current = openIpcSession(pipe);
+    return current;
+  };
+  return {
+    send: (command, timeoutMs) => ensure().send(command, timeoutMs),
+    batchSend: (commands, timeoutMs) => ensure().batchSend(commands, timeoutMs),
+    waitForFileLoadedEvent: (ms, expected) => ensure().waitForFileLoadedEvent(ms, expected),
+    ownsFileLoad: (expected) => ensure().ownsFileLoad(expected),
+    currentLoad: () => (current && !current.closed
+      ? current.currentLoad() : { id: null, generation: 0, loaded: false }),
+    onEvent: (name, fn) => ensure().onEvent(name, fn),
+    onMarker: (fn) => bus.subscribe(fn),
+    close: () => { try { current?.close(); } catch { /* already closed */ } current = null; },
+    get closed() { return !current || current.closed; },
+  };
+}
+
+async function forgetPrimeReservation(deps, registryFile) {
+  if (!primeReservationId) return;
+  const id = primeReservationId;
+  primeReservationId = null;
+  try {
+    await players.withLock(registryFile, () => {
+      const registry = players.readRegistry(registryFile);
+      players.removeLaunch(registry, id);
+      players.writeRegistry(registryFile, registry);
+    }, deps);
+  } catch { /* best effort */ }
+}
+
+async function spawnPrimeChild(cfg, deps, registryFile) {
+  const mpvBin = (deps.findMpv || findMpv)();
+  if (!mpvBin) return null;
+  primeSeq += 1;
+  const pipe = deps.primePipe ||
+    `\\\\.\\pipe\\enhanced-mpv-prime-${process.pid}-${primeSeq}`;
+  const primeExtra = ["--force-window=no", "--mute=yes", "--window-minimized=yes"];
+  if (typeof cfg.mpvConfigDir === "string" && cfg.mpvConfigDir &&
+      !/[\r\n\0]/.test(cfg.mpvConfigDir)) {
+    primeExtra.push("--config-dir=" + cfg.mpvConfigDir);
+  }
+  const args = planLaunchArgs(pipe, primeExtra, null, cfg, deps);
+  let child;
+  try {
+    child = (deps.spawnMpv || spawn)(mpvBin, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: false,
+      shell: false,
+      env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: "1",
+        ENHANCED_MPV_READY_V2: "1", ENHANCED_MPV_PRIME: "1",
+        ENHANCED_MPV_HANDOFF_LOADER: "0", ENHANCED_MPV_HANDOFF_PAUSED: "0",
+        ENHANCED_MPV_HANDOFF_FEEDER: "0", ENHANCED_MPV_HANDOFF_RUNGS: "0" },
+    });
+  } catch {
+    return null;
+  }
+  const bus = primeMarkerBus();
+  let stdoutBuffer = "";
+  child.stdout?.on("data", (chunk) => {
+    const lines = (stdoutBuffer + chunk.toString("utf8")).split("\n");
+    stdoutBuffer = lines.pop() || "";
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.startsWith(PLAN_EVENT_PREFIX)) {
+        try { bus.emit(JSON.parse(line.slice(PLAN_EVENT_PREFIX.length))); } catch { /* ignore */ }
+      }
+    }
+  });
+  child.stderr?.on("data", () => {}); // captured and drained, never echoed
+  process.once("exit", () => { try { child.kill(); } catch { /* already gone */ } });
+  // Reservation only: the exclusive lock is released before the idle wait.
+  const reserved = await players.withLock(registryFile, () => {
+    const registry = players.readRegistry(registryFile);
+    if (players.newestLive(registry, deps)) return false;
+    primeReservationId = "prime-" + child.pid;
+    players.recordLaunch(registry, {
+      id: primeReservationId, pid: child.pid, pipe, kind: "prime",
+      startedAt: new Date().toISOString(),
+    });
+    players.writeRegistry(registryFile, registry);
+    return true;
+  }, deps).catch(() => false);
+  if (!reserved) {
+    try { child.kill(); } catch { /* already gone */ }
+    return null;
+  }
+  child.once?.("exit", () => { void forgetPrimeReservation(deps, registryFile); });
+  return { child, session: primeSessionAdapter(pipe, bus), pipe };
+}
+
+async function startPrimePlayer(deps = {}) {
+  if (primeHandle && primeHandle.state !== "closed") {
+    return primeHandle.state === "idle" ? "idle" : "starting";
+  }
+  primeHandle = null;
+  let cfg = deps.config || {};
+  if (!deps.config) {
+    try { cfg = readConfig() || {}; } catch { cfg = {}; }
+  }
+  if (cfg.keepWarm === false) return "skipped";
+  const registryFile = players.registryPath(deps);
+  try {
+    if (players.newestLive(players.readRegistry(registryFile), deps)) return "skipped";
+  } catch { /* unreadable registry: the reservation lock still guards spawn */ }
+  if (!primeAbort || primeAbort.signal.aborted) primeAbort = new AbortController();
+  primeHandle = createPrime({
+    spawn: () => spawnPrimeChild(cfg, deps, registryFile),
+    now: Date.now,
+    signal: primeAbort.signal,
+  });
+  void primeHandle.start()
+    .then((started) => { if (!started && primeHandle?.state === "closed") primeHandle = null; })
+    .catch(() => { if (primeHandle?.state === "closed") primeHandle = null; });
+  return "starting";
+}
 
 // A request carries only the launch ID. The worker still owns the selected
 // track and its frame. A reply supplies bounded text, never a URL to fetch.
@@ -44,6 +196,26 @@ function requestSelectedCues(launchId, send) {
     timer.unref?.();
     captionReads.set(launchId, finish);
     send("caption-request");
+  });
+}
+
+// V2 cues-only read (WP-15): separate from the V1 requestSelectedCues path
+// above. The reply carries bounded inlineVtt text only, keyed by requestId;
+// a late reply after timeout finds no entry and is dropped.
+const captionReadsV2 = new Map();
+let captionRequestSeq = 0;
+function requestCaptionCuesV2(launchId, send, timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    const requestId = "cap-" + (++captionRequestSeq);
+    const finish = (body) => {
+      clearTimeout(timer);
+      captionReadsV2.delete(requestId);
+      resolve(body);
+    };
+    const timer = setTimeout(() => finish(""), timeoutMs);
+    timer.unref?.();
+    captionReadsV2.set(requestId, { finish, launchId });
+    send("caption-request", { requestId, mode: "cues-only" });
   });
 }
 
@@ -147,9 +319,38 @@ async function handle(msg, deps = {}) {
     }
     case "launch":
       return launchThin(msg);
-    case "browserCaptionReply":
+    case "browserCaptionReply": {
+      const pendingV2 = msg.requestId ? captionReadsV2.get(msg.requestId) : null;
+      if (pendingV2) {
+        const bounded = typeof msg.inlineVtt === "string" &&
+          Buffer.byteLength(msg.inlineVtt, "utf8") <= 262144 && hasInlineVtt(msg);
+        pendingV2.finish(bounded ? msg.inlineVtt : "");
+        return { ok: true, captionReply: true };
+      }
       captionReads.get(msg.launchId)?.(hasInlineVtt(msg) ? msg.inlineVtt : "");
       return { ok: true, captionReply: true };
+    }
+    case "bridgeControl": {
+      if (!activeControls) {
+        return { ok: false, code: "SUPERSEDED", data: null, bridgeControl: true,
+          requestId: msg.requestId };
+      }
+      const controlResult = await activeControls.apply(msg).catch(() => null);
+      if (!controlResult) {
+        return { ok: false, code: "NOT_CONFIRMED", data: null, bridgeControl: true,
+          requestId: msg.requestId };
+      }
+      return { ...controlResult, bridgeControl: true };
+    }
+    case "finishReturn": {
+      const finishResult = activeFinishReturn
+        ? await activeFinishReturn(msg).catch(() => null) : null;
+      return {
+        reply: "finishReturn", requestId: msg.requestId,
+        ok: finishResult?.ok === true,
+        code: finishResult?.code || "RETURN_REFUSED", data: null,
+      };
+    }
     case "handoffControl": {
       const session = handoffSessions.get(msg.launchId);
       const ok = session ? await session.control(msg).catch(() => false) : false;
@@ -207,6 +408,22 @@ async function handle(msg, deps = {}) {
         activeMseRelays.delete(token);
       }
       return { ok: true, error: null, code: "OK", command: [] };
+    }
+    case "bridgeHello": {
+      // Direct handle callers may supply the port context; main() dispatches
+      // bridgeHello through it before handle() is ever reached.
+      if (deps.bridge && typeof deps.bridge.receive === "function") {
+        const reply = await deps.bridge.receive(msg);
+        if (reply) return reply;
+      }
+      return {
+        reply: "bridgeHello",
+        requestId: typeof msg.requestId === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(msg.requestId)
+          ? msg.requestId : "invalid",
+        ok: false,
+        code: "UNSUPPORTED",
+        data: null,
+      };
     }
     default:
       if (msg.url) {
@@ -421,9 +638,7 @@ async function launchThin(msg, deps = {}) {
   // A warm YouTube cache hit carries the caption tracks captured with the
   // prewarmed media URL, so the fast direct-URL launch keeps automatic
   // English subtitles without making mpv re-run yt-dlp.
-  const candidateSubtitles = Array.isArray(msg.subtitles) && msg.subtitles.length
-    ? msg.subtitles
-    : (Array.isArray(resolved.subtitles) ? resolved.subtitles : []);
+  const candidateSubtitles = mergeSubtitleFallbacks(msg.subtitles, resolved.subtitles);
   const thinPreferred = preferredSubLangSet({ prefs: { subtitleLangs: cfg.subtitleLangs } });
   const pendingSubtitles = candidateSubtitles
     .filter((sub) => sub && typeof sub.url === "string" && sub.url)
@@ -680,6 +895,14 @@ const PLAN_AUDIO_WAIT_MS = 5000;
 // A plan player that is alive but never renders a frame must not hold the
 // launch port open; after this deadline the host retries via launchThin.
 const PLAN_NO_FRAME_TIMEOUT_MS = 12000;
+// A page fallback rung gets its own startup deadline of this length from the
+// moment the failover selects it: mpv's extractor keeps the player idle
+// while it works, so the generic idle cleanup must not retire the rung
+// before its own deadline expires.
+const PLAN_PAGE_FALLBACK_TIMEOUT_MS = 12000;
+const TERMINATION_INITIATORS = new Set([
+  "mpv", "host-idle-quit", "host-stall-timeout", "host-retire", "handoff-cancel", "host-exit", "spawn-error",
+]);
 
 // Telemetry labels are a fixed shape (a short lowercase word, optionally one
 // short token such as "exit 1" or "no frame"). Anything else, such as a stderr
@@ -710,7 +933,24 @@ const STALL = Symbol("plan-no-frame");
 // os.tmpdir(). Keep every file this host creates in one registry so a process
 // exit or a retired planned player removes it even if the TTL timer never runs.
 const synthesizedMasterFiles = new Set();
+const liveMemoryMasters = new Set();
 let synthesizedMasterExitHookInstalled = false;
+
+async function publishMemoryMaster(entry, deps = {}, handles = null) {
+  const spec = entry && entry.masterSpec;
+  if (!spec) return null;
+  const create = deps.createMemoryMaster || createMemoryMaster;
+  const handle = await create({ lines: spec.lines, children: spec.children });
+  if (handles) handles.push(handle);
+  if (handle) liveMemoryMasters.add(handle);
+  return handle;
+}
+
+function closeMemoryMaster(handle) {
+  if (!handle) return;
+  liveMemoryMasters.delete(handle);
+  try { handle.close(); } catch { /* already closed */ }
+}
 
 function unlinkSynthesizedMaster(localPath) {
   try { fs.unlinkSync(localPath); } catch { /* already gone */ }
@@ -719,6 +959,7 @@ function unlinkSynthesizedMaster(localPath) {
 function cleanupSynthesizedMasters() {
   for (const localPath of synthesizedMasterFiles) unlinkSynthesizedMaster(localPath);
   synthesizedMasterFiles.clear();
+  for (const handle of [...liveMemoryMasters]) closeMemoryMaster(handle);
 }
 
 function registerSynthesizedMasterCleanup(localPath, ttlMs) {
@@ -1077,10 +1318,59 @@ function loadStillCurrent(target, expected, deps, isCurrent = () => true) {
   };
 }
 
+// Post-attach readback (WP-14/WP-15): a sub-add mpv accepted can still be
+// discarded by a later demuxer restart, so an attach count alone never
+// proves the selected caption exists. Success is an external, selected sub
+// in track-list. Returns true/false for an array answer, or null when the
+// reply carries no track list at all (unknown: keep the legacy accept).
+async function readSelectedExternalSub(sendCommand) {
+  try {
+    const reply = await sendCommand(["get_property", "track-list"], 500);
+    if (!reply || reply.error !== "success" || !Array.isArray(reply.data)) return null;
+    return reply.data.some((track) => track && track.type === "sub" &&
+      track.external === true && track.selected === true);
+  } catch {
+    return null;
+  }
+}
+
 async function attachThinSubtitles(files, target, expected, deps) {
   const waitMs = deps.fileLoadedWaitMs ?? 6000;
+  const session = deps.ipcSession;
+  const sender = (command, timeout) => (deps.sendIpc || sendIpc)(command, target, timeout);
+  if (session && typeof session.waitForFileLoadedEvent === "function") {
+    const scope = createLoadScope({ session, expected });
+    let attached = null;
+    try {
+      if (await scope.loaded(waitMs)) {
+        attached = await attachSubtitleFiles(files, target, {
+          ...deps,
+          canAttach: async () => scope.owns(),
+        });
+      }
+    } finally {
+      scope.dispose();
+    }
+    if (attached > 0 && (await readSelectedExternalSub(sender)) !== false) return attached;
+    // Fast path missed, attached zero sidecars, or attached sidecars the
+    // readback cannot see (a demuxer restart discarded them): fall through
+    // to the preserved legacy poll guard instead of dropping the sidecar
+    // (WP-14 fix). scope.owns() is stricter than loadStillCurrent (it also
+    // requires currentLoad().loaded), so a demuxer restart between loaded()
+    // and the attach can refuse every sub-add; the poll guard only needs a
+    // live session owning the expected load.
+  }
   if (await waitForPlanFileLoaded(target, { ...deps, fileLoadedWaitMs: waitMs }, expected)) {
-    return attachSubtitleFiles(files, target, { ...deps, canAttach: loadStillCurrent(target, expected, deps) });
+    const pollDeps = { ...deps, canAttach: loadStillCurrent(target, expected, deps) };
+    let attached = await attachSubtitleFiles(files, target, pollDeps);
+    if (attached > 0) {
+      if ((await readSelectedExternalSub(sender)) !== false) return attached;
+      // Accepted but invisible in track-list: one fresh attach through the
+      // same poll-guard ownership check, then report that leg's count.
+      const retry = await attachSubtitleFiles(files, target, pollDeps);
+      if (retry > 0) attached = retry;
+    }
+    return attached;
   }
   return 0;
 }
@@ -1234,6 +1524,49 @@ function isYoutubeTimedtextUrl(value) {
   }
 }
 
+function hasValidatedBrowserCues(sub) {
+  return hasInlineVtt(sub) && parseVttCues(sub.inlineVtt).length > 0;
+}
+
+function subtitleLanguageKey(sub) {
+  return String((sub && sub.language) || "").trim().toLowerCase().split(/[-_]/)[0];
+}
+
+// Browser tracks keep priority when their cues are readable. Extractor
+// tracks from a prewarm stay as independent fallbacks for matching
+// languages whose browser cues are empty or unusable; they are never
+// marked selected here, so the frame retry and alternate promotion in
+// attachPlannedSubtitles still decide what actually plays.
+function mergeSubtitleFallbacks(browserSubs, extractorSubs) {
+  const browser = (Array.isArray(browserSubs) ? browserSubs : [])
+    .filter((sub) => sub && typeof sub.url === "string" && sub.url);
+  const extractor = (Array.isArray(extractorSubs) ? extractorSubs : [])
+    .filter((sub) => sub && typeof sub.url === "string" && sub.url);
+  const validatedLangs = new Set(browser
+    .filter(hasValidatedBrowserCues)
+    .map(subtitleLanguageKey)
+    .filter(Boolean));
+  const browserLangs = new Set(browser
+    .map(subtitleLanguageKey)
+    .filter((lang) => lang && lang !== "und"));
+  const seen = new Set();
+  const out = [];
+  const push = (sub) => {
+    if (seen.has(sub.url)) return;
+    seen.add(sub.url);
+    out.push(sub);
+  };
+  for (const sub of browser) if (hasValidatedBrowserCues(sub)) push(sub);
+  for (const sub of extractor) {
+    const lang = subtitleLanguageKey(sub);
+    if (lang && validatedLangs.has(lang)) continue;
+    if (lang && lang !== "und" && browserLangs.size && !browserLangs.has(lang)) continue;
+    push(sub);
+  }
+  for (const sub of browser) push(sub);
+  return out;
+}
+
 async function preparePlannedSubtitles(msg, subs, deps = {}) {
   if (!Array.isArray(subs) || !subs.length) return [];
   const materialize = deps.materializeSubtitles || materializeSubtitles;
@@ -1244,6 +1577,43 @@ async function preparePlannedSubtitles(msg, subs, deps = {}) {
     .sort((a, b) => subtitleRank(a, preferred) - subtitleRank(b, preferred))
     .slice(0, MAX_MATERIALIZE_SUBTITLES);
   const sequential = candidates.some((sub) => isYoutubeTimedtextUrl(sub.url));
+  if (deps.captionV2 === true) {
+    // Selected caption first, independently of the rest (WP-15): the
+    // returned promise resolves with the selected track only; remaining
+    // tracks attach later through onRemainingSubtitles.
+    const queue = createCaptionQueue(candidates, {
+      materialize: async (sub) => {
+        let skipReason = "";
+        const files = await materialize({
+          subtitles: [sub],
+          headers: sub.headers || {},
+          onSkip: (reason) => {
+            skipReason = reason;
+            const safe = /^(http-status \d{3}|timeout|unsafe-url|network [A-Z0-9_]{2,32}|network unknown|storyboard|empty)$/.test(reason);
+            (deps.appendLaunchLog || appendLaunchLog)("planned subtitle skipped=" + (safe ? reason : "unavailable"));
+          },
+        });
+        const list = Array.isArray(files) ? files : [];
+        if (!list.length && /^http-status (429|503)$/.test(skipReason)) {
+          throw Object.assign(new Error(skipReason), { code: "RATE_LIMITED" });
+        }
+        return list.map((file) => {
+          let lang = String(sub.language || "").trim();
+          if (!lang || lang.toLowerCase() === "und") lang = detectSubtitleLanguage(file);
+          return { file, sub: { ...sub, language: lang || "und" } };
+        });
+      },
+      requestCues: typeof deps.requestCues === "function" ? (sub) => deps.requestCues(sub) : undefined,
+      signal: deps.signal,
+      now: deps.now,
+    });
+    if (typeof deps.onRemainingSubtitles === "function") {
+      queue.remaining.then((items) => {
+        try { deps.onRemainingSubtitles(items); } catch { /* best effort */ }
+      }).catch(() => {});
+    }
+    return queue.selected;
+  }
   const materialized = await mapPool(candidates, sequential ? 1 : 4, async (sub) => {
     const files = await materialize({
       subtitles: [sub],
@@ -1297,7 +1667,12 @@ async function attachPlannedSubtitles(msg, subs, target, deps = {}) {
           if (!match.selected) await ipcSend(["set_property", "sid", match.id], target, 500);
           return [];
         }
-        const alternate = files.find((item) => matchesLanguage(item.sub.language));
+        const alternate = files.find((item) => matchesLanguage(item.sub.language))
+          || files.find((item) => {
+            const lang = String(item.sub.language || "").toLowerCase();
+            return Boolean(lang && lang !== "und" &&
+              (preferred.has(lang) || preferred.has(lang.split(/[-_]/)[0])));
+          });
         if (alternate) {
           files = files.map((item) => item === alternate ? { ...item, sub: { ...item.sub, selected: true } } : item);
         } else deps.onSelectedUnavailable?.();
@@ -1721,7 +2096,7 @@ async function superviseStandbyPlayback(options) {
     const waitMs = deps.fileLoadedWaitMs ?? (plan.primary.kind === "page" ? PLAN_NO_FRAME_TIMEOUT_MS : 1500);
     const loaded = needsAttachments && options.previousIds &&
       (typeof session.waitForFileLoadedEvent === "function"
-        ? await session.waitForFileLoadedEvent(waitMs, expected)
+        ? await createLoadScope({ session, expected }).loaded(waitMs)
         : await waitForPlanFileLoaded(standby.pipe, { ...attachDeps, fileLoadedWaitMs: waitMs }, expected));
     if (loaded) {
       await Promise.all([
@@ -1947,19 +2322,112 @@ async function prewarmedPage(msg, validated, deps) {
     return null;
   };
   if (!msg.usePrewarm) return miss("not-requested");
-  if (explicitAudioSelection(msg.selectedAudioTrack)) return miss("explicit-audio");
+  const hasLeaseTake = deps.bridge && typeof deps.bridge.takeWarm === "function";
+  const explicitAudio = explicitAudioSelection(msg.selectedAudioTrack);
+  if (explicitAudio && !hasLeaseTake) return miss("explicit-audio");
   if (validated.ladder.length !== 1) return miss("ladder" + validated.ladder.length);
   if (page.kind !== "page" || page.url !== validated.intent.pageUrl) return miss("not-page");
   const cacheKey = resolveCache.prewarmKey(page.url);
   if (!cacheKey) return miss("no-key");
   try {
-    const read = deps.readPrewarm || resolveCache.readEntry;
-    const cacheOptions = deps.cacheOptions || {};
-    let cached = read(cacheKey, cacheOptions);
+    let cached = null;
+    const prewarmStartedAt = Date.now();
+    let leaseWaitMs = 0;
+    if (hasLeaseTake) {
+      const taken = await deps.bridge.takeWarm({
+        pageUrl: page.url,
+        selectedAudioTrack: msg.selectedAudioTrack || null,
+        height: validated.prefs.maxHeight || 0,
+        holderId: msg.bridge?.attemptId || "shared",
+      }, resolveCache.PREWARM_YOUTUBE_JOIN_MS);
+      leaseWaitMs = Date.now() - prewarmStartedAt;
+      if ((taken.state === "hit" || taken.state === "joined") && taken.entry?.videoUrl) {
+        cached = taken.entry;
+      }
+      if (taken.code === "EXTRACT_BUSY") {
+        // The cancelled join's child did not exit within 400 ms, so no
+        // independent fallback extraction may overlap it.
+        const busyErr = new Error("EXTRACT_BUSY");
+        busyErr.code = "EXTRACT_BUSY";
+        throw busyErr;
+      }
+      // miss/expired/failed: retain the existing sealed-cache/page route.
+      // The bridge port always exposes takeWarm in production, and with no
+      // lease run started (every V1 launch, and any tab paused before its
+      // background prewarm could run) it answers an instant miss, so the
+      // sealed route below keeps whatever remains of the 8500 ms budget
+      // instead of collapsing to the generic join.
+    }
     if (!cached) {
-      const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
-      if (wait) cached = await wait(page.url, { ...cacheOptions, inFlightWaitMs: 2000 });
-      if (!cached) return miss("cold");
+      const read = deps.readPrewarm || resolveCache.readEntry;
+      const cacheOptions = deps.cacheOptions || {};
+      cached = read(cacheKey, cacheOptions);
+      if (!cached) {
+        const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
+        // Eligible YouTube launches join an in-flight prewarm for the full
+        // 8500 ms extraction budget, including after a lease miss: the lease
+        // attempt and the sealed join share one budget from the first wait,
+        // so an instant miss leaves it intact and a lease timeout leaves
+        // nothing (never 8500 ms twice). Generic pages keep the 2000 ms join
+        // so their page rung starts without waiting out a slow extractor,
+        // and an explicit dubbed-language pick keeps the existing route.
+        const isYouTubePage = Boolean(resolveCache.extractVideoId(page.url));
+        const youtubeBudgetEligible = isYouTubePage && !explicitAudio;
+        const joinMs = youtubeBudgetEligible
+          ? (hasLeaseTake
+            ? Math.max(0, resolveCache.PREWARM_YOUTUBE_JOIN_MS - leaseWaitMs)
+            : resolveCache.PREWARM_YOUTUBE_JOIN_MS)
+          : resolveCache.PREWARM_GENERIC_JOIN_MS;
+        const cancelOptions = {
+          ...(deps.signal ? { signal: deps.signal } : {}),
+          ...(typeof deps.isLaunchDisconnected === "function"
+            ? { isCancelled: deps.isLaunchDisconnected } : {}),
+        };
+        const launchCancelled = () => Boolean(cancelOptions.signal?.aborted ||
+          (cancelOptions.isCancelled && cancelOptions.isCancelled()));
+        const joinStartedAt = Date.now();
+        if (wait) {
+          cached = await wait(page.url, { ...cacheOptions, ...cancelOptions, inFlightWaitMs: joinMs });
+        }
+        if (!cached && youtubeBudgetEligible && !launchCancelled() &&
+            Date.now() - prewarmStartedAt < resolveCache.PREWARM_YOUTUBE_JOIN_MS) {
+          // Genuine cold miss: no entry and no worker still holding the lock
+          // (an expired join against a live worker must never duplicate it).
+          // Start one deduplicated extraction through the sealed prewarm and
+          // join it with whatever remains of the same 8500 ms budget.
+          let lockActive = null;
+          try {
+            if (typeof deps.hasPrewarmLock === "function") {
+              lockActive = deps.hasPrewarmLock(cacheKey, cacheOptions);
+            } else if (cacheOptions.cacheDir || (!deps.readPrewarm && !deps.waitPrewarm)) {
+              lockActive = resolveCache.hasActiveLock(cacheKey, cacheOptions);
+            }
+          } catch { lockActive = null; }
+          const elapsedJoin = Date.now() - joinStartedAt;
+          const genuineCold = lockActive === false || (lockActive === null && elapsedJoin < joinMs);
+          const start = deps.startPrewarm || deps.prewarmPage || deps.prewarm ||
+            (!deps.readPrewarm && !deps.waitPrewarm ? resolveCache.prewarm : null);
+          if (genuineCold && start) {
+            let started = null;
+            try {
+              started = await start(page.url, { ...cacheOptions, ...cancelOptions });
+            } catch { started = null; }
+            if (!cached && started && typeof started === "object" && started.videoUrl) cached = started;
+            if (!cached) {
+              try { cached = read(cacheKey, cacheOptions); } catch { cached = null; }
+            }
+            if (!cached && wait && !launchCancelled()) {
+              const remainingMs = resolveCache.PREWARM_YOUTUBE_JOIN_MS -
+                (Date.now() - prewarmStartedAt);
+              if (remainingMs > 0) {
+                cached = await wait(page.url,
+                  { ...cacheOptions, ...cancelOptions, inFlightWaitMs: remainingMs });
+              }
+            }
+          }
+        }
+        if (!cached) return miss("cold");
+      }
     }
     const headers = cached.headers || {};
     const videoId = resolveCache.extractVideoId(page.url);
@@ -1971,9 +2439,14 @@ async function prewarmedPage(msg, validated, deps) {
     }] });
     const direct = checked.ladder?.[0];
     if (!direct || (cached.audioUrl && !direct.audioFiles.length)) return miss("plan-rejected");
-    if (validated.intent.subs.length || validated.intent.pendingCaption) direct.subs = validated.intent.subs;
+    direct.subs = msg.subtitlesDisabled
+      ? []
+      : mergeSubtitleFallbacks(validated.intent.subs, direct.subs);
     return direct;
-  } catch { return miss("error"); }
+  } catch (err) {
+    if (err && err.code === "EXTRACT_BUSY") throw err;
+    return miss("error");
+  }
 }
 
 async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
@@ -1985,16 +2458,317 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   // late event can be ignored by the extension.
   const planLaunchNumber = ++launchSeq;
   const plannedId = recovery?.id || "planned-" + process.pid + "-" + planLaunchNumber;
-  const events = recovery?.events || [];
-  const emitEvent = (event) => {
-    if (!event) return;
-    events.push(event);
-    try { emit(event); } catch { /* a closed port must not stop playback */ }
+  // Sanitized termination attribution: filled from the child exit (code,
+  // signal, elapsed) and the initiator that asked the player to stop.
+  // Closed-enum labels and bounded integers only, so no URL, credential or
+  // raw stderr text ever enters a log line, event or telemetry record.
+  let terminationInitiator = "mpv";
+  let terminationExitCode = null;
+  let terminationSignal = null;
+  let terminationElapsedMs = null;
+  // WP-24: sanitization stays in protocol; history + terminal dedupe live in
+  // launch-events. The sanitize wrapper reads `validated` at send time.
+  const launchEvents = createLaunchEvents({
+    sanitizeEvent: (event) => sanitizeEvent(
+      { launchId: plannedId, ...event }, { allowLoopback: validated.allowLoopback }),
+    emit: (frame) => { try { emit(frame); } catch { /* a closed port must not stop playback */ } },
+    now: Date.now,
+  });
+  if (Array.isArray(recovery?.events)) {
+    for (const prior of recovery.events) launchEvents.history().push(prior);
+  }
+  const events = launchEvents.history();
+  // Milestone trace measured from local receipt; frames go straight through
+  // the sanitized emitter, outside the legacy events array.
+  const trace = createTrace(Date.now);
+  const traceAttemptId = validBridgeId(msg.bridge?.attemptId) ? msg.bridge.attemptId : null;
+  const v2Return = Boolean(msg.bridge?.version === 2 && traceAttemptId);
+  // state2 is negotiated only on a claimed V2 session (the hello feature
+  // list always carries it once bridgeHello succeeds). A V1 launch must
+  // never start the mirror or emit bridge-state: the popup panel and its
+  // controls are V2-only, and V1 keeps the picker and legacy return flow.
+  const state2Negotiated = v2Return;
+  let recoveryMachine = null;
+  let pendingRestore = null;
+  let recoveryRestoreApplying = false;
+  let controlLostSent = false;
+  const sendTrace = (stage, code = "OK") => {
+    // Trace frames belong to the negotiated V2 session; a legacy launch
+    // keeps its exact legacy event stream untouched.
+    if (!traceAttemptId) return;
+    const before = trace.snapshot().length;
+    trace.mark(stage, code);
+    const snap = trace.snapshot();
+    if (snap.length === before) return;
+    const last = snap[snap.length - 1];
+    const frame = sanitizeEvent({
+      event: "bridge-stage",
+      ...(traceAttemptId ? { attemptId: traceAttemptId } : {}),
+      launchId: plannedId,
+      epoch: 1,
+      stage: last.stage,
+      ms: last.ms,
+      code: last.code,
+    }, { allowLoopback: validated.allowLoopback });
+    if (frame) {
+      try { emit(frame); } catch { /* a closed port must not stop playback */ }
+    }
   };
-  const send = (name, data) => emitEvent(sanitizeEvent(
-    { event: name, launchId: plannedId, ...(data || {}) },
-    { allowLoopback: validated.allowLoopback },
-  ));
+  // WP-15 §4 step 3: captionReady only after selected readback. An explicit
+  // empty readback gets one fresh attach; if it stays empty the launch emits
+  // exactly one caption-unavailable instead. A null (unknown) readback keeps
+  // the legacy count-based verdict.
+  async function settleCaptionReady(attachedItems, sender, retryAttach) {
+    if (!attachedItems?.length) return false;
+    let seen = await readSelectedExternalSub(sender);
+    if (seen === false && retryAttach) {
+      const retry = await retryAttach().catch(() => []);
+      if (retry?.length) attachedItems = retry;
+      seen = await readSelectedExternalSub(sender);
+    }
+    if (seen === false) {
+      if (!captionUnavailableSent) {
+        captionUnavailableSent = true;
+        send("caption-unavailable");
+      }
+      return false;
+    }
+    sendTrace("captionReady");
+    return true;
+  }
+  // WP-18: one observed-state mirror per owned entry. A new epoch starts on
+  // failover so observations from different entries never combine.
+  function rungSourceKey(index) {
+    const entry = ladderEntries[index];
+    if (!entry) return null;
+    const raw = entry.url || entry.sourceUrl || entry.effectiveUrl || "";
+    try {
+      const parsed = new URL(raw);
+      return parsed.origin + parsed.pathname;
+    } catch { return String(entry.kind || index); }
+  }
+  function rungKeyFor(index) {
+    return index + ":" + rungSourceKey(index);
+  }
+  async function applyRecoveryRestore(session) {
+    if (!recoveryMachine || !pendingRestore || recoveryRestoreApplying) return;
+    if (!mirrorHandle || !session || typeof session.send !== "function") return;
+    recoveryRestoreApplying = true;
+    try {
+      const pending = pendingRestore;
+      const snap = mirrorHandle.read();
+      const restore = recoveryMachine.restoreFor(snap, pending.key);
+      if (!restore) return;
+      pendingRestore = null;
+      const commands = [];
+      if (restore.paused === true) commands.push(["set_property", "pause", true]);
+      if (Number.isFinite(Number(restore.rate))) commands.push(["set_property", "speed", Number(restore.rate)]);
+      if (typeof restore.muted === "boolean") commands.push(["set_property", "mute", restore.muted]);
+      if (Number.isFinite(Number(restore.volume))) {
+        commands.push(["set_property", "volume", Math.round(Number(restore.volume) * 100)]);
+      }
+      if (restore.aid != null) commands.push(["set_property", "aid", restore.aid]);
+      if (restore.captionOff === true) commands.push(["set_property", "sid", "no"]);
+      else if (restore.sid != null) commands.push(["set_property", "sid", restore.sid]);
+      if (restore.vid != null) commands.push(["set_property", "vid", restore.vid]);
+      const pos = Number(snap.position);
+      if (Number.isFinite(Number(restore.position)) &&
+          (!Number.isFinite(pos) || Math.abs(pos - Number(restore.position)) > 0.45)) {
+        commands.push(["seek", String(restore.position), "absolute+exact"]);
+      }
+      if (!commands.length) return;
+      if (typeof session.batchSend === "function") {
+        await session.batchSend(commands, 800);
+      } else {
+        for (const command of commands) await session.send(command, 800);
+      }
+    } catch { /* best effort: the ladder's own position restore stands */ }
+    finally { recoveryRestoreApplying = false; }
+  }
+  function startStateMirror(session, phase) {
+    if (!session || mirrorHandle) return;
+    if (!state2Negotiated) return;
+    if (v2Return && !recoveryMachine) {
+      recoveryMachine = createRecovery({
+        now: Date.now,
+        closeScope: (info) => {
+          cancelLateSubtitleSession(plannedId);
+          // WP-23 fix: a control-lost closeScope must never fail an in-flight
+          // return; failover/entry-change scope closes still cancel it.
+          if (info?.reason === "control-lost") return;
+          const handoffSession = handoffSessions.get(plannedId);
+          const active = handoffSession?.currentReturn?.();
+          if (active) handoffSession.failReturn(active.returnId, "RETURN_REFUSED");
+        },
+        isReturnActive: () => {
+          const handoffSession = handoffSessions.get(plannedId);
+          return Boolean(handoffSession?.currentReturn?.() ||
+            handoffSession?.currentPhase?.() === "returning");
+        },
+      });
+    }
+    if (v2Return && session && typeof session.onEvent === "function" && !session.__empvControlLostWatched) {
+      session.__empvControlLostWatched = true;
+      session.onEvent("close", () => {
+        if (!recoveryMachine || controlLostSent || childExited || firstFrameMs == null) return;
+        // WP-23 fix: the intentional mpv quit of a return transaction closes
+        // the owned session before childExited flips. That is the return's
+        // own exit confirmation, not lost control — suppress CONTROL_LOST
+        // (and its closeScope failReturn) while a return is in flight.
+        const handoffSession = handoffSessions.get(plannedId);
+        if (handoffSession?.currentReturn?.() ||
+            handoffSession?.currentPhase?.() === "returning") return;
+        controlLostSent = true;
+        const decision = recoveryMachine.advance("control-lost", {
+          key: rungKeyFor(currentRung), sourceKey: rungSourceKey(currentRung),
+          isPage: ladderEntries[currentRung]?.kind === "page",
+        });
+        send("bridge-reset", {
+          attemptId: traceAttemptId, epoch: decision.epoch,
+          previousEpoch: decision.epoch - 1, code: "CONTROL_LOST", returnable: false,
+        });
+      });
+    }
+    mirrorHandle = createMirror({
+      session,
+      launchId: plannedId,
+      attemptId: traceAttemptId,
+      epoch: mirrorEpoch,
+      phase,
+    }, (frame) => {
+      try {
+        recoveryMachine?.checkpoint({ ...frame.state, sourceKey: rungSourceKey(currentRung) });
+        send("bridge-state", { state: frame.state });
+        if (pendingRestore && frame.state?.epoch === pendingRestore.epoch) {
+          void applyRecoveryRestore(session);
+        }
+        return true;
+      } catch { return false; }
+    });
+    void mirrorHandle.start()
+      .then((ok) => {
+        if (!ok && mirrorHandle) mirrorHandle = null;
+        if (ok) void applyRecoveryRestore(session);
+      })
+      .catch(() => { mirrorHandle = null; });
+    activeControls?.close();
+    activeControls = createControls({
+      scope: {
+        session,
+        epoch: mirrorEpoch,
+        feeder: Boolean(feeder),
+        launchId: plannedId,
+        attemptId: traceAttemptId,
+        owns: async () => {
+          try {
+            const cur = session.currentLoad?.();
+            return Boolean(cur && cur.loaded && cur.id != null);
+          } catch { return false; }
+        },
+      },
+      mirror: mirrorHandle,
+      now: Date.now,
+      startReturn: v2Return ? () => startBrowserReturn() : null,
+    });
+  }
+  function restartStateMirror(session, epochOverride) {
+    if (mirrorHandle) { mirrorHandle.close(); mirrorHandle = null; }
+    activeControls?.close();
+    activeControls = null;
+    mirrorEpoch = epochOverride != null ? epochOverride : mirrorEpoch + 1;
+    startStateMirror(session, "recovering");
+  }
+  // WP-22: one return transaction per launch. The browser invocation sends
+  // the same Lua script message as the hotkey; the return-request marker is
+  // its acknowledgment (2 s), then beginReturn pauses mpv exactly once.
+  let pendingBrowserReturn = null;
+  function beginReturnFlow() {
+    const session = handoffSessions.get(plannedId);
+    if (!session) return false;
+    const pending = pendingBrowserReturn;
+    pendingBrowserReturn = null;
+    if (pending) clearTimeout(pending.timer);
+    const begun = session.beginReturnTxn(pending ? (info) => pending.resolve(info) : null);
+    if (!begun) {
+      if (pending) pending.resolve({ outcome: "busy", code: "RETURN_BUSY" });
+      return false;
+    }
+    void session.control({ op: "beginReturn" }).catch(() => {});
+    return true;
+  }
+  function handleV2ReturnRequest() {
+    const session = handoffSessions.get(plannedId);
+    if (!session) return;
+    if (pendingBrowserReturn) { beginReturnFlow(); return; }
+    if (session.currentReturn?.()) return;
+    beginReturnFlow();
+  }
+  function startBrowserReturn() {
+    const session = handoffSessions.get(plannedId);
+    if (!session) return Promise.resolve({ outcome: "refused", code: "RETURN_REFUSED" });
+    if (pendingBrowserReturn || session.currentReturn?.()) {
+      return Promise.resolve({ outcome: "busy", code: "RETURN_BUSY" });
+    }
+    return new Promise((resolve) => {
+      const pending = { resolve, timer: null };
+      pending.timer = setTimeout(() => {
+        if (pendingBrowserReturn === pending) {
+          pendingBrowserReturn = null;
+          resolve({ outcome: "timeout", code: "RETURN_TIMEOUT" });
+        }
+      }, 2000);
+      pendingBrowserReturn = pending;
+      const sendCmd = deps.sendIpc || sendIpc;
+      Promise.resolve(sendCmd(["script-message", "enhanced-mpv-browser-return"], ipcPipe, 650))
+        .catch(() => {
+          if (pendingBrowserReturn === pending) {
+            clearTimeout(pending.timer);
+            pendingBrowserReturn = null;
+            resolve({ outcome: "refused", code: "RETURN_REFUSED" });
+          }
+        });
+    });
+  }
+  function handleV2ReturnMarker(marker) {
+    const session = handoffSessions.get(plannedId);
+    if (!session) return;
+    if (!session.requestReturn()) return;
+    if (!session.markReturnBegun()) return;
+    mirrorHandle?.setPhase("returning");
+    const txn = session.currentReturn();
+    if (!txn) return;
+    const base = mirrorHandle?.read() || {};
+    const state = {
+      ...base,
+      position: marker.position,
+      paused: marker.paused === true,
+      phase: "returning",
+      ...(Number.isFinite(Number(marker.rate)) ? { rate: Number(marker.rate) } : {}),
+    };
+    const duration = Number(state.duration);
+    if (Number.isFinite(duration) && duration > 0 && marker.position > duration) {
+      session.failReturn(txn.returnId, "OUT_OF_RANGE");
+      return;
+    }
+    send("return-start", {
+      attemptId: traceAttemptId, epoch: mirrorEpoch, returnId: txn.returnId, state,
+    });
+  }
+  const send = (name, data) => {
+    // WP-23/WP-24: exactly one terminal failed frame per launch, deduped at
+    // both the recovery ledger and the launch-events history edge.
+    if (name === "failed" && recoveryMachine &&
+        !recoveryMachine.finish(typeof data?.code === "string" ? data.code : "LAUNCH_FAILED")) {
+      return null;
+    }
+    const clean = launchEvents.send(name, data);
+    if (clean?.event === "ended") sendTrace("ended", "OK");
+    else if (clean?.event === "failed") {
+      sendTrace("ended", typeof clean.code === "string" ? clean.code : "UNAVAILABLE");
+    }
+    return clean;
+  };
+  sendTrace("received");
   // Every plan fallback is a fresh player: no player.json attach/handoff, and
   // the port stays open for as long as that player runs.
   const handoff = msg.action === "launchHandoff";
@@ -2016,11 +2790,13 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   };
 
   if (!validated.ok) {
+    sendTrace("plan", "BAD_PLAN");
     // Safety: even a rejected plan must not leave the user without a window.
     const fallbackMsg = thinFallbackMessage(msg, validated, null);
     if (fallbackMsg && !requirePlan) {
       const fallback = await startThinFallback(fallbackMsg);
       if (fallback.ok) {
+        sendTrace("spawn");
         send("started", { pid: fallback.pid, thin: true });
         await finishThinFallback(fallback);
         return { ...fallback, planned: false, events };
@@ -2030,10 +2806,18 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     return { ok: false, error: validated.error, code: "BAD_PLAN", events, command: [] };
   }
 
+  sendTrace("plan");
   let plan = null;
   let planSource = "probe";
   if (validated.ladder.length) {
-    const warm = await prewarmedPage(msg, validated, deps);
+    let warm = null;
+    try {
+      warm = await prewarmedPage(msg, validated, deps);
+    } catch (err) {
+      if (!err || err.code !== "EXTRACT_BUSY") throw err;
+      send("failed", { reason: "Resolver is still terminating.", code: "EXTRACT_BUSY" });
+      return { ok: false, code: "EXTRACT_BUSY", events, command: [] };
+    }
     const primary = warm || validated.ladder[0];
     const fallbacks = warm ? (cfg.pageRung === false ? [] : validated.ladder) : validated.ladder.slice(1);
     plan = { primary, fallbacks, reasons: [],
@@ -2043,7 +2827,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     // Warm cache only supplies probe results; buildPlan is the sole planner.
     const prepared = prepareCache.preparedResults(validated.intent, validated.prefs, deps.prepareOptions || {});
     if (prepared.length) planSource = "prepare";
-    plan = await (deps.buildPlan || buildPlan)(validated.intent, validated.prefs, {
+    plan = await (deps.buildPlan || buildPlan)(validated.intent, {
+      ...validated.prefs,
+      qualityEpoch: msg.bridge?.selection?.qualityEpoch ?? validated.intent.qualityEpoch,
+    }, {
       // config.pageRung only turns the last rung off; the planner defaults on.
       pageRung: cfg.pageRung !== false,
       allowLoopback: validated.allowLoopback,
@@ -2052,6 +2839,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       verifiedPrimary: cfg.verifiedPrimary !== false,
       verifySegmentFetch: cfg.verifySegmentFetch !== false,
       synthesizedMasterTtlMs: cfg.synthesizedMasterTtlMs,
+      // V2 synthesis publishes through the memory master, never a tmp file.
+      memoryMaster: Boolean(msg.bridge && msg.bridge.attemptId),
       originStrategy: strategy,
       ...(deps.planOptions || {}),
       prepared,
@@ -2066,6 +2855,38 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
     if (plan && Array.isArray(plan.probes) && plan.probes.some((result) => result && result.probeSkipped)) {
       planSource = "signed";
+    }
+  }
+  // Publish host-private memory masters before the playable check below:
+  // their entry URL only exists once the listener is up. A failed
+  // publication keeps the original validated source with scoped audio, or
+  // fails closed with MASTER_UNAVAILABLE when no safe source remains.
+  const memoryHandles = [];
+  if (plan && plan.primary) {
+    let publicationFailed = false;
+    for (const entry of [plan.primary, ...(plan.fallbacks || [])]) {
+      if (!entry || !entry.masterSpec || entry.localPath || entry.url) continue;
+      try {
+        const handle = await publishMemoryMaster(entry, deps, memoryHandles);
+        entry.memoryHandle = handle;
+        entry.url = handle ? handle.url : null;
+      } catch {
+        const sourceUrl = entry.sourceUrl || entry.effectiveUrl;
+        if (sourceUrl && isSafeUrl(sourceUrl)) {
+          entry.kind = "hls-media";
+          entry.url = sourceUrl;
+          delete entry.masterSpec;
+          delete entry.sensitiveMaster;
+        } else {
+          publicationFailed = true;
+        }
+      }
+      if (publicationFailed) break;
+    }
+    if (publicationFailed) {
+      for (const handle of memoryHandles.splice(0)) closeMemoryMaster(handle);
+      send("failed", { reason: "Synthesized master unavailable.", code: "MASTER_UNAVAILABLE" });
+      return { ok: false, error: "Synthesized master unavailable.", code: "MASTER_UNAVAILABLE", events, command: [] };
     }
   }
   appendLaunchLog("[" + new Date().toISOString() + "] plan decision source=" + planSource +
@@ -2111,7 +2932,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
     const fallback = await startThinFallback(fallbackMsg);
     if (fallback.ok) {
-      send("started", { pid: fallback.pid, thin: true });
+      sendTrace("spawn");
+        send("started", { pid: fallback.pid, thin: true });
       await finishThinFallback(fallback);
     } else {
       send("failed", { reason: fallback.error, code: fallback.code, thin: true });
@@ -2164,6 +2986,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       targetHeight: Math.max(0, Math.round(Number(validated.prefs && validated.prefs.maxHeight) || 0)),
     };
   };
+  const terminationAttribution = (rung) => ({
+    exitCode: Number.isFinite(terminationExitCode) ? Math.trunc(terminationExitCode) : null,
+    signal: typeof terminationSignal === "string" && /^[A-Z][A-Z0-9]{0,15}$/.test(terminationSignal)
+      ? terminationSignal : null,
+    elapsedMs: terminationElapsedMs !== null
+      ? Math.max(0, Math.round(terminationElapsedMs))
+      : Math.max(0, Math.round(Date.now() - startedAt)),
+    initiator: TERMINATION_INITIATORS.has(terminationInitiator) ? terminationInitiator : "mpv",
+    rungReason: firstFailedRung?.reason ||
+      (rung ? rungFailureReason(rung.reason || "", rung.httpStatus) : ""),
+  });
   // Keep one telemetry row per launch, but teach each arm its own outcome.
   const recordStrategyOutcome = (firstFrameMs, winner) => {
     const features = telemetryFeatures();
@@ -2187,6 +3020,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       primaryKind: sanitizeTelemetryLabel(plan && plan.primary && plan.primary.kind),
       firstFailReason: firstFailedRung?.reason || "",
       firstFailStatus: firstFailedRung?.httpStatus || 0,
+      launchId: plannedId,
+      termination: terminationAttribution(winner || rungs[currentRung]),
     };
     if (strategyOutcome && (winner || !firstFrameMs)) {
       try {
@@ -2234,12 +3069,22 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     })().catch(() => [])),
     onSelectedUnavailable: () => send("caption-unavailable"),
   } : {});
+  const remainingLoadHolder = { getLoaded: null };
   const preparedSubsPromise = recovery ? recovery.preparedSubsPromise
     : Array.isArray(plan.subs) && plan.subs.length
       ? preparePlannedSubtitles(msg, plan.subs, {
         materializeSubtitles: deps.materializeSubtitles,
         appendLaunchLog: deps.appendLaunchLog,
         subtitleLangs: cfg.subtitleLangs,
+        captionV2: Boolean(msg.bridge?.attemptId),
+        requestCues: msg.bridge?.attemptId
+          ? () => requestCaptionCuesV2(plannedId, send) : undefined,
+        onRemainingSubtitles: async (items) => {
+          if (!items?.length || !remainingLoadHolder.getLoaded) return;
+          const loaded = await remainingLoadHolder.getLoaded();
+          if (!loaded) return;
+          await attachSubtitleFiles(items.map((item) => item.file), ipcPipe, loaded);
+        },
       }).catch(() => [])
       : null;
 
@@ -2250,7 +3095,36 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const mediaUrl = isSynthesizedEntry(plan.primary) ? plan.primary.sourceUrl : plan.primary.url;
   const proof = plan.probes?.find((item) => item.mediaVerified && item.segmentVerified &&
     (item.fetchedVariant?.url || item.candidate?.url) === mediaUrl);
-  const relayOptions = { initial: proof?.mediaManifestText, preserveTimeline: handoff };
+  const relayAbort = new AbortController();
+  // V2 may hand the relay captured media text even without a ranged proof,
+  // but only when it parses as a complete indexed VOD for this origin.
+  const capturedText = plan.primary.manifestBody;
+  const capturedInitial = !proof?.mediaManifestText && msg.bridge?.attemptId &&
+    typeof capturedText === "string" && capturedText &&
+    indexVod(capturedText, plan.primary.url || plan.primary.sourceUrl || "",
+      { allowLoopback: validated.allowLoopback })
+    ? capturedText : null;
+  const relayInitial = proof?.mediaManifestText || capturedInitial;
+  const relayTarget = relayInitial
+    ? matchingChildTarget(relayInitial, plan.primary.url || plan.primary.sourceUrl || "",
+      planEntryStartSeconds(plan.primary))
+    : null;
+  const relayOptions = {
+    initial: relayInitial,
+    preserveTimeline: handoff,
+    targetSec: planEntryStartSeconds(plan.primary),
+    allowLoopback: validated.allowLoopback,
+    signal: relayAbort.signal,
+    // V2 seeds only on a held explicit click with an independently
+    // reusable target; legacy relays keep the old automatic warm.
+    ...(msg.bridge?.attemptId
+      ? {
+        canWarm: () => Boolean(handoff && relayTarget && provenChildRead(plan.primary, relayTarget)),
+        parentRepeatable: () => classifyRead(plan.primary, { allowLoopback: validated.allowLoopback }) === "repeatable",
+      }
+      : {}),
+    onRenewal: (code) => { try { sendTrace("renewal", code); } catch { /* trace is best-effort */ } },
+  };
   const primaryNeedsManifestRelay = Boolean(proof) ||
     plan.primary.disguisedSegment === true || plan.primary.ssaiAds === true;
   if (primaryNeedsManifestRelay && isSynthesizedEntry(plan.primary) &&
@@ -2268,6 +3142,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         : false;
       if (rewritten) {
         primaryRelayToken = match[1];
+      } else if (match && plan.primary.masterSpec) {
+        // The memory master published above swaps its exact video child for
+        // the host-produced relay endpoint before anything serves it.
+        const handle = plan.primary.memoryHandle;
+        if (handle && handle.replace(0, String(relayedUrl))) {
+          primaryRelayToken = match[1];
+        } else {
+          try { (deps.stopRelay || relay.stopRelay)(match[1]); } catch { /* already closed */ }
+        }
       } else if (match) {
         // The master never referenced its source: do not leave a relay running
         // that nothing will fetch.
@@ -2290,6 +3173,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
   }
   const stopPrimaryRelay = () => {
+    try { relayAbort.abort(); } catch { /* already aborted */ }
     snapshot?.close();
     snapshot = null;
     if (!primaryRelayToken) return;
@@ -2304,7 +3188,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   for (const localPath of synthesizedPaths) {
     registerSynthesizedMasterCleanup(localPath, cfg.synthesizedMasterTtlMs);
   }
-  const releaseSynthesized = () => releaseSynthesizedMasters(synthesizedPaths);
+  const releaseSynthesized = () => {
+    releaseSynthesizedMasters(synthesizedPaths);
+    for (const handle of memoryHandles.splice(0)) closeMemoryMaster(handle);
+  };
 
   const mpvBin = (deps.findMpv || findMpv)();
   if (!mpvBin) {
@@ -2314,7 +3201,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     return { ok: false, error: "mpv was not found on PATH", code: "MPV_NOT_FOUND", events, command: [] };
   }
 
-  const ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
+  let ipcPipe = deps.ipcPipe || resolveCache.uniqueIpcPipe(process.pid, planLaunchNumber);
   const registryFile = players.registryPath(deps);
   const extraArgs = Array.isArray(deps.extraMpvArgs) ? deps.extraMpvArgs.slice() : [];
   const hasPage = [plan.primary, ...plan.fallbacks].some((rung) => rung.kind === "page");
@@ -2395,6 +3282,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     firstFailedRung ||= { reason: rungFailureReason(rung.reason, rung.httpStatus), httpStatus: rung.httpStatus };
   };
   const failoverTargets = new Set();
+  // A page fallback rung runs mpv's extractor, which keeps the player idle
+  // while it works. It gets its own startup deadline from the moment the
+  // failover selects it, and the generic idle cleanup must not quit it
+  // before that deadline (the confirmed terminal-error branch still can).
+  const pageFallbackTimeoutMs = Number.isFinite(Number(deps.pageFallbackTimeoutMs))
+    ? Math.max(0, Number(deps.pageFallbackTimeoutMs))
+    : (Number.isFinite(Number(deps.noFrameTimeoutMs))
+      ? Math.max(0, Number(deps.noFrameTimeoutMs)) : PLAN_PAGE_FALLBACK_TIMEOUT_MS);
+  let pageFallbackRungIndex = -1;
+  let pageFallbackDeadlineAt = null;
 
   const retryWithPage = async (reason, stderrTail = [], interrupted = false) => {
     const pageUrl = validated.intent.pageUrl;
@@ -2481,7 +3378,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
           attach: async (subs, canContinue) => {
             const waitMs = deps.fileLoadedWaitMs ?? PLAN_FILE_LOADED_TIMEOUT_MS;
             const loaded = typeof reused.session.waitForFileLoadedEvent === "function"
-              ? await reused.session.waitForFileLoadedEvent(waitMs, standbyExpected)
+              ? await createLoadScope({ session: reused.session, expected: standbyExpected }).loaded(waitMs)
               : await waitForPlanFileLoaded(standby.pipe, {
                 sendIpc: (command, _target, timeout) => reused.session.send(command, timeout),
                 ipcSession: reused.session,
@@ -2596,7 +3493,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     const registry = players.readRegistry(registryFile);
     // The record for this launch can already be on disk if it won the lock
     // while the retire was waiting: never kill the window we just spawned.
-    await players.retireAll(registry, { ...deps, keepIds: [...(deps.keepIds || []), plannedId] });
+    await players.retireAll(registry, { ...deps,
+      keepIds: [...(deps.keepIds || []), plannedId,
+        ...(primeReservationId ? [primeReservationId] : [])] });
     players.writeRegistry(registryFile, registry);
   }, deps);
   // Observe retirement before requesting the registration lock. A rejection
@@ -2620,8 +3519,57 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (snapshot) plan.primary.url = snapshot.url;
   }
   const ladderArgs = ladderEntries.flatMap((rung) => planPrimaryArgs(rung, cfg, promotion, promoteValues));
-  let child;
-  try {
+  let child = null;
+  let claimedPrime = null;
+  {
+    // WP-17: claim the supervised idle prime only for a single direct
+    // primary with no fallbacks, feeder or deferred seek. The prime's own
+    // pipe/session/child join the supervised launch below unchanged.
+    const primeEntry = plan.primary;
+    const primeUrl = String(primeEntry?.url || "");
+    const primeDirect = primeEntry && !isHlsEntry(primeEntry) && !feeder &&
+      ladderEntries.length === 1 &&
+      (/\.(mp4|webm|m4v|mov|mkv)([?#]|$)/i.test(primeUrl) ||
+        primeEntry.kind === "youtube-extracted") &&
+      planEntryStartSeconds(primeEntry) === 0 && !primeEntry.audioFiles?.length;
+    if (primeDirect && handoff && msg.bridge?.version === 2 &&
+        primeHandle && primeHandle.state === "idle") {
+      const promotedCommands = [];
+      if (promoteValues?.["user-agent"]) {
+        promotedCommands.push(["set_property", "user-agent", promoteValues["user-agent"]]);
+      }
+      if (promoteValues?.referer) {
+        promotedCommands.push(["set_property", "referrer", promoteValues.referer]);
+      }
+      const verdict = await primeHandle.claim({
+        epoch: 1,
+        held: true,
+        rate: Number.isFinite(Number(msg.handoffRate)) && Number(msg.handoffRate) > 0
+          ? Number(msg.handoffRate) : 1,
+        entry: primeEntry,
+        pipe: primeHandle.pipe,
+        session: primeHandle.session,
+        signal: primeAbort ? primeAbort.signal : undefined,
+        preCommands: promotedCommands,
+        loadfileOptions: planEntryOptions(primeEntry, cfg, promotion, promoteValues),
+      }).catch(() => "cold");
+      if (verdict === "claimed") {
+        claimedPrime = primeHandle;
+        primeHandle = null;
+        primeAbort = null;
+        child = claimedPrime.child;
+        ipcPipe = claimedPrime.pipe;
+      } else if (verdict === "uncertain") {
+        stopAudioRelays();
+        releaseSynthesized();
+        send("failed", { code: "LOAD_UNCERTAIN",
+          reason: "The primed player load could not be confirmed." });
+        return { ok: false, code: "LOAD_UNCERTAIN", events };
+      }
+      // "cold": the prime retired inside claim; normal spawn below.
+    }
+  }
+  if (!child) try {
     child = (deps.spawn || spawn)(mpvBin, [...args, ...ladderArgs], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: false,
@@ -2629,7 +3577,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       env: { ...process.env, ENHANCED_MPV_LADDER: "1", ENHANCED_MPV_HANDOFF: handoff ? "1" : "0",
         ENHANCED_MPV_HANDOFF_LOADER: loader ? "1" : "0",
         ENHANCED_MPV_HANDOFF_PAUSED: pausedHandoff && !feeder && !loader ? "1" : "0",
-        ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0", ENHANCED_MPV_HANDOFF_RUNGS: [...handoffRungs].join(",") },
+        ENHANCED_MPV_HANDOFF_FEEDER: feeder ? "1" : "0", ENHANCED_MPV_HANDOFF_RUNGS: [...handoffRungs].join(","),
+        ENHANCED_MPV_READY_V2: handoff && msg.bridge?.version === 2 ? "1" : "0" },
     });
   } catch {
     stopAudioRelays();
@@ -2644,6 +3593,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let registered = false;
   let forgotPlayer;
   let plannedSession = deps.ipcSession || null;
+  if (claimedPrime) plannedSession = claimedPrime.session;
+  // WP-16: negotiated-handoff readiness gate, created in the loaded task
+  // below. Declared before the exit handler can fire (releaseOwned reads it).
+  let readinessGate = null;
+  let readyApproved = false;
+  let heldHandoffOffer = null;
+  let readyFailureSent = false;
+  let captionUnavailableSent = false;
+  let mirrorHandle = null;
+  let mirrorEpoch = 1;
   const earlyOutput = [];
   const earlyStdoutSink = (chunk) => earlyOutput.push(["stdout", chunk]);
   const earlyStderrSink = (chunk) => earlyOutput.push(["stderr", chunk]);
@@ -2659,6 +3618,15 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }, deps).catch(() => {});
   };
   const releaseOwned = () => {
+    activeControls?.close();
+    activeControls = null;
+    mirrorHandle?.close();
+    mirrorHandle = null;
+    readinessGate?.close();
+    if (activeFinishReturnOwner === plannedId) {
+      activeFinishReturn = null;
+      activeFinishReturnOwner = null;
+    }
     handoffSessions.get(plannedId)?.close();
     handoffSessions.delete(plannedId);
     if (childExited) return;
@@ -2673,7 +3641,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     void forgetPlayer();
   };
   const killOnHostExit = () => {
+    recoveryMachine?.finish("PORT_LOST");
     if (Number.isInteger(child.pid) && child.pid > 0 && !observedExit) {
+      terminationInitiator = "host-exit";
       try { (deps.killPid || players.killPid)(child.pid, deps); } catch { /* already gone */ }
     }
     releaseOwned();
@@ -2683,18 +3653,45 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       (command) => (deps.sendIpc || sendIpc)(command, ipcPipe, 650),
       () => {
         handoffCancelled = true;
+        terminationInitiator = "handoff-cancel";
         if (!childExited) child.kill();
       },
+      {
+        onReturnSettled: (info) => {
+          if (info.outcome !== "applied") mirrorHandle?.setPhase("playing");
+        },
+      },
     ));
+    if (v2Return) {
+      activeFinishReturn = (msg) => {
+        if (msg.epoch != null && Number(msg.epoch) !== mirrorEpoch) {
+          return Promise.resolve({ ok: false, code: "SUPERSEDED" });
+        }
+        const session = handoffSessions.get(plannedId);
+        return session
+          ? session.finishReturnTxn(msg.returnId, msg.outcome)
+          : Promise.resolve({ ok: false, code: "RETURN_REFUSED" });
+      };
+      activeFinishReturnOwner = plannedId;
+    }
   }
-  child.once("exit", (code) => {
+  child.once("exit", (code, signal) => {
     observedExit = true;
+    terminationExitCode = code === null || code === undefined || !Number.isFinite(Number(code))
+      ? null : Number(code);
+    terminationSignal = signal || null;
+    terminationElapsedMs = Math.max(0, Date.now() - startedAt);
     flushOutput();
+    try { handoffSessions.get(plannedId)?.onChildExit?.(); } catch { /* already settled */ }
     releaseOwned();
     resolveExit(code);
   });
   child.once("error", () => {
     spawnError = true;
+    terminationInitiator = "spawn-error";
+    if (terminationElapsedMs === null) {
+      terminationElapsedMs = Math.max(0, Date.now() - startedAt);
+    }
     releaseOwned();
     resolveExit(null);
   });
@@ -2714,6 +3711,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         pageUrl: pageUrlForState(msg.pageUrl || msg.url || ""),
         startedAt: new Date().toISOString(),
       });
+      if (claimedPrime && primeReservationId) {
+        players.removeLaunch(registry, primeReservationId);
+        primeReservationId = null;
+      }
       registered = true;
       players.writeRegistry(registryFile, registry);
     }, deps).then(() => true, () => false)
@@ -2728,6 +3729,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   if (!Number.isInteger(child.pid) || child.pid <= 0) await exited;
   if (spawnError || startupFailure) {
     if (!observedExit && Number.isInteger(child.pid) && child.pid > 0) {
+      terminationInitiator = "host-retire";
       await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
     }
     releaseOwned();
@@ -2800,6 +3802,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     const frameMs = Math.max(1, Number(ms) || Date.now() - startedAt);
     rung.played = true;
     rung.frameMs = frameMs;
+    if (currentRung === pageFallbackRungIndex) pageFallbackDeadlineAt = null;
     lastProgressAt = Date.now();
     if (firstFrameMs !== null) {
       if (handoff && handoffRungs.has(currentRung)) send("handoff", { stage: "recovered" });
@@ -2807,6 +3810,9 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }
     firstFrameMs = frameMs;
     firstFrameWinner = rung || null;
+    recoveryMachine?.markRendered(rungKeyFor(currentRung));
+    mirrorHandle?.setPhase("playing");
+    sendTrace("motion");
     send("first-frame", { ms: firstFrameMs });
   };
   const emitFailover = (from, to, reason, position) => {
@@ -2825,10 +3831,33 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (toIndex >= 0 && toIndex < rungs.length) {
       currentRung = toIndex;
       rungs[toIndex].attempted = true;
+      if (ladderEntries[toIndex]?.kind === "page") {
+        pageFallbackRungIndex = toIndex;
+        pageFallbackDeadlineAt = Date.now() + pageFallbackTimeoutMs;
+      }
+    }
+    // WP-23: advance the recovery epoch first, publish bridge-reset through
+    // the surviving port, then restart the mirror at the new epoch. The
+    // advance's closeScope cancels pending return/late-subtitle work.
+    let recoveryDecision = null;
+    if (recoveryMachine) {
+      recoveryDecision = recoveryMachine.advance("failover", {
+        key: rungKeyFor(toIndex),
+        sourceKey: rungSourceKey(toIndex),
+        isPage: ladderEntries[toIndex]?.kind === "page",
+      });
+      pendingRestore = recoveryDecision.restore
+        ? { epoch: recoveryDecision.epoch, key: rungKeyFor(toIndex) } : null;
+      send("bridge-reset", {
+        attemptId: traceAttemptId, epoch: recoveryDecision.epoch,
+        previousEpoch: recoveryDecision.epoch - 1,
+        code: recoveryDecision.code, returnable: recoveryDecision.returnable === true,
+      });
     }
     // Rung 0's split audio never belongs to the rung mpv just moved to: bind the
     // new rung's own audioFiles (the raw hls-video-only fallback now carries
     // them) or the failover plays silent video.
+    if (mirrorHandle) restartStateMirror(plannedSession, recoveryDecision?.epoch);
     if (attachFailoverAudio) attachFailoverAudio(currentRung);
     else pendingFailoverAudio = currentRung;
     send("failover", {
@@ -2843,9 +3872,25 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   // computed from this instead of being inferred from the plan alone.
   const handleMarker = (marker) => {
     if (!marker || typeof marker !== "object") return;
-    if (handoff && marker.event === "handoff") {
+    if (marker.event === "readiness") {
+      if (readinessGate?.onMarker(marker)) send("readiness", marker);
+    } else if (marker.event === "return-accepted") {
+      handoffSessions.get(plannedId)?.onReturnAcceptedMarker?.(marker.entryId, marker.epoch);
+    } else if (handoff && marker.event === "handoff") {
+      if (v2Return && marker.stage === "return-request") { handleV2ReturnRequest(); return; }
+      if (v2Return && marker.stage === "return") { handleV2ReturnMarker(marker); return; }
       if (marker.stage === "return" && !handoffSessions.get(plannedId)?.requestReturn()) return;
-      if (marker.stage === "committed") handoffSessions.get(plannedId)?.markCommitted();
+      if (marker.stage === "committed") {
+        handoffSessions.get(plannedId)?.markCommitted();
+        mirrorHandle?.setPhase("playing");
+        sendTrace("revealed");
+      }
+      if (marker.stage === "return") mirrorHandle?.setPhase("returning");
+      if ((marker.stage === "position" || marker.stage === "unlocked") &&
+          readinessGate && !readyApproved) {
+        heldHandoffOffer = marker;
+        return;
+      }
       send("handoff", marker);
     } else if (marker.event === "first-frame") emitFirstFrame(marker.ms);
     else if (marker.event === "failover") emitFailover(marker.from, marker.to, marker.reason, marker.position);
@@ -2906,7 +3951,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   let plannedSessionPromise = null;
   const getPlannedSession = () => {
     if (childExited || deps.sendIpc || deps.ipcSession === false) return Promise.resolve(null);
-    if (plannedSession) return Promise.resolve(plannedSession);
+    if (plannedSession) {
+      startStateMirror(plannedSession);
+      return Promise.resolve(plannedSession);
+    }
     if (!plannedSessionPromise) {
       plannedSessionPromise = Promise.resolve()
         .then(() => openSession(ipcPipe, deps.ipcBatch || {}))
@@ -2916,6 +3964,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
             return null;
           }
           plannedSession = session;
+          startStateMirror(session);
           return session;
         })
         .catch(() => null);
@@ -2943,16 +3992,27 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (!isCurrent()) return null;
     const expected = { index, url: ladderEntries[index].url };
     const waitMs = deps.fileLoadedWaitMs ?? (ladderEntries[index].kind === "page" ? PLAN_NO_FRAME_TIMEOUT_MS : timeout);
-    const loaded = attachDeps.ipcSession
-      ? await attachDeps.ipcSession.waitForFileLoadedEvent(waitMs, expected)
+    const loadScope = attachDeps.ipcSession
+      ? createLoadScope({ session: attachDeps.ipcSession, expected })
+      : null;
+    const loaded = loadScope
+      ? await loadScope.loaded(waitMs)
       : await waitForPlanFileLoaded(ipcPipe,
         { ...attachDeps, fileLoadedWaitMs: waitMs, isLoadCurrent: isCurrent }, expected);
-    return loaded && isCurrent()
-      ? { ...attachDeps, canAttach: loadStillCurrent(ipcPipe, expected, attachDeps, isCurrent) }
-      : null;
+    if (!(loaded && isCurrent())) {
+      loadScope?.dispose();
+      return null;
+    }
+    const fallbackCanAttach = loadStillCurrent(ipcPipe, expected, attachDeps, isCurrent);
+    return {
+      ...attachDeps,
+      loadScope,
+      canAttach: async () => isCurrent() && (loadScope ? loadScope.owns() : fallbackCanAttach()),
+    };
   };
   let primaryLoad;
   const getFileLoadedPromise = () => primaryLoad ||= waitForRungLoad(0, PLAN_FILE_LOADED_TIMEOUT_MS);
+  remainingLoadHolder.getLoaded = getFileLoadedPromise;
 
   if (validated.intent.allowLateSubtitles && plannedFrameId !== null &&
       validated.intent.subs.length === 0 && currentRung === 0 && !rungs[0]?.failed) {
@@ -2982,6 +4042,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     });
   }
   if (!childExited || firstFrameMs !== null) {
+    sendTrace("spawn");
     send("started", { pid: child.pid || null, thin: false,
       ...(plannedFrameId === null ? {} : { frameId: plannedFrameId }) });
   }
@@ -3006,6 +4067,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       },
     });
     if (attached.length) {
+      sendTrace("audioReady");
       rungs[index].audioAttached = true;
       const source = index === 0 ? "planned" : "failover rung " + index;
       appendLaunchLog("[" + new Date().toISOString() + "] " + source + " split audio attached=" + attached.length);
@@ -3016,21 +4078,35 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     pendingFailoverAudio = null;
     const rungEntry = ladderEntries[index];
     if (!rungEntry) return;
+    // A new load supersedes earlier rungs: retire their audio relays so a
+    // stale token cannot be replayed into the failover entry.
+    for (let prev = 0; prev < index; prev++) {
+      for (const prevAudio of ladderEntries[prev]?.audioFiles || []) {
+        try { audioRelays.release?.(prevAudio.url); } catch { /* best effort */ }
+      }
+    }
     void (async () => {
       try {
         const loaded = await waitForRungLoad(index, PLAN_AUDIO_WAIT_MS);
         if (!loaded) return;
+        sendTrace("loaded");
         const useOwnSubs = !selected && rungEntry.subs?.length;
         const subsForRung = useOwnSubs
           ? rungEntry.subs
           : (Array.isArray(plan.subs) ? plan.subs : []);
         const subDeps = useOwnSubs ? { ...loaded, preparedSubsPromise: null } : loaded;
-        await Promise.all([
+        const [, attachedSubs] = await Promise.all([
           attachRungAudio(index, loaded),
           subsForRung.length
             ? attachPlannedSubtitles(msg, subsForRung, ipcPipe, subDeps)
-            : Promise.resolve(),
+            : Promise.resolve([]),
         ]);
+        if (attachedSubs?.length) {
+          const captionSender = (command, timeout) =>
+            (subDeps.sendIpc || deps.sendIpc || sendIpc)(command, ipcPipe, timeout);
+          await settleCaptionReady(attachedSubs, captionSender, () =>
+            attachPlannedSubtitles(msg, subsForRung, ipcPipe, subDeps));
+        }
       } catch {
         // A missing audio or subtitle track must never disturb the video that is playing.
       }
@@ -3046,11 +4122,81 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     try {
       const startSeconds = planEntryStartSeconds(plan.primary);
       const needsSeek = startSeconds > 0 && isHlsEntry(plan.primary);
-      if (!needsSeek && !plan.subs?.length) return;
+      const readyV2 = handoff && msg.bridge?.version === 2;
+      if (!needsSeek && !plan.subs?.length && !readyV2) return;
       const loaded = await getFileLoadedPromise();
       if (!loaded) return;
+      sendTrace("loaded");
+      // WP-16: arm readiness after file-loaded and before any deferred seek.
+      // Primary split audio (already prepared before spawn) attaches in
+      // parallel below; embedded audio skips the audio-add entirely.
+      let readyTask = null;
+      if (readyV2) {
+        const readySend = (command) => loaded.ipcSession &&
+            typeof loaded.ipcSession.send === "function"
+          ? loaded.ipcSession.send(command, 650)
+          : (deps.sendIpc || sendIpc)(command, ipcPipe, 650);
+        readinessGate = createReadiness({
+          scope: loaded.loadScope || loaded.ipcSession || null, send: readySend,
+        });
+        const cur = loaded.ipcSession && typeof loaded.ipcSession.currentLoad === "function"
+          ? loaded.ipcSession.currentLoad() : null;
+        const armed = await readinessGate.arm(
+          Number.isSafeInteger(cur?.generation) ? cur.generation : 1,
+          Number.isSafeInteger(cur?.id) ? cur.id : 1,
+          {
+            target: startSeconds,
+            audio: Boolean(plan.primary.audioFiles?.length) ||
+              Boolean(isSynthesizedEntry(plan.primary) &&
+                (plan.primary.embeddedAudioUrls?.length || plan.primary.embeddedAudio)) ||
+              plan.primary.hasAudio === true || plan.primary.isMuxedMaster === true,
+            seek: needsSeek,
+          });
+        readyTask = (async () => {
+          if (!armed || !(await readinessGate.waitArmed(300))) {
+            if (currentRung === 0 && !readyFailureSent) {
+              readyFailureSent = true;
+              send("failed", { code: "SCRIPT_MISMATCH",
+                reason: "The player script did not confirm readiness." });
+              handoffSessions.get(plannedId)?.cancel();
+            }
+            return { ok: false, code: "SCRIPT_MISMATCH" };
+          }
+          const outcome = await readinessGate.wait(3000);
+          if (!outcome.ok) {
+            if (currentRung === 0 && !readyFailureSent) {
+              readyFailureSent = true;
+              send("failed", { code: outcome.code,
+                reason: "Playback did not become ready." });
+              handoffSessions.get(plannedId)?.cancel();
+            }
+            return outcome;
+          }
+          readyApproved = true;
+          await readySend(["script-message", "enhanced-mpv-ready-approved"]).catch(() => {});
+          if (heldHandoffOffer) {
+            const held = heldHandoffOffer;
+            heldHandoffOffer = null;
+            send("handoff", held);
+          }
+          return outcome;
+        })();
+      }
+      const seekTask = (async () => {
+        if (!needsSeek) return { sought: false };
+        if (readyTask && readinessGate && !(await readinessGate.waitArmed(300))) {
+          return { sought: false, reason: "script-mismatch" };
+        }
+        sendTrace("seekSent");
+        const result = await seekPlannedHlsStart(plan.primary, ipcPipe, loaded);
+        if (result?.sought && readinessGate) {
+          await readinessGate.noteSeekSent().catch(() => {});
+        }
+        sendTrace("seekSettled", result?.sought ? "OK" : "UNAVAILABLE");
+        return result;
+      })();
       const [hlsSeek, attached] = await Promise.all([
-        seekPlannedHlsStart(plan.primary, ipcPipe, loaded),
+        seekTask,
         attachPlannedSubtitles(msg, plan.subs, ipcPipe, loaded),
       ]);
       if (hlsSeek.sought) {
@@ -3060,7 +4206,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       }
       if (attached.length) {
         appendLaunchLog("[" + new Date().toISOString() + "] planned subtitles attached=" + attached.length);
+        const captionSender = (command, timeout) =>
+          (loaded.sendIpc || deps.sendIpc || sendIpc)(command, ipcPipe, timeout);
+        await settleCaptionReady(attached, captionSender, () =>
+          attachPlannedSubtitles(msg, plan.subs, ipcPipe, loaded));
       }
+      if (readyTask) await readyTask;
     } catch (error) {
       loadFailure = error;
       appendLaunchLog("[" + new Date().toISOString() + "] planned load task failed: " +
@@ -3099,6 +4250,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
           startupIdle = idleReply?.data === true && !childExited && firstFrameMs === null ? startupIdle + 1 : 0;
           if (startupIdle >= 2 && !quitSent) {
             quitSent = true;
+            terminationInitiator = "host-idle-quit";
             await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
           }
         }
@@ -3108,13 +4260,21 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       // stream-controller.lua could still be advancing the ladder.
       const graceMs = Number.isFinite(Number(deps.idleQuitGraceMs))
         ? Number(deps.idleQuitGraceMs) : PLAN_IDLE_QUIT_GRACE_MS;
-      if (!quitSent && (firstFrameMs !== null || failoverTargets.size > 0) &&
+      // An unrendered page fallback is still loading (mpv's extractor keeps
+      // it idle), so the generic idle cleanup must not quit it early. Its
+      // own startup deadline below bounds it, and the confirmed
+      // terminal-error branch above still retires a genuinely dead rung.
+      const pageFallbackLoading = firstFrameMs === null && pageFallbackDeadlineAt !== null &&
+        currentRung === pageFallbackRungIndex && ladderEntries[currentRung]?.kind === "page" &&
+        Date.now() < pageFallbackDeadlineAt;
+      if (!quitSent && !pageFallbackLoading && (firstFrameMs !== null || failoverTargets.size > 0) &&
           Date.now() - lastProgressAt >= graceMs) {
         const idleReply = await ipcSend(["get_property", "idle-active"], ipcPipe, 500);
         if (idleReply && idleReply.data === true) {
           idleStreak += 1;
           if (idleStreak >= 2) {
             quitSent = true;
+            terminationInitiator = "host-idle-quit";
             await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
           }
         } else {
@@ -3130,10 +4290,22 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const stallMs = Number.isFinite(Number(deps.noFrameTimeoutMs))
     ? Math.max(0, Number(deps.noFrameTimeoutMs)) : PLAN_NO_FRAME_TIMEOUT_MS;
   let stallTimer = null;
+  const stallBaseDeadlineAt = Date.now() + stallMs;
   const stalled = new Promise((resolve) => {
     if (!(stallMs > 0)) return;
     // Awaited deadline: the race caller needs the loop alive until it settles.
-    stallTimer = setTimeout(() => resolve(STALL), stallMs);
+    // A page fallback selected before the base deadline gets its own later
+    // deadline, so re-arm against the furthest applicable bound.
+    const armStallTimer = () => {
+      let deadlineAt = stallBaseDeadlineAt;
+      if (firstFrameMs === null && pageFallbackDeadlineAt !== null) {
+        deadlineAt = Math.max(deadlineAt, pageFallbackDeadlineAt);
+      }
+      const waitMs = deadlineAt - Date.now();
+      if (waitMs <= 0) { resolve(STALL); return; }
+      stallTimer = setTimeout(armStallTimer, waitMs);
+    };
+    armStallTimer();
   });
   let code = await Promise.race([exited, stalled]);
   if (code === STALL && firstFrameMs !== null) {
@@ -3151,7 +4323,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     // taskkill /T /F the whole tree (mpv plus a yt-dlp child) and wait for the
     // window to actually go, so a dark force-window=immediate player is never
     // left behind.
-    if (!observedExit) await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
+    if (!observedExit) {
+      terminationInitiator = stalledWithoutFrame ? "host-stall-timeout" : "host-retire";
+      await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
+    }
     releaseOwned();
     await forgetPlayer();
     const loadDetail = loadFailure
@@ -3160,8 +4335,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     const reason = (stalledWithoutFrame
       ? "mpv produced no frame within " + stallMs + " ms"
       : "mpv exited before playback") + loadDetail + stderrDetail();
-    appendLaunchLog("[" + new Date().toISOString() + "] planned ladder failed: rungs=" +
-      rungs.map((item) => String(item.index) + ":" + (item.httpStatus || "-")).join(","));
+    const attribution = terminationAttribution(rungs[currentRung]);
+    (deps.appendLaunchLog || appendLaunchLog)("[" + new Date().toISOString() +
+      "] planned ladder failed: rungs=" +
+      rungs.map((item) => String(item.index) + ":" + (item.httpStatus || "-")).join(",") +
+      " launchId=" + plannedId +
+      " rungReason=" + (attribution.rungReason || "-") +
+      " exit=" + (attribution.exitCode === null ? "-" : attribution.exitCode) +
+      " signal=" + (attribution.signal || "-") +
+      " elapsedMs=" + attribution.elapsedMs +
+      " initiator=" + attribution.initiator);
     recordStrategyOutcome(firstFrameMs, null);
     if (stalledWithoutFrame || code !== 0 || stderrLines.length) {
       const retry = await retryWithPage(stalledWithoutFrame ? "timeout" :
@@ -3173,6 +4356,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       code: "PLAN_NO_FRAME",
       stderrTail: stderrTail(),
       rungs: rungSummary(),
+      termination: attribution,
     });
     return {
       ok: false,
@@ -3182,6 +4366,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       ipcPipe,
       planned: true,
       firstFrameMs,
+      termination: attribution,
       events,
       command: publicCommand(mpvBin, args),
     };
@@ -3191,7 +4376,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   // disappears is tagged host-lost by the extension, never as a clean eof.
   await forgetPlayer();
   const endedCause = quitSent ? "quit" : (spawnError || (Number.isFinite(code) && code !== 0) ? "error" : "eof");
-  send("ended", { code: Number.isFinite(code) ? code : null, cause: endedCause });
+  const attribution = terminationAttribution(firstFrameWinner || rungs[currentRung]);
+  (deps.appendLaunchLog || appendLaunchLog)("[" + new Date().toISOString() +
+    "] planned ladder ended: launchId=" + plannedId +
+    " cause=" + endedCause +
+    " rungReason=" + (attribution.rungReason || "-") +
+    " exit=" + (attribution.exitCode === null ? "-" : attribution.exitCode) +
+    " signal=" + (attribution.signal || "-") +
+    " elapsedMs=" + attribution.elapsedMs +
+    " initiator=" + attribution.initiator);
+  send("ended", { code: Number.isFinite(code) ? code : null, cause: endedCause, termination: attribution });
   recordStrategyOutcome(firstFrameMs, firstFrameWinner);
   return {
     ok: true,
@@ -3201,6 +4395,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     ipcPipe,
     planned: true,
     firstFrameMs,
+    termination: attribution,
     events,
     command: publicCommand(mpvBin, args),
   };
@@ -3351,10 +4546,61 @@ function main() {
     if (stdinEnded && inFlight === 0) process.exit(0);
   };
   process.stdin.on("error", () => process.exit(1));
+  // One negotiated V2 session per stdin stream. bridgeHello replies and plan
+  // claim rejections are written by the port itself; everything else keeps
+  // the legacy handle/writeOut path so framing stays synchronous and
+  // controls dispatch concurrently during a launch.
+  const bridgePort = createBridgePort({
+    send: writeOut,
+    close: () => {},
+    now: Date.now,
+    primePlayer: () => startPrimePlayer(),
+    primeCancel: () => { try { primeAbort?.abort(); } catch { /* already closed */ } },
+    bridgeControl: (msg) => (activeControls
+      ? activeControls.apply(msg)
+      : Promise.resolve({ reply: "bridgeControl", requestId: msg.requestId,
+        ok: false, code: "SUPERSEDED", data: null })),
+    finishReturn: (msg) => (activeFinishReturn
+      ? activeFinishReturn(msg)
+      : Promise.resolve({ ok: false, code: "RETURN_REFUSED" })),
+    resolvePage: async (input, signal) => {
+      const resolved = await resolveCache.resolveWithYtDlp(input.pageUrl, {
+        signal,
+        timeoutMs: 10000,
+        maxOutputBytes: 4 * 1024 * 1024,
+        selectedAudioTrack: input.selectedAudioTrack || undefined,
+        height: input.height || undefined,
+      });
+      if (!resolved?.videoUrl) return null;
+      let expiresAtMs = 0;
+      const urls = [resolved.videoUrl, resolved.audioUrl,
+        ...(Array.isArray(resolved.subtitles) ? resolved.subtitles.map((s) => s?.url) : [])].filter(Boolean);
+      for (const value of urls) {
+        try {
+          const exp = Number(new URL(value).searchParams.get("expire"));
+          if (exp > 0) expiresAtMs = expiresAtMs ? Math.min(expiresAtMs, exp * 1000) : exp * 1000;
+        } catch { /* url without expiry params */ }
+      }
+      // Memory-only lease path: never writeEntry, never a detached worker.
+      return { ...resolved, expiresAtMs: expiresAtMs || undefined };
+    },
+  });
   const framer = createFramer(async (msg) => {
     inFlight += 1;
     try {
-      const result = await handle(msg, { emit: writeOut, writeTelemetry: true, isLaunchDisconnected: () => stdinEnded });
+      // Production stdio boundary: a caller flag never grants loopback. Only
+      // the checked relay lease for this attempt (below) may admit its exact
+      // host-generated endpoints.
+      if (msg && typeof msg === "object") delete msg.allowLoopback;
+      const bridgeReply = await bridgePort.receive(msg);
+      if (bridgeReply) return;
+      const relayLease = msg && typeof msg.bridge?.attemptId === "string"
+        ? bridgePort.leaseFor(msg.bridge.attemptId) : null;
+      const result = await handle(msg, {
+        bridge: bridgePort, emit: writeOut, writeTelemetry: true,
+        allowLoopback: Boolean(relayLease),
+        isLaunchDisconnected: () => stdinEnded,
+      });
       writeOut(result);
       if (["launchPlan", "launchHandoff"].includes(msg?.action)) stdinEnded = true;
     } catch (err) {
@@ -3375,6 +4621,7 @@ function main() {
   process.stdin.on("data", (chunk) => framer.push(chunk));
   process.stdin.on("end", () => {
     stdinEnded = true;
+    bridgePort.dispose();
     for (const session of handoffSessions.values()) session.cancel();
     for (const finish of captionReads.values()) finish("");
     closeAllMseRelays();
@@ -3404,6 +4651,11 @@ module.exports = {
   planEntryOptions,
   planLaunchArgs,
   planPrimaryArgs,
+  attachThinSubtitles,
+  readSelectedExternalSub,
+  startPrimePlayer,
+  getPrimeHandle: () => primeHandle,
+  getActiveControls: () => activeControls,
   waitForPlanFileLoaded,
   seekPlannedHlsStart,
   attachPlannedSubtitles,
@@ -3411,6 +4663,7 @@ module.exports = {
   appendLaunchTelemetry,
   launchTelemetryPath,
   sanitizeTelemetryLabel,
+  PLAN_PAGE_FALLBACK_TIMEOUT_MS,
   registerSynthesizedMasterCleanup,
   releaseSynthesizedMasters,
   cleanupSynthesizedMasters,

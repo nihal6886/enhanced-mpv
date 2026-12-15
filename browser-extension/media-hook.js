@@ -261,13 +261,183 @@
   // the only way mpv can decode the stream at all), while media chunks are only
   // copied out when a relay is armed. Idle pages therefore pay nothing.
   const MSE_CHUNK_EVENT = "__empv_mse_chunk";
-  const MSE_MAX_INIT_BYTES = 131072;
-  const MSE_SLICE_BYTES = 393216;
+  const MSE_SLICE_BYTES = 256 * 1024;
+  const MSE_MAX_APPEND_BYTES = 8 * 1024 * 1024;
   const sourceBufferMeta = new WeakMap();
   const mseTracks = [];
   let mseRelayActive = false;
   let relayTracks = new Set();
   let relayOffset = null;
+  let relayAttemptId = null;
+  const appendSeqByKind = { video: 0, audio: 0 };
+  let pendingSlices = 0;
+  document.addEventListener("__empv_mse_credit", (event) => {
+    try {
+      JSON.parse(String(event.detail || "{}"));
+      pendingSlices = Math.max(0, pendingSlices - 1);
+    } catch { /* malformed credit */ }
+  });
+
+  function concatBytes(a, b) {
+    if (!a || !a.length) return b;
+    if (!b || !b.length) return a;
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  function parseMp4Boxes(bytes) {
+    const boxes = [];
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let off = 0;
+    while (off < bytes.length) {
+      if (bytes.length - off < 8) break;
+      const size32 = view.getUint32(off);
+      const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+      let header = 8;
+      let size = size32;
+      if (size32 === 1) {
+        if (bytes.length - off < 16) break;
+        const big = view.getBigUint64(off + 8);
+        if (big > 9007199254740991n) return { boxes, consumed: off, unknown: true };
+        size = Number(big);
+        header = 16;
+      } else if (size32 === 0) {
+        return { boxes, consumed: off, unknown: true };
+      }
+      if (size < header || off + size > bytes.length) break;
+      boxes.push({ type, start: off, end: off + size });
+      off += size;
+    }
+    return { boxes, consumed: off, unknown: false };
+  }
+
+  function readWebmHeader(bytes, off) {
+    if (off >= bytes.length) return null;
+    const first = bytes[off];
+    if (!first) return null;
+    let len = 1;
+    let mask = 0x80;
+    while (len <= 8 && !(first & mask)) { len++; mask >>= 1; }
+    if (len > 8 || off + len > bytes.length) return null;
+    let id = 0;
+    for (let i = 0; i < len; i++) id = id * 256 + bytes[off + i];
+    const sizeOff = off + len;
+    if (sizeOff >= bytes.length) return null;
+    const firstSize = bytes[sizeOff];
+    if (!firstSize) return null;
+    let slen = 1;
+    let smask = 0x80;
+    while (slen <= 8 && !(firstSize & smask)) { slen++; smask >>= 1; }
+    if (slen > 8 || sizeOff + slen > bytes.length) return null;
+    let size = firstSize & ((1 << (8 - slen)) - 1);
+    for (let i = 1; i < slen; i++) size = size * 256 + bytes[sizeOff + i];
+    const unknown = size === Math.pow(2, 7 * slen) - 1;
+    return { id, size, headerLen: len + slen, unknown };
+  }
+
+  function parseWebmElements(bytes) {
+    const elements = [];
+    let unknown = false;
+    function walk(start, end) {
+      let p = start;
+      while (p < end) {
+        const head = readWebmHeader(bytes, p);
+        if (!head) break;
+        if (head.unknown) { unknown = true; break; }
+        const elemEnd = p + head.headerLen + head.size;
+        if (elemEnd > end) break;
+        elements.push({ id: head.id, start: p, end: elemEnd });
+        if (head.id === 0x18538067) walk(p + head.headerLen, elemEnd);
+        p = elemEnd;
+      }
+      return p;
+    }
+    walk(0, bytes.length);
+    return { elements, consumed: elements.length ? elements[elements.length - 1].end : 0, unknown };
+  }
+
+  function emitSegment(info, segment) {
+    if (!segment.length) return;
+    if (segment.length > MSE_MAX_APPEND_BYTES) { info.relayDeclined = true; return; }
+    const count = Math.ceil(segment.length / MSE_SLICE_BYTES);
+    if (pendingSlices + count > 4) { info.relayDeclined = true; return; }
+    const append = ++appendSeqByKind[info.kind];
+    for (let index = 0; index < count; index++) {
+      const slice = segment.subarray(index * MSE_SLICE_BYTES, (index + 1) * MSE_SLICE_BYTES);
+      pendingSlices++;
+      document.dispatchEvent(new CustomEvent(MSE_CHUNK_EVENT, {
+        detail: JSON.stringify({
+          kind: info.kind, attemptId: relayAttemptId, append, index, count,
+          dataBase64: bytesToBase64(slice),
+        }),
+      }));
+    }
+  }
+
+  function publishAppend(info, copy) {
+    if (info.relayDeclined) return;
+    if (info.sequence) { info.relayDeclined = true; return; }
+    const active = mseRelayActive && relayTracks.has(info);
+    const work = info.pendingBytes && info.pendingBytes.length
+      ? concatBytes(info.pendingBytes, copy) : copy;
+    info.pendingBytes = null;
+    const looksWebm = work.length >= 4 && work[0] === 0x1a && work[1] === 0x45 && work[2] === 0xdf && work[3] === 0xa3;
+    if (info.webm || looksWebm) {
+      info.webm = true;
+      const parsed = parseWebmElements(work);
+      if (parsed.unknown) { info.relayDeclined = true; return; }
+      info.pendingBytes = work.subarray(parsed.consumed);
+      const cluster = parsed.elements.find((el) => el.id === 0x1f43b675);
+      const tracksEl = parsed.elements.find((el) => el.id === 0x1654ae6b);
+      if (tracksEl) info.sawTracks = true;
+      if (!info.initComplete) {
+        if (cluster && !info.sawTracks) { info.relayDeclined = true; return; }
+        const cut = cluster ? cluster.start : parsed.consumed;
+        info.initAccum = concatBytes(info.initAccum, work.subarray(0, cut));
+        if (info.initAccum && info.initAccum.length > MSE_MAX_APPEND_BYTES) {
+          info.relayDeclined = true;
+          return;
+        }
+        if (!cluster) return;
+        info.initComplete = true;
+        info.initBase64 = bytesToBase64(info.initAccum);
+        if (active) emitSegment(info, info.initAccum);
+        info.initAccum = null;
+        if (!info.relayDeclined && active) emitSegment(info, work.subarray(cluster.start, parsed.consumed));
+        return;
+      }
+      if (active && parsed.consumed > 0) emitSegment(info, work.subarray(0, parsed.consumed));
+      return;
+    }
+    const parsed = parseMp4Boxes(work);
+    if (parsed.unknown) { info.relayDeclined = true; return; }
+    info.pendingBytes = work.subarray(parsed.consumed);
+    let mediaStart = -1;
+    let mediaEnd = -1;
+    for (const box of parsed.boxes) {
+      if (!info.initComplete) {
+        if (box.type === "ftyp") info.sawFtyp = true;
+        if (box.type === "moof" || box.type === "mdat") { info.relayDeclined = true; return; }
+        info.initAccum = concatBytes(info.initAccum, work.subarray(box.start, box.end));
+        if (info.initAccum.length > MSE_MAX_APPEND_BYTES) { info.relayDeclined = true; return; }
+        if (box.type === "moov" && info.sawFtyp) {
+          info.initComplete = true;
+          info.initBase64 = bytesToBase64(info.initAccum);
+          if (active) emitSegment(info, info.initAccum);
+          info.initAccum = null;
+        }
+      } else if (box.type === "moof" || box.type === "mdat" || box.type === "mfra") {
+        if (mediaStart < 0) mediaStart = box.start;
+        mediaEnd = box.end;
+      }
+      if (info.relayDeclined) return;
+    }
+    if (mediaStart >= 0 && active && !info.relayDeclined) {
+      emitSegment(info, work.subarray(mediaStart, mediaEnd));
+    }
+  }
 
   function toUint8Slice(data) {
     if (!data) return null;
@@ -297,7 +467,19 @@
           source: sourceIdentity(this),
           offset: 0,
           sequence: false,
+          sawFtyp: false,
+          initComplete: false,
+          initAccum: null,
+          pendingBytes: null,
+          relayDeclined: false,
+          webm: false,
+          sawTracks: false,
         };
+        if (info.kind === "video") {
+          for (const other of mseTracks) {
+            if (other.kind === "video") { other.relayDeclined = true; info.relayDeclined = true; }
+          }
+        }
         sourceBufferMeta.set(sb, info);
         if (mseTracks.length < 4) mseTracks.push(info);
         return sb;
@@ -307,34 +489,22 @@
     const nativeAppend = SourceBuffer.prototype.appendBuffer;
     if (typeof nativeAppend === "function") {
       SourceBuffer.prototype.appendBuffer = function appendBuffer(data) {
-        try {
-          const info = sourceBufferMeta.get(this);
-          if (info) {
-            info.offset = Number(this.timestampOffset) || 0;
-            info.sequence = this.mode === "sequence";
-            if (mseRelayActive && relayTracks.has(info) && relayOffset !== null &&
-                (info.sequence || info.offset !== relayOffset)) {
-              document.dispatchEvent(new CustomEvent("__empv_mse_clock_changed"));
-            }
-            const bytes = toUint8Slice(data);
-            if (bytes && bytes.length) {
-              if (!info.initBase64 && bytes.length <= MSE_MAX_INIT_BYTES) {
-                info.initBase64 = bytesToBase64(bytes);
-              } else if (mseRelayActive && relayTracks.has(info)) {
-                const hasDrm = live().some((el) => Boolean(el && el.mediaKeys));
-                if (!hasDrm) {
-                  for (let offset = 0; offset < bytes.length; offset += MSE_SLICE_BYTES) {
-                    const slice = bytes.subarray(offset, offset + MSE_SLICE_BYTES);
-                    document.dispatchEvent(new CustomEvent(MSE_CHUNK_EVENT, {
-                      detail: JSON.stringify({ kind: info.kind, dataBase64: bytesToBase64(slice) }),
-                    }));
-                  }
-                }
-              }
-            }
+        const info = sourceBufferMeta.get(this);
+        if (info) {
+          info.offset = Number(this.timestampOffset) || 0;
+          info.sequence = this.mode === "sequence";
+          if (mseRelayActive && relayTracks.has(info) && relayOffset !== null &&
+              (info.sequence || info.offset !== relayOffset)) {
+            document.dispatchEvent(new CustomEvent("__empv_mse_clock_changed"));
           }
-        } catch { /* never break page playback */ }
-        return nativeAppend.call(this, data);
+        }
+        const bytes = toUint8Slice(data);
+        const copy = bytes && bytes.length ? bytes.slice() : null;
+        const result = nativeAppend.call(this, data);
+        if (info && copy && copy.length && !info.relayDeclined) {
+          try { publishAppend(info, copy); } catch { /* publishing never breaks playback */ }
+        }
+        return result;
       };
     }
   }
@@ -604,8 +774,9 @@
       return;
     }
     if (req.op === "mseStart") {
+      relayAttemptId = typeof req.attemptId === "string" ? req.attemptId : null;
       const hasDrm = media.some((el) => Boolean(el && el.mediaKeys));
-      const tracks = mseTracks.filter((track) => track.initBase64 && (!req.src || track.source.has(req.src)));
+      const tracks = mseTracks.filter((track) => track.initBase64 && !track.relayDeclined && (!req.src || track.source.has(req.src)));
       const video = tracks.filter((track) => track.kind === "video");
       const timeline = !req.src || (video.length === 1 && tracks.every((track) =>
         !track.sequence && track.offset === video[0].offset));
@@ -620,8 +791,13 @@
       return;
     }
     if (req.op === "mseStop") {
+      if (relayAttemptId && req.attemptId !== relayAttemptId) {
+        respond({ id: req.id, ok: false });
+        return;
+      }
       mseRelayActive = false;
       relayTracks.clear();
+      relayAttemptId = null;
       respond({ id: req.id, ok: true });
       return;
     }
@@ -645,6 +821,10 @@
   // belong to a different stream: drop the old page's relay state with it.
   function resetRouteState() {
     mseRelayActive = false;
+    relayAttemptId = null;
+    appendSeqByKind.video = 0;
+    appendSeqByKind.audio = 0;
+    pendingSlices = 0;
     stopSubtitlePlayerEvents();
     relayTracks.clear();
     mseTracks.length = 0;

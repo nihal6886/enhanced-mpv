@@ -513,6 +513,44 @@ describe("launchThin warm-click caption fallback", () => {
     }
   });
 
+  it("empty browser cues fall back to the cached extractor subtitles on a warm YouTube launch", async () => {
+    const browserCaption = "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=en";
+    const extractorCaption = "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=en&kind=asr";
+    const seen = [];
+    let args = null;
+    const { dir, deps } = makeDeps({
+      resolveLaunchSource: async () => warmHit({
+        subtitles: [caption(extractorCaption, "en")],
+      }),
+      spawn: (_bin, spawnArgs) => { args = spawnArgs; return { pid: 7102, unref() {} }; },
+      materializeSubtitles: async (payload) => {
+        for (const sub of payload.subtitles || []) seen.push(sub.url);
+        // The browser track has no readable cues, so only the extractor
+        // sidecar can materialize.
+        return (payload.subtitles || [])
+          .filter((sub) => sub.url === extractorCaption)
+          .map(() => writeSidecar(dir, "web-extractor.en.srt"));
+      },
+    });
+    try {
+      const res = await launchThin({
+        action: "launch",
+        url: PAGE,
+        subtitles: [{ url: browserCaption, language: "en", label: "English", selected: true }],
+      }, deps);
+      assert.equal(res.ok, true);
+      assert.ok(seen.includes(extractorCaption),
+        "the cached extractor subtitle is an independent fallback candidate");
+      assert.ok(args.includes(DIRECT), "the warm direct media URL is preserved");
+      assert.ok(args.includes("--ytdl=no"), "YouTube direct playback is preserved");
+      assert.ok(args.some((arg) => arg.startsWith("--sub-file=") && arg.endsWith("web-extractor.en.srt")),
+        "the extractor sidecar rides the command line");
+      assert.ok(!args.includes(PAGE), "the page URL is not replayed through ytdl_hook");
+    } finally {
+      cleanup(dir);
+    }
+  });
+
   it("late path logs the outcome and attaches only after showing its loaded entry", async () => {
     const log = makeLogCapture();
     const commands = [];

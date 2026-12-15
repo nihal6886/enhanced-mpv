@@ -9,6 +9,7 @@ const crypto = require("crypto");
 const os = require("os");
 const { pipeline } = require("node:stream/promises");
 const { isSafeUrl, isSafePlanUrl, redirectTarget, redirectHeaders } = require("./sanitizer");
+const { parseAttributes, variantInfo, parseM3U8 } = require("./relay-playlist");
 
 const RELAY_TIMEOUT_MS = 3000;
 const MAX_RELAYS = 10;
@@ -180,89 +181,10 @@ function generateToken() {
   return crypto.randomBytes(TOKEN_BYTES).toString("hex");
 }
 
-function parseAttributes(value) {
-  const attrs = {};
-  const re = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;
-  let match;
-  while ((match = re.exec(String(value || "")))) {
-    attrs[match[1]] = match[2].replace(/^"|"$/g, "");
-  }
-  return attrs;
-}
+// WP-24: parseAttributes/variantInfo/parseM3U8 live in relay-playlist.js
+// (leaf module, re-exported below).
 
-function variantInfo(attrs, url) {
-  const resolution = /^(\d+)x(\d+)$/.exec(attrs.RESOLUTION || "") || [];
-  const bandwidth = parseInt(attrs.BANDWIDTH || "0", 10) || 0;
-  const width = parseInt(resolution[1] || "0", 10) || 0;
-  const height = parseInt(resolution[2] || "0", 10) || 0;
-  return {
-    url,
-    bandwidth,
-    width,
-    height,
-    resolution: width && height ? `${width}x${height}` : "",
-    codecs: attrs.CODECS || "",
-    audio: attrs.AUDIO || "",
-    frameRate: Number(attrs["FRAME-RATE"] || 0) || 0,
-    label: height ? `${height}p` : bandwidth ? `${Math.round(bandwidth / 1000)}k` : "Auto",
-  };
-}
-
-function parseM3U8(content, baseUrl) {
-  const lines = String(content || "").replace(/\r\n?/g, "\n").split("\n");
-  const segments = [];
-  const variants = [];
-  const renditions = [];
-  let bandwidth = 0;
-  let variantUrl = null;
-  let isMaster = false;
-  let pendingAttrs = null;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (line.startsWith("#EXT-X-MEDIA:")) {
-      const attrs = parseAttributes(line.slice("#EXT-X-MEDIA:".length));
-      if (attrs.URI) {
-        try {
-          renditions.push({ ...attrs, url: new URL(attrs.URI, baseUrl).toString() });
-        } catch {
-          // skip invalid rendition URL
-        }
-      }
-    } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
-      isMaster = true;
-      pendingAttrs = parseAttributes(line.slice("#EXT-X-STREAM-INF:".length));
-      const bwMatch = line.match(/BANDWIDTH=(\d+)/);
-      if (bwMatch) bandwidth = parseInt(bwMatch[1], 10);
-    } else if (line && !line.startsWith("#") && pendingAttrs) {
-      try {
-        const url = new URL(line, baseUrl).toString();
-        const variant = variantInfo(pendingAttrs, url);
-        variants.push(variant);
-        if (!variantUrl || variant.bandwidth >= bandwidth) {
-          variantUrl = url;
-          bandwidth = variant.bandwidth || bandwidth;
-        }
-      } catch {
-        // skip invalid variant URL
-      }
-      pendingAttrs = null;
-    } else if (line.startsWith("#EXTINF:")) {
-      const nextLine = lines[i + 1]?.trim();
-      if (nextLine && !nextLine.startsWith("#")) {
-        try {
-          segments.push(new URL(nextLine, baseUrl).toString());
-        } catch {
-          // skip invalid segment URL
-        }
-      }
-    }
-  }
-
-  variants.sort((a, b) => (b.bandwidth - a.bandwidth) || (b.height - a.height));
-
-  return { isMaster, bandwidth, variantUrl, variants, renditions, segments, baseUrl };
-}
+// parseM3U8 moved to relay-playlist.js (see import above).
 
 async function fetchWithHeaders(url, headers, timeoutMs = RELAY_TIMEOUT_MS, redirects = 0, options = {}) {
   return new Promise((resolve, reject) => {
@@ -711,14 +633,23 @@ async function relayResource(req, res, resourceUrl, headers, base, entry, master
     try {
       opened = await openUpstream(requestUrl, upstreamHeaders);
     } catch (error) {
-      // Only replay an interrupted GET before forwarding any bytes.
-      if (!masterUrl || res.destroyed || !["ECONNRESET", "ETIMEDOUT"].includes(error.code)) throw error;
+      // Only replay an interrupted known-repeatable full read before any
+      // bytes are forwarded; partial-range and unknown reads never retry.
+      if (!masterUrl || !fullRead || res.destroyed || !["ECONNRESET", "ETIMEDOUT"].includes(error.code)) throw error;
       opened = await openUpstream(requestUrl, upstreamHeaders);
     }
     if (masterUrl && [401, 403, 410].includes(opened.res.statusCode)) {
       opened.res.resume();
-      const renewed = await entry.window?.renew(resourceUrl);
-      if (renewed && renewed !== requestUrl && !res.destroyed) opened = await openUpstream(renewed, upstreamHeaders);
+      const renewal = await entry.window?.renewChecked?.({
+        url: resourceUrl, status: opened.res.statusCode,
+        generation: typeof entry.window?.generationNow === "function"
+          ? entry.window.generationNow() : undefined,
+        range: req.headers.range || null, bytesSent: 0,
+      }) || { url: null, code: "INDEX_MISS" };
+      try { entry.onRenewal?.(renewal.code); } catch { /* reporting never blocks recovery */ }
+      if (renewal.url && renewal.url !== requestUrl && !res.destroyed) {
+        opened = await openUpstream(renewal.url, upstreamHeaders);
+      }
     }
   }
   const { res: upstream, finalUrl } = opened;
@@ -773,11 +704,19 @@ function needsHeaderRelay(headers, promotedValues = {}) {
 function createPlaylistRelay(manifestUrl, headers, token, prefix, key, options = {}) {
   return new Promise((resolve, reject) => {
     const entry = { manifestUrl, headers, createdAt: Date.now(), lastAccess: Date.now(),
-      preserveTimeline: options.preserveTimeline === true };
+      preserveTimeline: options.preserveTimeline === true,
+      onRenewal: typeof options.onRenewal === "function" ? options.onRenewal : null };
     let initial = options.initial;
     if (!initial?.startsWith("#EXTM3U") || initial.length > 65536) initial = null;
     entry.window = createRelayWindow(manifestUrl, initial || "", (url, limit, signal) =>
-      fetchWithHeaders(url, headers, RELAY_TIMEOUT_MS, 0, { limit, signal }), Date.now, options.allowLoopback === true);
+      fetchWithHeaders(url, headers, RELAY_TIMEOUT_MS, 0, { limit, signal }), Date.now,
+    options.allowLoopback === true, {
+      targetSec: options.targetSec || 0,
+      // Legacy relays keep the old first-segment warm; V2 callers pass an
+      // explicit canWarm gate (held click + independently reusable target).
+      canWarm: typeof options.canWarm === "function" ? options.canWarm : () => true,
+      signal: options.signal || null,
+    });
     const server = http.createServer(async (req, res) => {
       entry.lastAccess = Date.now();
       if (entry.owner) entry.owner.lastAccess = entry.lastAccess;
@@ -1044,6 +983,8 @@ module.exports = {
   resolveManifest,
   verifyFirstSegment,
   fetchSegmentsConcurrently,
+  parseAttributes,
+  variantInfo,
   parseM3U8,
   fetchWithHeaders,
   cleanupOldRelays,

@@ -360,12 +360,16 @@ async function prepareIntent(intent = {}, _prefs = {}, options = {}) {
     return { ok: true, prepared: 0, skipped: true, reused: probeable.length, elapsedMs: Date.now() - startedAt };
   }
   const budget = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : PREPARE_TIMEOUT_MS;
+  const { createReadBudget } = require("./read-policy");
+  const readBudget = createReadBudget(typeof options.now === "function" ? options.now : Date.now);
   const race = await (options.probeRace || verifyCandidates)(probeable, {
     ...(options.probe ? { probe: options.probe } : {}),
     fetch: options.fetch,
     timeoutMs: budget,
     raceBudgetMs: budget,
-  });
+    speculative: true,
+    readBudget,
+  }).finally(() => readBudget.close());
   const ttlMs = synthesizedTtl(options);
   let synthesized = 0;
   for (const result of race.results) {

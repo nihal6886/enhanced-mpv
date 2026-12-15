@@ -14,7 +14,7 @@ const source = fs.readFileSync(
 );
 
 test("an armed handoff suppresses automatic Windows foreground requests until the ownership commit", () => {
-  assert.match(source, /local handoff_hidden = os.getenv\("ENHANCED_MPV_HANDOFF"\) == "1"/);
+  assert.match(source, /local handoff_hidden = os\.getenv\("ENHANCED_MPV_HANDOFF"\) == "1" or\s+os\.getenv\("ENHANCED_MPV_PRIME"\) == "1"/);
   assert.match(source, /local function reveal_window\(hwnd\)\s+if handoff_hidden or revealed_hwnd == hwnd then return end/);
   assert.match(source, /register_script_message\("handoff-reveal", function\(\)\s+handoff_hidden = false/);
 });

@@ -80,7 +80,7 @@ function createHarness() {
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
-  for (const file of ["shared/stream-score.js", "shared/token-horizon.js"]) {
+  for (const file of ["shared/stream-score.js", "shared/token-horizon.js", "shared/launch-status.js"]) {
     vm.runInContext(fs.readFileSync(path.join(source, file), "utf8"), sandbox, { filename: file });
   }
   vm.runInContext(fs.readFileSync(path.join(source, "background.js"), "utf8"), sandbox, { filename: "background.js" });

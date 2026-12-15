@@ -47,3 +47,46 @@ Remove-Item Env:BENCH_BASELINE
 - VERIFIED with LuaJIT and injected mpv callbacks. The menu kept track 19 selected while resizing from portrait to ultrawide, clamped page jumps at the last track, and released its navigation bindings on close.
 
 **UNKNOWN / needs maintainer.** Physical click-to-visible-frame time, audible overlap, compositor foreground behavior, assistive-technology announcements and full-site YouTube/Miruro playback require installed-browser and display checks. macOS, Linux, Flatpak sandbox permissions and the hosted CI matrix were not run from this Windows checkout. On each target, run the doctor, confirm that the browser can reach the registered host, then launch, seek, switch tracks and reopen a playing source. Compare visibly and audibly before and after a handoff. A sandbox PID that cannot be matched takes the fresh-player path.
+
+## WP-27 qualification record (1.9.0, opt-in)
+
+**Disposition (VERIFIED).** Negotiated bridge sessions stay **opt-in** for 1.9.0: `BRIDGE_V2_DEFAULT = false` in `browser-extension/background.js`, enabled only by an explicit `extension.bridgeV2 = true` plus successful capability negotiation. Default promotion is blocked and deferred: the partial evidence below has missing measurements on the dash/MSE/deep cells, `primeHit` is a hard-coded `false` (no player-reuse measurement), worker `commitMs` copies `gestureRevealMs` instead of an independent host-stage offset, the worker repeat class does not retain a browser session, and no gated cell has 30 eligible trials with verified priming. All numbers in this section are headless software proxies (`--vo=null --ao=null`, component round trips), never click-to-visible-frame or audible measurements; physical evidence remains **needs maintainer**.
+
+Instrumentation repaired in the 1.9.0 cycle: the WP-26 deep-resume settle gate (the stall window cannot open during a commanded cache fill), concurrent bridge-stage capture so an absent stage cannot skew later stage timestamps, a history-only `revealed` check for framed dash/deep launches (an 8 s wait outlived the short dash fixture and manufactured an EOF stall), and a required 2 s ongoing-motion poll with stall counting in the host bench. Deferred to a future promotion decision: independent host-stage offsets, verified priming (WP-17 claim evidence for direct; warm-capture or resolver-hit evidence for hls/split), confirmed-return measurement on the specified clock for every eligible cell, a substitute revealed measurement for dash/MSE/deep, repeat-session retention in the worker driver, a slow-but-draining consumer scenario, and the full 30-trial matrix below.
+
+### Builder partial matrix (this cycle, stopped during MSE)
+
+One sequential run of `node scripts/live/bridge-bench.js <mode> <route> <class> 5` invocations, summarized with the bench's own nearest-rank `summarize`. Host rows pooled over base+candidate (identical host adapter code path; emitted rows carry no mode field — recorded here as a limitation). Every collected trial reported `code OK` and zero stalls (760 rows); `audioReadyMs`, `seekSettledMs` and `captionReadyMs` were missing on all collected rows (stages not emitted for these routes; split-audio presence is asserted separately by the driver track poll).
+
+| Cell (route \| class \| adapter) | n | fail | Reveal/commit p50 / p95 (ms) | Return p50 / p95 (ms) | Missing |
+|---|---|---|---|---|---|
+| direct \| cold \| host | 60 | 0 | 207 / 265 (commit) | 2 / 34 | gesture*, audioReady |
+| direct \| repeat \| host | 60 | 0 | 183 / 255 (commit) | 2 / 49 | gesture*, audioReady |
+| hls \| cold \| host | 60 | 0 | 180 / 222 (commit) | 23 / 35 | gesture*, audioReady |
+| hls \| repeat \| host | 60 | 0 | 182 / 247 (commit) | 1 / 51 | gesture*, audioReady |
+| split \| cold \| host | 60 | 0 | 214 / 245 (commit) | 2 / 36 | gesture*, audioReady |
+| split \| repeat \| host | 60 | 0 | 219 / 264 (commit) | 2 / 77 | gesture*, audioReady |
+| direct \| cold \| worker | 30 | 0 | 199 / 281 (gestureReveal) | 202 / 219 | audioReady |
+| direct \| repeat \| worker | 30 | 0 | 193 / 280 | 201 / 221 | audioReady |
+| direct \| primed \| worker | 30 | 0 | 169 / 256 | 215 / 281 | audioReady; primeHit=false on 30/30 (intent accepted 30/30) |
+| hls \| cold \| worker | 30 | 0 | 280 / 336 | 186 / 204 | audioReady |
+| hls \| repeat \| worker | 30 | 0 | 284 / 371 | 196 / 212 | audioReady |
+| hls \| primed \| worker | 30 | 0 | 304 / 435 | 216 / 278 | audioReady; primeHit=false on 30/30 (intent accepted 30/30) |
+| split \| cold \| worker | 30 | 0 | 208 / 253 | 293 / 302 | audioReady |
+| split \| repeat \| worker | 30 | 0 | 207 / 253 | 294 / 315 | audioReady |
+| split \| primed \| worker | 30 | 0 | 240 / 350 | 185 / 351 | audioReady; primeHit=false on 30/30 (intent accepted 30/30) |
+| webm \| cold \| worker | 30 | 0 | 192 / 262 | missing 30/30 | return, audioReady |
+| webm \| repeat \| worker | 30 | 0 | 192 / 253 | missing 30/30 | return, audioReady |
+| dash \| cold \| worker | 30 | 0 | firstFrame 115 / 140 | missing 30/30 | commit/reveal/return (framed launch, no gesture) |
+| dash \| repeat \| worker | 30 | 0 | firstFrame 114 / 175 | missing 30/30 | commit/reveal/return |
+| mse \| cold \| worker | 10 | 0 | firstFrame 5034 / 5044 | missing 10/10 | commit/reveal/return (no revealed acknowledgement) |
+
+Not collected in the builder run (stopped during MSE cold): mse repeat, and hls-deep cold/repeat (an earlier single deep smoke measured firstFrame 119 ms). Worker `commitMs` duplicates `gestureRevealMs` on these rows; it is not an independent host-stage timing.
+
+### Independent QA 5-trial cells (same bench, one COUNT=5 per cell)
+
+VERIFIED in `docs/swarm/QA_REPORT.md` (WP-27 section). All trials `code OK`, stalls 0. Worker gesture-reveal p95: direct cold 349, direct repeat 332, direct primed 202; **hls cold 573, hls repeat 438, hls primed 516**; split cold 347, split repeat 253, split primed 398. The hls primed result exceeds 500 ms even before priming evidence is checked, so qualification is incomplete on QA's numbers as well. MSE first-frame p50 5040 ms cold and 5034 ms repeat with reveal/return missing; dash and hls-deep reveal/return missing (framed launches). Matched base-vs-candidate host commit p95 deltas were inside n=5 noise (largest +55 ms, direct cold 238→293): no cold regression substantiated and none dismissed. QA's runs disagree with the builder partial run above on hls reveal (573 vs 336 cold p95), which is itself evidence the 30-trial cells are still owed.
+
+### Maintainer matrix (needs maintainer)
+
+Installed Chrome, Brave, Edge and Firefox on Windows, and Chromium plus Firefox on Linux and macOS: the same clear local source in an iframe, a closed shadow root and a normal document; popup and Alt+M launch; application hotkeys and Ctrl+Alt+B return; paused and playing. Check no duplicate audio, wrong subtitles, focus theft, flash or apparent freeze. For synchronized camera/audio measurements use a visible timed pattern and a corresponding tone, and record frame rate, output path, p50 and p95 separately from software timing. None of the numbers above satisfy these checks.

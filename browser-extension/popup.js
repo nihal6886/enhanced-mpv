@@ -92,6 +92,14 @@ function hydrateLazySticker(el) {
   el.classList.add(spec.cls);
 }
 
+// Corner stickers (error, player) load only when first shown.
+function showLazySticker(id) {
+  const img = $(id);
+  if (!img) return;
+  if (!img.src && img.dataset && img.dataset.src) img.src = img.dataset.src;
+  img.hidden = false;
+}
+
 const manualSelection = new WeakSet();
 const renderedItems = new WeakMap();
 const renderedMarkup = new WeakMap();
@@ -100,6 +108,10 @@ function findStreamIndex(items, previous) {
   if (!previous) return -1;
   const idMatch = previous.id ? items.findIndex((item) => item.id === previous.id) : -1;
   return idMatch >= 0 ? idMatch : items.findIndex((item) => item.url === previous.url);
+}
+
+function streamKey(item) {
+  return item ? (item.id || item.url) : "";
 }
 
 function renderList(el, items, empty, radioName) {
@@ -155,6 +167,13 @@ function renderList(el, items, empty, radioName) {
   const oldTop = focusIndex >= 0 ? focused.getBoundingClientRect?.().top : undefined;
   el.innerHTML = markup;
   renderedMarkup.set(el, markup);
+  // Only rows the list has not shown before animate in, so rescans stay calm.
+  const known = new Set(previous.map(streamKey));
+  Array.from(el.querySelectorAll(".stream-row")).forEach((row, i) => {
+    if (!row || !row.classList || known.has(streamKey(items[i]))) return;
+    row.classList.add("is-new");
+    if (row.style && typeof row.style.setProperty === "function") row.style.setProperty("--i", String(Math.min(i, 8)));
+  });
   el.querySelectorAll('input[type="radio"]')[selectedIndex].checked = true;
   el.scrollTop = scrollTop;
   if (focusSelector) {
@@ -213,14 +232,25 @@ function showError(result) {
     return;
   }
   const why = result.code === "DRM"
-    ? "This stream looks DRM-protected or the token was rejected. Enhanced MPV cannot decrypt Widevine/PlayReady."
+    ? "Protected video stays in the browser."
     : result.code === "EXPIRED"
-      ? "The media URL or cookie expired. Refresh the page and launch again."
+      ? "The video changed. Select it again."
       : result.code === "MPV_NOT_FOUND"
         ? "mpv is not installed or not on PATH. Run the installer script."
-        : String(result.error || "mpv failed to open the stream.");
+        : result.code === "HOST_DISCONNECTED" || result.code === "HOST_TIMEOUT"
+          ? "Player controls disconnected. Use the player window."
+          : result.code === "CAPTION_UNAVAILABLE" || result.code === "CAPTIONS_UNAVAILABLE"
+            ? "Selected captions are unavailable."
+            : result.code === "UNSUPPORTED"
+              ? "This player cannot apply that change."
+              : result.code === "BAD_PLAN" || result.code === "BAD_URL" || result.code === "NO_PLAYABLE_STREAM"
+                ? "Transfer failed. Check browser playback."
+                : result.code === "UNAVAILABLE"
+                  ? "Playback needs attention. Open the player."
+                  : String(result.error || "mpv failed to open the stream.");
   $("errorText").textContent = why;
   $("errorBox").hidden = false;
+  showLazySticker("errorSticker");
   announceLaunch(why);
 }
 
@@ -321,14 +351,17 @@ async function restoreLaunchFeedback() {
 
   const last = local?.lastLaunch;
   const status = launchStatusBelongsToTab(session?.launchStatus) ? session.launchStatus : null;
-  if (last?.payload?.tabId === popupTabId && last.result && (!status || last.at >= status.updatedAt)) {
+  const summaryTabId = Number.isInteger(last?.tabId) ? last.tabId : last?.payload?.tabId;
+  const summaryResult = last?.result ||
+    (last && typeof last.ok === "boolean" ? { ok: last.ok, code: last.code } : null);
+  if (summaryTabId === popupTabId && summaryResult && (!status || last.at >= status.updatedAt)) {
     launchFeedbackAt = last.at || 0;
     if (status && status.state !== "failed") {
       liveLaunchStatus = status;
       renderLaunchStatus(status);
     }
-    if (last.result.ok && liveLaunchStatus) announceLaunch(launchStatusLabel(liveLaunchStatus));
-    showError(last.result);
+    if (summaryResult.ok && liveLaunchStatus) announceLaunch(launchStatusLabel(liveLaunchStatus));
+    showError(summaryResult);
   } else if (status) {
     applyLaunchStatus(status);
   }
@@ -838,7 +871,12 @@ $("copyCmd").addEventListener("click", async () => {
   const cmd = last && last.result && last.result.command
     ? last.result.command.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ")
     : "";
-  if (!cmd) return;
+  if (!cmd) {
+    if (last?.code === "UNAVAILABLE") {
+      showError({ ok: false, code: "HOST_DISCONNECTED", error: "No launch command is available." });
+    }
+    return;
+  }
   await navigator.clipboard.writeText(cmd);
   $("copyCmd").textContent = "Copied";
   setTimeout(() => { $("copyCmd").textContent = "Copy command"; }, 1500);
@@ -901,6 +939,9 @@ bindList($("subs"));
       stickerPop.src = item.src;
       stickerPop.alt = item.alt;
       stickerPop.hidden = false;
+      if (stickerPop.style && typeof stickerPop.style.setProperty === "function") {
+        stickerPop.style.setProperty("--tilt", ((stickerIdx % 2 ? 1 : -1) * (4 + (stickerIdx * 3) % 7)) + "deg");
+      }
       stickerPop.style.animation = "none";
       void stickerPop.offsetWidth;
       stickerPop.style.animation = "";
@@ -918,4 +959,406 @@ bindList($("subs"));
     }
   });
 
+})();
+
+// WP-21 bridge view: popup player section driven by the worker's observed
+// snapshot. Bound once; subscribes on the bridge-view port and disposes on
+// pagehide. Closing the popup only drops this subscription.
+(function initBridgeView() {
+  if (window.__empBridgeViewBound) return;
+  window.__empBridgeViewBound = true;
+  const section = $("bridgePlayer");
+  if (!section) return;
+  let viewPort = null;
+  let viewTabId = null;
+  let viewState = null;
+  let pendingControl = false;
+  let savedReturn2 = false;
+  let savedReturnUncertain = false;
+  let savedResume = null;
+  let savedState2 = false;
+  let savedControl2 = false;
+  let savedTracks2 = false;
+  let controlError = "";
+  let viewExpired = false;
+  const byId = (id) => document.getElementById(id);
+
+  // Range fill (--p) and m:ss / h:mm:ss readout for the player.
+  function paintRange(el) {
+    if (!el || !el.style || typeof el.style.setProperty !== "function") return;
+    const max = Number(el.max) || 100;
+    el.style.setProperty("--p", Math.max(0, Math.min(100, (Number(el.value) / max) * 100)) + "%");
+  }
+  function fmtTime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    return (h ? h + ":" + String(m).padStart(2, "0") : String(m)) + ":" + String(r).padStart(2, "0");
+  }
+
+  function setNotice(text) {
+    const notice = byId("bridgeNotice");
+    if (notice) notice.textContent = text || "";
+  }
+
+  // A failed control keeps its error visible across redraws and resyncs
+  // until a control actually succeeds.
+  function renderNotice(fallback) {
+    setNotice(controlError || fallback || "");
+  }
+
+  function currentView() {
+    return {
+      connected: Boolean(viewState), code: "OK", ageMs: 0,
+      state2: savedState2, control2: savedControl2, tracks2: savedTracks2,
+      return2: savedReturn2, returnUncertain: savedReturnUncertain,
+      ...(savedResume ? { resume: savedResume } : {}),
+      state: viewState,
+    };
+  }
+
+  function fillSelect(select, options, selectedValue) {
+    if (!select) return;
+    while (select.firstChild) select.removeChild(select.firstChild);
+    for (const option of options) {
+      const node = document.createElement("option");
+      node.value = String(option.value);
+      node.textContent = option.label;
+      select.appendChild(node);
+    }
+    if (selectedValue != null) select.value = String(selectedValue);
+  }
+
+  function renderView(view) {
+    // WP-23: preserve return flags across local redraws that omit them.
+    if (view && Object.prototype.hasOwnProperty.call(view, "return2")) {
+      savedReturn2 = view.return2 === true;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "returnUncertain")) {
+      savedReturnUncertain = view.returnUncertain === true;
+      if (!savedReturnUncertain) savedResume = null;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "resume")) {
+      savedResume = view.resume || null;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "state2")) {
+      savedState2 = view.state2 === true;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "control2")) {
+      savedControl2 = view.control2 === true;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "tracks2")) {
+      savedTracks2 = view.tracks2 === true;
+    }
+    viewExpired = Boolean(view && view.ageMs != null &&
+      Number.isFinite(Number(view.ageMs)) && Number(view.ageMs) > 3500);
+    const uncertain = savedReturnUncertain && savedResume;
+    // V2-only panel: without negotiated state2 the picker stays in
+    // charge. An uncertain return2 takeover is the one negotiated
+    // exception that can show without a live snapshot.
+    const negotiatedPanel = savedState2 || (uncertain && savedReturn2);
+    const connected = negotiatedPanel &&
+      (Boolean(view && view.connected && view.state) || Boolean(uncertain));
+    document.body.classList.toggle("bridge-active", connected);
+    section.hidden = !connected;
+    if (connected) showLazySticker("playerSticker");
+    if (!connected) {
+      const ret = byId("bridgeReturn");
+      if (ret) {
+        ret.disabled = true;
+        ret.textContent = "Back to browser";
+      }
+      renderNotice(view && view.code === "STATE_UNAVAILABLE" && negotiatedPanel
+        ? "Player state unavailable" : "");
+      return;
+    }
+    if (!view.state) {
+      // WP-23: Resume here wins even without a live native snapshot.
+      viewState = null;
+      for (const id of ["bridgeToggle", "bridgeSeek", "bridgeVolume", "bridgeMute",
+        "bridgeRate", "bridgeAudio", "bridgeCaption", "bridgeQuality"]) {
+        const el = byId(id);
+        if (el) el.disabled = true;
+      }
+      const ret = byId("bridgeReturn");
+      if (ret) {
+        ret.disabled = pendingControl;
+        ret.textContent = "Resume here";
+      }
+      renderNotice("Back to browser needs your attention");
+      return;
+    }
+    viewState = view.state;
+    const state = view.state;
+    section.classList.toggle("is-paused", state.paused === true);
+    section.classList.toggle("is-muted", state.muted === true);
+    const disabled = pendingControl || viewExpired || !savedControl2 ||
+      view.code === "STATE_UNAVAILABLE" || Boolean(uncertain);
+    const toggle = byId("bridgeToggle");
+    if (toggle) {
+      toggle.textContent = state.paused ? "Play" : "Pause";
+      toggle.disabled = disabled;
+    }
+    const mute = byId("bridgeMute");
+    if (mute) {
+      mute.textContent = state.muted ? "Unmute" : "Mute";
+      mute.disabled = disabled;
+    }
+    const seek = byId("bridgeSeek");
+    if (seek && document.activeElement !== seek &&
+        Number.isFinite(Number(state.position)) && Number.isFinite(Number(state.duration)) &&
+        Number(state.duration) > 0) {
+      seek.value = String(Math.round((Number(state.position) / Number(state.duration)) * 1000));
+    }
+    if (seek) seek.disabled = disabled || state.seekable !== true;
+    paintRange(seek);
+    const time = byId("bridgeTime");
+    if (time && Number.isFinite(Number(state.position)) && Number.isFinite(Number(state.duration)) && Number(state.duration) > 0) {
+      time.textContent = fmtTime(state.position) + " / " + fmtTime(state.duration);
+    }
+    const volume = byId("bridgeVolume");
+    if (volume && document.activeElement !== volume && Number.isFinite(Number(state.volume))) {
+      volume.value = String(Math.round(Number(state.volume) * 100));
+    }
+    if (volume) volume.disabled = disabled;
+    paintRange(volume);
+    const rate = byId("bridgeRate");
+    if (rate) {
+      rate.disabled = disabled;
+      if (document.activeElement !== rate && Number.isFinite(Number(state.rate))) {
+        rate.value = String(Number(state.rate));
+      }
+    }
+    const tracks = Array.isArray(state.tracks) ? state.tracks : [];
+    fillSelect(byId("bridgeAudio"),
+      tracks.filter((t) => t.kind === "audio")
+        .map((t) => ({ value: t.id, label: (t.language || "und") + " (" + t.id + ")" })),
+      state.aid);
+    fillSelect(byId("bridgeCaption"),
+      [{ value: "", label: "Off" }].concat(tracks.filter((t) => t.kind === "sub")
+        .map((t) => ({ value: t.id, label: (t.language || "und") + " (" + t.id + ")" }))),
+      state.sid == null ? "" : state.sid);
+    fillSelect(byId("bridgeQuality"),
+      (Array.isArray(state.choices) ? state.choices : [])
+        .map((c) => ({ value: c.id, label: c.height + "p" })),
+      state.vid);
+    for (const id of ["bridgeAudio", "bridgeCaption", "bridgeQuality"]) {
+      const el = byId(id);
+      if (el) el.disabled = disabled || !savedTracks2;
+    }
+    const ret = byId("bridgeReturn");
+    if (ret) {
+      if (uncertain) {
+        ret.disabled = pendingControl;
+        ret.textContent = "Resume here";
+      } else if (savedReturn2 && savedControl2 && !viewExpired &&
+          view.code !== "STATE_UNAVAILABLE" &&
+          state.phase === "playing" && !pendingControl) {
+        ret.disabled = false;
+        ret.textContent = "Back to browser";
+      } else {
+        ret.disabled = true;
+        ret.textContent = "Back to browser";
+      }
+    }
+    renderNotice(uncertain ? "Back to browser needs your attention"
+      : disabled && !pendingControl ? "Player state unavailable" : "");
+  }
+
+  async function resyncView() {
+    try {
+      const fresh = await chrome.runtime.sendMessage({ type: "getStatus", tabId: viewTabId });
+      if (fresh && (fresh.state || fresh.connected)) {
+        renderView(fresh);
+        return;
+      }
+    } catch { /* fall through to the last known snapshot */ }
+    renderView(currentView());
+  }
+
+  async function sendControl(op, value) {
+    if (pendingControl || !viewState || viewTabId == null || !savedControl2 || viewExpired) return;
+    pendingControl = true;
+    renderView(currentView());
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "bridge:control",
+        tabId: viewTabId,
+        requestId: "ctl-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6),
+        revision: Number(viewState.revision) || 0,
+        op,
+        value,
+      });
+      const code = res && typeof res.code === "string" ? res.code : "";
+      if (code === "CONFLICT") {
+        controlError = "Player state changed. Control not confirmed.";
+        pendingControl = false;
+        await resyncView();
+        return;
+      }
+      if (res && res.data && res.data.state) {
+        controlError = "";
+        pendingControl = false;
+        renderView({ ...currentView(), state: res.data.state });
+        return;
+      }
+      controlError = code === "STATE_UNAVAILABLE"
+        ? "Player state unavailable" : "Control not confirmed";
+    } catch {
+      controlError = "Control unavailable";
+    }
+    pendingControl = false;
+    renderView(currentView());
+  }
+
+  async function sendReturnControl() {
+    if (pendingControl || viewTabId == null) return;
+    const resume = savedReturnUncertain ? savedResume : null;
+    if (!resume && !viewState) return;
+    pendingControl = true;
+    if (viewState) renderView(currentView());
+    const base = {
+      type: "bridge:control",
+      tabId: viewTabId,
+      requestId: "ctl-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6),
+      op: "return",
+      value: null,
+    };
+    // WP-23: takeover echoes only the resume identity; a normal return
+    // carries the current revision and never a resume field.
+    const msg = resume ? { ...base, resume } : { ...base, revision: Number(viewState.revision) || 0 };
+    try {
+      const res = await chrome.runtime.sendMessage(msg);
+      if (res && res.ok === true) {
+        controlError = "";
+        savedReturnUncertain = false;
+        savedResume = null;
+        pendingControl = false;
+        if (viewState) renderView(currentView());
+        else renderView({ ...currentView(), connected: false, code: "STATE_UNAVAILABLE" });
+        return;
+      }
+      const code = res && typeof res.code === "string" ? res.code : "";
+      controlError = code === "RETURN_UNCERTAIN"
+        ? "Back to browser needs your attention" : "Control not confirmed";
+      if (code === "CONFLICT") {
+        pendingControl = false;
+        await resyncView();
+        return;
+      }
+    } catch {
+      controlError = "Control unavailable";
+    }
+    pendingControl = false;
+    renderView(currentView());
+  }
+
+  const toggle = byId("bridgeToggle");
+  if (toggle) toggle.addEventListener("click", () => {
+    if (viewState) void sendControl("pause", viewState.paused !== true);
+  });
+  const mute = byId("bridgeMute");
+  if (mute) mute.addEventListener("click", () => {
+    if (viewState) void sendControl("mute", viewState.muted !== true);
+  });
+  const seek = byId("bridgeSeek");
+  if (seek) seek.addEventListener("change", () => {
+    if (!viewState || !Number.isFinite(Number(viewState.duration))) return;
+    void sendControl("position", (Number(seek.value) / 1000) * Number(viewState.duration));
+  });
+  const volume = byId("bridgeVolume");
+  if (volume) volume.addEventListener("change", () => {
+    void sendControl("volume", Number(volume.value) / 100);
+  });
+  const rate = byId("bridgeRate");
+  if (rate) rate.addEventListener("change", () => {
+    void sendControl("rate", Number(rate.value));
+  });
+  const audio = byId("bridgeAudio");
+  if (audio) audio.addEventListener("change", () => {
+    void sendControl("audio", Number(audio.value));
+  });
+  const caption = byId("bridgeCaption");
+  if (caption) caption.addEventListener("change", () => {
+    void sendControl("caption", caption.value === "" ? null : Number(caption.value));
+  });
+  const quality = byId("bridgeQuality");
+  if (quality) quality.addEventListener("change", () => {
+    void sendControl("quality", Number(quality.value));
+  });
+  const ret = byId("bridgeReturn");
+  if (ret) ret.addEventListener("click", () => {
+    void sendReturnControl();
+  });
+  const back = byId("bridgeBack");
+  if (back) back.addEventListener("click", () => {
+    document.body.classList.remove("bridge-active");
+    section.hidden = true;
+  });
+
+  // Live scrub feedback while dragging, before the change event commits.
+  if (seek) seek.addEventListener("input", () => {
+    paintRange(seek);
+    const time = byId("bridgeTime");
+    if (time && viewState && Number(viewState.duration) > 0) {
+      time.textContent = fmtTime((Number(seek.value) / 1000) * Number(viewState.duration)) + " / " + fmtTime(viewState.duration);
+    }
+  });
+  if (volume) volume.addEventListener("input", () => paintRange(volume));
+
+  // Keyboard: Space play/pause, M mute, arrows seek 5s (only when no control has focus).
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (e) => {
+      if (section.hidden || !viewState || e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = e.target && e.target.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "BUTTON" || tag === "TEXTAREA") return;
+      if (e.key === " " && toggle && !toggle.disabled) { e.preventDefault(); void sendControl("pause", viewState.paused !== true); }
+      else if ((e.key === "m" || e.key === "M") && mute && !mute.disabled) { void sendControl("mute", viewState.muted !== true); }
+      else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && seek && !seek.disabled &&
+        viewState.seekable === true && Number.isFinite(Number(viewState.position))) {
+        e.preventDefault();
+        void sendControl("position", Math.max(0, Number(viewState.position) + (e.key === "ArrowRight" ? 5 : -5)));
+      }
+    });
+  }
+
+  // Picker: Enter on a focused stream or subtitle row launches.
+  for (const id of ["videos", "subs"]) {
+    const list = $(id);
+    if (list && typeof list.addEventListener === "function") {
+      list.addEventListener("keydown", (e) => {
+        const play = $("play");
+        if (e.key === "Enter" && e.target && e.target.type === "radio" && play && typeof play.click === "function") {
+          e.preventDefault();
+          play.click();
+        }
+      });
+    }
+  }
+
+  window.__empBridgeRenderView = renderView;
+  window.addEventListener("pagehide", () => {
+    try { viewPort?.disconnect(); } catch { /* already closed */ }
+    viewPort = null;
+  });
+
+  (async () => {
+    try {
+      if (!chrome.tabs || typeof chrome.tabs.query !== "function") return;
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = tabs && tabs[0];
+      if (!tab || tab.id == null) return;
+      viewTabId = tab.id;
+      const seeded = await chrome.runtime.sendMessage({ type: "getStatus", tabId: tab.id })
+        .catch(() => null);
+      if (seeded) renderView(seeded);
+      if (typeof chrome.runtime.connect !== "function") return;
+      viewPort = chrome.runtime.connect({ name: "bridge-view" });
+      if (viewPort && viewPort.onMessage && typeof viewPort.onMessage.addListener === "function") {
+        viewPort.onMessage.addListener((msg) => {
+          if (msg && msg.type === "view") renderView(msg);
+        });
+      }
+      viewPort?.postMessage({ type: "watch", tabId: tab.id });
+    } catch { /* bridge view is best-effort over the picker */ }
+  })();
 })();

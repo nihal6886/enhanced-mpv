@@ -12,6 +12,7 @@ const { mediaDisplayTitle } = require("./mpv-launcher");
 const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const { absoluteUrl, parseAttributeList, parseHls, drmInHls, drmInDash, hasSsaiAdMarkers } = require("./hls-manifest");
+const { PROBE_READ_CAP, totalBytes, mp4Boxes, initOnlyBody, isFragmentBody } = require("./plan-media");
 
 const PROBE_TIMEOUT_MS = 1500;
 // Verified-Primary Contract: one request may never block a launch longer than
@@ -19,10 +20,10 @@ const PROBE_TIMEOUT_MS = 1500;
 const VERIFY_TIMEOUT_MS = 1000;
 const RACE_BUDGET_MS = 400;
 const { raceProbes, isAudioOnlyResult, SCORE_GRACE_MS } = require("./probe-race");
+const { classifyRead, createReadBudget, budgetKeyFor, matchingChildTarget, provenChildRead } = require("./read-policy");
 const MAX_CANDIDATES = 3;
 const MAX_LADDER_RUNGS = 3;
 const PROBE_RANGE_BYTES = 1024;      // first attempt: Range bytes=0-1023
-const PROBE_READ_CAP = 4096;         // never buffer more than 4 KB per probe
 const MEDIA_PLAYLIST_CAP = 65536;    // media playlists can be large; 1 KB truncates them
 const RETRY_STATUSES = new Set([400, 403, 405, 416, 501]); // Range/HEAD blocked -> plain GET
 // 2 KB is enough for detectDisguisedMediaOffset's fake-image scan, so a signed
@@ -72,6 +73,23 @@ function headerMap(headers) {
   const out = {};
   for (const item of launchHeaders(entry).map.values()) out[item.name] = item.value;
   return out;
+}
+
+// Exact-header gate for child evidence (WP-10): the validated fetch must
+// have sent precisely the candidate's canonical headers (a probe Range is
+// the only tolerated addition, this is a media-playlist read).
+function headersExactlyMatch(candidateHeaders, sentHeaders) {
+  const want = headerMap(candidateHeaders);
+  const got = {};
+  for (const [name, value] of Object.entries(sentHeaders || {})) {
+    const key = String(name).toLowerCase();
+    if (key === "range") continue;
+    got[key] = String(value);
+  }
+  const wantEntries = Object.entries(want).map(([k, v]) => [k.toLowerCase(), String(v)]).sort();
+  const gotEntries = Object.entries(got).sort();
+  if (wantEntries.length !== gotEntries.length) return false;
+  return wantEntries.every(([k, v], i) => gotEntries[i][0] === k && gotEntries[i][1] === v);
 }
 
 // Fill a generated entry from the winning candidate without letting a stale or
@@ -194,51 +212,8 @@ function isSegmentCandidate(candidate) {
   return !(strongPlaying && PROGRESSIVE_EXT_RE.test(path));
 }
 
-function totalBytes(headers) {
-  const get = (name) => (headers && typeof headers.get === "function" ? headers.get(name) : null);
-  const range = String(get("content-range") || "").match(/\/(\d+)\s*$/);
-  if (range) return Number(range[1]);
-  const length = Number(get("content-length"));
-  return Number.isFinite(length) && length > 0 ? length : null;
-}
-
-// Minimal ISO-BMFF top-level box walk over the probe. Handles size==0 (to EOF)
-// and size==1 (64-bit largesize, common for mdat). A truncated moov is
-// inconclusive; a complete ftyp/moov with no mdat/moof is an initialization box.
-function mp4Boxes(body) {
-  const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body || "");
-  const found = { ftyp: false, moov: false, mdat: false, styp: false, moof: false, sidx: false, truncated: "" };
-  let offset = 0;
-  while (offset + 8 <= bytes.length) {
-    const size = bytes.readUInt32BE(offset);
-    const type = bytes.subarray(offset + 4, offset + 8).toString("ascii");
-    if (!/^[\x20-\x7e]{4}$/.test(type)) break;
-    if (type === "ftyp" || type === "moov" || type === "mdat" || type === "styp" || type === "moof" || type === "sidx") found[type] = true;
-    if (size === 1) { found.truncated = type; break; } // 64-bit box continues past the probe
-    if (size === 0) break;                             // box runs to EOF; type already recorded
-    if (size < 8) break;
-    if (size > bytes.length - offset) { found.truncated = type; break; }
-    offset += size;
-  }
-  return found;
-}
-
-function initOnlyBody(body, responseHeaders) {
-  const boxes = mp4Boxes(body);
-  if (boxes.mdat || boxes.moof) return false;
-  if (!boxes.ftyp && !boxes.moov) return false;
-  if (boxes.truncated === "ftyp" || boxes.truncated === "moov") return false;
-  const total = totalBytes(responseHeaders);
-  if (Number.isFinite(total) && total > PROBE_READ_CAP) return false;
-  return true;
-}
-
-// fMP4 media/index segments (styp/moof/sidx, no moov) are not standalone streams.
-function isFragmentBody(body) {
-  const boxes = mp4Boxes(body);
-  if (boxes.moov) return false;
-  return Boolean(boxes.moof || (boxes.styp && !boxes.ftyp) || (boxes.sidx && !boxes.ftyp));
-}
+// WP-24: totalBytes/mp4Boxes/initOnlyBody/isFragmentBody live in plan-media.js
+// (leaf module, re-exported below); PROBE_READ_CAP moved with them.
 
 // Never forward captured Cookie/Authorization to a different origin after a
 // redirect or when pairing audio/subtitle renditions hosted elsewhere.
@@ -350,7 +325,19 @@ async function probeCandidate(candidate, options = {}) {
   if (!isSafePlanUrl(url, { allowLoopback: options.allowLoopback === true })) return fail("unsafe URL");
   if (isInitSegmentUrl(url)) return fail("init segment");
   if (isSegmentCandidate(candidate)) return fail("media segment");
-  const fetchImpl = options.fetch || globalThis.fetch;
+  if (options.speculative === true) {
+    const cls = classifyRead(candidate, {
+      now: options.now, explicit: false, allowLoopback: options.allowLoopback === true,
+    });
+    if (cls !== "repeatable" && cls !== "captured") return fail("read policy");
+  }
+  if (options.readBudget &&
+      !options.readBudget.take(budgetKeyFor(candidate, {
+        route: options.route, qualityEpoch: options.qualityEpoch,
+      }))) {
+    return fail("read budget");
+  }
+  const fetchImpl = options.fetch || options.fetchImpl || globalThis.fetch;
   const baseHeaders = headerMap(candidate.headers);
   const manifestRequest = isManifestUrl(url);
   let lastStatus = 0;
@@ -388,6 +375,17 @@ async function probeCandidate(candidate, options = {}) {
       const initOnly = kind === "mp4" && initOnlyBody(buffer, response.headers);
       const fragment = kind === "mp4" && isFragmentBody(buffer);
       const ok = (response.status === 200 || response.status === 206) && Boolean(kind) && !drm && !initOnly && !fragment;
+      // Child evidence is consumed only after the selected playlist above
+      // validated and the fetch used the candidate's exact headers; the
+      // child URL is evidence, never a fetch source.
+      const matchedChildTarget = ok && kind === "hls" && parsed
+        ? matchingChildTarget(manifestText, effectiveUrl,
+          Number(candidate.startTime) || Number(candidate.currentTime) || 0)
+        : null;
+      const provenChild = matchedChildTarget &&
+        provenChildRead(candidate, matchedChildTarget) &&
+        headersExactlyMatch(candidate.headers, sentHeaders)
+        ? matchedChildTarget : null;
       return {
         candidate,
         ok,
@@ -398,6 +396,7 @@ async function probeCandidate(candidate, options = {}) {
         manifestText,
         headers: headersForUrl(headerMap(sentHeaders), url, effectiveUrl),
         effectiveUrl,
+        ...(provenChild ? { childTarget: provenChild } : {}),
         ...(disguisedSegment ? { disguisedSegment: true } : {}),
         ...(hasSsaiAdMarkers(manifestText) ? { ssaiAds: true } : {}),
         ttfbMs,
@@ -575,7 +574,7 @@ function manifestResultFromBody(candidate, options = {}) {
   const body = candidate && typeof candidate.manifestBody === "string" ? candidate.manifestBody : "";
   const url = candidate && candidate.url;
   const allowLoopback = options.allowLoopback === true;
-  if (!body || !isSafePlanUrl(url, { allowLoopback })) return null;
+  if (!body || Buffer.byteLength(body, "utf8") > 262144 || !isSafePlanUrl(url, { allowLoopback })) return null;
   const trimmed = body.replace(/^\uFEFF/, "").trimStart();
   const startedAt = Date.now();
   if (/^#EXTM3U/i.test(trimmed)) {
@@ -611,8 +610,8 @@ function manifestResultFromBody(candidate, options = {}) {
       completedAt: Date.now(),
     };
   }
-  if (/^<MPD\b/i.test(trimmed)) {
-    const drm = /<ContentProtection\b/i.test(body);
+  if (/<MPD[\s/>]/i.test(trimmed.slice(0, 1024))) {
+    const drm = drmInDash(body);
     if (drm) {
       return {
         candidate,
@@ -725,7 +724,7 @@ function pickVariant(variants, currentHeight, maxHeight) {
 async function readHlsMediaEvidence(url, headers, options, deadline = Date.now() + PROBE_TIMEOUT_MS) {
   const allowLoopback = options.allowLoopback === true;
   if (!isSafePlanUrl(url, { allowLoopback })) return null;
-  const fetchImpl = options.fetch || globalThis.fetch;
+  const fetchImpl = options.fetch || options.fetchImpl || globalThis.fetch;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const remaining = deadline - Date.now();
     if (remaining <= 0 || (attempt > 0 && remaining < 50)) return null;
@@ -1305,13 +1304,34 @@ function sweepSynthesizedMasters(options = {}) {
   return removed;
 }
 
-// No real master playlist exists, but the capture carries a video media
-// playlist plus split audio / WebVTT subtitle tracks. HLS has no other way to
-// bind those renditions to one stream, so write a small master into the OS temp
-// dir. `manifestText` is the body verifyCandidate already fetched: writing the
-// local file never makes a second HTTP request. Returns null (and leaves the
-// ladder untouched) when a real master is present or there is nothing to pair.
-function synthesizeMaster(entry, intent = {}, options = {}) {
+function relayShapedLoopback(raw) {
+  try {
+    const parsed = new URL(raw);
+    return (parsed.hostname === "127.0.0.1" || parsed.hostname === "::1" || parsed.hostname === "localhost") &&
+      /^\/[0-9a-f]{16,}\//i.test(parsed.pathname);
+  } catch { return false; }
+}
+
+function hasSensitiveHeaderNames(headers) {
+  return Boolean(headers && typeof headers === "object" && Object.keys(headers)
+    .some((name) => /^(?:cookie|authorization|proxy-authorization)$/i.test(String(name))));
+}
+
+// Nonpublic child material must never be written to a disk master: relay
+// endpoints and credentialed headers route through the memory master.
+function isSensitiveMasterMaterial(entry, childUrls) {
+  if (hasSensitiveHeaderNames(entry && entry.headers)) return true;
+  if (entry && Array.isArray(entry.audioFiles) &&
+      entry.audioFiles.some((audio) => hasSensitiveHeaderNames(audio && audio.headers))) return true;
+  if (entry && Array.isArray(entry.subs) &&
+      entry.subs.some((sub) => hasSensitiveHeaderNames(sub && sub.headers))) return true;
+  return (childUrls || []).some(relayShapedLoopback);
+}
+
+// Pure render (WP-11): builds the master text and host-private spec without
+// touching the filesystem. Returns null when a real master is present or
+// there is nothing to pair.
+function renderMaster(entry, intent = {}, options = {}) {
   if (!entry || !entry.url || !isSafeUrl(entry.url)) return null;
   const entryKind = String(entry.kind || "").toLowerCase();
   if (entryKind === "hls-master" || entryKind === "hls-synthesized") return null;
@@ -1362,17 +1382,13 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   const streamAttrs = ["BANDWIDTH=" + bandwidth];
   if (audio.length) streamAttrs.push('AUDIO="aud"');
   if (subtitleRenditions.length) streamAttrs.push('SUBTITLES="subs"');
+  const videoLine = lines.length + 1;
   lines.push("#EXT-X-STREAM-INF:" + streamAttrs.join(","), videoUri, "");
 
-  const localPath = synthesizedMasterPath();
-  try {
-    fs.writeFileSync(localPath, lines.join("\n"), "utf8");
-  } catch {
-    return null;
-  }
-  const ttlMs = Number.isFinite(Number(options.synthesizedMasterTtlMs))
-    ? Number(options.synthesizedMasterTtlMs) : SYNTHESIZED_MASTER_TTL_MS;
-  scheduleSynthesizedMasterCleanup(localPath, ttlMs);
+  const children = [videoUri, ...audio.map((item) => item.url),
+    ...subtitleRenditions.map((item) => item.url)];
+  const sensitive = options.memoryMaster === true ||
+    isSensitiveMasterMaterial(entry, children);
   // The winning video candidate is the authority for the request headers that
   // authenticate its own playlist. Copy them onto the generated master even if
   // the entry that reached synthesis carried none, so index.js can promote
@@ -1380,10 +1396,11 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
   const fallbackHeaders = options.headers || headerFallbackForEntry(entry, intent);
   const title = mediaDisplayTitle(entry.title) || mediaDisplayTitle(intent.title);
   return {
+    lines,
+    videoLine,
+    children,
+    sensitive,
     ...(title ? { title } : {}),
-    url: localPath,
-    localPath,
-    kind: "hls-synthesized",
     sourceUrl: entry.sourceUrl || entry.url,
     effectiveUrl: entry.url,
     headers: mergeRequestHeaders(entry.headers, fallbackHeaders),
@@ -1399,7 +1416,7 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
     })),
     // Raw sidecars stay here for sub-add; only .m3u8 renditions are embedded.
     subs: sidecars,
-    // What the written master actually embedded. The host trusts the kind alone
+    // What the rendered master actually embeds. The host trusts the kind alone
     // only when this list is non-empty; a video-only master must still be
     // repaired over IPC instead of launching silent.
     embeddedAudioUrls: audio.map((item) => item.url),
@@ -1407,6 +1424,40 @@ function synthesizeMaster(entry, intent = {}, options = {}) {
     // The wrapped playlist still carries SSAI ad segments; the relay rewrite is
     // what strips them once this master is routed through it.
     ...(hasSsaiAdMarkers(manifestText) ? { ssaiAds: true } : {}),
+  };
+}
+
+// Publication (WP-11): sensitive or explicitly memory-routed synthesis
+// returns a host-private masterSpec with no filesystem write at all; clean
+// legacy fixtures keep the tmpdir file shape and TTL cleanup.
+function synthesizeMaster(entry, intent = {}, options = {}) {
+  const rendered = renderMaster(entry, intent, options);
+  if (!rendered) return null;
+  const { lines, videoLine, children, sensitive, ...fields } = rendered;
+  if (sensitive) {
+    return {
+      ...fields,
+      url: null,
+      localPath: null,
+      kind: "hls-synthesized",
+      sensitiveMaster: true,
+      masterSpec: { lines, videoLine, children, sensitive: true },
+    };
+  }
+  const localPath = synthesizedMasterPath();
+  try {
+    fs.writeFileSync(localPath, lines.join("\n"), "utf8");
+  } catch {
+    return null;
+  }
+  const ttlMs = Number.isFinite(Number(options.synthesizedMasterTtlMs))
+    ? Number(options.synthesizedMasterTtlMs) : SYNTHESIZED_MASTER_TTL_MS;
+  scheduleSynthesizedMasterCleanup(localPath, ttlMs);
+  return {
+    ...fields,
+    url: localPath,
+    localPath,
+    kind: "hls-synthesized",
   };
 }
 
@@ -1570,25 +1621,93 @@ function applyOriginStrategy(entries, strategy, intent, options = {}) {
 // Signed manifests are verified by default: verifyCandidate fetches the
 // playlist once and proves its first segment with a 2 KB ranged read, so mpv
 // is never the first client to touch a token whose state is unknown.
+// WP-09: a fresh, audible, exact-owner candidate with browser evidence may
+// skip the probe race entirely. Evidence is a hint only — every other gate
+// (DRM, preview, height, epoch, audio language) still applies, and a silent
+// rung never bypasses: it loses to a later audible master.
+function pickReady(intent, prefs = {}) {
+  const candidates = Array.isArray(intent?.candidates) ? intent.candidates : [];
+  for (let index = 0; index < candidates.length; index++) {
+    const c = candidates[index];
+    const ev = c?.evidence;
+    if (!c || !ev || typeof ev !== "object") continue;
+    const ageMs = Number(ev.ageMs);
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > 2000) continue;
+    if (ev.status !== 200 && ev.status !== 206) continue;
+    if (prefs.qualityEpoch != null && ev.qualityEpoch !== prefs.qualityEpoch) continue;
+    if (c.drm === true) continue;
+    const maxHeight = Number(prefs.maxHeight) || 0;
+    if (maxHeight && Number(c.height) > maxHeight) continue;
+    const wantedLanguage = prefs.selectedAudioTrack?.language;
+    if (wantedLanguage && c.audioLanguage &&
+        String(c.audioLanguage).toLowerCase() !== String(wantedLanguage).toLowerCase()) continue;
+    const paired = ev.paired === true || Boolean(c.audioUrl);
+    const kind = String(c.kind || "");
+    const muxed = c.hasAudio === true || c.isMuxedMaster === true ||
+      /^(mp4|webm|mov|mkv|progressive)$/i.test(kind) ||
+      (kind === "hls-master" && ev.paired === true);
+    if (!paired && !muxed) continue;
+    const reason = paired && !muxed ? "paired" : /hls|m3u8/i.test(kind) ? "manifest" : "direct";
+    return { index, reason };
+  }
+  return null;
+}
+
 async function buildPlan(intent = {}, prefs = {}, options = {}) {
+  const ownBudget = !options.readBudget;
+  const budget = options.readBudget || createReadBudget(options.now);
+  const innerOptions = ownBudget ? { ...options, readBudget: budget } : options;
+  try {
+    return await buildPlanInner(intent, prefs, innerOptions);
+  } finally {
+    if (ownBudget) budget.close();
+  }
+}
+
+async function buildPlanInner(intent = {}, prefs = {}, options = {}) {
   // Prepared results (fresh prepare-cache entries) replace the probe race; they
   // are not a separate plan. Everything below builds the ladder identically.
   const prepared = Array.isArray(options.prepared) ? options.prepared.filter(Boolean) : [];
   const candidates = Array.isArray(intent.candidates) ? intent.candidates : [];
-  const browserManifest = prepared.length === 0 && typeof options.probe !== "function" &&
+  const browserManifest = typeof options.probe !== "function" &&
     candidates[0] && candidates[0].manifestBody
     ? manifestResultFromBody(candidates[0], options)
     : null;
-  const skipSignedProbe = prepared.length === 0 && !browserManifest &&
+  // A complete current browser capture defeats mismatched prepared metadata.
+  const usePrepared = prepared.length > 0 &&
+    !(browserManifest?.ok && prepared[0]?.candidate?.url !== candidates[0]?.url);
+  const skipSignedProbe = !usePrepared && !browserManifest &&
     (options.verifiedPrimary === false || options.verifySegmentFetch === false) &&
     isSignedManifestCandidate(candidates[0]);
-  const skipLiveDirectProbe = prepared.length === 0 && !browserManifest &&
+  const skipLiveDirectProbe = !usePrepared && !browserManifest &&
     options.verifiedPrimary !== false && isLiveDirectCandidate(candidates[0]);
   // A captured manifest proves that rung only. Verify the other captured
   // split-video rungs in the same bounded race, leaving audio for pairing.
   const probePool = browserManifest ? candidates.filter((candidate) => candidate === candidates[0] ||
     (!isAudioOnlyCandidate(candidate) && (candidate.manifestBody || candidate.kind === "hls-video-only"))) : candidates;
-  const race = prepared.length
+  const readyPick = prepared.length === 0 && !browserManifest
+    ? pickReady(intent, {
+      qualityEpoch: prefs.qualityEpoch,
+      maxHeight: prefs.maxHeight,
+      selectedAudioTrack: options.selectedAudioTrack,
+    }) : null;
+  const readyResult = readyPick ? {
+    candidate: candidates[readyPick.index],
+    ok: true,
+    reason: "playable",
+    status: candidates[readyPick.index].evidence.status,
+    kind: candidates[readyPick.index].kind,
+    parsed: null,
+    manifestText: "",
+    headers: headerMap(candidates[readyPick.index].headers),
+    effectiveUrl: candidates[readyPick.index].url,
+    evidenceReady: true,
+    elapsedMs: 0,
+    completedAt: Date.now(),
+  } : null;
+  const race = readyResult
+    ? { results: [readyResult], winner: readyResult, elapsedMs: 0 }
+    : usePrepared
     ? { results: prepared.slice(), winner: prepared[0] }
     : browserManifest && probePool.length === 1
       ? { results: [browserManifest], winner: browserManifest.ok ? browserManifest : null, elapsedMs: 0 }
@@ -1627,7 +1746,8 @@ async function buildPlan(intent = {}, prefs = {}, options = {}) {
   if (!winner) return failPlan();
   const ordered = orderLadder(winner, playable);
   const variantReads = { verified: new Map(), pending: new Map() };
-  if (!options.probe && (!options.fetchImpl || options.fetchImpl === (options.fetch || globalThis.fetch))) {
+  if (!options.probe && (!options.fetchImpl || options.fetchImpl === (options.fetch || globalThis.fetch)) &&
+      !(options.readBudget && options.readBudget.left() <= 0)) {
     for (const result of ordered) {
       const fetched = result.fetchedVariant;
       if (!result.segmentVerified || !reusableVariant(fetched?.parsed) || previewGate(fetched, intent) ||
@@ -1809,8 +1929,11 @@ module.exports = {
   isSignedManifestCandidate,
   isSignedManifestCandidateUrl,
   isSegmentUrl,
+  PROBE_READ_CAP,
+  totalBytes,
   mp4Boxes,
   initOnlyBody,
+  isFragmentBody,
   parseAttributeList,
   parseHls,
   firstMediaSegmentUrl,
@@ -1826,8 +1949,10 @@ module.exports = {
   previewGate,
   readHlsMedia,
   synthesizeMaster,
+  renderMaster,
   sweepSynthesizedMasters,
   buildPlan,
+  pickReady,
   manifestResultFromBody,
   headersForUrl,
   pickAudioRendition,

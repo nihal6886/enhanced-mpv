@@ -56,7 +56,7 @@ jobs:
           }
           if (-not $iscc) { throw "ISCC.exe was not found." }
 
-          & $iscc "/DExtId=${{ steps.meta.outputs.ext_id }}" "/DAppVersion=${{ steps.meta.outputs.version }}" "installer\setup.iss"
+          & $iscc "/DExtId=${{ steps.meta.outputs.ext_id }}" "/DMyAppVersion=${{ steps.meta.outputs.version }}" "installer\setup.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC exited with code $LASTEXITCODE" }
 
       - name: Check the 20 MB budget

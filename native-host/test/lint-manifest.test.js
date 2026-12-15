@@ -47,6 +47,21 @@ test("lint-manifest generates missing extension icons on a clean checkout", () =
   }
 });
 
+test("Firefox background scripts match the Chromium helper graph (WP-25)", () => {
+  const pkg = require("../../scripts/package-extension");
+  const source = JSON.parse(fs.readFileSync(
+    path.join(__dirname, "..", "..", "browser-extension", "manifest.json"), "utf8"));
+  // The shipped manifest carries no Firefox-only field; the build adds it.
+  assert.equal(source.background.scripts, undefined);
+  assert.equal(source.background.service_worker, "background.js");
+  const firefox = pkg.copyManifest("firefox");
+  assert.deepEqual(firefox.background.scripts, pkg.backgroundFiles());
+  for (const rel of firefox.background.scripts) {
+    assert.equal(fs.existsSync(path.join(
+      __dirname, "..", "..", "browser-extension", rel)), true, rel + " must exist");
+  }
+});
+
 test("lint-manifest names the missing generated asset and the fix", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "empv-lint-fail-"));
   try {

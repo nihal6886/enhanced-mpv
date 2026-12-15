@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.9.0 — 2026-12-15
+
+### Added
+
+- **Negotiated bridge sessions (v2), opt-in:** With `extension.bridgeV2` set to `true`, each native port negotiates one versioned session (hello with feature replies, one claimed plan, multiplexed replies with a 16-request cap). The host advertises milestone traces, a checked MSE relay lease with append-flow control, readiness gating on position/motion/required audio, a continuous observed-state mirror, acknowledged transport and track controls, an in-memory resolver lease, an optional primed idle player, failover/disconnect state transfer, and the reversible `return2` browser-return transaction. Capability checks gate every feature; negotiated sessions are **off by default** (`BRIDGE_V2_DEFAULT = false` for 1.9.0), an old host keeps working through the original launch path, and a failed negotiated mutation is never replayed on it. Default promotion is deferred to a future qualification decision (see below).
+- **Popup playback controls:** While a negotiated session plays, the popup shows live seek/pause/rate/volume/mute and audio/caption/quality controls plus browser return (with an explicit Resume here state after an uncertain return), fed by the host mirror and disabled when stale.
+- **Whole-transaction fault fixtures:** `scripts/live/bridge-roundtrip.js` exercises sixteen routes (direct, WebM, DASH, protected, deep HLS resume, split, iframe, shadow, MSE, pressure, expiry, caption, failover, return, lost-ack, cancel) through the complete worker, framed host entry and a real mpv, counting opens by category with zero leaked resources per route.
+
+### Changed & Fixed
+
+- **Module boundaries:** Shared helpers ship as ordered modules in both browser packages (launch status, plan media, relay playlist, launch events), and `node scripts/live/stage-check.js` verifies the staged module graph, stable IDs and required Lua scripts before release.
+- **Trace privacy:** The persisted last-launch summary is five fields (`at`, `tabId`, `ok`, `code`, `stage`); the copyable command stays in worker memory for 60 seconds; traces and logs carry fixed stage/code vocabularies with URL queries, header values and relay paths stripped.
+- **Release qualification (partial, promotion deferred):** `scripts/live/bridge-bench.js` now reports paired host/worker cold, repeat and primed cells with nearest-rank p50/p95 summaries, and `docs/playback-verification.md` records the partial matrix from this cycle (builder partial run plus the independent QA 5-trial cells). The 30-eligible-trial qualification matrix, independent host-stage timings, verified priming evidence and repeat-session retention are deferred to a future promotion decision, so 1.9.0 ships negotiated sessions opt-in only. Physical-display and installed-browser evidence remains needs maintainer.
+
 ## 1.8.0 — 2026-12-13
 
 ### Added

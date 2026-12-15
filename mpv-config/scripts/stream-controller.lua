@@ -698,6 +698,34 @@ if ladder_mode then
     if os.getenv("ENHANCED_MPV_HANDOFF") == "1" then
       require("playback-handoff").start(mp, emit_host_event)
     end
+    -- WP-16: the readiness sampler answers the host's enhanced-mpv-ready
+    -- arm. A missing module simply never arms, and the host cancels the cut.
+    if os.getenv("ENHANCED_MPV_READY_V2") == "1" then
+      local ok_ready, ready_module = pcall(require, "bridge-ready")
+      if ok_ready and ready_module then
+        ready_module.new(mp, emit_host_event)
+      else
+        msg.error("stream-controller: script-modules/bridge-ready.lua missing")
+      end
+    end
+    -- WP-17: accept the host's prime arm exactly once while idle with an
+    -- empty playlist. Held state applies before the first start-file, the
+    -- ack goes out as prime-armed, and no startup UI or reveal fires.
+    if os.getenv("ENHANCED_MPV_PRIME") == "1" then
+      local prime_armed = false
+      mp.register_script_message("enhanced-mpv-arm", function(json)
+        if prime_armed then return end
+        if (mp.get_property_number("playlist-count") or 0) > 0 then return end
+        local ok, data = pcall(utils.parse_json, json)
+        if not ok or type(data) ~= "table" or data.held ~= true then return end
+        prime_armed = true
+        local rate = tonumber(data.rate)
+        if rate and rate > 0 and rate <= 16 then
+          mp.set_property_number("speed", rate)
+        end
+        emit_host_event("prime-armed", { epoch = tonumber(data.epoch) or 1 })
+      end)
+    end
 
     mp.observe_property("time-pos", "number", function(_, value)
       core.on_position(value)
@@ -760,6 +788,10 @@ if ladder_mode then
     -- Set once a repair has been issued, so the pairing is toast(info) ->
     -- toast(success) only when the samplerate really appears.
     local repair_toast_pending = false
+    -- WP-16: while the host's own split-audio add is pending (announced by
+    -- planned-audio), Lua repair stays suppressed until the samplerate
+    -- readback proves the track or 2500 ms pass, so audio is never added twice.
+    local host_audio_suppress_until = nil
 
     -- Live streams report no duration, so a lagging reader silently falls
     -- further behind the edge. A tiny speed-up catches up without an audible
@@ -848,6 +880,7 @@ if ladder_mode then
 
     local function health_tick()
       local input = health_input()
+      if (input.audio_samplerate or 0) > 0 then host_audio_suppress_until = nil end
       if repair_toast_pending and (input.audio_samplerate or 0) > 0 then
         repair_toast_pending = false
         notify_toast("success", "Audio attached", 1.6)
@@ -874,7 +907,11 @@ if ladder_mode then
         return
       end
       local ev = core.on_health_tick(input, mp.get_time())
-      if ev and ev.event == "repair-audio" then
+      local suppress_repair = ev and ev.event == "repair-audio"
+        and host_audio_suppress_until ~= nil
+        and mp.get_time() < host_audio_suppress_until
+        and (input.audio_samplerate or 0) <= 0
+      if ev and ev.event == "repair-audio" and not suppress_repair then
         local audio_url = audio_watch_url()
         if audio_url and audio_url ~= "" then
           local ok = pcall(mp.commandv, "audio-add", audio_url, "select")
@@ -884,7 +921,7 @@ if ladder_mode then
         else
           msg.warn("stream-controller: no paired audio URL to repair with")
         end
-      elseif ev then
+      elseif ev and not suppress_repair then
         emit_host_event(ev.event, ev)
         update_loading_screen("TRYING BACKUP SOURCE")
         notify_testing(ev.to + 1, input.playlist_count)
@@ -924,6 +961,7 @@ if ladder_mode then
       local announced = tostring(url or "")
       if announced == "" then return end
       state.planned_audio_url = announced
+      host_audio_suppress_until = mp.get_time() + 2.5
       if not health_timer and core.first_frame and not core.watch_done then
         start_health_timer()
       end

@@ -61,6 +61,9 @@ async function readBrowserSubtitle(src, match = {}) {
     if (body.length > "WEBVTT\n\n".length) return body;
   }
   if (match.playerSrc) return "";
+  // Cues-only (WP-15 V2): return the living track cues above or nothing —
+  // never fetch the track URL on this path.
+  if (match.cuesOnly) return "";
   // Native fetch may have a different session. Read only an actual track
   // element or an object URL belonging to this origin, subject to browser CORS.
   if (!el && (!blob || new URL(src).origin !== location.origin)) return "";
@@ -88,19 +91,21 @@ async function readBrowserSubtitle(src, match = {}) {
   } catch { return ""; }
 }
 
-async function browserSubtitleCues(tabId, sub) {
+async function browserSubtitleCues(tabId, sub, options = {}) {
   if (!Number.isInteger(tabId)) return "";
   const read = async (target) => {
     try {
       const results = await chrome.scripting.executeScript({ target, args: [sub.url, {
         owned: Boolean(target.frameIds), playerSrc: sub.playerSrc || "", language: sub.language || "", label: sub.label || "",
+        cuesOnly: options.cuesOnly === true,
       }], func: readBrowserSubtitle });
       return results.find((item) => item.result)?.result || "";
     } catch { return ""; }
   };
   if (Number.isInteger(sub.frameId)) {
-    const cues = await read({ tabId, frameIds: [sub.frameId] });
-    if (cues || sub.playerSrc || !sub.selected || !sub.url.startsWith("blob:")) return cues;
+    // An owned track is read only from its own frame: a missing cue there
+    // never borrows another frame's track.
+    return read({ tabId, frameIds: [sub.frameId] });
   }
   return read({ tabId, allFrames: true });
 }

@@ -56,6 +56,7 @@ function loadBackground() {
   const scorerFile = path.join(__dirname, "..", "..", "browser-extension", "shared", "stream-score.js");
   const bgFile = path.join(__dirname, "..", "..", "browser-extension", "background.js");
   vm.runInContext(fs.readFileSync(scorerFile, "utf8"), sandbox, { filename: "stream-score.js" });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "..", "browser-extension", "shared", "launch-status.js"), "utf8"), sandbox, { filename: "launch-status.js" });
   vm.runInContext(fs.readFileSync(bgFile, "utf8"), sandbox, { filename: "background.js" });
   return { bg: sandbox, listeners };
 }

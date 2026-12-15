@@ -4,7 +4,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createAudioRelays } = require("../audio-relays");
 const { createRelayWindow } = require("../relay-window");
-const { createHandoffSession } = require("../handoff-session");
+const { createHandoffSession, ALIGNING_TIMEOUT_MS } = require("../handoff-session");
+const { sanitizeEvent } = require("../protocol");
 const { rewriteManifestUrls, fetchSegmentsConcurrently } = require("../stream-relay");
 const { raceProbes } = require("../probe-race");
 
@@ -47,6 +48,52 @@ test("launch controls accept only ordered commits, returns and refusal rollback"
   assert.ok(await session.control({ op: "cancel" }));
   session.cancel();
   assert.equal(killed, 1);
+});
+
+test("the handoff aligning deadline outlives the 8500 ms extraction budget", () => {
+  assert.equal(ALIGNING_TIMEOUT_MS, 12000);
+  assert.ok(ALIGNING_TIMEOUT_MS > 8500, "the host aligning watchdog must outlive the extraction join");
+  const delays = [];
+  const timers = new Map();
+  let nextTimer = 0;
+  const clock = {
+    now: () => 0,
+    setTimeout: (fn, ms) => { delays.push(ms); const id = ++nextTimer; timers.set(id, fn); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+  };
+  const session = createHandoffSession(async () => null, () => {}, { clock });
+  try {
+    assert.ok(delays.includes(ALIGNING_TIMEOUT_MS),
+      "session creation arms the aligning deadline, got " + delays.join(","));
+  } finally {
+    session.close();
+  }
+  assert.equal(timers.size, 0, "close clears the aligning timer");
+});
+
+test("termination attribution survives sanitization without secrets", () => {
+  const clean = sanitizeEvent({
+    event: "ended", code: 0, cause: "eof", launchId: "planned-1-2",
+    termination: {
+      exitCode: 2, signal: "SIGTERM", elapsedMs: 123, initiator: "host-idle-quit",
+      rungReason: "http-error", url: "https://cdn.example.test/secret?token=SECRETTOKEN123",
+    },
+  });
+  assert.deepEqual(clean.termination, {
+    exitCode: 2, signal: "SIGTERM", elapsedMs: 123, initiator: "host-idle-quit", rungReason: "http-error",
+  });
+  const dirty = sanitizeEvent({
+    event: "failed", reason: "x", code: "PLAN_NO_FRAME", launchId: "planned-1-3",
+    termination: {
+      exitCode: "https://cdn.example.test/secret", signal: "https://cdn.example.test/secret",
+      elapsedMs: -5, initiator: "https://cdn.example.test/secret", rungReason: "https://cdn.example.test/secret",
+    },
+  });
+  assert.equal(JSON.stringify(dirty).includes("SECRETTOKEN123"), false);
+  assert.equal(JSON.stringify(dirty).includes("cdn.example.test"), false);
+  assert.deepEqual(dirty.termination, {
+    exitCode: null, signal: null, elapsedMs: null, initiator: "mpv", rungReason: "other",
+  });
 });
 
 test("audio listeners coalesce identical headers, preserve order and close late sockets once", async () => {

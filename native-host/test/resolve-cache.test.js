@@ -11,6 +11,9 @@ const {
   EXTRACTOR_FAILURE_TTL_MS,
   EXTRACTOR_FAILURES_FILE,
   IN_FLIGHT_WAIT_MS,
+  PREWARM_GENERIC_JOIN_MS,
+  PREWARM_YOUTUBE_JOIN_MS,
+  prewarmJoinMs,
   DEFAULT_YTDL_EXTRACTOR_ARGS,
   defaultCacheDir,
   sanitizeVideoId,
@@ -434,6 +437,90 @@ describe("resolve-cache disk persistence, locking, and launch resolution", () =>
     // A click during an active background prewarm may only wait briefly before
     // falling back to a fresh resolve instead of stalling for many seconds.
     assert.equal(IN_FLIGHT_WAIT_MS, 1500);
+  });
+
+  it("gives YouTube prewarm joins 8500 ms and generic joins 2000 ms", () => {
+    assert.equal(PREWARM_YOUTUBE_JOIN_MS, 8500);
+    assert.equal(PREWARM_GENERIC_JOIN_MS, 2000);
+    assert.equal(prewarmJoinMs("https://www.youtube.com/watch?v=jNQXAC9IVRw"), 8500);
+    assert.equal(prewarmJoinMs("https://youtu.be/jNQXAC9IVRw"), 8500);
+    assert.equal(prewarmJoinMs("https://vimeo.com/123456"), 2000);
+  });
+
+  it("joins a five-second YouTube extraction within the 8500 ms budget", { timeout: 15000 }, async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+    const key = prewarmKey(pageUrl);
+    acquireLock(key, { state: "running", pid: process.pid, startedAt: Date.now() }, { cacheDir });
+    const startedAt = Date.now();
+    const joined = waitForPrewarmEntry(pageUrl, { cacheDir, inFlightWaitMs: PREWARM_YOUTUBE_JOIN_MS });
+    const writer = setTimeout(() => {
+      writeEntry(key, { videoUrl: "https://cdn.test/youtube-five-second.mp4" }, { cacheDir });
+      releaseLock(key, { cacheDir });
+    }, 5000);
+    try {
+      const entry = await joined;
+      assert.equal(entry && entry.videoUrl, "https://cdn.test/youtube-five-second.mp4");
+      const elapsed = Date.now() - startedAt;
+      assert.ok(elapsed >= 4900 && elapsed < 8500, "joined at " + elapsed + " ms");
+    } finally {
+      clearTimeout(writer);
+      releaseLock(key, { cacheDir });
+    }
+  });
+
+  it("starts exactly one worker for concurrent cold prewarm calls", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=coldMiss1ID";
+    let spawnCalls = 0;
+    const spawn = () => { spawnCalls += 1; return { pid: 9100 + spawnCalls, unref() {} }; };
+    const results = await Promise.all([
+      prewarm(pageUrl, { cacheDir, spawn }),
+      prewarm(pageUrl, { cacheDir, spawn }),
+      prewarm(pageUrl, { cacheDir, spawn }),
+    ]);
+    assert.equal(spawnCalls, 1, "concurrent cold clicks share one extraction worker");
+    assert.equal(results.filter((result) => result.started).length, 1);
+    assert.equal(results.filter((result) => result.deduped).length, 2);
+  });
+
+  it("stays bounded when an extraction outlives the join budget", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=slowExtract";
+    const key = prewarmKey(pageUrl);
+    acquireLock(key, { state: "running", pid: process.pid, startedAt: Date.now() }, { cacheDir });
+    try {
+      const startedAt = Date.now();
+      const entry = await waitForPrewarmEntry(pageUrl, { cacheDir, inFlightWaitMs: 600 });
+      const elapsed = Date.now() - startedAt;
+      assert.equal(entry, null);
+      assert.ok(elapsed >= 600 && elapsed < 2000, "returned after the bounded budget at " + elapsed + " ms");
+      assert.equal(hasActiveLock(key, { cacheDir }), true, "the slow worker keeps its lock");
+    } finally {
+      releaseLock(key, { cacheDir });
+    }
+  });
+
+  it("returns promptly from a prewarm join when the launch is cancelled", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=cancelJoin1";
+    const key = prewarmKey(pageUrl);
+    acquireLock(key, { state: "running", pid: process.pid, startedAt: Date.now() }, { cacheDir });
+    const controller = new AbortController();
+    const writer = setTimeout(() => {
+      writeEntry(key, { videoUrl: "https://cdn.test/too-late.mp4" }, { cacheDir });
+      releaseLock(key, { cacheDir });
+    }, 2000);
+    try {
+      const startedAt = Date.now();
+      const joined = waitForPrewarmEntry(pageUrl, {
+        cacheDir, inFlightWaitMs: PREWARM_YOUTUBE_JOIN_MS, signal: controller.signal,
+      });
+      setTimeout(() => controller.abort(), 100);
+      const entry = await joined;
+      const elapsed = Date.now() - startedAt;
+      assert.equal(entry, null, "a cancelled join must not deliver the late entry");
+      assert.ok(elapsed < 1000, "cancelled join returned at " + elapsed + " ms");
+    } finally {
+      clearTimeout(writer);
+      releaseLock(key, { cacheDir });
+    }
   });
 
   it("builds extractor fallback order, skips failed entries for 1 hour, and retries on failure", async () => {

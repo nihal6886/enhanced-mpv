@@ -2,9 +2,9 @@
 
 <img src="docs/media/hero.svg" alt="Enhanced MPV: click a video in your browser and it plays in mpv with a real UI, auto subtitles, and stream failover" width="100%" />
 
-[![Version](https://img.shields.io/badge/version-1.8.0-B6E548?style=flat-square&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.9.0-B6E548?style=flat-square&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/nihal6886/enhanced-mpv/ci.yml?branch=main&style=flat-square&label=CI&labelColor=141514)](https://github.com/nihal6886/enhanced-mpv/actions/workflows/ci.yml)
-![Tests](https://img.shields.io/badge/tests-901%20passing-B6E548?style=flat-square&labelColor=141514)
+![Tests](https://img.shields.io/badge/tests-1,111%20passing-B6E548?style=flat-square&labelColor=141514)
 ![Runtime deps](https://img.shields.io/badge/runtime%20deps-0-56CBEF?style=flat-square&labelColor=141514)
 [![License: MIT](https://img.shields.io/badge/license-MIT-EFF3F3?style=flat-square&labelColor=141514)](LICENSE)
 ![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-EFF3F3?style=flat-square&labelColor=141514)
@@ -123,7 +123,7 @@ Good to know:
 
 <img src="docs/images/playback-flow.svg" alt="Play requests browser takeover. A planned launch selects streams and loads the titled playlist in mpv. Queue leaves the tab playing." width="100%" />
 
-| **901** | **0** | **3 + 2** | **400 ms** | **5** |
+| **1,111** | **0** | **3 + 2** | **400 ms** | **5** |
 |:---:|:---:|:---:|:---:|:---:|
 | automated tests | runtime npm dependencies | max video and audio probe slots | default split-audio probe grace | browsers (Firefox is experimental) |
 
@@ -138,6 +138,28 @@ Good to know:
 
 Streams are scored against what the tab is actually playing, gated for DRM, ads, segments and expired signed URLs, then probed before they get a vote. The full gates, weights and sequence diagrams are on the [Architecture and Routing](https://github.com/nihal6886/enhanced-mpv/wiki/Architecture-and-Routing) wiki page.
 
+### Negotiated sessions (bridge v2)
+
+Bridge V2 is **opt-in** in 1.9.0 (`BRIDGE_V2_DEFAULT = false`). There is no Options toggle in this release. To enable V2, open the Enhanced MPV Options page, open DevTools for that page, and run this in the Console. It sets `extension.bridgeV2 = true` in the browser's synced extension settings and preserves your other settings.
+
+```js
+{
+  const { extension = {} } = await chrome.storage.sync.get("extension");
+  extension.bridgeV2 = true;
+  await chrome.storage.sync.set({ extension });
+}
+```
+
+The setting applies to the next launch. **To roll back**, run the same block with `extension.bridgeV2 = false;`. This setting lives in the extension, separate from the native host's `config.json`.
+
+When enabled, each launch first tries one versioned native session: the extension says hello and the host answers with the features it supports (launch events and milestone traces, checked MSE relay transport and append flow control, readiness gating, continuous player-state mirroring, acknowledged pause/seek/rate/volume/mute and audio/caption/quality controls, an in-memory resolver lease for extractor pages, an optional primed idle player, and the reversible browser return). Exactly one plan may claim a negotiated port; a second claim is refused.
+
+V1 is the default launch path in 1.9.0. The extension uses it when the setting is off or absent, or when an older host cannot negotiate V2. If a negotiated control, track switch or return fails, the extension reports the failure without retrying the action through V1.
+
+Permissions, briefly: `nativeMessaging` talks to the installed host; `webRequest` observes media responses so signed playlist URLs and their headers can be captured; `scripting` plus the content scripts read the playing element in its exact frame (including closed shadow roots and subframes); `tabs`/`activeTab` identify the launching tab; `cookies` is read only for the play origin, scoped per candidate, and cookie values are never written to disk or logs; `storage` keeps settings and a five-field last-launch summary (`at`, `tabId`, `ok`, `code`, `stage` — no URLs, headers or media); the copyable launch command lives only in worker memory for 60 seconds. Trace and log output use fixed stage/code vocabularies and strip URL query strings, header values and relay paths.
+
+While a negotiated session is playing, the popup section replaces the picker with live controls (seek, pause, rate, volume, mute, audio/caption/quality, return) fed by the host state mirror; <kbd>Alt</kbd>+<kbd>M</kbd> launches the active video and <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> returns playback to the browser element.
+
 ## Measured vs. unverified
 
 Measurements come from repository verification runs. Host playback events and physical screen presentation have different timing boundaries, so the two lists stay separate.
@@ -148,6 +170,9 @@ Measurements come from repository verification runs. Host playback events and ph
 | Loader cost of about 0.2 ms mean per tick | **Measured** in a historical instrumented run with null output, excludes GPU work ([phase 6](docs/phase6-loader.md)) |
 | Duplicate split-HLS variant reads dropped from two to one. Host first-frame medians were 468 ms before and 476 ms after, five local runs per revision | **Measured** offline comparison at 64c871b |
 | Warm YouTube click on a pre-resolved entry (first frame, Brave on Windows) | **Measured** in live runs: 595, 598, 640 and 1100 ms, against 8923 ms for the same page on a cold ladder |
+| Bridge v2 (opt-in) worker reveal on local fixtures, headless null-output proxy | **Measured, partial** in the 1.9.0 qualification run: QA 5-trial p95 573 ms (HLS cold), 438 ms (HLS repeat), 516 ms (HLS primed); builder partial 30-trial primed p95 256 ms (direct), 435 ms (HLS), 350 ms (split). Full table, failures and missing fields in [`docs/playback-verification.md`](docs/playback-verification.md) |
+| MSE relay first frame on the local fixture | **Measured**: p50 about 5040 ms cold and 5034 ms repeat (QA, 5 trials); no revealed acknowledgement is emitted on this route |
+| 30-trial default-promotion qualification for bridge v2 | **Not measured — deferred**: instrumentation repairs (independent host stages, verified priming, retained repeat session, substitute revealed measurement for dash/MSE/deep) and 30 eligible trials per gated cell are owed before any default flip |
 | Click-to-first-presented-frame | **Not measured** |
 | 144 Hz frame pacing on real hardware | **Not measured** |
 | Linux, macOS and Firefox runtime | **Not verified** |

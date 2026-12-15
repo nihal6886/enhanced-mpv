@@ -67,6 +67,16 @@ test("the installer manifest records every tracked file and detects later edits"
   assert.deepEqual(check.modified, ["scripts/loading-screen.lua"]);
 });
 
+test("required scripts include the handoff and readiness modules (WP-25)", () => {
+  assert.ok(installed.REQUIRED_SCRIPTS.includes("scripts/script-modules/playback-handoff.lua"));
+  assert.ok(installed.REQUIRED_SCRIPTS.includes("scripts/script-modules/bridge-ready.lua"));
+  const missing = fixture(({ mpvDir }) =>
+    fs.rmSync(path.join(mpvDir, "scripts", "script-modules", "bridge-ready.lua")));
+  const check = installed.verify(missing.mpvDir, missing.repo);
+  assert.equal(check.ok, false);
+  assert.deepEqual(check.missing, ["scripts/script-modules/bridge-ready.lua"]);
+});
+
 test("default-config.json is generated from config.js DEFAULTS", () => {
   const onDisk = fs.readFileSync(defaults.target, "utf8").replace(/\r\n/g, "\n");
   assert.equal(onDisk, defaults.render(),

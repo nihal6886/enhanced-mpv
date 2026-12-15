@@ -58,7 +58,9 @@ function openIpcSession(target, deps = {}) {
       loadedEntryId = null;
     } else if (name === "file-loaded") {
       const id = message.playlist_entry_id ?? startedEntryId;
-      if (startedEntryId == null || id === startedEntryId) loadedEntryId = id;
+      // An ID-less notification proves nothing and must never erase an
+      // identity the scoped poll already published for this load.
+      if (id != null && (startedEntryId == null || id === startedEntryId)) loadedEntryId = id;
     } else if (name === "end-file" &&
         (startedEntryId == null || message.playlist_entry_id == null || message.playlist_entry_id === startedEntryId)) {
       loadGeneration += 1;
@@ -83,6 +85,8 @@ function openIpcSession(target, deps = {}) {
   const failAll = (error) => {
     if (closed) return;
     closed = true;
+    startedEntryId = null;
+    loadedEntryId = null;
     for (const batch of [...batches]) failBatch(batch, error);
     emit("close", { event: "close", error: String((error && error.message) || error) });
   };
@@ -199,12 +203,28 @@ function openIpcSession(target, deps = {}) {
         try {
           const generation = loadGeneration;
           const id = await readPlaylistEntry(send, expected);
-          if (id != null && (loadedEntryId === id ||
-              (startedEntryId == null && id !== endedEntryId && await pollLoadedEntry(send, expected, id))) &&
-              !settled && !closed && generation === loadGeneration) {
-            expected.entryId = id;
-            finish(true);
+          if (id == null) return;
+          const eventConfirmed = loadedEntryId === id;
+          // Late-connection poll: only with no observed start and no
+          // conflicting current identity. The double playlist read plus a
+          // finite time-pos (pollLoadedEntry) is the confirmation; an
+          // observed start still requires its matching file-loaded above.
+          const pollConfirmed = !eventConfirmed && startedEntryId == null &&
+            loadedEntryId == null && id !== endedEntryId &&
+            await pollLoadedEntry(send, expected, id);
+          if (!eventConfirmed && !pollConfirmed) return;
+          if (settled || closed || generation !== loadGeneration) return;
+          if (pollConfirmed) {
+            // No conflicting identity may have appeared during the poll.
+            if (startedEntryId != null ||
+                (loadedEntryId != null && loadedEntryId !== id)) return;
+            // Publish synchronously before resolving: the scope rechecks
+            // session.currentLoad() in the same generation right after the
+            // wait, so the proof must already be visible there.
+            loadedEntryId = id;
           }
+          expected.entryId = id;
+          finish(true);
         } catch {
           finish(false);
         } finally {
@@ -260,6 +280,14 @@ function openIpcSession(target, deps = {}) {
     try { socket.destroy(); } catch { /* already gone */ }
   }
 
+  function currentLoad() {
+    return {
+      id: loadedEntryId ?? startedEntryId,
+      generation: loadGeneration,
+      loaded: loadedEntryId != null && (startedEntryId == null || loadedEntryId === startedEntryId),
+    };
+  }
+
   return {
     target,
     send,
@@ -267,6 +295,7 @@ function openIpcSession(target, deps = {}) {
     onEvent,
     waitForFileLoadedEvent,
     ownsFileLoad,
+    currentLoad,
     close,
     get closed() { return closed; },
     get pendingCount() { return pending.size; },
