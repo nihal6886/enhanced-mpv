@@ -15,10 +15,9 @@ const RECONCILE_MS = 300;
 const IDLE_POLL_MS = 25;
 
 function delay(ms) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (timer && typeof timer.unref === "function") timer.unref();
-  });
+  // Stay ref'd: callers await this as their only settler (idle poll,
+  // reconcile), and Node 20 drains an unref'd timer mid-await.
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
 function isDirectEntry(entry) {
@@ -159,12 +158,19 @@ function createPrime(deps = {}) {
       ctxSignal.addEventListener("abort", onCtxAbort, { once: true });
     }
     let ackOk = false;
+    // Ref'd so a missing ack settles even with no other handle live; cleared
+    // as soon as the race settles so a won ack leaves no timer behind.
+    let ackTimer = null;
+    const ackTimeout = new Promise((resolve) => {
+      ackTimer = setTimeout(() => resolve(false), armAckMs);
+    });
     try {
       await session.send(["script-message", "enhanced-mpv-arm", armJson], armAckMs);
-      ackOk = await Promise.race([acked, delay(armAckMs).then(() => false),
-        abortedPromise.then(() => false)]);
+      ackOk = await Promise.race([acked, ackTimeout, abortedPromise.then(() => false)]);
     } catch {
       ackOk = false;
+    } finally {
+      if (ackTimer) clearTimeout(ackTimer);
     }
     if (ctxSignal && typeof ctxSignal.removeEventListener === "function") {
       try { ctxSignal.removeEventListener("abort", onCtxAbort); } catch { /* best effort */ }

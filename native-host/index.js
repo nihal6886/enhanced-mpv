@@ -192,8 +192,9 @@ function requestSelectedCues(launchId, send) {
       captionReads.delete(launchId);
       resolve(body);
     };
+    // Ref'd: with no reply this timer is the only settler of the awaited
+    // read; finish() clears it when a reply lands.
     const timer = setTimeout(() => finish(""), 2200);
-    timer.unref?.();
     captionReads.set(launchId, finish);
     send("caption-request");
   });
@@ -213,7 +214,6 @@ function requestCaptionCuesV2(launchId, send, timeoutMs = 1200) {
       resolve(body);
     };
     const timer = setTimeout(() => finish(""), timeoutMs);
-    timer.unref?.();
     captionReadsV2.set(requestId, { finish, launchId });
     send("caption-request", { requestId, mode: "cues-only" });
   });

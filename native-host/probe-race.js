@@ -125,9 +125,10 @@ async function raceProbes(selected, options, verifyCandidate) {
   const budget = Number(options.raceBudgetMs);
   if (Number.isFinite(budget) && budget > 0) {
     let timer;
+    // Ref'd: the deadline may be the only settler when every probe hangs
+    // handle-less; cleared in the finally below once the race settles.
     const deadline = new Promise((resolve) => {
       timer = setTimeout(() => { abortLosers(); resolve(); }, Math.max(1, budget));
-      timer.unref?.();
     });
     try { await Promise.race([allDone, deadline]); } finally { clearTimeout(timer); }
   } else {

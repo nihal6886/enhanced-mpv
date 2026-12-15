@@ -122,8 +122,9 @@ function createReadiness(deps = {}) {
     const bound = Number.isFinite(Number(ms)) && Number(ms) > 0 ? Number(ms) : ARM_WAIT_MS;
     return new Promise((resolve) => {
       const done = (value) => { clearTimeout(timer); state.armWaiters.delete(done); resolve(value); };
+      // Stay ref'd: this timer may be the only settler an awaiter has, and
+      // Node 20 drains an unref'd timer with the promise still pending.
       const timer = setTimeout(() => { state.armWaiters.delete(done); resolve(state.armedSeen); }, bound);
-      if (timer && typeof timer.unref === "function") timer.unref();
       state.armWaiters.add(done);
     });
   }
@@ -143,7 +144,6 @@ function createReadiness(deps = {}) {
         }
         if (at < deadline) {
           timer = setTimeout(onTimer, Math.max(1, deadline - at));
-          if (timer && typeof timer.unref === "function") timer.unref();
           return;
         }
         state.waiters.delete(done);
@@ -151,7 +151,6 @@ function createReadiness(deps = {}) {
         resolve(state.result);
       };
       let timer = setTimeout(onTimer, bound);
-      if (timer && typeof timer.unref === "function") timer.unref();
       state.waiters.add(done);
     });
   }

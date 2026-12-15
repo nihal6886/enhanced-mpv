@@ -302,4 +302,10 @@ describe("readiness gate", () => {
       "arming itself requires current ownership");
     readiness.close();
   });
+
+  it("awaited readiness timers stay ref'd (Node 20 cannot drain mid-wait)", () => {
+    const source = fs.readFileSync(path.join(__dirname, "..", "readiness.js"), "utf8");
+    assert.ok(!/\.unref\s*\(/.test(source),
+      "wait/waitArmed timers are the awaiter's only settler and must stay ref'd");
+  });
 });

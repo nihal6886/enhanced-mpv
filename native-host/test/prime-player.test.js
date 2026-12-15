@@ -6,6 +6,8 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
+const fs = require("node:fs");
+const path = require("node:path");
 const { createPrime } = require("../prime-player");
 
 class FakePrimeSession {
@@ -201,5 +203,13 @@ describe("prime player", () => {
     assert.equal(await prime.start(), false);
     assert.equal(prime.state, "closed");
     assert.equal(child.killed, true);
+  });
+
+  it("the awaited delay stays ref'd (Node 20 cannot drain mid-claim)", () => {
+    const source = fs.readFileSync(path.join(__dirname, "..", "prime-player.js"), "utf8");
+    const start = source.indexOf("function delay(");
+    const body = source.slice(start, source.indexOf("\n}", start));
+    assert.ok(start > -1 && !/\.unref\s*\(/.test(body),
+      "delay() settles idle polls and reconciles; an unref'd timer drains on Node 20");
   });
 });

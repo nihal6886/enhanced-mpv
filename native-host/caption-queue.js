@@ -35,8 +35,9 @@ function raceMs(promise, ms, signal) {
       clearTimeout(timer);
       resolve(value);
     };
+    // Ref'd: a handle-less hanging read leaves this as the only settler;
+    // finish() clears it on every settle path.
     const timer = setTimeout(() => finish(null), ms);
-    if (typeof timer.unref === "function") timer.unref();
     Promise.resolve(promise).then((value) => finish(value), () => finish(null));
     if (signal) {
       if (signal.aborted) finish(null);
