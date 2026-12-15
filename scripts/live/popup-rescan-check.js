@@ -106,25 +106,28 @@ function measureLayout() {
   const manyTracks = Array.from({ length: 32 }, (_, i) => ({
     id: i + 1, kind: i % 3 === 0 ? "audio" : i % 3 === 1 ? "sub" : "video",
     language: "en", height: i % 3 === 2 ? 720 : null, selected: i === 0, external: i % 3 === 1 }));
+  // Every view below is a negotiated V2 session; the panel is gated on
+  // state2/control2/tracks2, so a V1 view would (correctly) stay hidden.
+  const negotiated = { state2: true, control2: true, tracks2: true };
   const bridgeViews = [
-    { connected: true, state: baseState, ageMs: 12, code: "OK" },
-    { connected: true, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE" },
-    { connected: true, state: { ...baseState, tracks: [], choices: [] }, ageMs: 12, code: "OK" },
-    { connected: true, state: { ...baseState, tracks: manyTracks }, ageMs: 12, code: "OK" },
-    { connected: true, state: { ...baseState, paused: true, position: 0 }, ageMs: 12, code: "OK" },
+    { ...negotiated, connected: true, state: baseState, ageMs: 12, code: "OK" },
+    { ...negotiated, connected: true, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE" },
+    { ...negotiated, connected: true, state: { ...baseState, tracks: [], choices: [] }, ageMs: 12, code: "OK" },
+    { ...negotiated, connected: true, state: { ...baseState, tracks: manyTracks }, ageMs: 12, code: "OK" },
+    { ...negotiated, connected: true, state: { ...baseState, paused: true, position: 0 }, ageMs: 12, code: "OK" },
     // WP-23 return affordances: eligible, uncertain (with and without a live
     // snapshot), then revoked. _label/_disabled are harness expectations.
-    { connected: true, state: baseState, ageMs: 12, code: "OK", return2: true, returnUncertain: false,
+    { ...negotiated, connected: true, state: baseState, ageMs: 12, code: "OK", return2: true, returnUncertain: false,
       _label: "Back to browser", _disabled: false },
-    { connected: true, state: baseState, ageMs: 12, code: "OK", return2: true, returnUncertain: true,
+    { ...negotiated, connected: true, state: baseState, ageMs: 12, code: "OK", return2: true, returnUncertain: true,
       resume: { launchId: "l1", attemptId: "a1", epoch: 1, returnId: "return-1" },
       _label: "Resume here", _disabled: false },
-    { connected: false, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE", return2: true,
+    { ...negotiated, connected: false, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE", return2: true,
       returnUncertain: true, resume: { launchId: "l1", attemptId: "a1", epoch: 1, returnId: "return-1" },
       _label: "Resume here", _disabled: false, _shown: true },
-    { connected: false, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE", return2: true,
+    { ...negotiated, connected: false, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE", return2: true,
       returnUncertain: false, _label: "Back to browser", _disabled: true },
-    { connected: true, state: baseState, ageMs: 12, code: "STATE_UNAVAILABLE", return2: false,
+    { ...negotiated, connected: true, state: baseState, ageMs: 12, code: "STATE_UNAVAILABLE", return2: false,
       _label: "Back to browser", _disabled: true },
   ];
   let bridgeBottom = 0;

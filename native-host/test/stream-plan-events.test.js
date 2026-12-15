@@ -3210,3 +3210,48 @@ test("a persistently empty selected readback reports unavailable once", async ()
   assert.equal(events.filter((event) => event.event === "bridge-stage" &&
     event.stage === "captionReady").length, 0, "never captionReady without readback");
 });
+
+test("the state mirror runs only on a negotiated bridge session", async () => {
+  const variants = [
+    { label: "V1 legacy launch", bridge: null, mirrored: false },
+    { label: "V2 negotiated launch", bridge: { version: 2, attemptId: "att-mirror-1" }, mirrored: true },
+  ];
+  for (const variant of variants) {
+    const url = "https://media.example.test/video.mp4";
+    const child = new FakeChild();
+    const events = [];
+    const { socket, session, frames } = makeLateHarness(url, { selectedReadback: true });
+    socket.emit("data", Buffer.from(JSON.stringify({ event: "file-loaded" }) + "\n", "utf8"));
+    const sub = { url: "https://media.example.test/en.vtt", language: "en", label: "Live captions", selected: true };
+    const pending = launchPlanned({
+      action: "launchPlan",
+      ...(variant.bridge ? { bridge: variant.bridge } : {}),
+      intent: { pageUrl: "https://player.example.test/watch", candidates: [{ url, kind: "mp4", frameId: 0 }] },
+    }, (event) => events.push(event), {
+      findMpv: () => "mpv", spawn: () => child, ipcSession: session, config: { keepWarm: false },
+      buildPlan: async () => ({ primary: entry(url, { subs: [sub] }), fallbacks: [], subs: [sub], reasons: [] }),
+      materializeSubtitles: async () => ["late.en.srt"],
+      fileLoadedWaitMs: 1500,
+    });
+    try {
+      await until(() => frames.some((command) => command[0] === "sub-add"));
+      child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":40}\n'));
+      await until(() => events.some((event) => event.event === "first-frame"));
+      // Give a started mirror its sample + initial emit window.
+      await until(() => variant.mirrored
+        ? events.some((event) => event.event === "bridge-state")
+        : frames.some((command) => command[0] === "observe_property"), 300)
+        .catch(() => {});
+    } finally {
+      child.emit("exit", 0);
+      await pending;
+      session.close();
+    }
+    const observed = frames.filter((command) => command[0] === "observe_property").length;
+    const states = events.filter((event) => event.event === "bridge-state").length;
+    assert.equal(observed > 0, variant.mirrored,
+      variant.label + ": observe_property subscriptions " + (variant.mirrored ? "run" : "never run"));
+    assert.equal(states > 0, variant.mirrored,
+      variant.label + ": bridge-state frames " + (variant.mirrored ? "flow" : "never emit"));
+  }
+});

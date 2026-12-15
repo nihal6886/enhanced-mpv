@@ -3617,7 +3617,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           : { ok: false, code: "RETURN_UNCERTAIN", data: null });
         return;
       }
-      const snapshot = bridgeStateCache && bridgeStateCache.state
+      const snapshot = (bridgeStateCache && bridgeStateCache.state &&
+        Date.now() - bridgeStateCache.receivedAt <= 3500)
         ? bridgeStateCache.state : null;
       const revision = Number.isSafeInteger(Number(msg.revision)) ? Number(msg.revision)
         : (snapshot && Number.isSafeInteger(Number(snapshot.revision))
@@ -3642,7 +3643,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
           return;
         }
-        const snapshot = bridgeStateCache && bridgeStateCache.state
+        const snapshot = (bridgeStateCache && bridgeStateCache.state &&
+          Date.now() - bridgeStateCache.receivedAt <= 3500)
           ? bridgeStateCache.state : null;
         const revision = Number.isSafeInteger(Number(msg.revision)) ? Number(msg.revision)
           : (snapshot && Number.isSafeInteger(Number(snapshot.revision))
@@ -5231,6 +5233,20 @@ const pendingBridgeControls = new Map();
 // requests, so their replies must still settle here in both modes).
 const pendingFinishReturns = new Map();
 let bridgeReturn2Advertised = false;
+// Negotiated hello features for the current launch session. The V2 popup
+// panel, mirror forwarding and bridge controls exist only when the
+// matching feature was actually negotiated; a V1 (legacy) launch keeps
+// the V1 picker and return flow and never caches bridge-state snapshots.
+let bridgeNegotiatedFeatures = [];
+
+function setBridgeNegotiatedFeatures(features) {
+  bridgeNegotiatedFeatures = Array.isArray(features) ? features.slice() : [];
+  bridgeReturn2Advertised = bridgeNegotiatedFeatures.includes("return2");
+}
+
+function bridgeFeature(name) {
+  return bridgeNegotiatedFeatures.includes(name);
+}
 // WP-21: bridge-view subscribers (popup ports) and per-tab forward throttle.
 const bridgeViewSubscribers = new Map();
 const bridgeViewTabState = new Map();
@@ -5238,9 +5254,12 @@ const bridgeViewTabState = new Map();
 function bridgeStatusFor(tabId) {
   const helper = globalThis.EnhancedMpvBridge;
   const nowMs = Date.now();
-  const fresh = helper && typeof helper.freshStateSnapshot === "function"
-    ? helper.freshStateSnapshot(bridgeStateCache, nowMs)
-    : (bridgeStateCache && nowMs - bridgeStateCache.receivedAt <= 3500 ? bridgeStateCache.state : null);
+  const state2 = bridgeFeature("state2");
+  const fresh = state2
+    ? (helper && typeof helper.freshStateSnapshot === "function"
+      ? helper.freshStateSnapshot(bridgeStateCache, nowMs)
+      : (bridgeStateCache && nowMs - bridgeStateCache.receivedAt <= 3500 ? bridgeStateCache.state : null))
+    : null;
   const ageMs = helper && typeof helper.stateSnapshotAgeMs === "function"
     ? helper.stateSnapshotAgeMs(bridgeStateCache, nowMs)
     : (bridgeStateCache ? Math.max(0, nowMs - bridgeStateCache.receivedAt) : null);
@@ -5254,10 +5273,13 @@ function bridgeStatusFor(tabId) {
   }
   const returnOwnerForTab = returnOwners.get(tabId);
   return {
-    connected: Boolean(activeLaunchPort || fresh),
+    connected: Boolean(state2 && (activeLaunchPort || fresh)),
     candidateCount,
     state: fresh,
     ageMs,
+    state2,
+    control2: bridgeFeature("control2"),
+    tracks2: bridgeFeature("tracks2"),
     code: fresh ? "OK" : "STATE_UNAVAILABLE",
     // WP-22: return affordances enable only when return2 was advertised;
     // an uncertain finish keeps the owner for the explicit Resume here.
@@ -5268,7 +5290,7 @@ function bridgeStatusFor(tabId) {
   };
 }
 
-function notifyBridgeView(tabId) {
+function notifyBridgeView(tabId, force = false) {
   if (!Number.isInteger(tabId)) return;
   const view = bridgeStatusFor(tabId);
   const snap = view.state;
@@ -5279,7 +5301,8 @@ function notifyBridgeView(tabId) {
   for (const [port, sub] of bridgeViewSubscribers) {
     if (sub.tabId !== tabId) continue;
     // WP-23: return flag changes publish immediately even at one revision.
-    const isDiscrete = (snap && snap.revision !== sub.lastRevision) || flagsChanged(sub);
+    // A forced publish (CONFLICT resync) bypasses the throttle entirely.
+    const isDiscrete = force || (snap && snap.revision !== sub.lastRevision) || flagsChanged(sub);
     if (!isDiscrete && nowMs - sub.lastSentAt < 1000) continue;
     try {
       port.postMessage({ type: "view", ...view });
@@ -5336,6 +5359,9 @@ function runBridgeControl(request) {
   // local confirmation + 250 messaging margin, each phase failing promptly.
   const timeoutMs = request.op === "return" ? 10450
     : isTrackOp ? 3200 : hostDeadlineMs + 250;
+  if (!bridgeFeature("control2")) {
+    return Promise.resolve({ ok: false, code: "UNSUPPORTED", data: null });
+  }
   const port = activeLaunchPort;
   if (!port || typeof port.postMessage !== "function") {
     return Promise.resolve({ ok: false, code: "SUPERSEDED", data: null });
@@ -5383,6 +5409,9 @@ function runBridgeControl(request) {
 // helper when present, an inline equivalent otherwise).
 function recordBridgeState(message) {
   if (!message || message.event !== "bridge-state") return;
+  // A V1 session never caches or forwards V2 snapshots, even if a stray
+  // frame arrives on the legacy port.
+  if (!bridgeFeature("state2")) return;
   const currentLaunchId = launchStatus && typeof launchStatus.launchId === "string"
     ? launchStatus.launchId : null;
   if (currentLaunchId && message.launchId && message.launchId !== currentLaunchId) return;
@@ -5933,6 +5962,9 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     if (session) session.adopted = true;
     const negotiated = Boolean(session && session.negotiated && session.client);
     const bridgeClient = negotiated ? session.client : null;
+    // The popup panel and controls follow this launch's negotiated
+    // features only; a legacy session clears any earlier advertisement.
+    setBridgeNegotiatedFeatures(negotiated ? session.features : []);
     // WP-22: the reversible return driver for this launch. While a finish is
     // in flight the port (and the return owner) are retained until its reply
     // flushes; an uncertain finish keeps the owner for Resume here.
@@ -5942,6 +5974,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
     let portClosePending = false;
     const closePortNow = () => {
       if (lateWatch && activeLateSubtitleWatch === lateWatch) cancelLateSubtitleWatch(lateWatch);
+      if (bridgeClient) setBridgeNegotiatedFeatures([]);
       if (activeLaunchPort === port) activeLaunchPort = null;
       if (handoff && returnOwners.get(plannedTabId) === handoff &&
           handoff.returnUncertain !== true) forgetBrowserReturn(plannedTabId);
@@ -6224,6 +6257,12 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
               code: typeof message.code === "string" ? message.code : "NOT_CONFIRMED",
               data: message.data ?? null,
             };
+            // A revision CONFLICT means the caller's snapshot is stale:
+            // push the current view immediately so subscribers resync
+            // instead of steering from the old revision again.
+            if (result.code === "CONFLICT" && plannedTabId != null) {
+              notifyBridgeView(plannedTabId, true);
+            }
             // WP-23: a return caller succeeds only when the native result
             // and the local confirmation have both landed, in either order.
             if (pending.op === "return" && pending.driverTxn && result.ok && !pending.localDone) {
@@ -7112,7 +7151,7 @@ async function launch(tab, url, action, extra) {
         features: Array.isArray(hello.data.features) ? hello.data.features.slice() : [],
       };
       negotiatedBridgePort = sessionPort;
-      bridgeReturn2Advertised = session.features.includes("return2");
+      setBridgeNegotiatedFeatures(session.features);
       const warmPageUrl = extra?.pageUrl || tab?.url || url;
       if (session.features.includes("resolve2") && warmPageUrl) {
         void sessionClient.request("warmPage", {
@@ -7128,7 +7167,7 @@ async function launch(tab, url, action, extra) {
       }
       return session;
     }
-    bridgeReturn2Advertised = false;
+    setBridgeNegotiatedFeatures([]);
     try { sessionClient.dispose(); } catch { /* already closed */ }
     try { sessionPort.disconnect(); } catch { /* already closed */ }
     let legacyPort;
@@ -7140,6 +7179,7 @@ async function launch(tab, url, action, extra) {
     const session = bridgeSession ? await bridgeSession.catch(() => null) : null;
     if (session && negotiatedBridgePort === session.port) negotiatedBridgePort = null;
     if (!session || session.adopted) return;
+    setBridgeNegotiatedFeatures([]);
     try { session.client?.dispose(); } catch { /* already closed */ }
     try { session.port?.disconnect(); } catch { /* already closed */ }
   };

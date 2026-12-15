@@ -230,6 +230,18 @@ function createWorkerHarness() {
       onDisconnect: { addListener: noop },
       postMessage: (msg) => {
         posted.push(msg);
+        if (msg && msg.action === "bridgeHello") {
+          setTimeout(() => {
+            for (const fn of messageListeners) fn({
+              reply: "bridgeHello", requestId: msg.requestId, ok: true, code: "OK",
+              data: {
+                version: 2,
+                features: ["events", "trace", "state2", "control2", "tracks2", "return2"],
+              },
+            });
+          }, 0);
+          return;
+        }
         const candidates = (msg && msg.intent && msg.intent.candidates) || [];
         if (!candidates.length) return;
         const primary = candidates[0];
@@ -303,7 +315,7 @@ function createWorkerHarness() {
         set: async (obj) => Object.assign(localStore, obj),
         remove: async (k) => { delete localStore[k]; },
       },
-      sync: { get: async () => ({ extension: { videoQuality: "best" } }) },
+      sync: { get: async () => ({ extension: { bridgeV2: true, videoQuality: "best" } }) },
     },
     cookies: { getAll: async () => [] },
     notifications: { create: async () => {} },
@@ -332,6 +344,9 @@ function createWorkerHarness() {
     sandbox);
   vm.runInContext(
     fs.readFileSync(path.join(path.dirname(file), "shared/launch-status.js"), "utf8"),
+    sandbox);
+  vm.runInContext(
+    fs.readFileSync(path.join(path.dirname(file), "shared/bridge-session.js"), "utf8"),
     sandbox);
   vm.runInContext(fs.readFileSync(file, "utf8"), sandbox, { filename: file });
   return { bg: sandbox, ports };

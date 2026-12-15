@@ -11,7 +11,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const taxonomy = require("../../browser-extension/shared/player-taxonomy.js");
 
-function createFakeNativePort(eventsFor) {
+function createFakeNativePort(eventsFor, { negotiated = false } = {}) {
   const messageListeners = [];
   const disconnectListeners = [];
   const posted = [];
@@ -23,7 +23,21 @@ function createFakeNativePort(eventsFor) {
     onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
     postMessage: (msg) => {
       posted.push(msg);
+      if (negotiated && msg && msg.action === "bridgeHello") {
+        setTimeout(() => {
+          for (const fn of messageListeners) fn({
+            reply: "bridgeHello", requestId: msg.requestId, ok: true, code: "OK",
+            data: {
+              version: 2,
+              features: ["events", "trace", "state2", "control2", "tracks2", "return2"],
+            },
+          });
+        }, 0);
+        return;
+      }
+      const isPlan = Boolean(msg && (msg.action === "launchPlan" || msg.action === "launchHandoff"));
       const sequence = ["attachLateSubtitles", "cancelLateSubtitles"].includes(msg && msg.action)
+        || (negotiated && !isPlan)
         ? []
         : (typeof eventsFor === "function" ? eventsFor(msg) : (eventsFor || []));
       setTimeout(() => {
@@ -65,7 +79,7 @@ function createViewPort(url) {
   return port;
 }
 
-function createBackgroundHarness({ videoState = null, launchEvents = defaultLaunchEvents } = {}) {
+function createBackgroundHarness({ videoState = null, launchEvents = defaultLaunchEvents, negotiated = false } = {}) {
   const file = path.join(__dirname, "..", "..", "browser-extension", "background.js");
   const code = fs.readFileSync(file, "utf8");
   const noop = () => {};
@@ -95,7 +109,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
         return port;
       },
       connectNative: (_host) => {
-        const port = createFakeNativePort(launchEvents);
+        const port = createFakeNativePort(launchEvents, { negotiated });
         ports.push(port);
         return port;
       },
@@ -147,7 +161,13 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
         set: async (obj) => Object.assign(localStore, obj),
         remove: async (k) => { delete localStore[k]; },
       },
-      sync: { get: async () => ({ extension: { videoQuality: "best" } }) },
+      sync: {
+        get: async () => ({
+          extension: negotiated
+            ? { bridgeV2: true, videoQuality: "best" }
+            : { videoQuality: "best" },
+        }),
+      },
     },
     cookies: { getAll: async () => [] },
     notifications: { create: async () => {} },
@@ -173,8 +193,12 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
     sandbox, { filename: "token-horizon.js" });
   vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/browser-subtitles.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/launch-status.js"), "utf8"), sandbox);
+  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/bridge-session.js"), "utf8"), sandbox);
   vm.runInContext(code, sandbox, { filename: file });
-  return { bg: sandbox, chrome, ports, viewPorts, onMessageListeners, tabMessages };
+  return {
+    bg: sandbox, chrome, ports, viewPorts, onMessageListeners, tabMessages,
+    runScript: (script) => vm.runInContext(script, sandbox),
+  };
 }
 
 const TAB = { id: 12, url: "https://www.youtube.com/watch?v=O8yWDJDyu70" };
@@ -259,8 +283,8 @@ async function flushPopup() {
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function launchedHarness() {
-  const h = createBackgroundHarness();
+async function launchedHarness({ negotiated = true } = {}) {
+  const h = createBackgroundHarness({ negotiated });
   const out = await h.bg.launch(TAB, TAB.url, "play", { startTime: 0, duration: 300 });
   assert.equal(out.result.ok, true);
   h.ports[0].emit({ event: "first-frame", launchId: "planned-test-1", ms: 10 });
@@ -296,6 +320,47 @@ describe("bridge view", () => {
     assert.deepEqual(view.state, SNAPSHOT);
     assert.equal(view.code, "OK");
     assert.equal(view.connected, true);
+  });
+
+  it("V1 sessions never receive the V2 player panel", async () => {
+    const h = await launchedHarness({ negotiated: false });
+    // Even a stray bridge-state frame on the legacy port is ignored: the
+    // worker never caches it, never forwards it, and the view stays V1.
+    const status = h.bg.bridgeStatusFor(12);
+    assert.equal(status.state, null, "no snapshot is cached for a V1 session");
+    assert.equal(status.state2, false);
+    assert.equal(status.control2, false);
+    assert.equal(status.tracks2, false);
+    assert.equal(status.return2, false);
+    assert.equal(status.connected, false);
+    const port = h.chrome.runtime.connect({ name: "bridge-view" });
+    port.emitFromPopup({ type: "watch", tabId: 12 });
+    const view = port.received.find((m) => m.type === "view");
+    assert.ok(view, "the popup still gets a V1 view over the picker");
+    assert.equal(view.state, null);
+    assert.equal(view.state2, false);
+  });
+
+  it("V2 snapshot expiry hides state until a newer snapshot resynchronizes", async () => {
+    const h = await launchedHarness();
+    let status = h.bg.bridgeStatusFor(12);
+    assert.deepEqual(status.state, SNAPSHOT);
+    assert.equal(status.state2, true);
+    assert.equal(status.control2, true);
+    h.runScript("bridgeStateCache = { ...bridgeStateCache, receivedAt: Date.now() - 4000 };");
+    status = h.bg.bridgeStatusFor(12);
+    assert.equal(status.state, null, "an expired snapshot is never shown");
+    assert.equal(status.code, "STATE_UNAVAILABLE");
+    // Resynchronization is a fresh snapshot, never the expired one revived.
+    h.ports[0].emit({
+      event: "bridge-state", launchId: "planned-test-1",
+      state: { ...SNAPSHOT, seq: 2, revision: 2, position: 9 },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    status = h.bg.bridgeStatusFor(12);
+    assert.equal(status.state?.seq, 2);
+    assert.equal(status.state?.position, 9);
+    assert.equal(status.code, "OK");
   });
 
   it("a synthetic event or stale document cannot send a control", async () => {
@@ -450,7 +515,7 @@ describe("bridge view", () => {
     vm.runInContext(popupSource, sandbox, { filename: "popup.js" });
     assert.equal(typeof sandbox.__empBridgeRenderView, "function");
     sandbox.__empBridgeRenderView({
-      connected: true, code: "OK", ageMs: 0,
+      connected: true, code: "OK", ageMs: 0, state2: true, control2: true, tracks2: true,
       state: { ...SNAPSHOT, sid: 4, tracks: [
         { id: 1, kind: "audio", language: "en", height: null, selected: true, external: false },
         { id: 4, kind: "sub", language: "en", height: null, selected: true, external: true },
@@ -469,7 +534,8 @@ describe("bridge view", () => {
     const ret = h.elements.get("bridgeReturn");
     assert.equal(ret.disabled, true, "initially disabled before any eligible view");
     h.renderView({
-      connected: true, code: "OK", ageMs: 0, return2: true, returnUncertain: false,
+      connected: true, code: "OK", ageMs: 0, state2: true, control2: true, tracks2: true,
+      return2: true, returnUncertain: false,
       state: { ...SNAPSHOT, phase: "playing", revision: 7 },
     });
     assert.equal(ret.disabled, false);
@@ -498,7 +564,8 @@ describe("bridge view", () => {
     await flushPopup();
     const ret = h.elements.get("bridgeReturn");
     const eligible = {
-      connected: true, code: "OK", ageMs: 0, return2: true, returnUncertain: false,
+      connected: true, code: "OK", ageMs: 0, state2: true, control2: true, tracks2: true,
+      return2: true, returnUncertain: false,
       state: { ...SNAPSHOT, phase: "playing", revision: 3 },
     };
     h.renderView(eligible);
@@ -517,6 +584,71 @@ describe("bridge view", () => {
     assert.equal(ret.disabled, true, "revoked/disconnected view disables return");
   });
 
+  it("a V1 view never shows the V2 player panel", async () => {
+    const popup = makePopupHarness(() => null);
+    await flushPopup();
+    const section = popup.elements.get("bridgePlayer");
+    popup.renderView({ connected: true, code: "OK", ageMs: 0, state: { ...SNAPSHOT } });
+    assert.equal(section.hidden, true, "a view without negotiated state2 stays hidden");
+    assert.equal(popup.sandbox.document.body.classList.contains("bridge-active"), false);
+    popup.renderView({
+      connected: true, code: "OK", ageMs: 0,
+      state2: false, control2: false, tracks2: false, return2: false,
+      state: { ...SNAPSHOT },
+    });
+    assert.equal(section.hidden, true, "an explicitly unnegotiated view stays hidden");
+    assert.equal(popup.sandbox.document.body.classList.contains("bridge-active"), false);
+  });
+
+  it("an expired V2 snapshot disables controls instead of sending on stale state", async () => {
+    const popup = makePopupHarness(() => null);
+    await flushPopup();
+    popup.renderView({
+      connected: true, code: "OK", ageMs: 4000,
+      state2: true, control2: true, tracks2: true, return2: true, returnUncertain: false,
+      state: { ...SNAPSHOT, revision: 4 },
+    });
+    assert.equal(popup.elements.get("bridgePlayer").hidden, false,
+      "the negotiated panel stays visible while stale");
+    assert.equal(popup.elements.get("bridgeToggle").disabled, true);
+    assert.equal(popup.elements.get("bridgeNotice").textContent, "Player state unavailable");
+    popup.elements.get("bridgeToggle").click();
+    await flushPopup();
+    assert.equal(popup.sent.filter((m) => m.type === "bridge:control").length, 0,
+      "no control is sent from an expired snapshot");
+  });
+
+  it("a CONFLICT resynchronizes the popup and retains the visible control error", async () => {
+    const fresh = {
+      connected: true, code: "OK", ageMs: 0,
+      state2: true, control2: true, tracks2: true, return2: true, returnUncertain: false,
+      state: { ...SNAPSHOT, revision: 2, paused: true },
+    };
+    const popup = makePopupHarness((msg) => {
+      if (msg.type === "bridge:control") return { ok: false, code: "CONFLICT", data: null };
+      if (msg.type === "getStatus") return fresh;
+      return null;
+    });
+    await flushPopup();
+    popup.renderView({
+      connected: true, code: "OK", ageMs: 0,
+      state2: true, control2: true, tracks2: true, return2: true, returnUncertain: false,
+      state: { ...SNAPSHOT, revision: 1, paused: false },
+    });
+    const toggle = popup.elements.get("bridgeToggle");
+    assert.equal(toggle.disabled, false);
+    assert.equal(toggle.textContent, "Pause");
+    popup.sent.length = 0;
+    toggle.click();
+    await flushPopup();
+    assert.ok(popup.sent.some((m) => m.type === "getStatus"),
+      "the popup resynchronizes through getStatus after CONFLICT");
+    assert.match(popup.elements.get("bridgeNotice").textContent, /changed|not confirmed/i,
+      "the control error stays visible after resync");
+    assert.equal(toggle.textContent, "Play", "the resynchronized snapshot repaints the toggle");
+    assert.equal(toggle.disabled, false, "controls re-enable on the fresh snapshot");
+  });
+
   it("reopening an uncertain popup confirms locally once and rejects stale takeover", async () => {
     const resume = {
       launchId: "planned-test-1", attemptId: "att-1", epoch: 1, returnId: "return-1",
@@ -525,6 +657,7 @@ describe("bridge view", () => {
     await flushPopup();
     popup.renderView({
       connected: false, code: "STATE_UNAVAILABLE", state: null,
+      state2: true, control2: true, tracks2: true,
       return2: true, returnUncertain: true, resume,
     });
     const ret = popup.elements.get("bridgeReturn");

@@ -2397,6 +2397,11 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const trace = createTrace(Date.now);
   const traceAttemptId = validBridgeId(msg.bridge?.attemptId) ? msg.bridge.attemptId : null;
   const v2Return = Boolean(msg.bridge?.version === 2 && traceAttemptId);
+  // state2 is negotiated only on a claimed V2 session (the hello feature
+  // list always carries it once bridgeHello succeeds). A V1 launch must
+  // never start the mirror or emit bridge-state: the popup panel and its
+  // controls are V2-only, and V1 keeps the picker and legacy return flow.
+  const state2Negotiated = v2Return;
   let recoveryMachine = null;
   let pendingRestore = null;
   let recoveryRestoreApplying = false;
@@ -2496,6 +2501,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   }
   function startStateMirror(session, phase) {
     if (!session || mirrorHandle) return;
+    if (!state2Negotiated) return;
     if (v2Return && !recoveryMachine) {
       recoveryMachine = createRecovery({
         now: Date.now,

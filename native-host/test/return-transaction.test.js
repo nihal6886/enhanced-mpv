@@ -481,7 +481,7 @@ function createReturnWorkerHarness() {
             for (const fn of messageListeners) {
               fn({
                 reply: "bridgeHello", requestId: msg.requestId, ok: true, code: "OK",
-                data: { version: 2, features: ["events", "trace", "control2", "tracks2", "return2"] },
+                data: { version: 2, features: ["events", "trace", "state2", "control2", "tracks2", "return2"] },
               });
             }
           }, 0);

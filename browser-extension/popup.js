@@ -976,6 +976,11 @@ bindList($("subs"));
   let savedReturn2 = false;
   let savedReturnUncertain = false;
   let savedResume = null;
+  let savedState2 = false;
+  let savedControl2 = false;
+  let savedTracks2 = false;
+  let controlError = "";
+  let viewExpired = false;
   const byId = (id) => document.getElementById(id);
 
   // Range fill (--p) and m:ss / h:mm:ss readout for the player.
@@ -993,6 +998,22 @@ bindList($("subs"));
   function setNotice(text) {
     const notice = byId("bridgeNotice");
     if (notice) notice.textContent = text || "";
+  }
+
+  // A failed control keeps its error visible across redraws and resyncs
+  // until a control actually succeeds.
+  function renderNotice(fallback) {
+    setNotice(controlError || fallback || "");
+  }
+
+  function currentView() {
+    return {
+      connected: Boolean(viewState), code: "OK", ageMs: 0,
+      state2: savedState2, control2: savedControl2, tracks2: savedTracks2,
+      return2: savedReturn2, returnUncertain: savedReturnUncertain,
+      ...(savedResume ? { resume: savedResume } : {}),
+      state: viewState,
+    };
   }
 
   function fillSelect(select, options, selectedValue) {
@@ -1019,8 +1040,24 @@ bindList($("subs"));
     if (view && Object.prototype.hasOwnProperty.call(view, "resume")) {
       savedResume = view.resume || null;
     }
+    if (view && Object.prototype.hasOwnProperty.call(view, "state2")) {
+      savedState2 = view.state2 === true;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "control2")) {
+      savedControl2 = view.control2 === true;
+    }
+    if (view && Object.prototype.hasOwnProperty.call(view, "tracks2")) {
+      savedTracks2 = view.tracks2 === true;
+    }
+    viewExpired = Boolean(view && view.ageMs != null &&
+      Number.isFinite(Number(view.ageMs)) && Number(view.ageMs) > 3500);
     const uncertain = savedReturnUncertain && savedResume;
-    const connected = Boolean(view && view.connected && view.state) || Boolean(uncertain);
+    // V2-only panel: without negotiated state2 the picker stays in
+    // charge. An uncertain return2 takeover is the one negotiated
+    // exception that can show without a live snapshot.
+    const negotiatedPanel = savedState2 || (uncertain && savedReturn2);
+    const connected = negotiatedPanel &&
+      (Boolean(view && view.connected && view.state) || Boolean(uncertain));
     document.body.classList.toggle("bridge-active", connected);
     section.hidden = !connected;
     if (connected) showLazySticker("playerSticker");
@@ -1030,7 +1067,8 @@ bindList($("subs"));
         ret.disabled = true;
         ret.textContent = "Back to browser";
       }
-      setNotice(view && view.code === "STATE_UNAVAILABLE" ? "Player state unavailable" : "");
+      renderNotice(view && view.code === "STATE_UNAVAILABLE" && negotiatedPanel
+        ? "Player state unavailable" : "");
       return;
     }
     if (!view.state) {
@@ -1046,14 +1084,15 @@ bindList($("subs"));
         ret.disabled = pendingControl;
         ret.textContent = "Resume here";
       }
-      setNotice("Back to browser needs your attention");
+      renderNotice("Back to browser needs your attention");
       return;
     }
     viewState = view.state;
     const state = view.state;
     section.classList.toggle("is-paused", state.paused === true);
     section.classList.toggle("is-muted", state.muted === true);
-    const disabled = pendingControl || view.code === "STATE_UNAVAILABLE" || Boolean(uncertain);
+    const disabled = pendingControl || viewExpired || !savedControl2 ||
+      view.code === "STATE_UNAVAILABLE" || Boolean(uncertain);
     const toggle = byId("bridgeToggle");
     if (toggle) {
       toggle.textContent = state.paused ? "Play" : "Pause";
@@ -1104,14 +1143,15 @@ bindList($("subs"));
       state.vid);
     for (const id of ["bridgeAudio", "bridgeCaption", "bridgeQuality"]) {
       const el = byId(id);
-      if (el) el.disabled = disabled;
+      if (el) el.disabled = disabled || !savedTracks2;
     }
     const ret = byId("bridgeReturn");
     if (ret) {
       if (uncertain) {
         ret.disabled = pendingControl;
         ret.textContent = "Resume here";
-      } else if (savedReturn2 && view.code !== "STATE_UNAVAILABLE" &&
+      } else if (savedReturn2 && savedControl2 && !viewExpired &&
+          view.code !== "STATE_UNAVAILABLE" &&
           state.phase === "playing" && !pendingControl) {
         ret.disabled = false;
         ret.textContent = "Back to browser";
@@ -1120,14 +1160,25 @@ bindList($("subs"));
         ret.textContent = "Back to browser";
       }
     }
-    setNotice(uncertain ? "Back to browser needs your attention"
+    renderNotice(uncertain ? "Back to browser needs your attention"
       : disabled && !pendingControl ? "Player state unavailable" : "");
   }
 
+  async function resyncView() {
+    try {
+      const fresh = await chrome.runtime.sendMessage({ type: "getStatus", tabId: viewTabId });
+      if (fresh && (fresh.state || fresh.connected)) {
+        renderView(fresh);
+        return;
+      }
+    } catch { /* fall through to the last known snapshot */ }
+    renderView(currentView());
+  }
+
   async function sendControl(op, value) {
-    if (pendingControl || !viewState || viewTabId == null) return;
+    if (pendingControl || !viewState || viewTabId == null || !savedControl2 || viewExpired) return;
     pendingControl = true;
-    renderView({ connected: true, state: viewState, code: "OK" });
+    renderView(currentView());
     try {
       const res = await chrome.runtime.sendMessage({
         type: "bridge:control",
@@ -1137,18 +1188,26 @@ bindList($("subs"));
         op,
         value,
       });
-      if (res && res.data && res.data.state) {
+      const code = res && typeof res.code === "string" ? res.code : "";
+      if (code === "CONFLICT") {
+        controlError = "Player state changed. Control not confirmed.";
         pendingControl = false;
-        renderView({ connected: true, state: res.data.state, code: "OK" });
+        await resyncView();
         return;
       }
-      setNotice(res && res.code === "STATE_UNAVAILABLE"
-        ? "Player state unavailable" : "Control not confirmed");
+      if (res && res.data && res.data.state) {
+        controlError = "";
+        pendingControl = false;
+        renderView({ ...currentView(), state: res.data.state });
+        return;
+      }
+      controlError = code === "STATE_UNAVAILABLE"
+        ? "Player state unavailable" : "Control not confirmed";
     } catch {
-      setNotice("Control unavailable");
+      controlError = "Control unavailable";
     }
     pendingControl = false;
-    if (viewState) renderView({ connected: true, state: viewState, code: "OK" });
+    renderView(currentView());
   }
 
   async function sendReturnControl() {
@@ -1156,7 +1215,7 @@ bindList($("subs"));
     const resume = savedReturnUncertain ? savedResume : null;
     if (!resume && !viewState) return;
     pendingControl = true;
-    if (viewState) renderView({ connected: true, state: viewState, code: "OK" });
+    if (viewState) renderView(currentView());
     const base = {
       type: "bridge:control",
       tabId: viewTabId,
@@ -1170,20 +1229,27 @@ bindList($("subs"));
     try {
       const res = await chrome.runtime.sendMessage(msg);
       if (res && res.ok === true) {
+        controlError = "";
         savedReturnUncertain = false;
         savedResume = null;
         pendingControl = false;
-        if (viewState) renderView({ connected: true, state: viewState, code: "OK" });
-        else renderView({ connected: false, code: "STATE_UNAVAILABLE" });
+        if (viewState) renderView(currentView());
+        else renderView({ ...currentView(), connected: false, code: "STATE_UNAVAILABLE" });
         return;
       }
-      setNotice(res && res.code === "RETURN_UNCERTAIN"
-        ? "Back to browser needs your attention" : "Control not confirmed");
+      const code = res && typeof res.code === "string" ? res.code : "";
+      controlError = code === "RETURN_UNCERTAIN"
+        ? "Back to browser needs your attention" : "Control not confirmed";
+      if (code === "CONFLICT") {
+        pendingControl = false;
+        await resyncView();
+        return;
+      }
     } catch {
-      setNotice("Control unavailable");
+      controlError = "Control unavailable";
     }
     pendingControl = false;
-    if (viewState) renderView({ connected: true, state: viewState, code: "OK" });
+    renderView(currentView());
   }
 
   const toggle = byId("bridgeToggle");
