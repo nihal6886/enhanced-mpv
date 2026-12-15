@@ -35,6 +35,7 @@ function releaseFeeder(owner) {
 function forgetReturn() {
   returnOwner?.events.abort();
   returnOwner = null;
+  if (typeof removeBridgeStrip === "function") removeBridgeStrip();
 }
 
 async function returnPlayback(msg) {
@@ -1111,7 +1112,111 @@ document.addEventListener("visibilitychange", observeVideos);
 // returns `true` synchronously. An async listener returns a Promise, so the
 // async branches below run inside an IIFE and the synchronous `return true`
 // keeps the port open until sendResponse is called.
+// WP-21: one logical bridge mirror, kept separate from nowPlaying. Mirrored
+// state is display-only here — ticks never write currentTime on the element.
+let bridgeMirrorState = null;
+let bridgeStrip = null;
+
+function removeBridgeStrip() {
+  if (bridgeStrip) {
+    try { bridgeStrip.host.remove(); } catch { /* already gone */ }
+    bridgeStrip = null;
+  }
+  bridgeMirrorState = null;
+}
+
+function sendBridgeIntent(op, value) {
+  const owner = returnOwner || handoffOwner;
+  const state = bridgeMirrorState;
+  if (!owner || !state) return;
+  safeRuntimeSendMessage({
+    type: "bridgeIntent", doc: empvDocId, route: empvRoute, id: owner.id,
+    revision: Number.isSafeInteger(Number(state.revision)) ? Number(state.revision) : 0,
+    op, value,
+    requestId: "intent-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6),
+  });
+}
+
+function ensureBridgeStrip(owner) {
+  if (bridgeStrip && bridgeStrip.owner === owner) return bridgeStrip;
+  removeBridgeStrip();
+  try {
+    const host = document.createElement("div");
+    host.setAttribute("data-empv-bridge-strip", "");
+    host.hidden = true;
+    const root = typeof host.attachShadow === "function"
+      ? host.attachShadow({ mode: "open" }) : host;
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.textContent = "Pause";
+    toggle.setAttribute("aria-label", "Toggle playback in Enhanced MPV");
+    const seek = document.createElement("input");
+    seek.type = "range";
+    seek.min = "0";
+    seek.max = "1000";
+    seek.setAttribute("aria-label", "Seek in Enhanced MPV");
+    const ret = document.createElement("button");
+    ret.type = "button";
+    ret.textContent = "Back to browser";
+    ret.disabled = true; // return affordances stay disabled until WP-22 return2
+    toggle.addEventListener("click", () => {
+      if (bridgeMirrorState) sendBridgeIntent("pause", bridgeMirrorState.paused !== true);
+    });
+    seek.addEventListener("change", () => {
+      const state = bridgeMirrorState;
+      if (!state || !Number.isFinite(Number(state.duration))) return;
+      sendBridgeIntent("position", (Number(seek.value) / 1000) * Number(state.duration));
+    });
+    root.append(toggle, seek, ret);
+    (owner.v.parentNode || document.body).insertBefore(host, owner.v.nextSibling);
+    const show = () => { host.hidden = false; };
+    const hide = () => { host.hidden = true; };
+    owner.v.addEventListener("mouseenter", show);
+    owner.v.addEventListener("focusin", show);
+    owner.v.addEventListener("mouseleave", hide);
+    owner.v.addEventListener("focusout", hide);
+    bridgeStrip = { host, owner, toggle, seek, ret };
+    return bridgeStrip;
+  } catch {
+    return null;
+  }
+}
+
+function updateBridgeStrip(owner) {
+  try {
+    const src = String(owner.src || owner.v.currentSrc || owner.v.src || "");
+    if (owner.feeding || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(src)) {
+      removeBridgeStrip();
+      return;
+    }
+    const strip = ensureBridgeStrip(owner);
+    if (!strip) return;
+    const state = bridgeMirrorState;
+    strip.toggle.textContent = state && state.paused ? "Play" : "Pause";
+    if (state && document.activeElement !== strip.seek &&
+        Number.isFinite(Number(state.position)) && Number.isFinite(Number(state.duration)) &&
+        Number(state.duration) > 0) {
+      strip.seek.value = String(Math.round((Number(state.position) / Number(state.duration)) * 1000));
+    }
+  } catch { /* a mirror tick must never break the page player */ }
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === "bridgeMirror") {
+    const owner = returnOwner || handoffOwner;
+    const ok = Boolean(owner && msg.id === owner.id &&
+      (!msg.doc || msg.doc === empvDocId) &&
+      (!Number.isInteger(msg.route) || msg.route === empvRoute) &&
+      msg.state && typeof msg.state === "object");
+    if (!ok) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    bridgeMirrorState = msg.state;
+    updateBridgeStrip(owner);
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg.type === "playbackHandoff") {
     if (msg.op === "return") {
       void returnPlayback(msg).then(

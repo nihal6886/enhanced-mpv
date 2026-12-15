@@ -3216,30 +3216,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "getStatus") {
     // WP-18: the observed snapshot for this tab's launch, or null when it
     // is stale (>3500 ms: controls stay disabled until resynchronized).
-    const helper = globalThis.EnhancedMpvBridge;
-    const nowMs = Date.now();
-    const fresh = helper && typeof helper.freshStateSnapshot === "function"
-      ? helper.freshStateSnapshot(bridgeStateCache, nowMs)
-      : (bridgeStateCache && nowMs - bridgeStateCache.receivedAt <= 3500 ? bridgeStateCache.state : null);
-    const ageMs = helper && typeof helper.stateSnapshotAgeMs === "function"
-      ? helper.stateSnapshotAgeMs(bridgeStateCache, nowMs)
-      : (bridgeStateCache ? Math.max(0, nowMs - bridgeStateCache.receivedAt) : null);
-    let candidateCount = 0;
-    try {
-      const tabState = getState(msg.tabId);
-      candidateCount = tabState && Array.isArray(tabState.videos) ? tabState.videos.length : 0;
-    } catch { candidateCount = 0; }
-    if (!candidateCount && launchStatus && launchStatus.planned) {
-      candidateCount = 1 + (Number(launchStatus.planned.fallbackCount) || 0);
-    }
-    sendResponse({
-      connected: Boolean(activeLaunchPort || fresh),
-      candidateCount,
-      state: fresh,
-      ageMs,
-      code: fresh ? "OK" : "STATE_UNAVAILABLE",
-    });
+    sendResponse(bridgeStatusFor(msg.tabId));
     return false;
+  }
+  if (msg.type === "bridgeIntent") {
+    // WP-21: content intents only from the exact owned parked frame with
+    // matching document identity, owner id and revision. The worker fills
+    // the host identity fields; page-synthetic events never reach here.
+    const intentTabId = sender && sender.tab && Number.isInteger(sender.tab.id)
+      ? sender.tab.id : null;
+    const owner = intentTabId != null ? returnOwners.get(intentTabId) : null;
+    const intentOk = Boolean(owner && intentTabId != null &&
+      sender.frameId === owner.frameId &&
+      msg.id === owner.id && msg.doc === owner.doc && msg.route === owner.route &&
+      Number.isSafeInteger(Number(msg.revision)) &&
+      typeof msg.op === "string" && ("value" in msg));
+    if (!intentOk) {
+      sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+      return;
+    }
+    void runBridgeControl({
+      tabId: intentTabId,
+      requestId: typeof msg.requestId === "string" &&
+        /^[A-Za-z0-9._:-]{1,64}$/.test(msg.requestId) ? msg.requestId : generateId(),
+      revision: Number(msg.revision),
+      op: msg.op,
+      value: msg.value,
+    }).then((result) => sendResponse(result));
+    return true;
   }
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   (async () => {
@@ -5154,6 +5158,67 @@ function beginDisplayedTrace(launchId) {
 // WP-19: pending acknowledged controls by requestId, settled by the launch
 // port listener (negotiated replies and legacy bridgeControl results alike).
 const pendingBridgeControls = new Map();
+// WP-21: bridge-view subscribers (popup ports) and per-tab forward throttle.
+const bridgeViewSubscribers = new Map();
+const bridgeViewTabState = new Map();
+
+function bridgeStatusFor(tabId) {
+  const helper = globalThis.EnhancedMpvBridge;
+  const nowMs = Date.now();
+  const fresh = helper && typeof helper.freshStateSnapshot === "function"
+    ? helper.freshStateSnapshot(bridgeStateCache, nowMs)
+    : (bridgeStateCache && nowMs - bridgeStateCache.receivedAt <= 3500 ? bridgeStateCache.state : null);
+  const ageMs = helper && typeof helper.stateSnapshotAgeMs === "function"
+    ? helper.stateSnapshotAgeMs(bridgeStateCache, nowMs)
+    : (bridgeStateCache ? Math.max(0, nowMs - bridgeStateCache.receivedAt) : null);
+  let candidateCount = 0;
+  try {
+    const tabState = getState(tabId);
+    candidateCount = tabState && Array.isArray(tabState.videos) ? tabState.videos.length : 0;
+  } catch { candidateCount = 0; }
+  if (!candidateCount && launchStatus && launchStatus.planned) {
+    candidateCount = 1 + (Number(launchStatus.planned.fallbackCount) || 0);
+  }
+  return {
+    connected: Boolean(activeLaunchPort || fresh),
+    candidateCount,
+    state: fresh,
+    ageMs,
+    code: fresh ? "OK" : "STATE_UNAVAILABLE",
+  };
+}
+
+function notifyBridgeView(tabId) {
+  if (!Number.isInteger(tabId)) return;
+  const view = bridgeStatusFor(tabId);
+  const snap = view.state;
+  const nowMs = Date.now();
+  for (const [port, sub] of bridgeViewSubscribers) {
+    if (sub.tabId !== tabId) continue;
+    const isDiscrete = snap && snap.revision !== sub.lastRevision;
+    if (!isDiscrete && nowMs - sub.lastSentAt < 1000) continue;
+    try {
+      port.postMessage({ type: "view", ...view });
+      sub.lastSentAt = nowMs;
+      if (snap) sub.lastRevision = snap.revision;
+    } catch { /* popup closed */ }
+  }
+  // Forward to the exact return-owner frame only (WP-21 step 2).
+  const owner = returnOwners.get(tabId);
+  if (owner && owner.doc && snap) {
+    const last = bridgeViewTabState.get(tabId) || {};
+    const isDiscrete = snap.revision !== last.revision;
+    if (isDiscrete || nowMs - (last.at || 0) >= 1000) {
+      bridgeViewTabState.set(tabId, { at: nowMs, revision: snap.revision });
+      try {
+        const sent = chrome.tabs.sendMessage(tabId, {
+          type: "bridgeMirror", doc: owner.doc, route: owner.route, id: owner.id, state: snap,
+        }, { frameId: owner.frameId });
+        if (sent && typeof sent.catch === "function") sent.catch(() => {});
+      } catch { /* frame gone */ }
+    }
+  }
+}
 
 function bridgeControlSenderOk(sender) {
   try {
@@ -5213,7 +5278,12 @@ function recordBridgeState(message) {
   if (currentLaunchId && message.launchId && message.launchId !== currentLaunchId) return;
   const helper = globalThis.EnhancedMpvBridge;
   if (helper && typeof helper.acceptStateSnapshot === "function") {
+    const before = bridgeStateCache;
     bridgeStateCache = helper.acceptStateSnapshot(bridgeStateCache, message, Date.now());
+    if (bridgeStateCache !== before) {
+      notifyBridgeView(launchStatus && Number.isInteger(launchStatus.tabId)
+        ? launchStatus.tabId : bridgeStateCache?.state?.tabId);
+    }
     return;
   }
   const state = message.state;
@@ -5228,6 +5298,39 @@ function recordBridgeState(message) {
     if (epoch === bridgeStateCache.epoch && seq <= bridgeStateCache.seq) return;
   }
   bridgeStateCache = { launchId, epoch, seq, state, receivedAt: Date.now() };
+  notifyBridgeView(launchStatus && Number.isInteger(launchStatus.tabId)
+    ? launchStatus.tabId : undefined);
+}
+
+if (chrome.runtime && chrome.runtime.onConnect &&
+    typeof chrome.runtime.onConnect.addListener === "function") {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== "bridge-view") return;
+    let urlOk = false;
+    try {
+      urlOk = Boolean(port.sender && typeof port.sender.url === "string" &&
+        port.sender.url.startsWith(chrome.runtime.getURL("popup.html")));
+    } catch { urlOk = false; }
+    if (!urlOk) return;
+    if (port.onMessage && typeof port.onMessage.addListener === "function") {
+      port.onMessage.addListener((msg) => {
+        if (!msg || msg.type !== "watch" || !Number.isInteger(msg.tabId)) return;
+        const others = [...bridgeViewSubscribers.values()]
+          .filter((s) => s.tabId === msg.tabId && s.port !== port).length;
+        if (others >= 4) return;
+        const sub = { port, tabId: msg.tabId, lastSentAt: 0, lastRevision: null };
+        bridgeViewSubscribers.set(port, sub);
+        try {
+          port.postMessage({ type: "view", ...bridgeStatusFor(msg.tabId) });
+          sub.lastSentAt = Date.now();
+          sub.lastRevision = bridgeStateCache?.state?.revision ?? null;
+        } catch { /* popup closed */ }
+      });
+    }
+    if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+      port.onDisconnect.addListener(() => { bridgeViewSubscribers.delete(port); });
+    }
+  });
 }
 
 function recordHostTrace(frame) {
@@ -5731,7 +5834,8 @@ function beginHandoff(tabId, frameId, src) {
     return reply;
   };
   const owner = {
-    id, src, frameId, tabId, frame, corrections: 0, busy: false, committing: false,
+    id, src, frameId, tabId, doc: boundDoc, route: boundRoute,
+    frame, corrections: 0, busy: false, committing: false,
     current: () => pendingHandoffs.get(tabId) === owner,
     release(op) {
       if (!owner.current()) return;

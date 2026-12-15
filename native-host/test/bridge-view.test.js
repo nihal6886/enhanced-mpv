@@ -1,0 +1,383 @@
+"use strict";
+
+// WP-21 bridge view: worker popup subscription, ownership-checked intents,
+// popup radio isolation. The background harness mirrors
+// extension-thin-host.test.js with onConnect support added.
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const taxonomy = require("../../browser-extension/shared/player-taxonomy.js");
+
+function createFakeNativePort(eventsFor) {
+  const messageListeners = [];
+  const disconnectListeners = [];
+  const posted = [];
+  let disconnected = false;
+  const port = {
+    posted,
+    get disconnected() { return disconnected; },
+    onMessage: { addListener: (fn) => messageListeners.push(fn) },
+    onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
+    postMessage: (msg) => {
+      posted.push(msg);
+      const sequence = ["attachLateSubtitles", "cancelLateSubtitles"].includes(msg && msg.action)
+        ? []
+        : (typeof eventsFor === "function" ? eventsFor(msg) : (eventsFor || []));
+      setTimeout(() => {
+        for (const event of sequence) for (const fn of messageListeners) fn(event);
+      }, 0);
+    },
+    disconnect: () => { disconnected = true; },
+    emit: (msg) => { for (const fn of messageListeners) fn(msg); },
+    emitDisconnect: () => {
+      for (const fn of disconnectListeners) fn();
+    },
+  };
+  return port;
+}
+
+function defaultLaunchEvents(msg) {
+  const candidates = (msg && msg.intent && msg.intent.candidates) || [];
+  const primary = candidates[0] || null;
+  return [
+    { event: "planned", primary: primary ? { url: primary.url, kind: primary.kind } : null, fallbackCount: Math.max(0, candidates.length - 1), reasons: [] },
+    { event: "started", pid: 4242, launchId: "planned-test-1", frameId: primary?.frameId },
+  ];
+}
+
+function createViewPort(url) {
+  const messageListeners = [];
+  const disconnectListeners = [];
+  const received = [];
+  const port = {
+    name: "bridge-view",
+    sender: { url },
+    received,
+    onMessage: { addListener: (fn) => messageListeners.push(fn) },
+    onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
+    postMessage: (msg) => { received.push(msg); },
+    emitFromPopup: (msg) => { for (const fn of messageListeners) fn(msg); },
+    disconnect: () => { for (const fn of disconnectListeners) fn(); },
+  };
+  return port;
+}
+
+function createBackgroundHarness({ videoState = null, launchEvents = defaultLaunchEvents } = {}) {
+  const file = path.join(__dirname, "..", "..", "browser-extension", "background.js");
+  const code = fs.readFileSync(file, "utf8");
+  const noop = () => {};
+  const emptyListener = { addListener: noop };
+  const sessionStore = {};
+  const localStore = {};
+  const onMessageListeners = [];
+  const onConnectListeners = [];
+  const ports = [];
+  const viewPorts = [];
+  const chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getURL: (resource = "") => "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/" + resource,
+      lastError: null,
+      onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
+      onConnect: { addListener: (fn) => onConnectListeners.push(fn) },
+      onInstalled: emptyListener,
+      onStartup: emptyListener,
+      sendMessage: async () => ({ ok: true }),
+      connect: (options) => {
+        const port = createViewPort(chrome.runtime.getURL("popup.html"));
+        port.name = options && options.name;
+        viewPorts.push(port);
+        for (const fn of onConnectListeners) fn(port);
+        return port;
+      },
+      connectNative: (_host) => {
+        const port = createFakeNativePort(launchEvents);
+        ports.push(port);
+        return port;
+      },
+      sendNativeMessage: (_host, payload, cb) => {
+        if (payload && payload.action === "getConfig") {
+          cb({ ok: true, error: null, code: "OK", config: {} });
+          return;
+        }
+        cb({ ok: true, error: null, code: "OK" });
+      },
+    },
+    webRequest: {
+      onBeforeRequest: emptyListener,
+      onBeforeSendHeaders: emptyListener,
+      onHeadersReceived: emptyListener,
+    },
+    contextMenus: { onClicked: emptyListener, removeAll: noop, create: noop },
+    tabs: {
+      onRemoved: emptyListener,
+      onUpdated: emptyListener,
+      query: async () => [],
+      get: async () => null,
+      sendMessage: async (tabId, msg) => {
+        if (msg && msg.type === "getVideoState") return videoState;
+        if (msg && (msg.type === "startLateSubtitleCapture" ||
+            msg.type === "extendLateSubtitleCapture" || msg.type === "stopLateSubtitleCapture")) {
+          return { ok: true };
+        }
+        return null;
+      },
+    },
+    action: {
+      setBadgeBackgroundColor: noop,
+      setBadgeTextColor: noop,
+      setBadgeText: noop,
+    },
+    storage: {
+      session: {
+        get: async () => ({ ...sessionStore }),
+        set: async (obj) => Object.assign(sessionStore, obj),
+        remove: async (k) => { delete sessionStore[k]; },
+      },
+      local: {
+        get: async () => ({ ...localStore }),
+        set: async (obj) => Object.assign(localStore, obj),
+        remove: async (k) => { delete localStore[k]; },
+      },
+      sync: { get: async () => ({ extension: { videoQuality: "best" } }) },
+    },
+    cookies: { getAll: async () => [] },
+    notifications: { create: async () => {} },
+    scripting: { executeScript: async () => [] },
+  };
+  const sandbox = {
+    chrome,
+    navigator: { userAgent: "test-agent" },
+    TextEncoder,
+    URL,
+    fetch: async () => { throw new Error("Unexpected HTTP fetch in bridge-view mode"); },
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    console: { log: noop, warn: noop, error: noop },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.EnhancedMpvTaxonomy = taxonomy;
+  vm.createContext(sandbox);
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "..", "..", "browser-extension", "shared", "token-horizon.js"), "utf8"),
+    sandbox, { filename: "token-horizon.js" });
+  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/browser-subtitles.js"), "utf8"), sandbox);
+  vm.runInContext(code, sandbox, { filename: file });
+  return { bg: sandbox, chrome, ports, viewPorts, onMessageListeners };
+}
+
+const TAB = { id: 12, url: "https://www.youtube.com/watch?v=O8yWDJDyu70" };
+const SNAPSHOT = {
+  launchId: "planned-test-1", attemptId: null, epoch: 1, seq: 1, revision: 1,
+  phase: "playing", position: 5, duration: 60, paused: false, seeking: false,
+  buffering: false, rate: 1, muted: false, volume: 0.5, aid: 1, sid: null,
+  vid: 1, height: 720, seekable: true, tracks: [], choices: [],
+};
+
+async function launchedHarness() {
+  const h = createBackgroundHarness();
+  const out = await h.bg.launch(TAB, TAB.url, "play", { startTime: 0, duration: 300 });
+  assert.equal(out.result.ok, true);
+  h.ports[0].emit({ event: "first-frame", launchId: "planned-test-1", ms: 10 });
+  h.ports[0].emit({ event: "bridge-state", launchId: "planned-test-1", state: SNAPSHOT });
+  await new Promise((resolve) => setImmediate(resolve));
+  return h;
+}
+
+describe("bridge view", () => {
+  it("closing the popup leaves playback owned", async () => {
+    const h = await launchedHarness();
+    const launchPosted = h.ports[0].posted.length;
+    const port = h.chrome.runtime.connect({ name: "bridge-view" });
+    port.emitFromPopup({ type: "watch", tabId: 12 });
+    assert.ok(port.received.some((m) => m.type === "view" && m.state));
+    port.disconnect();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.ports[0].posted.length, launchPosted + 0,
+      "disconnect sends nothing to the launch port");
+    assert.equal(h.bg.getLaunchStatus().state, "playing",
+      "playback ownership survives the popup closing");
+  });
+
+  it("reopening obtains exactly the current snapshot", async () => {
+    const h = await launchedHarness();
+    const first = h.chrome.runtime.connect({ name: "bridge-view" });
+    first.emitFromPopup({ type: "watch", tabId: 12 });
+    first.disconnect();
+    const second = h.chrome.runtime.connect({ name: "bridge-view" });
+    second.emitFromPopup({ type: "watch", tabId: 12 });
+    const view = second.received.find((m) => m.type === "view" && m.state);
+    assert.ok(view, "reopen seeds a view immediately");
+    assert.deepEqual(view.state, SNAPSHOT);
+    assert.equal(view.code, "OK");
+    assert.equal(view.connected, true);
+  });
+
+  it("a synthetic event or stale document cannot send a control", async () => {
+    const h = await launchedHarness();
+    const owner = h.bg.beginHandoff(12, 0, "https://media.example.test/movie.mp4");
+    owner.doc = "doc-1";
+    owner.route = 1;
+    owner.release("finish");
+    const postedBefore = h.ports[0].posted.length;
+    const intent = (over, sender) => new Promise((resolve) => {
+      h.onMessageListeners[0]({
+        type: "bridgeIntent", doc: "doc-1", route: 1, id: owner.id,
+        revision: 1, op: "pause", value: true, requestId: "intent-1", ...over,
+      }, sender, resolve);
+    });
+    const valid = await intent({}, { tab: { id: 12 }, frameId: 0 });
+    // The validated intent reaches the launch port exactly once; with no
+    // host reply inside the client deadline it settles NOT_CONFIRMED.
+    assert.equal(valid.code, "NOT_CONFIRMED");
+    assert.equal(h.ports[0].posted.length, postedBefore + 1,
+      "exactly one bridgeControl post for the validated intent");
+    const forged = await intent({ doc: "doc-stale" }, { tab: { id: 12 }, frameId: 0 });
+    assert.equal(forged.code, "BAD_MESSAGE", "stale document identity is refused");
+    const wrongFrame = await intent({}, { tab: { id: 12 }, frameId: 7 });
+    assert.equal(wrongFrame.code, "BAD_MESSAGE", "a sibling frame cannot steer the owner");
+    assert.equal(h.ports[0].posted.length, postedBefore + 1,
+      "refused intents never reach the launch port");
+  });
+
+  it("one thousand ticks cause no element seek", async () => {
+    const contentSource = fs.readFileSync(
+      path.join(__dirname, "..", "..", "browser-extension", "content.js"), "utf8");
+    const start = contentSource.indexOf("let bridgeMirrorState");
+    assert.ok(start > 0, "content mirror block exists");
+    const listenerStart = contentSource.indexOf("chrome.runtime.onMessage.addListener(", start);
+    const listenerEnd = contentSource.indexOf("\n});", listenerStart) + 4;
+    const slice = contentSource.slice(start, listenerEnd);
+    let currentTimeWrites = 0;
+    const video = new EventTarget();
+    Object.defineProperty(video, "currentTime", {
+      get() { return this._t ?? 12; },
+      set(value) { currentTimeWrites++; this._t = value; },
+    });
+    Object.assign(video, {
+      currentSrc: "https://media.test/movie.mp4", src: "", paused: false,
+      parentNode: { insertBefore() {} }, nextSibling: null,
+    });
+    const sent = [];
+    const handlers = {};
+    const fakeEl = () => ({
+      style: {}, hidden: true, textContent: "", value: "",
+      setAttribute() {}, append() {}, addEventListener() {}, remove() {},
+      attachShadow: () => ({ append() {} }),
+    });
+    const context = {
+      chrome: { runtime: { onMessage: { addListener(fn) { context.listener = fn; } } } },
+      document: {
+        createElement: () => fakeEl(),
+        body: { insertBefore() {} },
+        activeElement: null,
+        addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+        dispatchEvent(event) { for (const fn of handlers[event.type] || []) fn(event); return true; },
+      },
+      EventTarget,
+      __sent: sent,
+      __owner: { id: "own-1", v: video, src: video.currentSrc, feeding: false },
+    };
+    vm.createContext(context);
+    const preamble = "let handoffOwner = null; let returnOwner = null; let relayFeeder = null;\n" +
+      "const empvDocId = 'doc-1'; let empvRoute = 1;\n" +
+      "function empvIdentity() { return { doc: empvDocId, route: empvRoute }; }\n" +
+      "function safeRuntimeSendMessage(m) { globalThis.__sent.push(m); }\n";
+    vm.runInContext(preamble + slice + "\nreturnOwner = globalThis.__owner;\n", context);
+    let okCount = 0;
+    for (let i = 0; i < 1000; i++) {
+      const reply = await new Promise((resolve) => {
+        context.listener({
+          type: "bridgeMirror", doc: "doc-1", route: 1, id: "own-1",
+          state: { position: i * 0.01, duration: 60, paused: false, revision: 1 },
+        }, {}, resolve);
+      });
+      if (reply && reply.ok) okCount++;
+    }
+    assert.equal(okCount, 1000, "every mirror tick is accepted for display");
+    assert.equal(currentTimeWrites, 0, "mirror ticks never write the element clock");
+    context.document.dispatchEvent({ type: "__empv_bridge_control", detail: { op: "pause", value: true } });
+    assert.equal(sent.filter((m) => m.type === "bridgeIntent").length, 0,
+      "a synthetic DOM event cannot issue a control");
+  });
+
+  it("changing subtitles leaves the video radio selected", () => {
+    const elements = new Map();
+    const makeEl = (id) => {
+      const el = {
+        id, children: [], listeners: {}, style: {}, dataset: {},
+        classList: { _set: new Set(),
+          add: (c) => el.classList._set.add(c),
+          remove: (c) => el.classList._set.delete(c),
+          toggle: (c, on) => { if (on) el.classList._set.add(c); else el.classList._set.delete(c); },
+          contains: (c) => el.classList._set.has(c) },
+        hidden: false, disabled: false, textContent: "", value: "", checked: false,
+        firstChild: null,
+        addEventListener(type, fn) { (el.listeners[type] ||= []).push(fn); },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        appendChild(child) { el.children.push(child); el.firstChild = child; return child; },
+        removeChild(child) { el.children = el.children.filter((c) => c !== child); },
+        focus() {},
+        click() { for (const fn of el.listeners.click || []) fn({}); },
+      };
+      return el;
+    };
+    const videoRadio = Object.assign(makeEl("video-radio"), { checked: true });
+    const videosEl = Object.assign(makeEl("videos"), {
+      querySelector: () => videoRadio,
+      querySelectorAll: () => [videoRadio],
+    });
+    const document = {
+      getElementById(id) {
+        if (id === "videos") return videosEl;
+        if (!elements.has(id)) elements.set(id, makeEl(id));
+        return elements.get(id);
+      },
+      createElement: (tag) => Object.assign(makeEl("created:" + tag), { tagName: tag.toUpperCase() }),
+      addEventListener: () => {},
+      body: makeEl("body"),
+    };
+    document.body.classList = makeEl("body-classes").classList;
+    const sandbox = {
+      document,
+      window: null,
+      chrome: {
+        tabs: { query: async () => [] },
+        storage: { sync: { get: async () => ({}), set: async () => {} },
+          session: { get: async () => ({}), set: async () => {} },
+          local: { get: async () => ({}), set: async () => {} } },
+        runtime: {
+          id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          sendMessage: async () => null,
+          connect: () => { throw new Error("no port in this harness"); },
+        },
+      },
+      navigator: { userAgent: "test-agent" },
+      URL, TextEncoder, setTimeout, clearTimeout, console: { log() {}, warn() {}, error() {} },
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    sandbox.addEventListener = () => {};
+    vm.createContext(sandbox);
+    const popupSource = fs.readFileSync(
+      path.join(__dirname, "..", "..", "browser-extension", "popup.js"), "utf8");
+    vm.runInContext(popupSource, sandbox, { filename: "popup.js" });
+    assert.equal(typeof sandbox.__empBridgeRenderView, "function");
+    sandbox.__empBridgeRenderView({
+      connected: true, code: "OK", ageMs: 0,
+      state: { ...SNAPSHOT, sid: 4, tracks: [
+        { id: 1, kind: "audio", language: "en", height: null, selected: true, external: false },
+        { id: 4, kind: "sub", language: "en", height: null, selected: true, external: true },
+      ] },
+    });
+    assert.equal(videoRadio.checked, true,
+      "rendering a caption selection never touches the video radio group");
+    assert.equal(elements.get("bridgeCaption").value, "4");
+  });
+});

@@ -937,3 +937,190 @@ bindList($("subs"));
   });
 
 })();
+
+// WP-21 bridge view: popup player section driven by the worker's observed
+// snapshot. Bound once; subscribes on the bridge-view port and disposes on
+// pagehide. Closing the popup only drops this subscription.
+(function initBridgeView() {
+  if (window.__empBridgeViewBound) return;
+  window.__empBridgeViewBound = true;
+  const section = $("bridgePlayer");
+  if (!section) return;
+  let viewPort = null;
+  let viewTabId = null;
+  let viewState = null;
+  let pendingControl = false;
+  const byId = (id) => document.getElementById(id);
+
+  function setNotice(text) {
+    const notice = byId("bridgeNotice");
+    if (notice) notice.textContent = text || "";
+  }
+
+  function fillSelect(select, options, selectedValue) {
+    if (!select) return;
+    while (select.firstChild) select.removeChild(select.firstChild);
+    for (const option of options) {
+      const node = document.createElement("option");
+      node.value = String(option.value);
+      node.textContent = option.label;
+      select.appendChild(node);
+    }
+    if (selectedValue != null) select.value = String(selectedValue);
+  }
+
+  function renderView(view) {
+    const connected = Boolean(view && view.connected && view.state);
+    document.body.classList.toggle("bridge-active", connected);
+    section.hidden = !connected;
+    if (!connected) {
+      setNotice(view && view.code === "STATE_UNAVAILABLE" ? "Player state unavailable" : "");
+      return;
+    }
+    viewState = view.state;
+    const state = view.state;
+    const disabled = pendingControl || view.code === "STATE_UNAVAILABLE";
+    const toggle = byId("bridgeToggle");
+    if (toggle) {
+      toggle.textContent = state.paused ? "Play" : "Pause";
+      toggle.disabled = disabled;
+    }
+    const mute = byId("bridgeMute");
+    if (mute) {
+      mute.textContent = state.muted ? "Unmute" : "Mute";
+      mute.disabled = disabled;
+    }
+    const seek = byId("bridgeSeek");
+    if (seek && document.activeElement !== seek &&
+        Number.isFinite(Number(state.position)) && Number.isFinite(Number(state.duration)) &&
+        Number(state.duration) > 0) {
+      seek.value = String(Math.round((Number(state.position) / Number(state.duration)) * 1000));
+    }
+    if (seek) seek.disabled = disabled || state.seekable !== true;
+    const volume = byId("bridgeVolume");
+    if (volume && document.activeElement !== volume && Number.isFinite(Number(state.volume))) {
+      volume.value = String(Math.round(Number(state.volume) * 100));
+    }
+    if (volume) volume.disabled = disabled;
+    const rate = byId("bridgeRate");
+    if (rate) {
+      rate.disabled = disabled;
+      if (document.activeElement !== rate && Number.isFinite(Number(state.rate))) {
+        rate.value = String(Number(state.rate));
+      }
+    }
+    const tracks = Array.isArray(state.tracks) ? state.tracks : [];
+    fillSelect(byId("bridgeAudio"),
+      tracks.filter((t) => t.kind === "audio")
+        .map((t) => ({ value: t.id, label: (t.language || "und") + " (" + t.id + ")" })),
+      state.aid);
+    fillSelect(byId("bridgeCaption"),
+      [{ value: "", label: "Off" }].concat(tracks.filter((t) => t.kind === "sub")
+        .map((t) => ({ value: t.id, label: (t.language || "und") + " (" + t.id + ")" }))),
+      state.sid == null ? "" : state.sid);
+    fillSelect(byId("bridgeQuality"),
+      (Array.isArray(state.choices) ? state.choices : [])
+        .map((c) => ({ value: c.id, label: c.height + "p" })),
+      state.vid);
+    for (const id of ["bridgeAudio", "bridgeCaption", "bridgeQuality"]) {
+      const el = byId(id);
+      if (el) el.disabled = disabled;
+    }
+    const ret = byId("bridgeReturn");
+    if (ret) ret.disabled = true; // return affordances stay disabled until WP-22 return2
+    setNotice(disabled && !pendingControl ? "Player state unavailable" : "");
+  }
+
+  async function sendControl(op, value) {
+    if (pendingControl || !viewState || viewTabId == null) return;
+    pendingControl = true;
+    renderView({ connected: true, state: viewState, code: "OK" });
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "bridge:control",
+        tabId: viewTabId,
+        requestId: "ctl-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6),
+        revision: Number(viewState.revision) || 0,
+        op,
+        value,
+      });
+      if (res && res.data && res.data.state) {
+        pendingControl = false;
+        renderView({ connected: true, state: res.data.state, code: "OK" });
+        return;
+      }
+      setNotice(res && res.code === "STATE_UNAVAILABLE"
+        ? "Player state unavailable" : "Control not confirmed");
+    } catch {
+      setNotice("Control unavailable");
+    }
+    pendingControl = false;
+    if (viewState) renderView({ connected: true, state: viewState, code: "OK" });
+  }
+
+  const toggle = byId("bridgeToggle");
+  if (toggle) toggle.addEventListener("click", () => {
+    if (viewState) void sendControl("pause", viewState.paused !== true);
+  });
+  const mute = byId("bridgeMute");
+  if (mute) mute.addEventListener("click", () => {
+    if (viewState) void sendControl("mute", viewState.muted !== true);
+  });
+  const seek = byId("bridgeSeek");
+  if (seek) seek.addEventListener("change", () => {
+    if (!viewState || !Number.isFinite(Number(viewState.duration))) return;
+    void sendControl("position", (Number(seek.value) / 1000) * Number(viewState.duration));
+  });
+  const volume = byId("bridgeVolume");
+  if (volume) volume.addEventListener("change", () => {
+    void sendControl("volume", Number(volume.value) / 100);
+  });
+  const rate = byId("bridgeRate");
+  if (rate) rate.addEventListener("change", () => {
+    void sendControl("rate", Number(rate.value));
+  });
+  const audio = byId("bridgeAudio");
+  if (audio) audio.addEventListener("change", () => {
+    void sendControl("audio", Number(audio.value));
+  });
+  const caption = byId("bridgeCaption");
+  if (caption) caption.addEventListener("change", () => {
+    void sendControl("caption", caption.value === "" ? null : Number(caption.value));
+  });
+  const quality = byId("bridgeQuality");
+  if (quality) quality.addEventListener("change", () => {
+    void sendControl("quality", Number(quality.value));
+  });
+  const back = byId("bridgeBack");
+  if (back) back.addEventListener("click", () => {
+    document.body.classList.remove("bridge-active");
+    section.hidden = true;
+  });
+
+  window.__empBridgeRenderView = renderView;
+  window.addEventListener("pagehide", () => {
+    try { viewPort?.disconnect(); } catch { /* already closed */ }
+    viewPort = null;
+  });
+
+  (async () => {
+    try {
+      if (!chrome.tabs || typeof chrome.tabs.query !== "function") return;
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = tabs && tabs[0];
+      if (!tab || tab.id == null) return;
+      viewTabId = tab.id;
+      const seeded = await chrome.runtime.sendMessage({ type: "getStatus", tabId: tab.id })
+        .catch(() => null);
+      if (seeded) renderView(seeded);
+      if (typeof chrome.runtime.connect !== "function") return;
+      viewPort = chrome.runtime.connect({ name: "bridge-view" });
+      if (viewPort && viewPort.onMessage && typeof viewPort.onMessage.addListener === "function") {
+        viewPort.onMessage.addListener((msg) => {
+          if (msg && msg.type === "view") renderView(msg);
+        });
+      }
+      viewPort?.postMessage({ type: "watch", tabId: tab.id });
+    } catch { /* bridge view is best-effort over the picker */ }
+  })();
+})();

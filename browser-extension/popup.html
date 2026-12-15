@@ -1267,6 +1267,13 @@
       transform: translate(1px, 1px);
       box-shadow: none;
     }
+
+    /* WP-21 bridge player: shown only for an active observed session. */
+    #bridgePlayer[hidden] { display: none; }
+    body.bridge-active .capture-deck { display: none; }
+    body.bridge-active #bridgePlayer { display: block; }
+    #bridgePlayer .bridge-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    #bridgePlayer label { display: flex; flex-direction: column; gap: 2px; }
   </style>
 </head>
 <body>
@@ -1317,6 +1324,34 @@
             <input id="includeSubtitles" type="checkbox" checked />
           </label>
         </div>
+      </section>
+
+      <!-- WP-21: acknowledged player controls for the active session. The
+           picker DOM above stays intact; this section replaces it only
+           while body.bridge-active (see popup.js bridge view). -->
+      <section id="bridgePlayer" class="card" aria-label="Player controls" hidden>
+        <strong>Now playing in Enhanced MPV</strong>
+        <span id="bridgeNotice" role="status" aria-live="polite"></span>
+        <div class="bridge-row">
+          <button id="bridgeToggle" type="button">Pause</button>
+          <button id="bridgeMute" type="button">Mute</button>
+          <button id="bridgeReturn" type="button" disabled>Back to browser</button>
+        </div>
+        <label>Seek <input id="bridgeSeek" type="range" min="0" max="1000" step="1" /></label>
+        <label>Volume <input id="bridgeVolume" type="range" min="0" max="100" step="1" /></label>
+        <label>Speed
+          <select id="bridgeRate">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x</option>
+          </select>
+        </label>
+        <label>Audio <select id="bridgeAudio"></select></label>
+        <label>Caption <select id="bridgeCaption"></select></label>
+        <label>Quality <select id="bridgeQuality"></select></label>
+        <button id="bridgeBack" type="button">Back to streams</button>
       </section>
 
       <!-- Contextual Launch Feedback & Live Telemetry -->

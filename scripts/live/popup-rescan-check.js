@@ -94,7 +94,50 @@ function measureLayout() {
       }
     }
   }
-  const result = { scale: devicePixelRatio, empty, populated, reordered, retained, focusRestored,
+  // WP-21 bridge player states: connected, stale, empty, 32-track, failure.
+  const bridge = el("bridgePlayer");
+  const baseState = { launchId: "l1", attemptId: "a1", epoch: 1, seq: 3, revision: 2,
+    phase: "playing", position: 12, duration: 60, paused: false, seeking: false,
+    buffering: false, rate: 1, muted: false, volume: 0.5, aid: 1, sid: null, vid: 1,
+    height: 720, seekable: true,
+    tracks: [{ id: 1, kind: "audio", language: "en", height: null, selected: true, external: false },
+      { id: 4, kind: "sub", language: "en", height: null, selected: false, external: true }],
+    choices: [{ id: 1, height: 720, aid: 1 }] };
+  const manyTracks = Array.from({ length: 32 }, (_, i) => ({
+    id: i + 1, kind: i % 3 === 0 ? "audio" : i % 3 === 1 ? "sub" : "video",
+    language: "en", height: i % 3 === 2 ? 720 : null, selected: i === 0, external: i % 3 === 1 }));
+  const bridgeViews = [
+    { connected: true, state: baseState, ageMs: 12, code: "OK" },
+    { connected: true, state: null, ageMs: 4000, code: "STATE_UNAVAILABLE" },
+    { connected: true, state: { ...baseState, tracks: [], choices: [] }, ageMs: 12, code: "OK" },
+    { connected: true, state: { ...baseState, tracks: manyTracks }, ageMs: 12, code: "OK" },
+    { connected: true, state: { ...baseState, paused: true, position: 0 }, ageMs: 12, code: "OK" },
+  ];
+  let bridgeBottom = 0;
+  for (const view of bridgeViews) {
+    window.__empBridgeRenderView(view);
+    const shownSection = !bridge.hidden && document.body.classList.contains("bridge-active");
+    if (view.state && !shownSection) issues.push(["bridge-hidden", view.code]);
+    if (view.state) {
+      const bottom = bridge.getBoundingClientRect().bottom;
+      bridgeBottom = Math.max(bridgeBottom, bottom);
+      if (bottom > 580) issues.push(["bridge-height", bottom]);
+      if (bridge.scrollHeight > bridge.clientHeight || bridge.scrollWidth > bridge.clientWidth) {
+        issues.push(["bridge-overflow", bridge.scrollHeight, bridge.clientHeight]);
+      }
+      for (const control of bridge.querySelectorAll("input, select, button")) {
+        const r = control.getBoundingClientRect();
+        if (r.width > 0 && (r.left < 0 || r.right > document.documentElement.clientWidth)) {
+          issues.push(["bridge-control-overflow", control.id]);
+        }
+      }
+    }
+  }
+  document.body.classList.remove("bridge-active");
+  bridge.hidden = true;
+  applyPopupState({ videos, subs });
+
+  const result = { scale: devicePixelRatio, empty, populated, reordered, retained, focusRestored, bridgeBottom,
     states: states.length * counts.length ** 2, emptyHeight, singleHeight, stickerWidth,
     maxHeight: Math.max(...sizes), rows: [...rowCounts], issues: issues.slice(0, 5) };
   document.body.dataset.measurements = JSON.stringify(result);
@@ -127,6 +170,7 @@ try {
     assert.ok(data.retained && data.focusRestored);
     assert.deepEqual(data.issues, []);
     assert.ok(data.maxHeight <= 800);
+    assert.ok(data.bridgeBottom <= 580, "bridge section exceeds the 580px ceiling: " + data.bridgeBottom);
   }
 } finally {
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });
