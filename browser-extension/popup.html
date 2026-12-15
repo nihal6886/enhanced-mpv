@@ -140,10 +140,6 @@
       font-weight: 500;
     }
 
-    #geminiBgCanvas {
-      display: none;
-    }
-
     .terminal-window {
       width: 100%;
       background: var(--empv-canvas);
@@ -1126,11 +1122,11 @@
       position: absolute;
       top: 50%;
       left: 2px;
-      width: 13px;
-      height: 13px;
+      width: 14px;
+      height: 14px;
       border-radius: 50%;
       background: var(--empv-bg-card);
-      border: 1px solid var(--empv-outline);
+      border: 0;
       transform: translateY(-50%);
       transition: left 140ms ease, background-color 140ms ease;
     }
@@ -1141,7 +1137,7 @@
     }
 
     input[type="checkbox"]:checked::before {
-      left: calc(100% - 15.5px);
+      left: calc(100% - 16.5px);
       background: var(--empv-ink-primary);
     }
 
@@ -1268,16 +1264,287 @@
       box-shadow: none;
     }
 
-    /* WP-21 bridge player: shown only for an active observed session. */
-    #bridgePlayer[hidden] { display: none; }
+    /* ==========================================================================
+       6. MOTION LAYER (additive: nothing here changes the resting look)
+       ========================================================================== */
+    .terminal-window { --spring: cubic-bezier(0.34, 1.56, 0.64, 1); --out: cubic-bezier(0.22, 1, 0.36, 1); }
+
+    @keyframes empv-rise { from { opacity: 0; transform: translateY(8px); } }
+    @keyframes empv-pop { 0% { transform: scale(0.4); opacity: 0; } 70% { transform: scale(1.15); opacity: 1; } 100% { transform: scale(1); } }
+    @keyframes empv-ping { from { box-shadow: 0 0 0 0 var(--empv-accent-vivid); } to { box-shadow: 0 0 0 7px transparent; } }
+    @keyframes empv-row-in { from { opacity: 0; transform: translateX(-12px); } }
+    @keyframes empv-drop { from { opacity: 0; transform: translateY(-6px) scale(0.98); } }
+    @keyframes empv-shake { 20% { transform: translateX(-4px); } 45% { transform: translateX(4px); } 70% { transform: translateX(-2px); } }
+
+    /* One entrance when the popup opens */
+    .titlebar, .capture-deck, .control-console { animation: empv-rise 360ms var(--out) backwards; }
+    .capture-deck { animation-delay: 60ms; }
+    .control-console { animation-delay: 120ms; }
+
+    /* Selection lists: the tint wipes in from the left, the old row wipes out to the right */
+    #videos.list > .stream-row,
+    #subs.list > .stream-row {
+      position: relative;
+      isolation: isolate;
+      transition: transform 260ms var(--spring), box-shadow 260ms var(--out), background-color 120ms ease, border-color 120ms ease;
+    }
+
+    #videos.list > .stream-row::before,
+    #subs.list > .stream-row::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      border-radius: inherit;
+      background: var(--empv-accent-tint);
+      transform: scaleX(0);
+      transform-origin: right;
+      transition: transform 340ms var(--out);
+    }
+
+    #videos.list > .stream-row:has(input:checked),
+    #subs.list > .stream-row:has(input:checked) {
+      background: var(--empv-surface-subtle);
+      transform: translateX(-1px);
+      box-shadow: 2px 2px 0 var(--empv-outline);
+    }
+
+    #videos.list > .stream-row:has(input:checked)::before,
+    #subs.list > .stream-row:has(input:checked)::before {
+      transform: scaleX(1);
+      transform-origin: left;
+    }
+
+    #videos.list > .stream-row:active,
+    #subs.list > .stream-row:active { transform: scale(0.985); }
+
+    /* Leave horizontal space for the selection shadow without moving row boundaries. */
+    #videos.list:not(.muted),
+    #subs.list:not(.muted) {
+      padding: 0 3px 0 2px;
+      margin: 0 -3px 0 -2px;
+    }
+
+    /* Only rows new to the list slide in (popup.js adds .is-new and --i) */
+    #videos.list > .stream-row.is-new,
+    #subs.list > .stream-row.is-new {
+      animation: empv-row-in 380ms var(--out) backwards;
+      animation-delay: calc(var(--i, 0) * 50ms);
+    }
+
+    input[type="radio"]:checked { animation: empv-ping 460ms ease-out; }
+    .copy-url.copied { animation: empv-pop 320ms var(--spring); }
+    .terminal-body:has(#videos input) #count.badge { animation: empv-pop 300ms var(--spring); }
+    #linkDot.connected { animation: empv-pop 300ms var(--spring); }
+
+    /* Feedback arrives when it is needed */
+    #errorBox:not([hidden]) { animation: empv-drop 280ms var(--out), empv-shake 380ms 200ms; }
+    .launch-progress:not([hidden]),
+    .launch-status:not([hidden]) { animation: empv-drop 280ms var(--out); }
+    .progress-step.active .step-icon { animation: empv-ping 1.2s ease-out infinite; }
+    .progress-step.done .step-icon { animation: empv-pop 300ms var(--spring); }
+    .launch-status.live .launch-status-dot { animation: empv-ping 1.6s ease-out infinite; }
+
+    /* Switch thumbs spring and stretch under the pointer */
+    input[type="checkbox"]::before { transition: left 300ms var(--spring), width 140ms ease, background-color 140ms ease; }
+    input[type="checkbox"]:active::before { width: 17px; }
+    input[type="checkbox"]:checked:active::before { left: calc(100% - 19.5px); }
+
+    /* Launch fills with lime instead of flipping */
+    button.primary {
+      background: var(--empv-ink-primary) linear-gradient(var(--empv-accent-vivid), var(--empv-accent-vivid)) no-repeat 0 0 / 0 100%;
+      transition: transform 120ms var(--spring), background-size 320ms var(--out), color 120ms ease 100ms, border-color 120ms ease, box-shadow 120ms ease;
+    }
+
+    button.primary:hover {
+      background: var(--empv-ink-primary) linear-gradient(var(--empv-accent-vivid), var(--empv-accent-vivid)) no-repeat 0 0 / 100% 100%;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        animation-delay: 0s !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    /* ==========================================================================
+       7. NOW PLAYING PANEL (shown only while body.bridge-active)
+       ========================================================================== */
+    #bridgePlayer { display: none; flex-direction: column; gap: 9px; padding: 10px 12px; background: var(--empv-bg-card); border: 1.25px solid var(--empv-outline); border-radius: 8px; box-shadow: 1.5px 1.5px 0 var(--empv-outline); }
     body.bridge-active .capture-deck { display: none; }
-    body.bridge-active #bridgePlayer { display: block; }
-    #bridgePlayer .bridge-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-    #bridgePlayer label { display: flex; flex-direction: column; gap: 2px; }
+    body.bridge-active #bridgePlayer:not([hidden]) { display: flex; animation: empv-drop 300ms var(--out); }
+    .player-head { display: flex; align-items: center; gap: 8px; }
+    .player-title { margin: 0; font-size: var(--empv-font-label); font-weight: 600; }
+    .eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 12px; }
+    .eq i { width: 3px; height: 12px; border-radius: 1px; background: var(--empv-ink-primary); transform-origin: bottom; animation: empv-eq 900ms ease-in-out infinite; }
+    .eq i:nth-child(2) { animation-delay: 0.15s; } .eq i:nth-child(3) { animation-delay: 0.3s; } .eq i:nth-child(4) { animation-delay: 0.45s; }
+    #bridgePlayer.is-paused .eq i { animation: none; transform: scaleY(0.25); }
+    @keyframes empv-eq { 0%, 100% { transform: scaleY(0.25); } 50% { transform: scaleY(1); } }
+    #bridgeNotice { font: var(--empv-font-sm) var(--term-font); color: var(--empv-text-secondary); }
+    #bridgeNotice:empty { display: none; }
+    .player-transport { display: flex; align-items: center; gap: 8px; }
+    .player-transport .time { margin-left: auto; font: var(--empv-font-sm) var(--term-font); font-variant-numeric: tabular-nums; }
+    #bridgeToggle { min-width: 92px; gap: 7px; }
+    #bridgeToggle::before { content: ""; width: 9px; height: 10px; background: linear-gradient(90deg, currentColor 0 36%, transparent 36% 64%, currentColor 64% 100%); }
+    #bridgePlayer.is-paused #bridgeToggle::before { background: currentColor; clip-path: polygon(0 0, 100% 50%, 0 100%); animation: empv-pop 240ms var(--spring); }
+    #bridgePlayer.is-muted #bridgeMute { background: var(--empv-sticker-cream); }
+    .slider { display: grid; grid-template-columns: 44px 1fr; align-items: center; gap: 8px; margin: 0; font: var(--empv-font-sm) var(--term-font); text-transform: uppercase; letter-spacing: 0.05em; color: var(--empv-text-secondary); }
+    #bridgePlayer input[type="range"] { --p: 0%; -webkit-appearance: none; appearance: none; width: 100%; height: 18px; padding: 0; margin: 0; border: 0; background: transparent; cursor: pointer; }
+    #bridgePlayer input[type="range"]::-webkit-slider-runnable-track { height: 10px; border-radius: 999px; box-shadow: inset 0 0 0 1.25px var(--empv-outline); background: linear-gradient(90deg, var(--empv-accent-vivid) var(--p), var(--empv-surface-subtle) var(--p)); }
+    #bridgePlayer input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: -2px; border-radius: 50%; border: 1.25px solid var(--empv-outline); background: var(--empv-bg-card); box-shadow: 1px 1px 0 var(--empv-outline); transition: transform 160ms var(--spring), background-color 120ms ease; }
+    #bridgePlayer input[type="range"]:hover::-webkit-slider-thumb { transform: scale(1.15); }
+    #bridgePlayer input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.3); background: var(--empv-accent-vivid); }
+    #bridgePlayer input[type="range"]::-moz-range-track { height: 10px; border-radius: 999px; box-shadow: inset 0 0 0 1.25px var(--empv-outline); background: var(--empv-surface-subtle); }
+    #bridgePlayer input[type="range"]::-moz-range-progress { height: 10px; border-radius: 999px; background: var(--empv-accent-vivid); }
+    #bridgePlayer input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; border: 1.25px solid var(--empv-outline); background: var(--empv-bg-card); }
+    #bridgePlayer input[type="range"]:disabled { opacity: 0.5; cursor: default; }
+    .player-selects { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .player-selects label { display: flex; flex-direction: column; gap: 3px; margin: 0; font: var(--empv-font-sm) var(--term-font); text-transform: uppercase; letter-spacing: 0.05em; color: var(--empv-text-secondary); }
+    #bridgePlayer select { -webkit-appearance: none; appearance: none; width: 100%; height: 26px; padding: 0 24px 0 8px; border: 1.25px solid var(--empv-outline); border-radius: 6px; background-color: var(--empv-surface-subtle); background-image: linear-gradient(45deg, transparent 50%, var(--empv-outline) 50%), linear-gradient(135deg, var(--empv-outline) 50%, transparent 50%); background-position: calc(100% - 13px) 11px, calc(100% - 8px) 11px; background-size: 5px 5px; background-repeat: no-repeat; font: var(--empv-font-base) var(--ui-font); text-transform: none; letter-spacing: 0; color: var(--empv-text); cursor: pointer; transition: transform 140ms var(--spring), box-shadow 140ms ease; }
+    #bridgePlayer select:hover:not(:disabled) { transform: translate(-1px, -1px); box-shadow: 2px 2px 0 var(--empv-outline); }
+    #bridgePlayer select:disabled { opacity: 0.5; cursor: default; }
+    .player-actions { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+    #bridgeReturn:not(:disabled) { background: var(--empv-accent-vivid); }
+    #bridgeBack { background: var(--empv-surface-subtle); color: var(--empv-text-secondary); border-color: var(--empv-muted); box-shadow: none; }
+
+    /* ==========================================================================
+       8. SLIDE-ON FILL: every interactive surface wipes in from the left on hover
+       ========================================================================== */
+    button:not(.primary):not(:disabled):not(.muted),
+    .intercept-row,
+    #videos.list > .stream-row,
+    #subs.list > .stream-row {
+      background-image: linear-gradient(var(--wipe, var(--empv-accent-vivid)), var(--wipe, var(--empv-accent-vivid)));
+      background-repeat: no-repeat;
+      background-position: 0 0;
+      background-size: 0 100%;
+    }
+
+    button:not(.primary):not(:disabled):not(.muted) {
+      transition: transform 120ms var(--spring), background-size 320ms var(--out), background-color 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+    }
+
+    button:not(.primary):not(:disabled):not(.muted):hover { background-color: var(--empv-bg-card); background-size: 100% 100%; }
+
+    .intercept-row { --wipe: var(--empv-accent-tint); transition: background-size 320ms var(--out); }
+    .intercept-row:hover { background-color: transparent; background-image: linear-gradient(var(--wipe), var(--wipe)); background-repeat: no-repeat; background-position: 0 0; background-size: 100% 100%; }
+
+    #videos.list > .stream-row,
+    #subs.list > .stream-row {
+      --wipe: color-mix(in srgb, var(--empv-border) 70%, var(--empv-surface-subtle));
+      transition: transform 260ms var(--spring), box-shadow 260ms var(--out), background-size 320ms var(--out), background-color 120ms ease, border-color 120ms ease;
+    }
+
+    #videos.list > .stream-row:hover,
+    #subs.list > .stream-row:hover { background-color: var(--empv-surface-subtle); background-image: linear-gradient(var(--wipe), var(--wipe)); background-repeat: no-repeat; background-position: 0 0; background-size: 100% 100%; }
+
+    #fallback, #copyDiagnostics, #bridgeBack { --wipe: var(--empv-accent-tint); }
+    #bridgeReturn:not(:disabled) { --wipe: var(--empv-ink-primary); }
+    #bridgeReturn:not(:disabled):hover { background-color: var(--empv-accent-vivid); color: var(--empv-bg-card); }
+
+    /* ==========================================================================
+       9. STICKER SYSTEM: one die-cut look and one motion vocabulary (slap, peel)
+       ========================================================================== */
+    .terminal-window {
+      --die-edge: drop-shadow(1.5px 0 0 var(--empv-bg-card)) drop-shadow(-1.5px 0 0 var(--empv-bg-card)) drop-shadow(0 1.5px 0 var(--empv-bg-card)) drop-shadow(0 -1.5px 0 var(--empv-bg-card));
+      --die: var(--die-edge) drop-shadow(1.5px 1.5px 0 var(--empv-outline));
+      --die-peel: var(--die-edge) drop-shadow(3px 3px 0 var(--empv-outline));
+    }
+
+    /* Slap: lands big and crooked, squashes, settles at its own tilt */
+    @keyframes empv-slap {
+      0% { opacity: 0; transform: translateY(-8px) scale(var(--slam-scale, 1.8)) rotate(calc(var(--tilt, 0deg) - 16deg)); }
+      50% { opacity: 1; transform: translateY(0) scale(0.88) rotate(calc(var(--tilt, 0deg) + 4deg)); }
+      72% { transform: scale(1.07) rotate(calc(var(--tilt, 0deg) - 1.5deg)); }
+      100% { opacity: 1; transform: scale(1) rotate(var(--tilt, 0deg)); }
+    }
+    @keyframes stickerPop {
+      0% { opacity: 0; transform: translateY(-8px) scale(1.8) rotate(calc(var(--tilt, 0deg) - 16deg)); }
+      50% { opacity: 1; transform: translateY(0) scale(0.88) rotate(calc(var(--tilt, 0deg) + 4deg)); }
+      72% { transform: scale(1.07) rotate(calc(var(--tilt, 0deg) - 1.5deg)); }
+      100% { opacity: 1; transform: scale(1) rotate(var(--tilt, 0deg)); }
+    }
+
+    /* Real stickers: die-cut edge, hard shadow, peel on hover */
+    .sticker-die {
+      --tilt: 4deg;
+      height: 24px;
+      width: auto;
+      background: transparent;
+      filter: var(--die);
+      transform: rotate(var(--tilt));
+      transition: filter 220ms var(--out), transform 280ms var(--spring);
+      animation: empv-slap 460ms var(--out);
+    }
+    .sticker-die:hover { filter: var(--die-peel); transform: translate(-1px, -2px) rotate(calc(var(--tilt) * -1)) scale(1.12); }
+    .perfect-stamp-img.sticker-die { --tilt: -3deg; height: 26px; }
+    .sticker-corner { position: absolute; top: -12px; right: 5px; --slam-scale: 0.7; height: 36px; --tilt: 8deg; z-index: 2; }
+    #errorBox { position: relative; }
+    #errorBox #errorText { padding-right: 30px; }
+    .player-sticker { margin-left: auto; height: 30px; --tilt: 5deg; }
+
+    /* Empty states: the sticker slaps on, sits on a halftone field, peels when hovered */
+    #videos.list.muted, #subs.list.muted { isolation: isolate; }
+    #videos.list.muted::before, #subs.list.muted::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      background-image: radial-gradient(circle at 1px 1px, var(--empv-muted) 0.9px, transparent 1.3px);
+      background-size: 6px 6px;
+      opacity: 0.08;
+      -webkit-mask-image: linear-gradient(90deg, transparent 30%, black 100%);
+      mask-image: linear-gradient(90deg, transparent 30%, black 100%);
+    }
+    #videos.list.muted::after, #subs.list.muted::after {
+      --tilt: -5deg;
+      --slam-scale: 0.7;
+      width: 34px;
+      height: 34px;
+      filter: var(--die);
+      transform: rotate(var(--tilt));
+      transition: filter 220ms var(--out), transform 280ms var(--spring);
+      animation: empv-slap 520ms var(--out) 120ms backwards;
+    }
+    #subs.list.muted::after { --tilt: 5deg; }
+    #videos.list.muted:hover::after, #subs.list.muted:hover::after {
+      filter: var(--die-peel);
+      transform: translate(-1px, -2px) rotate(calc(var(--tilt) * -1)) scale(1.12);
+    }
+
+    /* Keep pills level throughout the staggered entrance. */
+    @keyframes empv-pill {
+      0% { opacity: 0; transform: translateY(-8px) scale(1.8); }
+      50% { opacity: 1; transform: scale(0.88); }
+      72% { transform: scale(1.07); }
+      100% { opacity: 1; transform: scale(1); }
+    }
+    .folder-glyph { --tilt: -3deg; --s: 0; }
+    #linkStatus { transform-origin: right center; --tilt: 1.5deg; --s: 1; }
+    #count.badge { --tilt: 0deg; --s: 2; }
+    .card strong::after { --tilt: 0deg; --s: 3; }
+    .card + .card strong::after { --tilt: 0deg; --s: 4; }
+    .folder-glyph, #linkStatus, #count.badge, .card strong::after {
+      transform: rotate(var(--tilt, 0deg));
+      animation: empv-slap 460ms var(--out) backwards;
+      animation-delay: calc(180ms + var(--s, 0) * 80ms);
+    }
+    #count.badge, .card strong::after { animation-name: empv-pill; transform-origin: right center; }
+    .folder-glyph:hover { transform: translate(-1px, -1px) rotate(calc(var(--tilt) * -1)) scale(1.08); box-shadow: 2px 2px 0 var(--empv-outline); }
+    .folder-glyph:active { transform: translate(1px, 1px) rotate(0deg) scale(0.96); box-shadow: none; }
+    .terminal-body:has(#videos input) #count.badge { animation: empv-pill 380ms var(--out); }
+
+    .capture-deck .term-header {
+      background-image: linear-gradient(90deg, var(--empv-surface-subtle) 28%, transparent 90%), radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--empv-muted) 8%, transparent) 0.9px, transparent 1.3px);
+      background-size: auto, 6px 6px;
+    }
   </style>
 </head>
 <body>
-  <canvas id="geminiBgCanvas" aria-hidden="true"></canvas>
+  <canvas id="geminiBgCanvas" hidden aria-hidden="true"></canvas>
 
   <main class="terminal-window">
     <!-- Unified Top Command Bar -->
@@ -1285,7 +1552,7 @@
       <div class="window-title">
         <span id="emBadge" class="folder-glyph" title="Click for sticker!" aria-hidden="true">EM</span>
         <span id="platformStatus">Enhanced MPV</span>
-        <img id="stickerPop" class="sticker-sprite-pop" data-src="icons/stickers/sticker-04.png" alt="" hidden aria-hidden="true" />
+        <img id="stickerPop" class="sticker-sprite-pop sticker-die" data-src="icons/stickers/sticker-04.png" alt="" hidden aria-hidden="true" />
       </div>
       <div class="link-footer">
         <button id="linkExtension" type="button">Link Extension</button>
@@ -1305,7 +1572,7 @@
               </div>
             </div>
             <div class="header-right">
-              <span id="count" class="badge">0</span>
+              <span id="count" class="badge" title="Streams and subtitles found" aria-label="Streams and subtitles found">0</span>
             </div>
           </div>
           <button type="button" class="muted" id="pageTitle" aria-expanded="false" hidden></button>
@@ -1313,51 +1580,60 @@
 
         <div class="card">
           <strong id="videoStreamsLabel">Video streams</strong>
-          <div id="videos" class="list muted" role="group" aria-labelledby="videoStreamsLabel">None yet - play the page video once.</div>
+          <div id="videos" class="list muted" role="radiogroup" aria-labelledby="videoStreamsLabel">None yet - play the page video once.</div>
         </div>
 
         <div class="card">
           <strong id="subtitleTracksLabel">Subtitle tracks</strong>
-          <div id="subs" class="list muted" role="group" aria-labelledby="subtitleTracksLabel">None captured.</div>
+          <div id="subs" class="list muted" role="radiogroup" aria-labelledby="subtitleTracksLabel">None captured.</div>
           <label class="intercept-row subtitle-toggle-row">
             <span>Include browser subtitles</span>
-            <input id="includeSubtitles" type="checkbox" checked />
+            <input id="includeSubtitles" type="checkbox" role="switch" checked />
           </label>
         </div>
       </section>
 
-      <!-- WP-21: acknowledged player controls for the active session. The
-           picker DOM above stays intact; this section replaces it only
-           while body.bridge-active (see popup.js bridge view). -->
-      <section id="bridgePlayer" class="card" aria-label="Player controls" hidden>
-        <strong>Now playing in Enhanced MPV</strong>
-        <span id="bridgeNotice" role="status" aria-live="polite"></span>
-        <div class="bridge-row">
-          <button id="bridgeToggle" type="button">Pause</button>
-          <button id="bridgeMute" type="button">Mute</button>
-          <button id="bridgeReturn" type="button" disabled>Back to browser</button>
+      <!-- WP-21: acknowledged player controls for the active session. The picker
+           DOM stays intact; body.bridge-active swaps it for this panel (popup.js bridge view). -->
+      <section id="bridgePlayer" class="player" aria-label="Player controls" hidden>
+        <div class="player-head">
+          <span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          <h2 class="player-title">Now playing in Enhanced MPV</h2>
+          <img id="playerSticker" class="sticker-die player-sticker" data-src="icons/stickers/sticker-03.png" alt="" hidden aria-hidden="true" />
         </div>
-        <label>Seek <input id="bridgeSeek" type="range" min="0" max="1000" step="1" /></label>
-        <label>Volume <input id="bridgeVolume" type="range" min="0" max="100" step="1" /></label>
-        <label>Speed
-          <select id="bridgeRate">
-            <option value="0.5">0.5x</option>
-            <option value="1" selected>1x</option>
-            <option value="1.25">1.25x</option>
-            <option value="1.5">1.5x</option>
-            <option value="2">2x</option>
-          </select>
-        </label>
-        <label>Audio <select id="bridgeAudio"></select></label>
-        <label>Caption <select id="bridgeCaption"></select></label>
-        <label>Quality <select id="bridgeQuality"></select></label>
-        <button id="bridgeBack" type="button">Back to streams</button>
+        <span id="bridgeNotice" role="status" aria-live="polite"></span>
+        <div class="player-transport">
+          <button id="bridgeToggle" type="button" aria-keyshortcuts="Space">Pause</button>
+          <button id="bridgeMute" type="button" aria-keyshortcuts="M">Mute</button>
+          <span id="bridgeTime" class="time" aria-label="Playback position">0:00 / 0:00</span>
+        </div>
+        <label class="slider"><span>Seek</span><input id="bridgeSeek" type="range" min="0" max="1000" step="1" aria-keyshortcuts="ArrowLeft ArrowRight" /></label>
+        <label class="slider"><span>Volume</span><input id="bridgeVolume" type="range" min="0" max="100" step="1" /></label>
+        <div class="player-selects">
+          <label>Speed
+            <select id="bridgeRate">
+              <option value="0.5">0.5x</option>
+              <option value="1" selected>1x</option>
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.5x</option>
+              <option value="2">2x</option>
+            </select>
+          </label>
+          <label>Quality <select id="bridgeQuality"></select></label>
+          <label>Audio <select id="bridgeAudio"></select></label>
+          <label>Caption <select id="bridgeCaption"></select></label>
+        </div>
+        <div class="player-actions">
+          <button id="bridgeReturn" type="button" disabled>Back to browser</button>
+          <button id="bridgeBack" type="button">Back to streams</button>
+        </div>
       </section>
 
       <!-- Contextual Launch Feedback & Live Telemetry -->
       <div id="launchAnnouncement" class="visually-hidden" role="status" aria-atomic="true"></div>
       <section class="feedback">
         <div id="errorBox" class="error" hidden>
+          <img id="errorSticker" class="sticker-die sticker-corner" data-src="icons/stickers/sticker-06.png" alt="" hidden aria-hidden="true" />
           <div id="errorText" tabindex="0"></div>
           <div class="row">
             <button id="copyCmd" type="button">Copy mpv CLI command</button>
@@ -1386,7 +1662,7 @@
             <span class="launch-status-dot" aria-hidden="true"></span>
             <span id="launchStatusText" class="launch-status-text"></span>
             <span id="returnHint" hidden>Return <kbd>Ctrl+Alt+B</kbd></span>
-            <img id="perfectStamp" class="perfect-stamp-img" data-src="icons/stickers/sticker-04.png" alt="Perfect" hidden aria-hidden="true" />
+            <img id="perfectStamp" class="perfect-stamp-img sticker-die" data-src="icons/stickers/sticker-04.png" alt="Perfect" hidden aria-hidden="true" />
           </div>
           <div class="telemetry-strip">
             <span>plan <b id="telPlan">–</b></span>
@@ -1402,12 +1678,12 @@
         <div class="toggles-group">
           <label class="intercept-row">
             <span>Auto-intercept video pages</span>
-            <input type="checkbox" id="autoIntercept" />
+            <input type="checkbox" role="switch" id="autoIntercept" />
           </label>
 
           <label class="intercept-row">
             <span>Auto-Play in MPV (pause browser video)</span>
-            <input type="checkbox" id="autoPlay" checked />
+            <input type="checkbox" role="switch" id="autoPlay" checked />
           </label>
         </div>
 

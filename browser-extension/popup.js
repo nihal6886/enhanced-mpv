@@ -92,6 +92,14 @@ function hydrateLazySticker(el) {
   el.classList.add(spec.cls);
 }
 
+// Corner stickers (error, player) load only when first shown.
+function showLazySticker(id) {
+  const img = $(id);
+  if (!img) return;
+  if (!img.src && img.dataset && img.dataset.src) img.src = img.dataset.src;
+  img.hidden = false;
+}
+
 const manualSelection = new WeakSet();
 const renderedItems = new WeakMap();
 const renderedMarkup = new WeakMap();
@@ -100,6 +108,10 @@ function findStreamIndex(items, previous) {
   if (!previous) return -1;
   const idMatch = previous.id ? items.findIndex((item) => item.id === previous.id) : -1;
   return idMatch >= 0 ? idMatch : items.findIndex((item) => item.url === previous.url);
+}
+
+function streamKey(item) {
+  return item ? (item.id || item.url) : "";
 }
 
 function renderList(el, items, empty, radioName) {
@@ -155,6 +167,13 @@ function renderList(el, items, empty, radioName) {
   const oldTop = focusIndex >= 0 ? focused.getBoundingClientRect?.().top : undefined;
   el.innerHTML = markup;
   renderedMarkup.set(el, markup);
+  // Only rows the list has not shown before animate in, so rescans stay calm.
+  const known = new Set(previous.map(streamKey));
+  Array.from(el.querySelectorAll(".stream-row")).forEach((row, i) => {
+    if (!row || !row.classList || known.has(streamKey(items[i]))) return;
+    row.classList.add("is-new");
+    if (row.style && typeof row.style.setProperty === "function") row.style.setProperty("--i", String(Math.min(i, 8)));
+  });
   el.querySelectorAll('input[type="radio"]')[selectedIndex].checked = true;
   el.scrollTop = scrollTop;
   if (focusSelector) {
@@ -231,6 +250,7 @@ function showError(result) {
                   : String(result.error || "mpv failed to open the stream.");
   $("errorText").textContent = why;
   $("errorBox").hidden = false;
+  showLazySticker("errorSticker");
   announceLaunch(why);
 }
 
@@ -919,6 +939,9 @@ bindList($("subs"));
       stickerPop.src = item.src;
       stickerPop.alt = item.alt;
       stickerPop.hidden = false;
+      if (stickerPop.style && typeof stickerPop.style.setProperty === "function") {
+        stickerPop.style.setProperty("--tilt", ((stickerIdx % 2 ? 1 : -1) * (4 + (stickerIdx * 3) % 7)) + "deg");
+      }
       stickerPop.style.animation = "none";
       void stickerPop.offsetWidth;
       stickerPop.style.animation = "";
@@ -955,6 +978,18 @@ bindList($("subs"));
   let savedResume = null;
   const byId = (id) => document.getElementById(id);
 
+  // Range fill (--p) and m:ss / h:mm:ss readout for the player.
+  function paintRange(el) {
+    if (!el || !el.style || typeof el.style.setProperty !== "function") return;
+    const max = Number(el.max) || 100;
+    el.style.setProperty("--p", Math.max(0, Math.min(100, (Number(el.value) / max) * 100)) + "%");
+  }
+  function fmtTime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    return (h ? h + ":" + String(m).padStart(2, "0") : String(m)) + ":" + String(r).padStart(2, "0");
+  }
+
   function setNotice(text) {
     const notice = byId("bridgeNotice");
     if (notice) notice.textContent = text || "";
@@ -988,6 +1023,7 @@ bindList($("subs"));
     const connected = Boolean(view && view.connected && view.state) || Boolean(uncertain);
     document.body.classList.toggle("bridge-active", connected);
     section.hidden = !connected;
+    if (connected) showLazySticker("playerSticker");
     if (!connected) {
       const ret = byId("bridgeReturn");
       if (ret) {
@@ -1015,6 +1051,8 @@ bindList($("subs"));
     }
     viewState = view.state;
     const state = view.state;
+    section.classList.toggle("is-paused", state.paused === true);
+    section.classList.toggle("is-muted", state.muted === true);
     const disabled = pendingControl || view.code === "STATE_UNAVAILABLE" || Boolean(uncertain);
     const toggle = byId("bridgeToggle");
     if (toggle) {
@@ -1033,11 +1071,17 @@ bindList($("subs"));
       seek.value = String(Math.round((Number(state.position) / Number(state.duration)) * 1000));
     }
     if (seek) seek.disabled = disabled || state.seekable !== true;
+    paintRange(seek);
+    const time = byId("bridgeTime");
+    if (time && Number.isFinite(Number(state.position)) && Number.isFinite(Number(state.duration)) && Number(state.duration) > 0) {
+      time.textContent = fmtTime(state.position) + " / " + fmtTime(state.duration);
+    }
     const volume = byId("bridgeVolume");
     if (volume && document.activeElement !== volume && Number.isFinite(Number(state.volume))) {
       volume.value = String(Math.round(Number(state.volume) * 100));
     }
     if (volume) volume.disabled = disabled;
+    paintRange(volume);
     const rate = byId("bridgeRate");
     if (rate) {
       rate.disabled = disabled;
@@ -1184,6 +1228,46 @@ bindList($("subs"));
     document.body.classList.remove("bridge-active");
     section.hidden = true;
   });
+
+  // Live scrub feedback while dragging, before the change event commits.
+  if (seek) seek.addEventListener("input", () => {
+    paintRange(seek);
+    const time = byId("bridgeTime");
+    if (time && viewState && Number(viewState.duration) > 0) {
+      time.textContent = fmtTime((Number(seek.value) / 1000) * Number(viewState.duration)) + " / " + fmtTime(viewState.duration);
+    }
+  });
+  if (volume) volume.addEventListener("input", () => paintRange(volume));
+
+  // Keyboard: Space play/pause, M mute, arrows seek 5s (only when no control has focus).
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (e) => {
+      if (section.hidden || !viewState || e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = e.target && e.target.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "BUTTON" || tag === "TEXTAREA") return;
+      if (e.key === " " && toggle && !toggle.disabled) { e.preventDefault(); void sendControl("pause", viewState.paused !== true); }
+      else if ((e.key === "m" || e.key === "M") && mute && !mute.disabled) { void sendControl("mute", viewState.muted !== true); }
+      else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && seek && !seek.disabled &&
+        viewState.seekable === true && Number.isFinite(Number(viewState.position))) {
+        e.preventDefault();
+        void sendControl("position", Math.max(0, Number(viewState.position) + (e.key === "ArrowRight" ? 5 : -5)));
+      }
+    });
+  }
+
+  // Picker: Enter on a focused stream or subtitle row launches.
+  for (const id of ["videos", "subs"]) {
+    const list = $(id);
+    if (list && typeof list.addEventListener === "function") {
+      list.addEventListener("keydown", (e) => {
+        const play = $("play");
+        if (e.key === "Enter" && e.target && e.target.type === "radio" && play && typeof play.click === "function") {
+          e.preventDefault();
+          play.click();
+        }
+      });
+    }
+  }
 
   window.__empBridgeRenderView = renderView;
   window.addEventListener("pagehide", () => {
