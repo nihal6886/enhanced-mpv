@@ -5234,7 +5234,11 @@ function runBridgeControl(request) {
   const hostDeadlineMs = request.op === "position" ? 2500
     : request.op === "audio" || request.op === "caption" || request.op === "quality" ? 3200
       : 800;
-  const timeoutMs = hostDeadlineMs + 250;
+  // WP-20 B1: track ops get one 3200 ms client deadline from dispatch,
+  // inclusive of rollback — no extra 250 ms. Other ops keep WP-19 timing.
+  const isTrackOp = request.op === "audio" || request.op === "caption" ||
+    request.op === "quality";
+  const timeoutMs = isTrackOp ? 3200 : hostDeadlineMs + 250;
   const port = activeLaunchPort;
   if (!port || typeof port.postMessage !== "function") {
     return Promise.resolve({ ok: false, code: "SUPERSEDED", data: null });
@@ -5288,6 +5292,8 @@ function recordBridgeState(message) {
   }
   const state = message.state;
   if (!state || typeof state !== "object") return;
+  // WP-20 B2: preserve the host-owned pending flag; missing/malformed is false.
+  state.pendingRenderedChange = state.pendingRenderedChange === true;
   const launchId = typeof message.launchId === "string" ? message.launchId : state.launchId;
   if (typeof launchId !== "string" || !launchId) return;
   const epoch = Number(state.epoch);

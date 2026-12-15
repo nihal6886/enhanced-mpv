@@ -295,6 +295,7 @@ function sanitizeEvent(event, options = {}) {
       vid: uintOrNull(s.vid),
       height: uintOrNull(s.height),
       seekable: s.seekable === true,
+      pendingRenderedChange: s.pendingRenderedChange === true,
       tracks: (Array.isArray(s.tracks) ? s.tracks : []).slice(0, 32).flatMap((t) => {
         if (!t || typeof t !== "object") return [];
         const id = uintOrNull(t.id);

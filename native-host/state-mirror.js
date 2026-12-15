@@ -90,12 +90,20 @@ function createMirror(scope, emit, clock) {
     vid: null,
     height: null,
     seekable: false,
+    pendingRenderedChange: false,
     tracks: [],
     choices: [],
     phase: scope && PHASES.has(scope.phase) ? scope.phase : "aligning",
   };
   const fieldVersions = new Map();
   const offs = [];
+  // WP-20 B2: a paused quality switch confirms the new vid + track metadata
+  // before the frame renders; pendingRenderedChange tracks that render until
+  // the first playback-restart after the observed switch.
+  let pendingVid = null;
+  let pendingOldVid = null;
+  let pendingObserved = false;
+  let pendingOff = null;
   let started = false;
   let closed = false;
   let seq = 0;
@@ -113,7 +121,8 @@ function createMirror(scope, emit, clock) {
     return JSON.stringify([
       fields.phase, fields.duration, fields.paused, fields.seeking, fields.buffering,
       fields.rate, fields.muted, fields.volume, fields.aid, fields.sid, fields.vid,
-      fields.height, fields.seekable, fields.tracks, fields.choices,
+      fields.height, fields.seekable, fields.pendingRenderedChange,
+      fields.tracks, fields.choices,
     ]);
   }
 
@@ -138,6 +147,7 @@ function createMirror(scope, emit, clock) {
       vid: fields.vid,
       height: fields.height,
       seekable: fields.seekable,
+      pendingRenderedChange: fields.pendingRenderedChange === true,
       tracks: fields.tracks.map((t) => ({ ...t })),
       choices: fields.choices.map((c) => ({ ...c })),
     };
@@ -182,6 +192,65 @@ function createMirror(scope, emit, clock) {
       coalesceTimer = null;
       emitNow();
     }, DISCRETE_COALESCE_MS);
+  }
+
+  function removePendingListener() {
+    if (pendingOff != null) {
+      try { pendingOff(); } catch { /* already off */ }
+      pendingOff = null;
+    }
+  }
+
+  function clearPendingState() {
+    pendingVid = null;
+    pendingOldVid = null;
+    pendingObserved = false;
+    fields.pendingRenderedChange = false;
+    removePendingListener();
+  }
+
+  function subscribePendingListener() {
+    if (pendingOff != null || closed || !session ||
+        typeof session.onEvent !== "function") return;
+    const off = session.onEvent("playback-restart", () => {
+      // Only the first restart after the observed switch clears; earlier
+      // (stale) restarts, unpause alone and elapsed time never do.
+      if (closed || pendingVid == null || !pendingObserved) return;
+      const wasPending = fields.pendingRenderedChange === true;
+      clearPendingState();
+      if (wasPending) emitNow();
+    });
+    if (typeof off === "function") pendingOff = off;
+  }
+
+  function armPendingRenderedChange(vid) {
+    if (closed || !Number.isSafeInteger(vid) || vid < 0) return false;
+    const wasPending = fields.pendingRenderedChange === true;
+    pendingVid = vid;
+    pendingOldVid = fields.vid;
+    pendingObserved = fields.vid === vid;
+    fields.pendingRenderedChange = false;
+    subscribePendingListener();
+    if (wasPending) emitNow();
+    return true;
+  }
+
+  function confirmPendingRenderedChange(vid) {
+    if (closed || pendingVid !== vid) return false;
+    pendingObserved = true;
+    if (fields.pendingRenderedChange === true) return true;
+    fields.pendingRenderedChange = true;
+    // Publish with the confirmed selection before the control replies OK.
+    emitNow();
+    return true;
+  }
+
+  function discardPendingRenderedChange() {
+    const wasPending = fields.pendingRenderedChange === true;
+    const hadTarget = pendingVid != null;
+    clearPendingState();
+    if (wasPending && !closed) emitNow();
+    return wasPending || hadTarget;
   }
 
   function tryTimeEmit() {
@@ -239,6 +308,15 @@ function createMirror(scope, emit, clock) {
       fields.volume = Number.isFinite(n) ? clamp01(n / 100) : 1;
     } else {
       fields[field] = uintOrNull(value);
+    }
+    if (field === "vid" && pendingVid != null && fields.vid != null) {
+      if (fields.vid === pendingVid) {
+        pendingObserved = true;
+      } else if (fields.vid !== pendingOldVid) {
+        // A superseding (manual or newer) selection discards the pending
+        // target; a delayed report of the pre-switch vid does not.
+        clearPendingState();
+      }
     }
     return { changed: discreteKey() !== beforeKey, discontinuous, advancing };
   }
@@ -306,6 +384,7 @@ function createMirror(scope, emit, clock) {
     closed = true;
     if (coalesceTimer != null) { clk.clearTimeout(coalesceTimer); coalesceTimer = null; }
     clearHeartbeat();
+    clearPendingState();
     fields.phase = "detached";
     for (const off of offs.splice(0)) {
       try { off(); } catch { /* already off */ }
@@ -320,7 +399,10 @@ function createMirror(scope, emit, clock) {
     }
   }
 
-  return { start, read, setPhase, close };
+  return {
+    start, read, setPhase, close,
+    armPendingRenderedChange, confirmPendingRenderedChange, discardPendingRenderedChange,
+  };
 }
 
 module.exports = {

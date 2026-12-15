@@ -169,9 +169,18 @@ function createBridgePort(deps = {}) {
       if (!result || typeof result !== "object") {
         return emit(replyTo("bridgeControl", msg.requestId, false, "NOT_CONFIRMED", null));
       }
+      let data = result.data === undefined ? null : result.data;
+      // WP-20 B2: reply snapshots get the same strict projection as
+      // bridge-state events, including pendingRenderedChange (default false).
+      if (data && typeof data === "object" && data.state && typeof data.state === "object") {
+        const clean = sanitizeEvent({ event: "bridge-state", state: data.state });
+        const state = clean && clean.state ? clean.state
+          : { ...data.state, pendingRenderedChange: data.state.pendingRenderedChange === true };
+        data = { ...data, state };
+      }
       return emit(replyTo("bridgeControl", result.requestId || msg.requestId,
         result.ok === true, typeof result.code === "string" ? result.code : "NOT_CONFIRMED",
-        result.data === undefined ? null : result.data));
+        data));
     }
     if (action === "dropWarm") {
       if (!validBridgeId(msg.requestId)) {

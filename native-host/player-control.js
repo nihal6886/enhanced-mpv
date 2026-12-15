@@ -178,21 +178,55 @@ function createControls(deps = {}) {
       if (!choice) return reply(requestId, false, "QUALITY_UNAVAILABLE", null);
       command = ["set_property", "vid", msg.value];
     }
+    const changedVid = op === "quality" && msg.value !== oldSel;
+    const discardPending = () => {
+      try {
+        if (mirror && typeof mirror.discardPendingRenderedChange === "function") {
+          mirror.discardPendingRenderedChange();
+        }
+      } catch { /* no pending surface */ }
+    };
+    const failReply = (code) => { discardPending(); return reply(requestId, false, code, null); };
+    if (changedVid) {
+      // WP-20 B2: subscribe/arm in the mirror before dispatch so the first
+      // playback-restart after the observed switch clears the flag.
+      try {
+        if (mirror && typeof mirror.armPendingRenderedChange === "function") {
+          mirror.armPendingRenderedChange(msg.value);
+        }
+      } catch { /* confirmation still decides */ }
+    }
     const startedAt = clk.now();
     try { await session.send(command, 500); } catch { /* confirmation decides */ }
     const satisfied = (snap) => {
       if (op === "audio") return snap.aid === msg.value;
       if (op === "caption") return msg.value === null ? snap.sid == null : snap.sid === msg.value;
-      return snap.vid === msg.value && (snap.paused === true || snap.height === choice.height);
+      if (snap.vid !== msg.value) return false;
+      if (snap.paused === true) {
+        // Paused confirmation: the selected video track's metadata height
+        // must match the choice; Snapshot.height stays as observed.
+        return choice.height > 0 && Array.isArray(snap.tracks) &&
+          snap.tracks.some((t) => t.kind === "video" && t.selected === true &&
+            t.id === msg.value && t.height === choice.height);
+      }
+      return snap.height === choice.height;
     };
     let samplerateCheckedAt = -Infinity;
     for (;;) {
       if (ownEpoch() !== scopeEpoch || !(await ownsNow())) {
-        return reply(requestId, false, "SUPERSEDED", null);
+        return failReply("SUPERSEDED");
       }
       const snap = mirror.read();
       if (satisfied(snap)) {
         if (op !== "audio" || snap.muted === true) {
+          if (changedVid) {
+            try {
+              if (mirror && typeof mirror.confirmPendingRenderedChange === "function") {
+                mirror.confirmPendingRenderedChange(msg.value);
+              }
+            } catch { /* fall through with the latest snapshot */ }
+            return reply(requestId, true, "OK", { state: mirror.read() });
+          }
           return reply(requestId, true, "OK", { state: snap });
         }
         if (clk.now() - samplerateCheckedAt >= 100) {
@@ -210,12 +244,12 @@ function createControls(deps = {}) {
     }
     const failureCode = op === "quality" ? "QUALITY_UNAVAILABLE" : "NOT_CONFIRMED";
     if (ownEpoch() !== scopeEpoch || !(await ownsNow())) {
-      return reply(requestId, false, "SUPERSEDED", null);
+      return failReply("SUPERSEDED");
     }
     const currentSel = selectionOf(mirror.read());
     const intervening = currentSel !== msg.value && currentSel !== oldSel;
     if (intervening || (op === "quality" && oldSel == null)) {
-      return reply(requestId, false, "TRACK_ROLLBACK", null);
+      return failReply("TRACK_ROLLBACK");
     }
     const prop = op === "audio" ? "aid" : op === "caption" ? "sid" : "vid";
     const restoreValue = op === "quality" ? oldSel : (oldSel ?? "no");
@@ -223,13 +257,13 @@ function createControls(deps = {}) {
     const rollbackStart = clk.now();
     for (;;) {
       if (ownEpoch() !== scopeEpoch || !(await ownsNow())) {
-        return reply(requestId, false, "TRACK_ROLLBACK", null);
+        return failReply("TRACK_ROLLBACK");
       }
       if (selectionOf(mirror.read()) === oldSel) {
-        return reply(requestId, false, failureCode, null);
+        return failReply(failureCode);
       }
       if (clk.now() - rollbackStart >= TRACK_ROLLBACK_MS) {
-        return reply(requestId, false, "TRACK_ROLLBACK", null);
+        return failReply("TRACK_ROLLBACK");
       }
       await delay(clk, CONFIRM_POLL_MS);
     }
@@ -392,6 +426,11 @@ function createControls(deps = {}) {
   function close() {
     if (closed) return;
     closed = true;
+    try {
+      if (mirror && typeof mirror.discardPendingRenderedChange === "function") {
+        mirror.discardPendingRenderedChange();
+      }
+    } catch { /* no pending surface */ }
     while (queue.length) {
       const job = queue.shift();
       const result = reply(job.msg.requestId, false, "SUPERSEDED", null);

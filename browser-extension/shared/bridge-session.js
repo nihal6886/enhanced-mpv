@@ -379,6 +379,8 @@
     if (!message || message.event !== "bridge-state") return cache || null;
     var state = message.state;
     if (!state || typeof state !== "object") return cache || null;
+    // WP-20 B2: preserve the host-owned pending flag; missing/malformed is false.
+    state.pendingRenderedChange = state.pendingRenderedChange === true;
     var launchId = typeof message.launchId === "string" ? message.launchId : state.launchId;
     if (typeof launchId !== "string" || !launchId) return cache || null;
     var epoch = Number(state.epoch);
