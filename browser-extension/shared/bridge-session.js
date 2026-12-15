@@ -97,10 +97,11 @@
       return new Promise(function (resolve) {
         var entry = { action, resolve, timer: null, claim: false };
         pending.set(requestId, entry);
+        // Deliberately ref'd: an awaited request must keep the loop alive
+        // until it settles, or Node drains with the promise still pending.
         entry.timer = timers.setTimeout(function () {
           if (pending.delete(requestId)) resolve(errorReply(action, requestId, "TIMEOUT"));
         }, timeout);
-        if (entry.timer && typeof entry.timer.unref === "function") entry.timer.unref();
         try {
           port.postMessage(Object.assign({}, fields || {}, { action, requestId }));
         } catch {

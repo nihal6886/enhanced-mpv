@@ -1179,7 +1179,41 @@ function workerCommandArgs(videoId, pageUrl, cacheDir) {
   return isNodeExec ? [__filename, ...workerArgs] : workerArgs;
 }
 
+const inFlightPrewarms = new Map();
+
 async function prewarm(urlOrId, options = {}) {
+  const raw = String(urlOrId || "").trim();
+  const videoId = extractVideoId(raw);
+  const cacheKey = prewarmKey(raw);
+  if (!cacheKey) {
+    return { ok: true, error: null, code: "OK", skipped: true, reason: "not_eligible", command: [] };
+  }
+  const cacheDir = options.cacheDir || defaultCacheDir();
+  // Claim the key synchronously, before any await or fs work in this
+  // process, so concurrent cold calls share one worker even when the
+  // file lock's recorded pid soon looks dead (gone or reused).
+  const flightKey = JSON.stringify([path.resolve(cacheDir), cacheKey]);
+  if (inFlightPrewarms.has(flightKey)) {
+    return {
+      ok: true,
+      error: null,
+      code: "OK",
+      inFlight: true,
+      deduped: true,
+      ...(videoId ? { videoId } : {}),
+      cacheKey,
+      command: [],
+    };
+  }
+  inFlightPrewarms.set(flightKey, true);
+  try {
+    return await prewarmCold(urlOrId, options);
+  } finally {
+    inFlightPrewarms.delete(flightKey);
+  }
+}
+
+async function prewarmCold(urlOrId, options = {}) {
   const raw = String(urlOrId || "").trim();
   const videoId = extractVideoId(raw);
   const cacheKey = prewarmKey(raw);

@@ -7193,9 +7193,15 @@ async function launch(tab, url, action, extra) {
         typeof chrome.runtime.connectNative !== "function") return null;
     let sessionPort;
     try { sessionPort = chrome.runtime.connectNative(HOST); } catch { return null; }
-    if (!sessionPort || typeof sessionPort.postMessage !== "function") return null;
+    if (!sessionPort || typeof sessionPort.postMessage !== "function") {
+      try { sessionPort?.disconnect?.(); } catch { /* already closed */ }
+      return null;
+    }
     let sessionClient;
-    try { sessionClient = helper.createClient(sessionPort); } catch { return null; }
+    try { sessionClient = helper.createClient(sessionPort); } catch {
+      try { sessionPort.disconnect(); } catch { /* already closed */ }
+      return null;
+    }
     const hello = await sessionClient.request("bridgeHello", { version: 2 }, 150).catch(() => null);
     const negotiatedHello = hello && hello.reply === "bridgeHello" && hello.ok === true &&
       hello.data && hello.data.version === 2 && Array.isArray(hello.data.features) &&
