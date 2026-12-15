@@ -66,7 +66,7 @@ describe("intent policy", () => {
     sandbox.EnhancedMpvTaxonomy = taxonomy;
     vm.createContext(sandbox);
     const shared = path.join(__dirname, "..", "..", "browser-extension", "shared");
-    for (const name of ["token-horizon.js", "browser-subtitles.js", "bridge-session.js", "intent-policy.js"]) {
+    for (const name of ["token-horizon.js", "browser-subtitles.js", "bridge-session.js", "intent-policy.js", "launch-status.js"]) {
       vm.runInContext(fs.readFileSync(path.join(shared, name), "utf8"), sandbox, { filename: name });
     }
     vm.runInContext(code, sandbox, { filename: file });

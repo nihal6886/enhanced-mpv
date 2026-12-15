@@ -330,6 +330,9 @@ function createWorkerHarness() {
   vm.runInContext(
     fs.readFileSync(path.join(path.dirname(file), "shared/browser-subtitles.js"), "utf8"),
     sandbox);
+  vm.runInContext(
+    fs.readFileSync(path.join(path.dirname(file), "shared/launch-status.js"), "utf8"),
+    sandbox);
   vm.runInContext(fs.readFileSync(file, "utf8"), sandbox, { filename: file });
   return { bg: sandbox, ports };
 }

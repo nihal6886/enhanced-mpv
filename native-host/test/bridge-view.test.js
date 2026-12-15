@@ -172,6 +172,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
     fs.readFileSync(path.join(__dirname, "..", "..", "browser-extension", "shared", "token-horizon.js"), "utf8"),
     sandbox, { filename: "token-horizon.js" });
   vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/browser-subtitles.js"), "utf8"), sandbox);
+  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "shared/launch-status.js"), "utf8"), sandbox);
   vm.runInContext(code, sandbox, { filename: file });
   return { bg: sandbox, chrome, ports, viewPorts, onMessageListeners, tabMessages };
 }

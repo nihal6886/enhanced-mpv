@@ -12,6 +12,7 @@ const { mediaDisplayTitle } = require("./mpv-launcher");
 const taxonomy = require("../browser-extension/shared/player-taxonomy.js");
 
 const { absoluteUrl, parseAttributeList, parseHls, drmInHls, drmInDash, hasSsaiAdMarkers } = require("./hls-manifest");
+const { PROBE_READ_CAP, totalBytes, mp4Boxes, initOnlyBody, isFragmentBody } = require("./plan-media");
 
 const PROBE_TIMEOUT_MS = 1500;
 // Verified-Primary Contract: one request may never block a launch longer than
@@ -23,7 +24,6 @@ const { classifyRead, createReadBudget, budgetKeyFor, matchingChildTarget, prove
 const MAX_CANDIDATES = 3;
 const MAX_LADDER_RUNGS = 3;
 const PROBE_RANGE_BYTES = 1024;      // first attempt: Range bytes=0-1023
-const PROBE_READ_CAP = 4096;         // never buffer more than 4 KB per probe
 const MEDIA_PLAYLIST_CAP = 65536;    // media playlists can be large; 1 KB truncates them
 const RETRY_STATUSES = new Set([400, 403, 405, 416, 501]); // Range/HEAD blocked -> plain GET
 // 2 KB is enough for detectDisguisedMediaOffset's fake-image scan, so a signed
@@ -212,51 +212,8 @@ function isSegmentCandidate(candidate) {
   return !(strongPlaying && PROGRESSIVE_EXT_RE.test(path));
 }
 
-function totalBytes(headers) {
-  const get = (name) => (headers && typeof headers.get === "function" ? headers.get(name) : null);
-  const range = String(get("content-range") || "").match(/\/(\d+)\s*$/);
-  if (range) return Number(range[1]);
-  const length = Number(get("content-length"));
-  return Number.isFinite(length) && length > 0 ? length : null;
-}
-
-// Minimal ISO-BMFF top-level box walk over the probe. Handles size==0 (to EOF)
-// and size==1 (64-bit largesize, common for mdat). A truncated moov is
-// inconclusive; a complete ftyp/moov with no mdat/moof is an initialization box.
-function mp4Boxes(body) {
-  const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body || "");
-  const found = { ftyp: false, moov: false, mdat: false, styp: false, moof: false, sidx: false, truncated: "" };
-  let offset = 0;
-  while (offset + 8 <= bytes.length) {
-    const size = bytes.readUInt32BE(offset);
-    const type = bytes.subarray(offset + 4, offset + 8).toString("ascii");
-    if (!/^[\x20-\x7e]{4}$/.test(type)) break;
-    if (type === "ftyp" || type === "moov" || type === "mdat" || type === "styp" || type === "moof" || type === "sidx") found[type] = true;
-    if (size === 1) { found.truncated = type; break; } // 64-bit box continues past the probe
-    if (size === 0) break;                             // box runs to EOF; type already recorded
-    if (size < 8) break;
-    if (size > bytes.length - offset) { found.truncated = type; break; }
-    offset += size;
-  }
-  return found;
-}
-
-function initOnlyBody(body, responseHeaders) {
-  const boxes = mp4Boxes(body);
-  if (boxes.mdat || boxes.moof) return false;
-  if (!boxes.ftyp && !boxes.moov) return false;
-  if (boxes.truncated === "ftyp" || boxes.truncated === "moov") return false;
-  const total = totalBytes(responseHeaders);
-  if (Number.isFinite(total) && total > PROBE_READ_CAP) return false;
-  return true;
-}
-
-// fMP4 media/index segments (styp/moof/sidx, no moov) are not standalone streams.
-function isFragmentBody(body) {
-  const boxes = mp4Boxes(body);
-  if (boxes.moov) return false;
-  return Boolean(boxes.moof || (boxes.styp && !boxes.ftyp) || (boxes.sidx && !boxes.ftyp));
-}
+// WP-24: totalBytes/mp4Boxes/initOnlyBody/isFragmentBody live in plan-media.js
+// (leaf module, re-exported below); PROBE_READ_CAP moved with them.
 
 // Never forward captured Cookie/Authorization to a different origin after a
 // redirect or when pairing audio/subtitle renditions hosted elsewhere.
@@ -1972,8 +1929,11 @@ module.exports = {
   isSignedManifestCandidate,
   isSignedManifestCandidateUrl,
   isSegmentUrl,
+  PROBE_READ_CAP,
+  totalBytes,
   mp4Boxes,
   initOnlyBody,
+  isFragmentBody,
   parseAttributeList,
   parseHls,
   firstMediaSegmentUrl,

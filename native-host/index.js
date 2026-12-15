@@ -39,6 +39,7 @@ const { createReadiness } = require("./readiness");
 const { createPrime } = require("./prime-player");
 const { createMirror } = require("./state-mirror");
 const { createRecovery } = require("./recovery-state");
+const { createLaunchEvents } = require("./launch-events");
 const { createControls } = require("./player-control");
 const handoffSessions = new Map();
 const captionReads = new Map();
@@ -2331,7 +2332,18 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   // late event can be ignored by the extension.
   const planLaunchNumber = ++launchSeq;
   const plannedId = recovery?.id || "planned-" + process.pid + "-" + planLaunchNumber;
-  const events = recovery?.events || [];
+  // WP-24: sanitization stays in protocol; history + terminal dedupe live in
+  // launch-events. The sanitize wrapper reads `validated` at send time.
+  const launchEvents = createLaunchEvents({
+    sanitizeEvent: (event) => sanitizeEvent(
+      { launchId: plannedId, ...event }, { allowLoopback: validated.allowLoopback }),
+    emit: (frame) => { try { emit(frame); } catch { /* a closed port must not stop playback */ } },
+    now: Date.now,
+  });
+  if (Array.isArray(recovery?.events)) {
+    for (const prior of recovery.events) launchEvents.history().push(prior);
+  }
+  const events = launchEvents.history();
   // Milestone trace measured from local receipt; frames go straight through
   // the sanitized emitter, outside the legacy events array.
   const trace = createTrace(Date.now);
@@ -2602,24 +2614,20 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       attemptId: traceAttemptId, epoch: mirrorEpoch, returnId: txn.returnId, state,
     });
   }
-  const emitEvent = (event) => {
-    if (!event) return;
-    // WP-23: exactly one terminal failed frame per launch.
-    if (event.event === "failed" && recoveryMachine &&
-        !recoveryMachine.finish(typeof event.code === "string" ? event.code : "LAUNCH_FAILED")) {
-      return;
+  const send = (name, data) => {
+    // WP-23/WP-24: exactly one terminal failed frame per launch, deduped at
+    // both the recovery ledger and the launch-events history edge.
+    if (name === "failed" && recoveryMachine &&
+        !recoveryMachine.finish(typeof data?.code === "string" ? data.code : "LAUNCH_FAILED")) {
+      return null;
     }
-    events.push(event);
-    try { emit(event); } catch { /* a closed port must not stop playback */ }
-    if (event.event === "ended") sendTrace("ended", "OK");
-    else if (event.event === "failed") {
-      sendTrace("ended", typeof event.code === "string" ? event.code : "UNAVAILABLE");
+    const clean = launchEvents.send(name, data);
+    if (clean?.event === "ended") sendTrace("ended", "OK");
+    else if (clean?.event === "failed") {
+      sendTrace("ended", typeof clean.code === "string" ? clean.code : "UNAVAILABLE");
     }
+    return clean;
   };
-  const send = (name, data) => emitEvent(sanitizeEvent(
-    { event: name, launchId: plannedId, ...(data || {}) },
-    { allowLoopback: validated.allowLoopback },
-  ));
   sendTrace("received");
   // Every plan fallback is a fresh player: no player.json attach/handoff, and
   // the port stays open for as long as that player runs.

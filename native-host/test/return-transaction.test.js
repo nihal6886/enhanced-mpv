@@ -587,6 +587,7 @@ function createReturnWorkerHarness() {
   vm.runInContext(fs.readFileSync(path.join(shared, "token-horizon.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(shared, "browser-subtitles.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(shared, "bridge-session.js"), "utf8"), sandbox);
+  vm.runInContext(fs.readFileSync(path.join(shared, "launch-status.js"), "utf8"), sandbox);
   vm.runInContext(
     fs.readFileSync(path.join(__dirname, "..", "..", "browser-extension", "background.js"), "utf8"),
     sandbox, { filename: "background.js" });

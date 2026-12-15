@@ -124,7 +124,15 @@ async function main() {
   const notesAt = worker.indexOf("let launchHandoffNotes = null;");
   const handoffSource = worker.slice(notesAt >= 0 ? notesAt : worker.indexOf("function holdPageHandoff("),
     worker.indexOf("function beginHandoff("));
+  // WP-24: the slice's launch-status proxies delegate to the shared helper;
+  // prepend it (plus shape-faithful diagnostic stubs for the slice) so the
+  // extracted VM evaluates cold exactly as production does.
+  const launchStatusSource = fs.readFileSync(
+    path.join(root, "browser-extension/shared/launch-status.js"), "utf8");
   const { holdPageHandoff, sampleHandoff } = require("node:vm").runInNewContext(
+    launchStatusSource +
+    "\nfunction diagnosticUrlParts() { return { host: \"\", pathShape: \"non-http\", queryParameterNames: [], expiryTimestamps: [] }; }\n" +
+    "function diagnosticStderrTail(value) { return (Array.isArray(value) ? value : []).slice(-8).map((line) => String(line || \"\").slice(0, 300)).filter(Boolean); }\n" +
     "async function quietOtherMedia() {}\nfunction bgLog() {}\n" + handoffSource +
     "\n({ holdPageHandoff, sampleHandoff })");
   const liveCaption = route === "page" || route === "loader" || route === "drift" || route === "recovery";
