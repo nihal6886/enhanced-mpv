@@ -127,6 +127,7 @@ foreach ($required in @(
     "fonts\modernz-icons.ttf", "scripts\window-icon.lua", "scripts\window-fit.lua", "scripts\loading-screen.lua",
     "scripts\player-menus.lua", "scripts\stream-controller.lua", "scripts\dev-tools.lua",
     "scripts\script-modules\design-tokens.lua", "scripts\script-modules\loading-screen-core.lua",
+    "scripts\script-modules\playback-handoff.lua", "scripts\script-modules\bridge-ready.lua",
     "scripts\modernz.lua", "scripts\thumbfast.lua", "scripts\sub-select.lua"
   )) {
   $path = Join-Path $MpvStage $required

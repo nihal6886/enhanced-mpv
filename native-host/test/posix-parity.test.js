@@ -28,6 +28,21 @@ test("POSIX socket sweep requires ownership, age, rejection and stable identity"
   assert.ok(Buffer.byteLength(uniqueIpcPipe(1, 1, "darwin", "/tmp/" + "é".repeat(100))) < 104);
 });
 
+test("POSIX installer wildcard covers the new script-modules (WP-25)", () => {
+  const repoRoot = path.join(__dirname, "..", "..");
+  const installSh = fs.readFileSync(path.join(repoRoot, "scripts", "install.sh"), "utf8");
+  assert.ok(installSh.includes(
+    'cp -f "$ROOT/mpv-config/scripts/script-modules/"*.lua "$MPV_DIR/scripts/script-modules/"'));
+  const installed = require("../installed");
+  const modules = fs.readdirSync(
+    path.join(repoRoot, "mpv-config", "scripts", "script-modules"));
+  for (const rel of installed.REQUIRED_SCRIPTS) {
+    if (rel.startsWith("scripts/script-modules/")) {
+      assert.ok(modules.includes(path.basename(rel)), rel + " must ship via the wildcard");
+    }
+  }
+});
+
 test("process identification accepts native package layouts and rejects unrelated executables", () => {
   for (const exe of ["/app/bin/mpv", "/opt/mpv-0.40-x86_64.AppImage", "/usr/bin/mpv (deleted)"]) {
     assert.equal(processLooksLikeMpv(42, { platform: "linux", readlinkSync: () => exe }), true);
