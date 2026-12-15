@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 
 const driver = require("../../scripts/live/bridge-roundtrip");
 const {
-  ROUTES, EXPECTED_CODES, assertTerminal, runRoute, createStallCounter,
+  ROUTES, EXPECTED_CODES, assertTerminal, runRoute, createStallCounter, createDeepSettle,
 } = driver;
 const {
   DEEP_TOTAL_SECONDS, DEEP_TARGET_SECONDS, deepTimelineSeconds,
@@ -102,4 +102,31 @@ test("stall counter rebases across seeks and counts one frozen interval", () => 
   counter.sample({ position: 0.9, paused: false, seeking: false }, 700);
   counter.sample({ position: 0.9, paused: false, seeking: false }, 900);
   assert.equal(counter.value(), 1);
+});
+
+test("resume cache fill is not a stall and cannot settle the deep window", () => {
+  // WP-26 B1 guard: a commanded deep resume refills its forward cache with a
+  // frozen position while paused=false/seeking=false. That fill must neither
+  // count as a stall nor let the stall window open; a freeze that persists
+  // after the fill (no paused-for-cache) still counts exactly once.
+  const filling = createStallCounter();
+  filling.sample({ position: 3800, paused: false, seeking: false, pausedForCache: false }, 0);
+  filling.sample({ position: 3800, paused: false, seeking: false, pausedForCache: true }, 300);
+  filling.sample({ position: 3800, paused: false, seeking: false, pausedForCache: true }, 600);
+  filling.sample({ position: 3800, paused: false, seeking: false, pausedForCache: true }, 900);
+  assert.equal(filling.value(), 0);
+  filling.sample({ position: 3800, paused: false, seeking: false, pausedForCache: false }, 1200);
+  assert.equal(filling.value(), 1);
+
+  const settle = createDeepSettle(DEEP_TARGET_SECONDS);
+  const at = (position, pausedForCache = false, seeking = false) =>
+    settle.sample({ position, pausedForCache, seeking });
+  assert.equal(at(100), false); // below threshold, seeds prev
+  assert.equal(at(100.3), false); // advancing but below target-450
+  assert.equal(at(100.6), false);
+  assert.equal(at(3800), false); // seek jump back/forward seeds a new base
+  assert.equal(at(3800, true), false); // frozen cache fill resets the streak
+  assert.equal(at(3800, true), false);
+  assert.equal(at(3800.3), false); // first advance after the fill: streak 1
+  assert.equal(at(3800.6), true); // second consecutive advance settles
 });

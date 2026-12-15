@@ -86,14 +86,20 @@ function createResourceTracker() {
 
 // Stall intervals over IPC samples: one stall per continuous interval where
 // position stops advancing for more than 250 ms while playing and not seeking.
+// A sample taken while mpv is paused for cache (buffering a commanded resume)
+// is commanded, not an unrequested stall, so it neither counts nor advances
+// the tracked position; a freeze that persists after the fill still counts.
 function createStallCounter() {
   let stalls = 0;
   let lastPos = null;
   let lastAdvanceAt = null;
   let inStall = false;
   return {
-    sample({ position, paused, seeking }, nowMs) {
-      if (!Number.isFinite(position) || paused || seeking) { inStall = false; return; }
+    sample({ position, paused, seeking, pausedForCache }, nowMs) {
+      if (!Number.isFinite(position) || paused || seeking || pausedForCache) {
+        inStall = false;
+        return;
+      }
       // A seek rebase (position jump backwards) restarts advancement tracking
       // instead of counting the settle as a stall.
       if (lastPos !== null && position < lastPos - 0.05) {
@@ -114,6 +120,35 @@ function createStallCounter() {
       }
     },
     value() { return stalls; },
+  };
+}
+
+// Settle gate for the deep-resume route: a commanded seek to a deep timestamp
+// needs a fresh forward cache before playback can advance, and mpv reports
+// paused=false/seeking=false while refilling. Opening the stall window on the
+// first sample past the target therefore counted that commanded refill as an
+// unrequested stall (WP-26 B1). The resume is only settled once the position
+// has advanced on two consecutive samples at or past the acceptance threshold
+// with no cache pause or seek in flight; a paused-for-cache or frozen sample
+// resets the streak, so the window cannot open during a fill.
+function createDeepSettle(targetSeconds) {
+  let prev = null;
+  let streak = 0;
+  return {
+    sample({ position, pausedForCache, seeking }) {
+      if (!Number.isFinite(position)) { streak = 0; return false; }
+      // A discontinuous jump is a seek rebase, not playback advancement.
+      if (prev !== null && (position < prev - 0.05 || position > prev + 5)) {
+        prev = position;
+        streak = 0;
+        return false;
+      }
+      const advancing = prev !== null && position > prev + 0.08;
+      prev = position;
+      if (pausedForCache || seeking || !advancing) { streak = 0; return false; }
+      streak += 1;
+      return streak >= 2 && position >= targetSeconds - 450;
+    },
   };
 }
 
@@ -922,7 +957,7 @@ async function ipcGet(pipe, property) {
   return reply && reply.error === "success" ? reply.data : null;
 }
 
-async function pollStalls(pipe, durationMs) {
+async function pollStalls(pipe, durationMs, options = {}) {
   const counter = createStallCounter();
   const started = Date.now();
   const { sendIpc } = require("../../native-host/mpv-launcher");
@@ -930,10 +965,20 @@ async function pollStalls(pipe, durationMs) {
     const pos = await ipcGet(pipe, "time-pos");
     const paused = await ipcGet(pipe, "paused");
     const seeking = await ipcGet(pipe, "seeking");
+    // Only the deep-resume route excludes cache-fill samples (its window opens
+    // on the tail of a commanded seek); every other route keeps counting an
+    // unrequested paused-for-cache freeze as a stall.
+    const pausedForCache = options.excludePausedForCache
+      ? (await ipcGet(pipe, "paused-for-cache")) === true
+      : false;
     if (process.env.EMP_RT_DEBUG) {
-      process.stderr.write("sample pos=" + pos + " paused=" + paused + " seeking=" + seeking + "\n");
+      process.stderr.write("sample pos=" + pos + " paused=" + paused + " seeking=" + seeking
+        + " pausedForCache=" + pausedForCache + "\n");
     }
-    counter.sample({ position: Number(pos), paused: paused === true, seeking: seeking === true }, Date.now());
+    counter.sample({
+      position: Number(pos), paused: paused === true, seeking: seeking === true,
+      pausedForCache,
+    }, Date.now());
     await sleep(120);
     void sendIpc;
   }
@@ -1160,17 +1205,28 @@ async function deepRoute(ctx, fixture, temp) {
       candidates: [{ url: fixture.urls.deep, kind: "hls-media" }] },
   }), { timeoutMs: 60000 });
   if (!pipe) throw new DriverError("TERMINAL_MISMATCH", "deep launch has no IPC pipe");
+  // WP-26 B1: do not open the stall window on the first sample past the
+  // target — the commanded resume is still refilling its forward cache then.
+  // Wait until the resume has settled (two consecutive advancing samples, no
+  // paused-for-cache/seeking) before sampling stalls.
+  const settle = createDeepSettle(DEEP_TARGET_SECONDS);
   const deadline = Date.now() + 30000;
   let position = null;
+  let settled = false;
   while (Date.now() < deadline) {
     position = await ipcGet(pipe, "time-pos");
-    if (Number.isFinite(position) && position >= DEEP_TARGET_SECONDS - 450) break;
+    const pausedForCache = (await ipcGet(pipe, "paused-for-cache")) === true;
+    const seeking = (await ipcGet(pipe, "seeking")) === true;
+    if (settle.sample({ position: Number(position), pausedForCache, seeking })) {
+      settled = true;
+      break;
+    }
     await sleep(300);
   }
-  if (!Number.isFinite(position) || position < DEEP_TARGET_SECONDS - 450) {
+  if (!settled) {
     throw new DriverError("TERMINAL_MISMATCH", "deep position=" + position);
   }
-  const stalls = await pollStalls(pipe, 800).catch(() => 0);
+  const stalls = await pollStalls(pipe, 800, { excludePausedForCache: true }).catch(() => 0);
   await quitPlayer(pipe);
   return { code: "OK", opens: ctx.counter.total(), offsetMs: null, stalls };
 }
@@ -1381,6 +1437,6 @@ if (require.main === module) {
 
 module.exports = {
   ROUTES, EXPECTED_CODES, DriverError,
-  createOpenCounter, createResourceTracker, createStallCounter,
+  createOpenCounter, createResourceTracker, createStallCounter, createDeepSettle,
   assertTerminal, runRoute,
 };
