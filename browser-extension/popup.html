@@ -1521,10 +1521,10 @@
     .card + .card strong::after { --tilt: 0deg; --s: 4; }
     .folder-glyph, #linkStatus, #count.badge, .card strong::after {
       transform: rotate(var(--tilt, 0deg));
-      animation: empv-slap 460ms var(--out) backwards;
-      animation-delay: calc(180ms + var(--s, 0) * 80ms);
+      animation: empv-slap 320ms var(--out) backwards;
+      animation-delay: calc(90ms + var(--s, 0) * 35ms);
     }
-    #count.badge, .card strong::after { --slam-scale: 1.2; transform-origin: right center; }
+    #count.badge, .card strong::after { --slam-scale: 1.35; transform-origin: right center; }
     .folder-glyph:hover { transform: translate(-1px, -1px) rotate(calc(var(--tilt) * -1)) scale(1.08); box-shadow: 2px 2px 0 var(--empv-outline); }
     .folder-glyph:active { transform: translate(1px, 1px) rotate(0deg) scale(0.96); box-shadow: none; }
 
