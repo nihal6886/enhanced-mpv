@@ -128,7 +128,10 @@ function createPrime(deps = {}) {
   }
 
   async function claim(ctx = {}) {
-    if (state !== "idle" || exited || (signal && signal.aborted)) {
+    const ctxSignal = ctx.signal || null;
+    const aborted = () => Boolean((signal && signal.aborted) ||
+      (ctxSignal && ctxSignal.aborted));
+    if (state !== "idle" || exited || aborted()) {
       if (state === "idle") close();
       return "cold";
     }
@@ -149,15 +152,25 @@ function createPrime(deps = {}) {
       });
     }
     const armJson = JSON.stringify({ epoch, held: true, rate, loader: false, rungs: [0] });
+    let abortResolve = null;
+    const abortedPromise = new Promise((resolve) => { abortResolve = resolve; });
+    const onCtxAbort = () => abortResolve(true);
+    if (ctxSignal && typeof ctxSignal.addEventListener === "function") {
+      ctxSignal.addEventListener("abort", onCtxAbort, { once: true });
+    }
     let ackOk = false;
     try {
       await session.send(["script-message", "enhanced-mpv-arm", armJson], armAckMs);
-      ackOk = await Promise.race([acked, delay(armAckMs).then(() => false)]);
+      ackOk = await Promise.race([acked, delay(armAckMs).then(() => false),
+        abortedPromise.then(() => false)]);
     } catch {
       ackOk = false;
     }
+    if (ctxSignal && typeof ctxSignal.removeEventListener === "function") {
+      try { ctxSignal.removeEventListener("abort", onCtxAbort); } catch { /* best effort */ }
+    }
     if (markerOff) { try { markerOff(); } catch { /* already off */ } markerOff = null; }
-    if (!ackOk || exited || (signal && signal.aborted)) {
+    if (!ackOk || exited || aborted()) {
       // Before dispatch a confirmed retirement permits a cold spawn.
       close();
       return "cold";
@@ -170,6 +183,11 @@ function createPrime(deps = {}) {
       if (Array.isArray(ctx.preCommands) && ctx.preCommands.length) {
         await session.batchSend(ctx.preCommands, 500);
       }
+      if (aborted()) {
+        // Cancelled after the arm but before dispatch: still a cold spawn.
+        close();
+        return "cold";
+      }
       await session.send(["loadfile", url, "replace", -1, options],
         ctx.dispatchTimeoutMs ?? 1000);
       state = "claimed";
@@ -179,7 +197,7 @@ function createPrime(deps = {}) {
       // Lost load reply: reconcile PID/playlist briefly; never dispatch twice.
       const deadline = now() + reconcileMs;
       while (now() < deadline) {
-        if (exited) break;
+        if (exited || aborted()) break;
         try {
           const reply = await session.send(["get_property", "playlist"], 200);
           const list = Array.isArray(reply?.data) ? reply.data : [];

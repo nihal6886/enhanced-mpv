@@ -46,6 +46,7 @@ const captionReads = new Map();
 // standby above is a separate, detached path and is never claimed here.
 let primeHandle = null;
 let primeReservationId = null;
+let primeAbort = null;
 let primeSeq = 0;
 
 function primeMarkerBus() {
@@ -163,9 +164,11 @@ async function startPrimePlayer(deps = {}) {
   try {
     if (players.newestLive(players.readRegistry(registryFile), deps)) return "skipped";
   } catch { /* unreadable registry: the reservation lock still guards spawn */ }
+  if (!primeAbort || primeAbort.signal.aborted) primeAbort = new AbortController();
   primeHandle = createPrime({
     spawn: () => spawnPrimeChild(cfg, deps, registryFile),
     now: Date.now,
+    signal: primeAbort.signal,
   });
   void primeHandle.start()
     .then((started) => { if (!started && primeHandle?.state === "closed") primeHandle = null; })
@@ -3143,12 +3146,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
         entry: primeEntry,
         pipe: primeHandle.pipe,
         session: primeHandle.session,
+        signal: primeAbort ? primeAbort.signal : undefined,
         preCommands: promotedCommands,
         loadfileOptions: planEntryOptions(primeEntry, cfg, promotion, promoteValues),
       }).catch(() => "cold");
       if (verdict === "claimed") {
         claimedPrime = primeHandle;
         primeHandle = null;
+        primeAbort = null;
         child = claimedPrime.child;
         ipcPipe = claimedPrime.pipe;
       } else if (verdict === "uncertain") {
@@ -4039,6 +4044,7 @@ function main() {
     close: () => {},
     now: Date.now,
     primePlayer: () => startPrimePlayer(),
+    primeCancel: () => { try { primeAbort?.abort(); } catch { /* already closed */ } },
     resolvePage: async (input, signal) => {
       const resolved = await resolveCache.resolveWithYtDlp(input.pageUrl, {
         signal,

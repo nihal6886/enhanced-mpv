@@ -159,6 +159,43 @@ describe("prime player", () => {
     assert.equal(feeder.session.loadfiles().length, 0);
   });
 
+  it("a claim aborted through ctx.signal falls back before dispatch", async () => {
+    const { child, session, prime } = makePrime({ ack: false });
+    assert.equal(await prime.start(), true);
+    const controller = new AbortController();
+    const claiming = prime.claim(primeCtx({ signal: controller.signal }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    assert.equal(await claiming, "cold",
+      "ctx.signal cancellation reaches a claim in progress");
+    assert.equal(session.loadfiles().length, 0, "aborted before dispatch: zero loadfiles");
+    assert.equal(child.killed, true, "the aborted prime is retired");
+  });
+
+  it("a disconnected launch port closes the prime", async () => {
+    const { createBridgePort } = require("../bridge-port");
+    const controller = new AbortController();
+    const { child, prime } = makePrime({}, { signal: controller.signal });
+    const port = createBridgePort({
+      send: () => {},
+      close: () => {},
+      primePlayer: async () => {
+        void prime.start();
+        return "starting";
+      },
+      primeCancel: () => controller.abort(),
+    });
+    const reply = await port.receive({ action: "primePlayer", requestId: "prime-1" });
+    assert.equal(reply.data.state, "starting");
+    for (let i = 0; i < 50 && prime.state !== "idle"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(prime.state, "idle");
+    port.dispose();
+    assert.equal(prime.state, "closed", "port EOF cancels the primed player");
+    assert.equal(child.killed, true);
+  });
+
   it("idle verification is bounded and closes a never-ready prime", async () => {
     const { child, prime } = makePrime({ idle: false }, { idleDeadlineMs: 60 });
     assert.equal(await prime.start(), false);

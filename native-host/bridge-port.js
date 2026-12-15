@@ -68,6 +68,7 @@ function createBridgePort(deps = {}) {
   let negotiatedAt = null;
   let claimedAttemptId = null;
   let lease = null;
+  let primeRequested = false;
 
   function closeLease() {
     if (!lease) return;
@@ -145,6 +146,7 @@ function createBridgePort(deps = {}) {
       let state = "skipped";
       try { state = await deps.primePlayer(); } catch { state = "skipped"; }
       if (!["starting", "idle", "skipped"].includes(state)) state = "skipped";
+      if (state !== "skipped") primeRequested = true;
       return emit(replyTo("primePlayer", msg.requestId, true, "OK", { state }));
     }
     if (action === "dropWarm") {
@@ -282,6 +284,10 @@ function createBridgePort(deps = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    // Last subscriber gone (port EOF/disconnect): cancel the prime it asked for.
+    if (primeRequested && typeof deps.primeCancel === "function") {
+      try { deps.primeCancel(); } catch { /* already closed */ }
+    }
     try { resolveLease?.close(); } catch { /* already closed */ }
     closeLease();
     try {
