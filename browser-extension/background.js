@@ -3516,12 +3516,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse(out);
       return;
     }
-    if (msg.type === "player:seek") {
-      sendResponse({ ok: true });
-      return;
-    }
-    if (msg.type === "player:pause") {
-      sendResponse({ ok: true });
+    if (msg.type === "bridge:control" || msg.type === "player:pause" ||
+        msg.type === "player:seek") {
+      // WP-19: acknowledged transport controls. Only extension-owned UI
+      // senders (runtime.id + extension-origin path) may mutate; legacy
+      // player:pause/player:seek map onto the same validated operation.
+      const op = msg.type === "player:pause" ? "pause"
+        : msg.type === "player:seek" ? "position" : msg.op;
+      const value = msg.type === "player:pause" ? msg.paused
+        : msg.type === "player:seek" ? (msg.position ?? msg.timePos) : msg.value;
+      const controlTabId = Number.isInteger(msg.tabId) ? msg.tabId
+        : (sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null);
+      const valueOk = (op === "pause" || op === "mute")
+        ? typeof value === "boolean"
+        : op === "position"
+          ? Number.isFinite(Number(value)) && Number(value) >= 0
+          : op === "rate"
+            ? Number.isFinite(Number(value)) && Number(value) > 0 && Number(value) <= 16
+            : op === "volume"
+              ? Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 1
+              : false;
+      if (!bridgeControlSenderOk(sender) || controlTabId == null || controlTabId < 0 ||
+          !valueOk) {
+        sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+        return;
+      }
+      const snapshot = bridgeStateCache && bridgeStateCache.state
+        ? bridgeStateCache.state : null;
+      const revision = Number.isSafeInteger(Number(msg.revision)) ? Number(msg.revision)
+        : (snapshot && Number.isSafeInteger(Number(snapshot.revision))
+          ? Number(snapshot.revision) : null);
+      if (revision == null) {
+        sendResponse({ ok: false, code: "BAD_MESSAGE", data: null });
+        return;
+      }
+      const requestId = typeof msg.requestId === "string" &&
+        /^[A-Za-z0-9._:-]{1,64}$/.test(msg.requestId) ? msg.requestId : generateId();
+      sendResponse(await runBridgeControl({
+        tabId: controlTabId, requestId, revision, op, value,
+      }));
       return;
     }
     if (msg.type === "player:switch-quality") {
@@ -5088,6 +5121,55 @@ function beginDisplayedTrace(launchId) {
   displayedTrace = { attemptId: displayedTrace.attemptId, launchId, epoch: displayedTrace.epoch, marks: [] };
 }
 
+// WP-19: pending acknowledged controls by requestId, settled by the launch
+// port listener (negotiated replies and legacy bridgeControl results alike).
+const pendingBridgeControls = new Map();
+
+function bridgeControlSenderOk(sender) {
+  try {
+    return Boolean(sender && chrome.runtime && sender.id === chrome.runtime.id &&
+      typeof sender.url === "string" &&
+      sender.url.startsWith(chrome.runtime.getURL("")));
+  } catch {
+    return false;
+  }
+}
+
+function runBridgeControl(request) {
+  const timeoutMs = (request.op === "position" ? 2500 : 800) + 250;
+  const port = activeLaunchPort;
+  if (!port || typeof port.postMessage !== "function") {
+    return Promise.resolve({ ok: false, code: "SUPERSEDED", data: null });
+  }
+  const identity = bridgeStateCache && bridgeStateCache.state ? bridgeStateCache.state : {};
+  const hostMsg = {
+    action: "bridgeControl",
+    tabId: request.tabId,
+    launchId: bridgeStateCache?.launchId ||
+      (launchStatus && launchStatus.launchId) || undefined,
+    attemptId: identity.attemptId || undefined,
+    epoch: identity.epoch,
+    requestId: request.requestId,
+    revision: request.revision,
+    op: request.op,
+    value: request.value,
+  };
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingBridgeControls.delete(request.requestId);
+      resolve({ ok: false, code: "NOT_CONFIRMED", data: null });
+    }, timeoutMs);
+    pendingBridgeControls.set(request.requestId, { resolve, timer });
+    try {
+      port.postMessage(hostMsg);
+    } catch {
+      clearTimeout(timer);
+      pendingBridgeControls.delete(request.requestId);
+      resolve({ ok: false, code: "SUPERSEDED", data: null });
+    }
+  });
+}
+
 // WP-18: accept a bridge-state snapshot only for the current launch owner,
 // validated by identity, epoch and strictly increasing seq (bridge-session
 // helper when present, an inline equivalent otherwise).
@@ -5746,6 +5828,20 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
         // V2 replies were demultiplexed by the bridge client listener, which
         // registered first; they never settle the launch as legacy results.
         if (negotiated && typeof message.reply === "string") return;
+        if (message.bridgeControl || message.reply === "bridgeControl") {
+          const pending = message.requestId
+            ? pendingBridgeControls.get(message.requestId) : null;
+          if (pending) {
+            pendingBridgeControls.delete(message.requestId);
+            clearTimeout(pending.timer);
+            pending.resolve({
+              ok: message.ok === true,
+              code: typeof message.code === "string" ? message.code : "NOT_CONFIRMED",
+              data: message.data ?? null,
+            });
+          }
+          return;
+        }
         if (message.event === "bridge-stage") {
           recordHostTrace(message);
           return;

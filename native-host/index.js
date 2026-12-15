@@ -38,6 +38,7 @@ const { createHandoffSession } = require("./handoff-session");
 const { createReadiness } = require("./readiness");
 const { createPrime } = require("./prime-player");
 const { createMirror } = require("./state-mirror");
+const { createControls } = require("./player-control");
 const handoffSessions = new Map();
 const captionReads = new Map();
 
@@ -48,6 +49,7 @@ let primeHandle = null;
 let primeReservationId = null;
 let primeAbort = null;
 let primeSeq = 0;
+let activeControls = null;
 
 function primeMarkerBus() {
   const subs = new Set();
@@ -322,6 +324,18 @@ async function handle(msg, deps = {}) {
       }
       captionReads.get(msg.launchId)?.(hasInlineVtt(msg) ? msg.inlineVtt : "");
       return { ok: true, captionReply: true };
+    }
+    case "bridgeControl": {
+      if (!activeControls) {
+        return { ok: false, code: "SUPERSEDED", data: null, bridgeControl: true,
+          requestId: msg.requestId };
+      }
+      const controlResult = await activeControls.apply(msg).catch(() => null);
+      if (!controlResult) {
+        return { ok: false, code: "NOT_CONFIRMED", data: null, bridgeControl: true,
+          requestId: msg.requestId };
+      }
+      return { ...controlResult, bridgeControl: true };
     }
     case "handoffControl": {
       const session = handoffSessions.get(msg.launchId);
@@ -2369,9 +2383,29 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     void mirrorHandle.start()
       .then((ok) => { if (!ok && mirrorHandle) mirrorHandle = null; })
       .catch(() => { mirrorHandle = null; });
+    activeControls?.close();
+    activeControls = createControls({
+      scope: {
+        session,
+        epoch: mirrorEpoch,
+        feeder: Boolean(feeder),
+        launchId: plannedId,
+        attemptId: traceAttemptId,
+        owns: async () => {
+          try {
+            const cur = session.currentLoad?.();
+            return Boolean(cur && cur.loaded && cur.id != null);
+          } catch { return false; }
+        },
+      },
+      mirror: mirrorHandle,
+      now: Date.now,
+    });
   }
   function restartStateMirror(session) {
     if (mirrorHandle) { mirrorHandle.close(); mirrorHandle = null; }
+    activeControls?.close();
+    activeControls = null;
     mirrorEpoch += 1;
     startStateMirror(session, "recovering");
   }
@@ -3215,6 +3249,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     }, deps).catch(() => {});
   };
   const releaseOwned = () => {
+    activeControls?.close();
+    activeControls = null;
     mirrorHandle?.close();
     mirrorHandle = null;
     readinessGate?.close();
@@ -4045,6 +4081,10 @@ function main() {
     now: Date.now,
     primePlayer: () => startPrimePlayer(),
     primeCancel: () => { try { primeAbort?.abort(); } catch { /* already closed */ } },
+    bridgeControl: (msg) => (activeControls
+      ? activeControls.apply(msg)
+      : Promise.resolve({ reply: "bridgeControl", requestId: msg.requestId,
+        ok: false, code: "SUPERSEDED", data: null })),
     resolvePage: async (input, signal) => {
       const resolved = await resolveCache.resolveWithYtDlp(input.pageUrl, {
         signal,
@@ -4137,6 +4177,7 @@ module.exports = {
   readSelectedExternalSub,
   startPrimePlayer,
   getPrimeHandle: () => primeHandle,
+  getActiveControls: () => activeControls,
   waitForPlanFileLoaded,
   seekPlannedHlsStart,
   attachPlannedSubtitles,

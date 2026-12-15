@@ -149,6 +149,30 @@ function createBridgePort(deps = {}) {
       if (state !== "skipped") primeRequested = true;
       return emit(replyTo("primePlayer", msg.requestId, true, "OK", { state }));
     }
+    if (action === "bridgeControl") {
+      if (!validBridgeId(msg.requestId)) {
+        return emit(replyTo("bridgeControl", "invalid", false, "BAD_MESSAGE", null));
+      }
+      if (!Number.isSafeInteger(Number(msg.revision)) || !Number.isSafeInteger(Number(msg.epoch)) ||
+          typeof msg.op !== "string" || !("value" in msg) ||
+          (msg.attemptId != null && !validBridgeId(msg.attemptId))) {
+        return emit(replyTo("bridgeControl", msg.requestId, false, "BAD_MESSAGE", null));
+      }
+      if (typeof deps.bridgeControl !== "function") {
+        return emit(replyTo("bridgeControl", msg.requestId, false, "UNSUPPORTED", null));
+      }
+      if (claimedAttemptId !== null && msg.attemptId != null &&
+          msg.attemptId !== claimedAttemptId) {
+        return emit(replyTo("bridgeControl", msg.requestId, false, "SUPERSEDED", null));
+      }
+      const result = await deps.bridgeControl(msg).catch(() => null);
+      if (!result || typeof result !== "object") {
+        return emit(replyTo("bridgeControl", msg.requestId, false, "NOT_CONFIRMED", null));
+      }
+      return emit(replyTo("bridgeControl", result.requestId || msg.requestId,
+        result.ok === true, typeof result.code === "string" ? result.code : "NOT_CONFIRMED",
+        result.data === undefined ? null : result.data));
+    }
     if (action === "dropWarm") {
       if (!validBridgeId(msg.requestId)) {
         return emit(replyTo("dropWarm", "invalid", false, "BAD_MESSAGE", null));
@@ -198,6 +222,7 @@ function createBridgePort(deps = {}) {
       const features = BRIDGE_FEATURES.slice();
       if (typeof deps.resolvePage === "function") features.push("resolve2");
       if (typeof deps.primePlayer === "function") features.push("prime2");
+      if (typeof deps.bridgeControl === "function") features.push("control2");
       return emit(replyTo("bridgeHello", msg.requestId, true, "OK", {
         version: 2,
         features,

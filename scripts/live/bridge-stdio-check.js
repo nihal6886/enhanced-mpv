@@ -275,6 +275,76 @@ function defaultStateSpawnHost() {
   });
 }
 
+// Injected controls adapter for the WP-19 fixture: a real framed child
+// driving production launchPlanned + player-control against the fixture
+// MP4, reading every applied property back over IPC.
+function defaultControlsSpawnHost() {
+  ensureIsolation();
+  const indexPath = JSON.stringify(path.join(__dirname, "../../native-host/index.js"));
+  const launcherPath = JSON.stringify(path.join(__dirname, "../../native-host/mpv-launcher.js"));
+  const protocolPath = JSON.stringify(path.join(__dirname, "../../native-host/protocol.js"));
+  const playersPath = JSON.stringify(path.join(__dirname, "../../native-host/players.js"));
+  const mpvConfig = JSON.stringify(path.join(__dirname, "../../mpv-config"));
+  const script = [
+    "const { launchPlanned, getActiveControls } = require(" + indexPath + ");",
+    "const { sendIpc } = require(" + launcherPath + ");",
+    "const { encodeMessage } = require(" + protocolPath + ");",
+    "const players = require(" + playersPath + ");",
+    "const write = (obj) => process.stdout.write(encodeMessage(obj));",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "const base = process.env.EMP_CONTROLS_MP4;",
+    "async function main() {",
+    "  let lastState = null;",
+    "  const pending = launchPlanned({",
+    "    action: 'launchHandoff', bridge: { version: 2, attemptId: 'ctl-fix-1' }, handoffSource: base,",
+    "    intent: { pageUrl: 'http://127.0.0.1:9000/watch', currentTime: 0, candidates: [{ url: base, kind: 'mp4', frameId: 0 }] },",
+    "  }, (e) => { if (e.event === 'bridge-state' && e.state) lastState = e.state; },",
+    "  { allowLoopback: true, config: { keepWarm: false, pageRung: false }, extraMpvArgs: ['--config-dir=' + " + mpvConfig + "] });",
+    "  const registryFile = players.registryPath({});",
+    "  let pipe = null; const pipeEnd = Date.now() + 10000;",
+    "  while (Date.now() < pipeEnd && !pipe) {",
+    "    const live = players.newestLive(players.readRegistry(registryFile));",
+    "    if (live && live.pipe) pipe = live.pipe; else await sleep(100); }",
+    "  if (!pipe) throw new Error('planned pipe never registered');",
+    "  const readyEnd = Date.now() + 10000;",
+    "  while (Date.now() < readyEnd && !(getActiveControls() && lastState && lastState.phase === 'playing')) await sleep(100);",
+    "  const controls = getActiveControls();",
+    "  if (!controls) throw new Error('controls never became active');",
+    "  const results = []; let seq = 0;",
+    "  async function applyAndRead(op, value, prop) {",
+    "    seq++;",
+    "    const baseState = lastState || {};",
+    "    const result = await controls.apply({ requestId: 'ctl-' + seq, revision: baseState.revision ?? 0,",
+    "      epoch: baseState.epoch ?? 1, attemptId: baseState.attemptId, op, value });",
+    "    const rb = await sendIpc(['get_property', prop], pipe, 600).catch(() => null);",
+    "    results.push({ op, ok: result.ok === true, code: result.code,",
+    "      observed: rb && rb.error === 'success' ? rb.data : null });",
+    "    await sleep(150); }",
+    "  await applyAndRead('pause', true, 'pause');",
+    "  await applyAndRead('position', 3, 'time-pos');",
+    "  await applyAndRead('rate', 1.25, 'speed');",
+    "  await applyAndRead('volume', 0.5, 'volume');",
+    "  await applyAndRead('mute', true, 'mute');",
+    "  await applyAndRead('pause', false, 'pause');",
+    "  await sendIpc(['quit'], pipe, 600).catch(() => {});",
+    "  const result = await pending;",
+    "  write({ step: 'controls', ok: result.ok === true, results });",
+    "  process.exit(0); }",
+    "main().catch((err) => { write({ step: 'error', message: String((err && err.message) || err) }); process.exit(1); });",
+  ].join("\n");
+  return spawn(process.execPath, ["-e", script], {
+    env: {
+      ...process.env,
+      ENHANCED_MPV_CONFIG_DIR: process.env.ENHANCED_MPV_CONFIG_DIR,
+      ENHANCED_MPV_CACHE_DIR: process.env.ENHANCED_MPV_CACHE_DIR,
+      EMP_CONTROLS_MP4: process.env.EMP_CONTROLS_MP4 || "",
+    },
+    windowsHide: true,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
 function defaultSpawnHost() {
   ensureIsolation();
   return spawn(process.execPath, [path.join(__dirname, "../../native-host/index.js")], {
@@ -294,11 +364,11 @@ function delay(ms) {
 }
 
 async function runCase(name, options = {}) {
-  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state") return { ok: false, code: "BAD_MESSAGE" };
+  if (name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state" && name !== "controls") return { ok: false, code: "BAD_MESSAGE" };
   const spawnHost = typeof options.spawnHost === "function" ? options.spawnHost
     : (name === "lease" ? defaultLeaseSpawnHost : name === "reuse" ? defaultReuseSpawnHost
       : name === "prime" ? defaultPrimeSpawnHost : name === "state" ? defaultStateSpawnHost
-        : defaultSpawnHost);
+        : name === "controls" ? defaultControlsSpawnHost : defaultSpawnHost);
   const now = typeof options.now === "function" ? options.now : Date.now;
   let deadlineMs = Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
     ? options.deadlineMs : 10000;
@@ -342,6 +412,18 @@ async function runCase(name, options = {}) {
     stateFixture = await require("../fixtures/server").start();
     process.env.EMP_STATE_MP4 = stateFixture.urls.mp4;
   }
+  let controlsFixture = null;
+  const stopControlsFixture = async () => {
+    if (!controlsFixture) return;
+    const fixture = controlsFixture;
+    controlsFixture = null;
+    delete process.env.EMP_CONTROLS_MP4;
+    try { await require("../fixtures/server").stop(fixture); } catch { /* best effort */ }
+  };
+  if (name === "controls" && typeof options.spawnHost !== "function") {
+    controlsFixture = await require("../fixtures/server").start();
+    process.env.EMP_CONTROLS_MP4 = controlsFixture.urls.mp4;
+  }
   const { createFramer, encodeMessage } = protocol;
   let child;
   try {
@@ -350,12 +432,14 @@ async function runCase(name, options = {}) {
     await stopReuseFixture();
     await stopPrimeFixture();
     await stopStateFixture();
+    await stopControlsFixture();
     return { ok: false, code: "HOST_DISCONNECTED" };
   }
   if (!child || !child.stdin || !child.stdout) {
     await stopReuseFixture();
     await stopPrimeFixture();
     await stopStateFixture();
+    await stopControlsFixture();
     return { ok: false, code: "HOST_DISCONNECTED" };
   }
 
@@ -922,6 +1006,39 @@ async function runCase(name, options = {}) {
         await stopStateFixture();
       }
     }
+    if (name === "controls") {
+      try {
+        const gotControls = await waitUntil(
+          () => messages.some((m) => m && m.step === "controls") ||
+            messages.some((m) => m && m.step === "error") || exited, deadlineMs);
+        if (!gotControls || deadlineExceeded()) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (!(await waitForExit())) {
+          dispose();
+          return { ok: false, code: "TIMEOUT" };
+        }
+        if (exitCode !== 0) return { ok: false, code: "HOST_DISCONNECTED" };
+        const report = messages.find((m) => m && m.step === "controls");
+        const one = (op) => (report?.results || []).find((r) => r.op === op);
+        const pauses = (report?.results || []).filter((r) => r.op === "pause");
+        const controlsOk = report && report.ok === true &&
+          pauses.length === 2 && pauses[0].ok === true && pauses[0].observed === true &&
+          pauses[1].ok === true && pauses[1].observed === false &&
+          one("position")?.ok === true &&
+          Number.isFinite(Number(one("position")?.observed)) &&
+          Math.abs(Number(one("position").observed) - 3) <= 0.45 &&
+          one("rate")?.ok === true && Math.abs(Number(one("rate").observed) - 1.25) <= 0.01 &&
+          one("volume")?.ok === true && Math.abs(Number(one("volume").observed) / 100 - 0.5) <= 0.01 &&
+          one("mute")?.ok === true && one("mute").observed === true &&
+          frameErrors === 0 && rawBytes === framedBytes;
+        if (!controlsOk) return { ok: false, code: "BAD_MESSAGE" };
+        return { ok: true, code: "OK" };
+      } finally {
+        await stopControlsFixture();
+      }
+    }
     if (name === "reuse") {
       try {
         const gotRegistry = await waitUntil(
@@ -1025,8 +1142,8 @@ module.exports = { runCase };
 
 if (require.main === module) {
   const name = process.argv[2];
-  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state") || process.argv.length !== 3) {
-    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse|prime|state");
+  if ((name !== "smoke" && name !== "disconnect" && name !== "hello" && name !== "trace" && name !== "relay" && name !== "flow" && name !== "lease" && name !== "reuse" && name !== "prime" && name !== "state" && name !== "controls") || process.argv.length !== 3) {
+    console.error("usage: bridge-stdio-check.js smoke|disconnect|hello|trace|relay|flow|lease|reuse|prime|state|controls");
     process.exitCode = 2;
   } else {
     runCase(name, { deadlineMs: 10000 })

@@ -69,6 +69,7 @@ function createBackgroundHarness({ videoState = null, launchEvents = defaultLaun
   const chrome = {
     runtime: {
       id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getURL: (resource = "") => "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/" + resource,
       lastError: null,
       onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
       onInstalled: emptyListener,
@@ -1735,6 +1736,43 @@ describe("Card 3b: extension thin-host dispatch and YouTube prewarm", () => {
     assert.equal(h.fetchCalls.length, 0);
     assert.equal(h.ports[1].posted[0].ladder[0].start, 19);
     assert.equal(h.nativeCalls.filter((c) => c.action === "launch").length, 1);
+  });
+
+  it("bridge controls reject page senders and accept extension UI senders", async () => {
+    const h = createBackgroundHarness();
+    const tab = { id: 12, url: "https://www.youtube.com/watch?v=O8yWDJDyu70" };
+    await h.bg.launch(tab, tab.url, "play", { startTime: 0, duration: 300 });
+    const postedBefore = h.ports.reduce((n, p) => n + p.posted.length, 0);
+
+    const pageReply = await new Promise((resolve) => {
+      h.onMessageListeners[0]({ type: "bridge:control", tabId: 12, requestId: "c-page-1",
+        revision: 0, op: "pause", value: true },
+      { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", url: "https://evil.example/popup.html",
+        tab: { id: 12 } }, resolve);
+    });
+    assert.equal(pageReply.ok, false);
+    assert.equal(pageReply.code, "BAD_MESSAGE", "a page sender cannot mutate playback");
+
+    const pagePathReply = await new Promise((resolve) => {
+      h.onMessageListeners[0]({ type: "bridge:control", tabId: 12, requestId: "c-page-2",
+        revision: 0, op: "pause", value: true },
+      { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", url: "https://www.youtube.com/watch?v=O8yWDJDyu70",
+        tab: { id: 12 } }, resolve);
+    });
+    assert.equal(pagePathReply.code, "BAD_MESSAGE",
+      "the extension id with a page origin path is still not an owned UI sender");
+
+    const legacyReply = await new Promise((resolve) => {
+      h.onMessageListeners[0]({ type: "player:pause", tabId: 12, paused: "yes" },
+      { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        url: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html",
+        tab: { id: 12 } }, resolve);
+    });
+    assert.equal(legacyReply.code, "BAD_MESSAGE",
+      "legacy player:pause requires an explicit paused boolean");
+
+    assert.equal(h.ports.reduce((n, p) => n + p.posted.length, 0), postedBefore,
+      "no control reaches the native port from rejected senders");
   });
 
   it("reads tab currentTime via getVideoState when launch is called without startTime", { timeout: 60000 }, async () => {
