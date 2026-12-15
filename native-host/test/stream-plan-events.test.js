@@ -1587,6 +1587,113 @@ describe("launchPlanned ladder", () => {
     }
   });
 
+  // A paused tab never background-prewarmed, so the explicit launch is a
+  // cold click. The production bridge port always exposes takeWarm, but with
+  // no lease run started it answers an instant miss; that must not shrink
+  // the sealed-cache join to the generic budget or skip the cold extraction.
+  it("joins a sealed YouTube extraction after an instant lease miss on a paused explicit launch", { timeout: 15000 }, async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const media = "https://video.googlevideo.com/videoplayback";
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    const budgets = [];
+    let starts = 0;
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page], nowPlaying: { paused: true, currentTime: 7 } },
+      ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: () => {},
+      bridge: { takeWarm: async () => ({ state: "miss", entry: null }) },
+      readPrewarm: () => null,
+      startPrewarm: async () => { starts += 1; return { started: true }; },
+      waitPrewarm: async (_url, options) => {
+        budgets.push(options.inFlightWaitMs);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, options.inFlightWaitMs)));
+        return options.inFlightWaitMs >= 5000 ? { videoUrl: media, headers: {} } : null;
+      },
+    });
+    await until(() => events.some((event) => event.event === "started"), 10000);
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.kind, "youtube-extracted",
+      "a paused explicit launch joins the sealed extraction instead of the page rung");
+    assert.equal(planned.primary.url, media);
+    assert.ok(budgets[0] > 8000, "the sealed join keeps the 8500 ms budget after an instant lease miss, got " + budgets[0]);
+    assert.equal(starts, 0, "an in-flight sealed worker is joined, not restarted");
+    child.emit("exit", 0);
+    await pending;
+  });
+
+  it("starts one deduplicated extraction after an instant lease miss on a paused explicit launch", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const media = "https://video.googlevideo.com/videoplayback";
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    let starts = 0;
+    let entry = null;
+    const budgets = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page], nowPlaying: { paused: true, currentTime: 7 } },
+      ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: () => {},
+      bridge: { takeWarm: async () => ({ state: "miss", entry: null }) },
+      readPrewarm: () => entry,
+      waitPrewarm: async (_url, options) => { budgets.push(options.inFlightWaitMs); return entry; },
+      startPrewarm: async () => {
+        starts += 1;
+        entry = { videoUrl: media, headers: {} };
+        return { started: true };
+      },
+    });
+    await until(() => events.some((event) => event.event === "started"));
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.kind, "youtube-extracted",
+      "a paused explicit cold launch starts and joins one extraction");
+    assert.equal(planned.primary.url, media);
+    assert.equal(starts, 1, "the cold miss starts exactly one deduplicated extraction");
+    assert.ok(budgets[0] > 8000, "the cold join keeps the 8500 ms budget, got " + budgets[0]);
+    child.emit("exit", 0);
+    await pending;
+  });
+
+  it("bounds the combined lease and sealed join to the 8500 ms budget", async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const media = "https://video.googlevideo.com/videoplayback";
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    const budgets = [];
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page], nowPlaying: { paused: true, currentTime: 7 } },
+      ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: () => {},
+      bridge: {
+        takeWarm: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          return { state: "miss", entry: null };
+        },
+      },
+      readPrewarm: () => null,
+      waitPrewarm: async (_url, options) => { budgets.push(options.inFlightWaitMs); return { videoUrl: media, headers: {} }; },
+    });
+    await until(() => events.some((event) => event.event === "started"), 5000);
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.kind, "youtube-extracted");
+    assert.ok(budgets[0] > 7000 && budgets[0] <= 8500,
+      "the sealed join gets only the remaining budget after the lease wait, got " + budgets[0]);
+    child.emit("exit", 0);
+    await pending;
+  });
+
   it("routes a cancelPrewarm action to the resolver without trusting its options", async () => {
     const out = await handle({ action: "cancelPrewarm", url: "https://vimeo.com/555000",
       killPid: () => assert.fail("the message must not supply a kill helper"),

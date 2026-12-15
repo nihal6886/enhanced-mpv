@@ -2323,13 +2323,16 @@ async function prewarmedPage(msg, validated, deps) {
   };
   if (!msg.usePrewarm) return miss("not-requested");
   const hasLeaseTake = deps.bridge && typeof deps.bridge.takeWarm === "function";
-  if (explicitAudioSelection(msg.selectedAudioTrack) && !hasLeaseTake) return miss("explicit-audio");
+  const explicitAudio = explicitAudioSelection(msg.selectedAudioTrack);
+  if (explicitAudio && !hasLeaseTake) return miss("explicit-audio");
   if (validated.ladder.length !== 1) return miss("ladder" + validated.ladder.length);
   if (page.kind !== "page" || page.url !== validated.intent.pageUrl) return miss("not-page");
   const cacheKey = resolveCache.prewarmKey(page.url);
   if (!cacheKey) return miss("no-key");
   try {
     let cached = null;
+    const prewarmStartedAt = Date.now();
+    let leaseWaitMs = 0;
     if (hasLeaseTake) {
       const taken = await deps.bridge.takeWarm({
         pageUrl: page.url,
@@ -2337,6 +2340,7 @@ async function prewarmedPage(msg, validated, deps) {
         height: validated.prefs.maxHeight || 0,
         holderId: msg.bridge?.attemptId || "shared",
       }, resolveCache.PREWARM_YOUTUBE_JOIN_MS);
+      leaseWaitMs = Date.now() - prewarmStartedAt;
       if ((taken.state === "hit" || taken.state === "joined") && taken.entry?.videoUrl) {
         cached = taken.entry;
       }
@@ -2348,6 +2352,11 @@ async function prewarmedPage(msg, validated, deps) {
         throw busyErr;
       }
       // miss/expired/failed: retain the existing sealed-cache/page route.
+      // The bridge port always exposes takeWarm in production, and with no
+      // lease run started (every V1 launch, and any tab paused before its
+      // background prewarm could run) it answers an instant miss, so the
+      // sealed route below keeps whatever remains of the 8500 ms budget
+      // instead of collapsing to the generic join.
     }
     if (!cached) {
       const read = deps.readPrewarm || resolveCache.readEntry;
@@ -2355,14 +2364,19 @@ async function prewarmedPage(msg, validated, deps) {
       cached = read(cacheKey, cacheOptions);
       if (!cached) {
         const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
-        // Eligible V1 YouTube launches join an in-flight prewarm for the full
-        // 8500 ms extraction budget; generic pages keep the 2000 ms join so
-        // their page rung starts without waiting out a slow extractor. A V2
-        // lease take above already had its own 8500 ms cap and keeps the
-        // existing sealed-cache route on a miss.
+        // Eligible YouTube launches join an in-flight prewarm for the full
+        // 8500 ms extraction budget, including after a lease miss: the lease
+        // attempt and the sealed join share one budget from the first wait,
+        // so an instant miss leaves it intact and a lease timeout leaves
+        // nothing (never 8500 ms twice). Generic pages keep the 2000 ms join
+        // so their page rung starts without waiting out a slow extractor,
+        // and an explicit dubbed-language pick keeps the existing route.
         const isYouTubePage = Boolean(resolveCache.extractVideoId(page.url));
-        const joinMs = !hasLeaseTake && isYouTubePage
-          ? resolveCache.PREWARM_YOUTUBE_JOIN_MS
+        const youtubeBudgetEligible = isYouTubePage && !explicitAudio;
+        const joinMs = youtubeBudgetEligible
+          ? (hasLeaseTake
+            ? Math.max(0, resolveCache.PREWARM_YOUTUBE_JOIN_MS - leaseWaitMs)
+            : resolveCache.PREWARM_YOUTUBE_JOIN_MS)
           : resolveCache.PREWARM_GENERIC_JOIN_MS;
         const cancelOptions = {
           ...(deps.signal ? { signal: deps.signal } : {}),
@@ -2375,7 +2389,8 @@ async function prewarmedPage(msg, validated, deps) {
         if (wait) {
           cached = await wait(page.url, { ...cacheOptions, ...cancelOptions, inFlightWaitMs: joinMs });
         }
-        if (!cached && !hasLeaseTake && isYouTubePage && !launchCancelled()) {
+        if (!cached && youtubeBudgetEligible && !launchCancelled() &&
+            Date.now() - prewarmStartedAt < resolveCache.PREWARM_YOUTUBE_JOIN_MS) {
           // Genuine cold miss: no entry and no worker still holding the lock
           // (an expired join against a live worker must never duplicate it).
           // Start one deduplicated extraction through the sealed prewarm and
@@ -2402,7 +2417,8 @@ async function prewarmedPage(msg, validated, deps) {
               try { cached = read(cacheKey, cacheOptions); } catch { cached = null; }
             }
             if (!cached && wait && !launchCancelled()) {
-              const remainingMs = joinMs - (Date.now() - joinStartedAt);
+              const remainingMs = resolveCache.PREWARM_YOUTUBE_JOIN_MS -
+                (Date.now() - prewarmStartedAt);
               if (remainingMs > 0) {
                 cached = await wait(page.url,
                   { ...cacheOptions, ...cancelOptions, inFlightWaitMs: remainingMs });

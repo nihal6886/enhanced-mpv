@@ -476,6 +476,38 @@ it("starts YouTube default Play through yt-dlp despite a late raw capture and pr
   assert.equal((await run).result.ok, true);
 });
 
+it("explicit launch on a paused YouTube tab still enters the youtube-extracted prewarm join", async () => {
+  const h = createBackgroundHarness({ launchEvents: () => [] });
+  const tab = { id: 42, url: "https://youtu.be/abcdefghijk" };
+  const player = { src: "blob:https://player.test/video", frameId: 0, paused: true, duration: 80, currentTime: 7 };
+  const page = h.bg.viewState(tab.id, tab.url).videos[0];
+  const video = "https://video.googlevideo.com/videoplayback";
+  const audio = "https://audio.googlevideo.com/videoplayback";
+  const caption = "https://media.test/en.vtt";
+  h.bg.addVideo(tab.id, video, { frameId: 0, type: "youtube-extracted", isVideoOnly: true, height: 720 });
+  h.bg.addAudioStream(tab.id, audio, { frameId: 0, source: "youtube-extracted" });
+  h.bg.addSub(tab.id, caption, { frameId: 0, language: "en", kind: "captions" });
+  h.bg.chrome.tabs.sendMessage = async (_tabId, msg, _target) => {
+    if (msg && msg.type === "playbackHandoff") {
+      return { ok: true, paused: true, src: player.src, position: 7, duration: 80,
+        caption: { url: caption, language: "en" } };
+    }
+    return null;
+  };
+  const run = h.bg.launch(tab, tab.url, "play",
+    { automaticVideo: true, candidate: page, sampledTabId: tab.id, player });
+  for (let i = 0; i < 50 && !h.ports[0]?.posted?.length; i++) await new Promise(setImmediate);
+  const wire = h.ports[0].posted[0];
+  assert.ok(wire, "the explicit paused launch must post a plan to the host");
+  assert.equal(wire.usePrewarm, true,
+    "a paused tab at click time must not disable the youtube-extracted join");
+  assert.equal(validateLaunchPlan(wire).ladder[0].kind, "page",
+    "the wire ladder stays the page rung the host transforms via prewarm");
+  h.ports[0].emit({ event: "started", launchId: "paused-yt", pid: 4242 });
+  h.ports[0].emit({ event: "ended", launchId: "paused-yt", code: 0 });
+  await run;
+});
+
 // Live Brave on ?t=..&v=.. skipped the warm extraction ("not-requested", 8923 ms
 // cold) because the player reported its itag as the active track's identity and
 // the gate read "140" as a dubbed language.
