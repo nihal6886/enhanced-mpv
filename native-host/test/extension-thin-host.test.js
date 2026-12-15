@@ -2309,6 +2309,30 @@ describe("behavioral autoPrewarm intent", () => {
     assert.equal(result.intentScore, 0.45);
     assert.deepEqual(scheduled, []);
   });
+
+  it("prewarms on a later tracks update once playback passes the 750 ms intent gate", async () => {
+    const h = createBackgroundHarness();
+    const url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    const tab = { id: 13, active: true, url };
+    const calls = [];
+    h.bg.maybePrewarmPageUrl = async (tabId, pageUrl) => { calls.push([tabId, pageUrl]); };
+    // The 600 ms speculative scan lands before the 750 ms intent gate opens:
+    // the first playing sample has advanced ~0 ms, so nothing is prewarmed.
+    await messageBackground(
+      h,
+      { type: "tracks", tracks: [], nowPlaying: { paused: false, currentTime: 0, decodedByteGrowth: 0 } },
+      { tab, frameId: 0 },
+    );
+    assert.deepEqual(calls, []);
+    // A subsequent periodic post observes playback at/after the gate
+    // (decodedByteGrowth > 0 maps to 750 ms in advancedMsForState).
+    await messageBackground(
+      h,
+      { type: "tracks", tracks: [], nowPlaying: { paused: false, currentTime: 1, decodedByteGrowth: 10 } },
+      { tab, frameId: 0 },
+    );
+    assert.deepEqual(calls, [[13, url]]);
+  });
 });
 
 describe("Card O5-8: pointer prewarm on the Launch button", () => {

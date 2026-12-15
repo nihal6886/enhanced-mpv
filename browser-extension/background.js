@@ -3338,6 +3338,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, ignored: true }); return;
       }
       observePlayback(state, msg.nowPlaying, sender);
+      if (msg.nowPlaying?.paused === false && advancedMsForState(state) >= 750 &&
+          isYoutubeVideoPage(sender.tab?.url)) {
+        void maybePrewarmPageUrl(tabId, sender.tab.url);
+      }
       if (msg.page && (sender.frameId ?? 0) === 0) {
         state.page = {
           ...state.page,
