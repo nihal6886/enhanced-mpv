@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const taxonomy = require("../../browser-extension/shared/player-taxonomy.js");
-const { validateLaunchPlan } = require("../protocol");
+const { validateLaunchPlan, sanitizeEvent } = require("../protocol");
 const { buildPlan } = require("../stream-plan");
 
 function createFakeNativePort(eventsFor) {
@@ -3239,6 +3239,34 @@ describe("frame-owned launches from capture to native commit", () => {
       intent: { candidates: [{ url: movie, kind: "mp4" }] } }, () => {}, { config: {},
       buildPlan: async () => ({ primary: { url: movie + ".other" } }), spawn: () => assert.fail("changed source") });
     assert.equal(changed.code, "HANDOFF_CANCELLED");
+  });
+
+  it("keeps browser launch deadlines beyond the host 8500 ms extraction budget", () => {
+    const root = path.join(__dirname, "..", "..");
+    const bg = fs.readFileSync(path.join(root, "browser-extension", "background.js"), "utf8");
+    const launchMs = Number(/const LAUNCH_PORT_TIMEOUT_MS = (\d+);/.exec(bg)?.[1]);
+    assert.ok(launchMs > 8500,
+      "the browser launch-port timeout must outlive the host join, got " + launchMs);
+    const handoffMs = Number(
+      /const LAUNCH_HANDOFF_TIMEOUT_MS = (\d+);/.exec(bg)?.[1] || /handoff \? (\d+) :/.exec(bg)?.[1]);
+    assert.ok(handoffMs > 8500 && handoffMs >= launchMs,
+      "the handoff port timeout must outlive the extraction budget, got " + handoffMs);
+    assert.match(bg, /const BRIDGE_V2_DEFAULT = false;/, "V2 stays opt-in");
+    const handoffSession = fs.readFileSync(path.join(root, "native-host", "handoff-session.js"), "utf8");
+    const aligningMs = Number(/ALIGNING_TIMEOUT_MS = (\d+);/.exec(handoffSession)?.[1]);
+    assert.ok(aligningMs > 8500, "the host aligning watchdog outlives the join, got " + aligningMs);
+    assert.ok(handoffMs > 8500 && aligningMs > 8500 && launchMs > 8500,
+      "host, handoff and browser deadlines are coordinated on the 8500 ms budget");
+    const clean = sanitizeEvent({
+      event: "ended", code: 0, cause: "eof", launchId: "planned-1-2",
+      termination: {
+        exitCode: 0, signal: null, elapsedMs: 42, initiator: "mpv", rungReason: "",
+        stderr: "https://cdn.example.test/secret?token=SECRETTOKEN123",
+      },
+    });
+    assert.equal(JSON.stringify(clean).includes("SECRETTOKEN123"), false);
+    assert.equal(JSON.stringify(clean).includes("cdn.example.test"), false);
+    assert.equal(clean.termination?.initiator, "mpv");
   });
 
   it("distinguishes a lost host or port from motion failure without a detached retry", async () => {

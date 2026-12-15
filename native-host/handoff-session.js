@@ -6,6 +6,10 @@
 // enter returning once, allocate returnId, run the 4500 ms host watchdog
 // from the Lua pause, accept applied only for the live matching returnId,
 // and confirm only after the return-accepted marker plus child exit.
+// The aligning watchdog runs from player creation, after any extraction
+// join (8500 ms for YouTube) has already happened, so it stays well above
+// that budget and the browser port timeout can outlive both.
+const ALIGNING_TIMEOUT_MS = 12000;
 const RETURN_BEGIN_TIMEOUT_MS = 2000;
 const RETURN_HOST_WATCHDOG_MS = 4500;
 const RETURN_CONFIRM_MS = 700;
@@ -36,7 +40,7 @@ function createHandoffSession(send, kill, options = {}) {
   let phase = "aligning";
   let returnCounter = 0;
   let txn = null;
-  const timer = clk.setTimeout(cancel, 12000);
+  const timer = clk.setTimeout(cancel, ALIGNING_TIMEOUT_MS);
   function close() {
     clk.clearTimeout(timer);
     phase = "closed";
@@ -212,6 +216,7 @@ function createHandoffSession(send, kill, options = {}) {
 
 module.exports = {
   createHandoffSession,
+  ALIGNING_TIMEOUT_MS,
   RETURN_BEGIN_TIMEOUT_MS,
   RETURN_HOST_WATCHDOG_MS,
   RETURN_CONFIRM_MS,

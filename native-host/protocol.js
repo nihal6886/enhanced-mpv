@@ -141,6 +141,15 @@ const BRIDGE_STAGE_CODES = new Set([
   "SOURCE_CHANGED", "RETRY_EXHAUSTED", "PORT_LOST", "CONTROL_LOST", "RECOVERED",
 ]);
 const END_CAUSES = new Set(["eof", "quit", "error", "host-lost"]);
+// Sanitized termination attribution for failed/ended events: closed enums
+// plus bounded integers only, so no URL, credential or stderr text can ride
+// along in diagnostics.
+const TERMINATION_INITIATORS = new Set([
+  "mpv", "host-idle-quit", "host-stall-timeout", "host-retire", "handoff-cancel", "host-exit", "spawn-error",
+]);
+const TERMINATION_RUNG_REASONS = new Set([
+  "", "pre-load-stall", "health", "no-audio", "http-error", "timeout", "exit-before-frame", "load-error", "other",
+]);
 const MAX_LADDER = 3;
 
 function cleanText(value, max = 300) {
@@ -198,6 +207,22 @@ function cleanRungs(value) {
       reason: cleanText(rung && rung.reason, 60),
     };
   });
+}
+
+function cleanTermination(value) {
+  if (!value || typeof value !== "object") return null;
+  const exitCode = finite(value.exitCode);
+  const elapsedMs = finite(value.elapsedMs);
+  return {
+    exitCode: exitCode !== null && Number.isInteger(exitCode) ? exitCode : null,
+    signal: typeof value.signal === "string" && /^[A-Z][A-Z0-9]{0,15}$/.test(value.signal)
+      ? value.signal : null,
+    elapsedMs: elapsedMs !== null && elapsedMs >= 0
+      ? Math.floor(Math.min(elapsedMs, 86400000)) : null,
+    initiator: TERMINATION_INITIATORS.has(value.initiator) ? value.initiator : "mpv",
+    rungReason: TERMINATION_RUNG_REASONS.has(value.rungReason)
+      ? value.rungReason : (value.rungReason ? "other" : ""),
+  };
 }
 
 function cleanHeaders(headers, sanitizeHeaderValue) {
@@ -370,11 +395,15 @@ function sanitizeEvent(event, options = {}) {
     out.stderrTail = cleanStderrTail(event.stderrTail);
     if (event.thin === true) out.thin = true;
     if (Array.isArray(event.rungs)) out.rungs = cleanRungs(event.rungs);
+    const termination = cleanTermination(event.termination);
+    if (termination) out.termination = termination;
   } else if (name === "ended") {
     out.code = finite(event.code);
     // Why the player is gone: a disconnect must never look like a clean eof.
     out.cause = END_CAUSES.has(event.cause) ? String(event.cause) : "";
     if (event.thin === true) out.thin = true;
+    const termination = cleanTermination(event.termination);
+    if (termination) out.termination = termination;
   } else if (name === "quality") {
     out.height = finite(event.height);
     out.bitrate = finite(event.bitrate);

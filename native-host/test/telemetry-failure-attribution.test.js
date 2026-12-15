@@ -36,9 +36,11 @@ test("sanitizeTelemetryLabel keeps short labels and collapses anything else", ()
   assert.equal(sanitizeTelemetryLabel(403), "");
 });
 
-async function recordLaunch({ drive, early, rungs = 1 }) {
+async function recordLaunch({ drive, early, rungs = 1, sendIpc, deps: extraDeps }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "enhanced-mpv-attribution-"));
   const telemetryPath = path.join(dir, "launch-telemetry.jsonl");
+  const events = [];
+  const logged = [];
   try {
     const child = new FakeChild();
     const marker = (event) => child.stdout.emit("data", Buffer.from("ENHANCED_EVENT " + JSON.stringify(event) + "\n"));
@@ -55,6 +57,7 @@ async function recordLaunch({ drive, early, rungs = 1 }) {
       intent: { candidates: [], nowPlaying: { height: 1080 } },
       prefs: {},
     }, (event) => {
+      events.push(event);
       if (drive && event.event === "started") queueMicrotask(() => drive(io));
     }, {
       findMpv: () => "C:/mpv/mpv.exe",
@@ -64,7 +67,7 @@ async function recordLaunch({ drive, early, rungs = 1 }) {
       },
       killPid: () => child.kill(),
       isProcessAlive: () => true,
-      sendIpc: async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null }),
+      sendIpc: sendIpc || (async (command) => ({ error: "success", data: command[0] === "get_property" ? 0 : null })),
       allowLoopback: true,
       launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
       ipcWaitMs: 50,
@@ -74,6 +77,8 @@ async function recordLaunch({ drive, early, rungs = 1 }) {
       retireTimeoutMs: 10,
       registryFile: path.join(dir, "players.json"),
       telemetryPath,
+      appendLaunchLog: (line) => logged.push(line),
+      ...(extraDeps || {}),
     });
     const text = fs.readFileSync(telemetryPath, "utf8");
     const rows = text.trim().split("\n");
@@ -82,7 +87,7 @@ async function recordLaunch({ drive, early, rungs = 1 }) {
       assert.equal(text.toLowerCase().includes(forbidden), false, "telemetry leaked " + forbidden);
     }
     assert.equal(JSON.parse(rows[0]).primaryKind, "hls-media");
-    return { result, record: JSON.parse(rows[0]) };
+    return { result, record: JSON.parse(rows[0]), events, logged };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -174,4 +179,62 @@ test("the summarizer keeps historical rows and groups only bounded no-frame attr
     byReason: { unknown: 1, "exit-before-frame": 1, timeout: 1, "http-error": 1, other: 2 },
     byStatus: { unknown: 4, 403: 1, other: 1 },
   });
+});
+
+test("termination attribution records exit, signal, elapsed and initiator without secrets", async () => {
+  const { result, record, events, logged } = await recordLaunch({
+    drive({ child, log }) {
+      log("[ffmpeg] HTTP error 403 https://cdn.example.test/a.m3u8?token=SECRETTOKEN123\n");
+      child.emit("exit", 2, "SIGTERM");
+    },
+  });
+  assert.equal(result.ok, false);
+  const failed = events.find((event) => event.event === "failed");
+  assert.ok(failed?.launchId, "the failed event carries the launch id");
+  assert.equal(record.launchId, failed.launchId);
+  assert.equal(record.termination.exitCode, 2);
+  assert.equal(record.termination.signal, "SIGTERM");
+  assert.equal(record.termination.initiator, "mpv");
+  assert.equal(record.termination.rungReason, "http-error");
+  assert.ok(Number.isInteger(record.termination.elapsedMs) && record.termination.elapsedMs >= 0);
+  assert.deepEqual(failed.termination, record.termination);
+  assert.deepEqual(result.termination, record.termination);
+  const surface = JSON.stringify({ record, events, logged, resultTermination: result.termination });
+  for (const secret of ["SECRETTOKEN123", "cdn.example.test", "a.m3u8"]) {
+    assert.equal(surface.includes(secret), false, "attribution leaked " + secret);
+  }
+  assert.ok(logged.some((line) => line.includes("planned ladder failed") &&
+    line.includes("launchId=" + failed.launchId) && line.includes("initiator=mpv") &&
+    line.includes("exit=2") && line.includes("signal=SIGTERM")),
+    "the launch log carries the same sanitized attribution");
+});
+
+test("a stall timeout records the host stall initiator", async () => {
+  const { record, events } = await recordLaunch({ drive: null });
+  const failed = events.find((event) => event.event === "failed");
+  assert.equal(failed?.termination?.initiator, "host-stall-timeout");
+  assert.equal(failed.termination.rungReason, "timeout");
+  assert.equal(record.termination.initiator, "host-stall-timeout");
+  assert.equal(record.termination.exitCode, null, "the killed fake child reports no exit code");
+});
+
+test("a host idle quit records its initiator on the ended event", async () => {
+  const { record, events } = await recordLaunch({
+    rungs: 1,
+    sendIpc: async (command) => ({
+      error: "success",
+      data: command[0] === "get_property" && command[1] === "idle-active" ? true : 0,
+    }),
+    deps: { idleQuitGraceMs: 50, pollMs: 20, noFrameTimeoutMs: 5000 },
+    drive({ child, marker }) {
+      marker({ event: "first-frame", ms: 10 });
+      setTimeout(() => child.emit("exit", 0), 250);
+    },
+  });
+  const ended = events.find((event) => event.event === "ended");
+  assert.equal(ended?.termination?.initiator, "host-idle-quit");
+  assert.equal(ended.termination.exitCode, 0);
+  assert.equal(ended.termination.signal, null);
+  assert.equal(record.termination.initiator, "host-idle-quit");
+  assert.equal(record.launchId, ended.launchId);
 });

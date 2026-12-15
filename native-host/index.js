@@ -895,6 +895,14 @@ const PLAN_AUDIO_WAIT_MS = 5000;
 // A plan player that is alive but never renders a frame must not hold the
 // launch port open; after this deadline the host retries via launchThin.
 const PLAN_NO_FRAME_TIMEOUT_MS = 12000;
+// A page fallback rung gets its own startup deadline of this length from the
+// moment the failover selects it: mpv's extractor keeps the player idle
+// while it works, so the generic idle cleanup must not retire the rung
+// before its own deadline expires.
+const PLAN_PAGE_FALLBACK_TIMEOUT_MS = 12000;
+const TERMINATION_INITIATORS = new Set([
+  "mpv", "host-idle-quit", "host-stall-timeout", "host-retire", "handoff-cancel", "host-exit", "spawn-error",
+]);
 
 // Telemetry labels are a fixed shape (a short lowercase word, optionally one
 // short token such as "exit 1" or "no frame"). Anything else, such as a stderr
@@ -2328,7 +2336,7 @@ async function prewarmedPage(msg, validated, deps) {
         selectedAudioTrack: msg.selectedAudioTrack || null,
         height: validated.prefs.maxHeight || 0,
         holderId: msg.bridge?.attemptId || "shared",
-      }, 8500);
+      }, resolveCache.PREWARM_YOUTUBE_JOIN_MS);
       if ((taken.state === "hit" || taken.state === "joined") && taken.entry?.videoUrl) {
         cached = taken.entry;
       }
@@ -2347,7 +2355,61 @@ async function prewarmedPage(msg, validated, deps) {
       cached = read(cacheKey, cacheOptions);
       if (!cached) {
         const wait = deps.waitPrewarm || (deps.readPrewarm ? null : resolveCache.waitForPrewarmEntry);
-        if (wait) cached = await wait(page.url, { ...cacheOptions, inFlightWaitMs: 2000 });
+        // Eligible V1 YouTube launches join an in-flight prewarm for the full
+        // 8500 ms extraction budget; generic pages keep the 2000 ms join so
+        // their page rung starts without waiting out a slow extractor. A V2
+        // lease take above already had its own 8500 ms cap and keeps the
+        // existing sealed-cache route on a miss.
+        const isYouTubePage = Boolean(resolveCache.extractVideoId(page.url));
+        const joinMs = !hasLeaseTake && isYouTubePage
+          ? resolveCache.PREWARM_YOUTUBE_JOIN_MS
+          : resolveCache.PREWARM_GENERIC_JOIN_MS;
+        const cancelOptions = {
+          ...(deps.signal ? { signal: deps.signal } : {}),
+          ...(typeof deps.isLaunchDisconnected === "function"
+            ? { isCancelled: deps.isLaunchDisconnected } : {}),
+        };
+        const launchCancelled = () => Boolean(cancelOptions.signal?.aborted ||
+          (cancelOptions.isCancelled && cancelOptions.isCancelled()));
+        const joinStartedAt = Date.now();
+        if (wait) {
+          cached = await wait(page.url, { ...cacheOptions, ...cancelOptions, inFlightWaitMs: joinMs });
+        }
+        if (!cached && !hasLeaseTake && isYouTubePage && !launchCancelled()) {
+          // Genuine cold miss: no entry and no worker still holding the lock
+          // (an expired join against a live worker must never duplicate it).
+          // Start one deduplicated extraction through the sealed prewarm and
+          // join it with whatever remains of the same 8500 ms budget.
+          let lockActive = null;
+          try {
+            if (typeof deps.hasPrewarmLock === "function") {
+              lockActive = deps.hasPrewarmLock(cacheKey, cacheOptions);
+            } else if (cacheOptions.cacheDir || (!deps.readPrewarm && !deps.waitPrewarm)) {
+              lockActive = resolveCache.hasActiveLock(cacheKey, cacheOptions);
+            }
+          } catch { lockActive = null; }
+          const elapsedJoin = Date.now() - joinStartedAt;
+          const genuineCold = lockActive === false || (lockActive === null && elapsedJoin < joinMs);
+          const start = deps.startPrewarm || deps.prewarmPage || deps.prewarm ||
+            (!deps.readPrewarm && !deps.waitPrewarm ? resolveCache.prewarm : null);
+          if (genuineCold && start) {
+            let started = null;
+            try {
+              started = await start(page.url, { ...cacheOptions, ...cancelOptions });
+            } catch { started = null; }
+            if (!cached && started && typeof started === "object" && started.videoUrl) cached = started;
+            if (!cached) {
+              try { cached = read(cacheKey, cacheOptions); } catch { cached = null; }
+            }
+            if (!cached && wait && !launchCancelled()) {
+              const remainingMs = joinMs - (Date.now() - joinStartedAt);
+              if (remainingMs > 0) {
+                cached = await wait(page.url,
+                  { ...cacheOptions, ...cancelOptions, inFlightWaitMs: remainingMs });
+              }
+            }
+          }
+        }
         if (!cached) return miss("cold");
       }
     }
@@ -2380,6 +2442,14 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   // late event can be ignored by the extension.
   const planLaunchNumber = ++launchSeq;
   const plannedId = recovery?.id || "planned-" + process.pid + "-" + planLaunchNumber;
+  // Sanitized termination attribution: filled from the child exit (code,
+  // signal, elapsed) and the initiator that asked the player to stop.
+  // Closed-enum labels and bounded integers only, so no URL, credential or
+  // raw stderr text ever enters a log line, event or telemetry record.
+  let terminationInitiator = "mpv";
+  let terminationExitCode = null;
+  let terminationSignal = null;
+  let terminationElapsedMs = null;
   // WP-24: sanitization stays in protocol; history + terminal dedupe live in
   // launch-events. The sanitize wrapper reads `validated` at send time.
   const launchEvents = createLaunchEvents({
@@ -2900,6 +2970,17 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       targetHeight: Math.max(0, Math.round(Number(validated.prefs && validated.prefs.maxHeight) || 0)),
     };
   };
+  const terminationAttribution = (rung) => ({
+    exitCode: Number.isFinite(terminationExitCode) ? Math.trunc(terminationExitCode) : null,
+    signal: typeof terminationSignal === "string" && /^[A-Z][A-Z0-9]{0,15}$/.test(terminationSignal)
+      ? terminationSignal : null,
+    elapsedMs: terminationElapsedMs !== null
+      ? Math.max(0, Math.round(terminationElapsedMs))
+      : Math.max(0, Math.round(Date.now() - startedAt)),
+    initiator: TERMINATION_INITIATORS.has(terminationInitiator) ? terminationInitiator : "mpv",
+    rungReason: firstFailedRung?.reason ||
+      (rung ? rungFailureReason(rung.reason || "", rung.httpStatus) : ""),
+  });
   // Keep one telemetry row per launch, but teach each arm its own outcome.
   const recordStrategyOutcome = (firstFrameMs, winner) => {
     const features = telemetryFeatures();
@@ -2923,6 +3004,8 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       primaryKind: sanitizeTelemetryLabel(plan && plan.primary && plan.primary.kind),
       firstFailReason: firstFailedRung?.reason || "",
       firstFailStatus: firstFailedRung?.httpStatus || 0,
+      launchId: plannedId,
+      termination: terminationAttribution(winner || rungs[currentRung]),
     };
     if (strategyOutcome && (winner || !firstFrameMs)) {
       try {
@@ -3183,6 +3266,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     firstFailedRung ||= { reason: rungFailureReason(rung.reason, rung.httpStatus), httpStatus: rung.httpStatus };
   };
   const failoverTargets = new Set();
+  // A page fallback rung runs mpv's extractor, which keeps the player idle
+  // while it works. It gets its own startup deadline from the moment the
+  // failover selects it, and the generic idle cleanup must not quit it
+  // before that deadline (the confirmed terminal-error branch still can).
+  const pageFallbackTimeoutMs = Number.isFinite(Number(deps.pageFallbackTimeoutMs))
+    ? Math.max(0, Number(deps.pageFallbackTimeoutMs))
+    : (Number.isFinite(Number(deps.noFrameTimeoutMs))
+      ? Math.max(0, Number(deps.noFrameTimeoutMs)) : PLAN_PAGE_FALLBACK_TIMEOUT_MS);
+  let pageFallbackRungIndex = -1;
+  let pageFallbackDeadlineAt = null;
 
   const retryWithPage = async (reason, stderrTail = [], interrupted = false) => {
     const pageUrl = validated.intent.pageUrl;
@@ -3534,6 +3627,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const killOnHostExit = () => {
     recoveryMachine?.finish("PORT_LOST");
     if (Number.isInteger(child.pid) && child.pid > 0 && !observedExit) {
+      terminationInitiator = "host-exit";
       try { (deps.killPid || players.killPid)(child.pid, deps); } catch { /* already gone */ }
     }
     releaseOwned();
@@ -3543,6 +3637,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       (command) => (deps.sendIpc || sendIpc)(command, ipcPipe, 650),
       () => {
         handoffCancelled = true;
+        terminationInitiator = "handoff-cancel";
         if (!childExited) child.kill();
       },
       {
@@ -3564,8 +3659,12 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       activeFinishReturnOwner = plannedId;
     }
   }
-  child.once("exit", (code) => {
+  child.once("exit", (code, signal) => {
     observedExit = true;
+    terminationExitCode = code === null || code === undefined || !Number.isFinite(Number(code))
+      ? null : Number(code);
+    terminationSignal = signal || null;
+    terminationElapsedMs = Math.max(0, Date.now() - startedAt);
     flushOutput();
     try { handoffSessions.get(plannedId)?.onChildExit?.(); } catch { /* already settled */ }
     releaseOwned();
@@ -3573,6 +3672,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   });
   child.once("error", () => {
     spawnError = true;
+    terminationInitiator = "spawn-error";
+    if (terminationElapsedMs === null) {
+      terminationElapsedMs = Math.max(0, Date.now() - startedAt);
+    }
     releaseOwned();
     resolveExit(null);
   });
@@ -3610,6 +3713,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   if (!Number.isInteger(child.pid) || child.pid <= 0) await exited;
   if (spawnError || startupFailure) {
     if (!observedExit && Number.isInteger(child.pid) && child.pid > 0) {
+      terminationInitiator = "host-retire";
       await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
     }
     releaseOwned();
@@ -3682,6 +3786,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     const frameMs = Math.max(1, Number(ms) || Date.now() - startedAt);
     rung.played = true;
     rung.frameMs = frameMs;
+    if (currentRung === pageFallbackRungIndex) pageFallbackDeadlineAt = null;
     lastProgressAt = Date.now();
     if (firstFrameMs !== null) {
       if (handoff && handoffRungs.has(currentRung)) send("handoff", { stage: "recovered" });
@@ -3710,6 +3815,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     if (toIndex >= 0 && toIndex < rungs.length) {
       currentRung = toIndex;
       rungs[toIndex].attempted = true;
+      if (ladderEntries[toIndex]?.kind === "page") {
+        pageFallbackRungIndex = toIndex;
+        pageFallbackDeadlineAt = Date.now() + pageFallbackTimeoutMs;
+      }
     }
     // WP-23: advance the recovery epoch first, publish bridge-reset through
     // the surviving port, then restart the mirror at the new epoch. The
@@ -4125,6 +4234,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
           startupIdle = idleReply?.data === true && !childExited && firstFrameMs === null ? startupIdle + 1 : 0;
           if (startupIdle >= 2 && !quitSent) {
             quitSent = true;
+            terminationInitiator = "host-idle-quit";
             await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
           }
         }
@@ -4134,13 +4244,21 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       // stream-controller.lua could still be advancing the ladder.
       const graceMs = Number.isFinite(Number(deps.idleQuitGraceMs))
         ? Number(deps.idleQuitGraceMs) : PLAN_IDLE_QUIT_GRACE_MS;
-      if (!quitSent && (firstFrameMs !== null || failoverTargets.size > 0) &&
+      // An unrendered page fallback is still loading (mpv's extractor keeps
+      // it idle), so the generic idle cleanup must not quit it early. Its
+      // own startup deadline below bounds it, and the confirmed
+      // terminal-error branch above still retires a genuinely dead rung.
+      const pageFallbackLoading = firstFrameMs === null && pageFallbackDeadlineAt !== null &&
+        currentRung === pageFallbackRungIndex && ladderEntries[currentRung]?.kind === "page" &&
+        Date.now() < pageFallbackDeadlineAt;
+      if (!quitSent && !pageFallbackLoading && (firstFrameMs !== null || failoverTargets.size > 0) &&
           Date.now() - lastProgressAt >= graceMs) {
         const idleReply = await ipcSend(["get_property", "idle-active"], ipcPipe, 500);
         if (idleReply && idleReply.data === true) {
           idleStreak += 1;
           if (idleStreak >= 2) {
             quitSent = true;
+            terminationInitiator = "host-idle-quit";
             await ipcSend(["quit"], ipcPipe, 700).catch(() => {});
           }
         } else {
@@ -4156,10 +4274,22 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   const stallMs = Number.isFinite(Number(deps.noFrameTimeoutMs))
     ? Math.max(0, Number(deps.noFrameTimeoutMs)) : PLAN_NO_FRAME_TIMEOUT_MS;
   let stallTimer = null;
+  const stallBaseDeadlineAt = Date.now() + stallMs;
   const stalled = new Promise((resolve) => {
     if (!(stallMs > 0)) return;
     // Awaited deadline: the race caller needs the loop alive until it settles.
-    stallTimer = setTimeout(() => resolve(STALL), stallMs);
+    // A page fallback selected before the base deadline gets its own later
+    // deadline, so re-arm against the furthest applicable bound.
+    const armStallTimer = () => {
+      let deadlineAt = stallBaseDeadlineAt;
+      if (firstFrameMs === null && pageFallbackDeadlineAt !== null) {
+        deadlineAt = Math.max(deadlineAt, pageFallbackDeadlineAt);
+      }
+      const waitMs = deadlineAt - Date.now();
+      if (waitMs <= 0) { resolve(STALL); return; }
+      stallTimer = setTimeout(armStallTimer, waitMs);
+    };
+    armStallTimer();
   });
   let code = await Promise.race([exited, stalled]);
   if (code === STALL && firstFrameMs !== null) {
@@ -4177,7 +4307,10 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     // taskkill /T /F the whole tree (mpv plus a yt-dlp child) and wait for the
     // window to actually go, so a dark force-window=immediate player is never
     // left behind.
-    if (!observedExit) await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
+    if (!observedExit) {
+      terminationInitiator = stalledWithoutFrame ? "host-stall-timeout" : "host-retire";
+      await retirePlannedChild(child, exited, deps.retireTimeoutMs, deps);
+    }
     releaseOwned();
     await forgetPlayer();
     const loadDetail = loadFailure
@@ -4186,8 +4319,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     const reason = (stalledWithoutFrame
       ? "mpv produced no frame within " + stallMs + " ms"
       : "mpv exited before playback") + loadDetail + stderrDetail();
-    appendLaunchLog("[" + new Date().toISOString() + "] planned ladder failed: rungs=" +
-      rungs.map((item) => String(item.index) + ":" + (item.httpStatus || "-")).join(","));
+    const attribution = terminationAttribution(rungs[currentRung]);
+    (deps.appendLaunchLog || appendLaunchLog)("[" + new Date().toISOString() +
+      "] planned ladder failed: rungs=" +
+      rungs.map((item) => String(item.index) + ":" + (item.httpStatus || "-")).join(",") +
+      " launchId=" + plannedId +
+      " rungReason=" + (attribution.rungReason || "-") +
+      " exit=" + (attribution.exitCode === null ? "-" : attribution.exitCode) +
+      " signal=" + (attribution.signal || "-") +
+      " elapsedMs=" + attribution.elapsedMs +
+      " initiator=" + attribution.initiator);
     recordStrategyOutcome(firstFrameMs, null);
     if (stalledWithoutFrame || code !== 0 || stderrLines.length) {
       const retry = await retryWithPage(stalledWithoutFrame ? "timeout" :
@@ -4199,6 +4340,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       code: "PLAN_NO_FRAME",
       stderrTail: stderrTail(),
       rungs: rungSummary(),
+      termination: attribution,
     });
     return {
       ok: false,
@@ -4208,6 +4350,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
       ipcPipe,
       planned: true,
       firstFrameMs,
+      termination: attribution,
       events,
       command: publicCommand(mpvBin, args),
     };
@@ -4217,7 +4360,16 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
   // disappears is tagged host-lost by the extension, never as a clean eof.
   await forgetPlayer();
   const endedCause = quitSent ? "quit" : (spawnError || (Number.isFinite(code) && code !== 0) ? "error" : "eof");
-  send("ended", { code: Number.isFinite(code) ? code : null, cause: endedCause });
+  const attribution = terminationAttribution(firstFrameWinner || rungs[currentRung]);
+  (deps.appendLaunchLog || appendLaunchLog)("[" + new Date().toISOString() +
+    "] planned ladder ended: launchId=" + plannedId +
+    " cause=" + endedCause +
+    " rungReason=" + (attribution.rungReason || "-") +
+    " exit=" + (attribution.exitCode === null ? "-" : attribution.exitCode) +
+    " signal=" + (attribution.signal || "-") +
+    " elapsedMs=" + attribution.elapsedMs +
+    " initiator=" + attribution.initiator);
+  send("ended", { code: Number.isFinite(code) ? code : null, cause: endedCause, termination: attribution });
   recordStrategyOutcome(firstFrameMs, firstFrameWinner);
   return {
     ok: true,
@@ -4227,6 +4379,7 @@ async function launchPlanned(msg, emit = () => {}, deps = {}, recovery = null) {
     ipcPipe,
     planned: true,
     firstFrameMs,
+    termination: attribution,
     events,
     command: publicCommand(mpvBin, args),
   };
@@ -4494,6 +4647,7 @@ module.exports = {
   appendLaunchTelemetry,
   launchTelemetryPath,
   sanitizeTelemetryLabel,
+  PLAN_PAGE_FALLBACK_TIMEOUT_MS,
   registerSynthesizedMasterCleanup,
   releaseSynthesizedMasters,
   cleanupSynthesizedMasters,

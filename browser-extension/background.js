@@ -5554,7 +5554,13 @@ function recordHostTrace(frame) {
     },
   });
 }
-const LAUNCH_PORT_TIMEOUT_MS = 8000;
+// Coordinated with the host: an eligible YouTube launch may spend 8500 ms
+// joining an in-flight extraction before the player even spawns, so the
+// browser port timeout must outlive that permitted work plus the spawn and
+// started reply. The handoff variant additionally covers the host's
+// 12000 ms aligning watchdog (handoff-session ALIGNING_TIMEOUT_MS).
+const LAUNCH_PORT_TIMEOUT_MS = 10000;
+const LAUNCH_HANDOFF_TIMEOUT_MS = 16000;
 
 // WP-24: status projection/reduction lives in shared/launch-status.js,
 // loaded before this worker via importScripts (packaging) or preloaded by
@@ -6515,7 +6521,7 @@ function openLaunchPort(planMessage, retryPayload = null, mseAttempt = null, lat
       closePort();
       settle({ result: { ok: false, error: "native host did not respond", code: "HOST_TIMEOUT", command: [] } });
       handoff?.release("cancel");
-    }, handoff ? 16000 : LAUNCH_PORT_TIMEOUT_MS);
+    }, handoff ? LAUNCH_HANDOFF_TIMEOUT_MS : LAUNCH_PORT_TIMEOUT_MS);
     if (timer && timer.unref) timer.unref();
     try {
       if (negotiated) {

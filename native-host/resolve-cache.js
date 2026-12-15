@@ -65,6 +65,12 @@ const EXTRACTOR_FAILURES_FILE = "extractor-failures.json";
 const MAX_ENTRIES = 64;
 const PREWARM_TIMEOUT_MS = 30 * 1000;
 const IN_FLIGHT_WAIT_MS = 1500;
+// A click may join an in-flight prewarm only this long. Eligible YouTube
+// launches get the full extraction budget: a typical yt-dlp run lands inside
+// it, while the bound keeps a slow extractor from holding the click hostage.
+// Generic extractor pages keep the shorter join so their page rung starts fast.
+const PREWARM_GENERIC_JOIN_MS = 2000;
+const PREWARM_YOUTUBE_JOIN_MS = 8500;
 const LOCK_STALE_MS = 35 * 1000;
 const POLL_INTERVAL_MS = 50;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -893,17 +899,33 @@ function sleep(ms) {
 async function waitForInFlight(videoId, waitMs = IN_FLIGHT_WAIT_MS, options = {}) {
   const deadline = Date.now() + waitMs;
   const pollMs = Number.isFinite(options.pollMs) && options.pollMs > 0 ? options.pollMs : POLL_INTERVAL_MS;
+  // User cancellation (an aborted signal or a disconnected launch port) ends
+  // the join on the next poll instead of waiting out the extraction.
+  const isCancelled = () => {
+    try {
+      return (options.signal && options.signal.aborted === true) ||
+        (typeof options.isCancelled === "function" && options.isCancelled() === true);
+    } catch {
+      return false;
+    }
+  };
   while (Date.now() < deadline) {
+    if (isCancelled()) return null;
     const entry = readEntry(videoId, options);
     if (entry) return entry;
     if (!hasActiveLock(videoId, options)) {
-      return readEntry(videoId, options);
+      return isCancelled() ? null : readEntry(videoId, options);
     }
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await sleep(Math.min(pollMs, remaining));
   }
-  return readEntry(videoId, options);
+  return isCancelled() ? null : readEntry(videoId, options);
+}
+
+function prewarmJoinMs(input) {
+  const raw = typeof input === "string" ? input : String((input && (input.url || input.pageUrl)) || "");
+  return extractVideoId(raw) ? PREWARM_YOUTUBE_JOIN_MS : PREWARM_GENERIC_JOIN_MS;
 }
 
 // A click that finds a running prewarm joins its lock instead of starting a
@@ -1421,6 +1443,9 @@ module.exports = {
   MAX_ENTRIES,
   PREWARM_TIMEOUT_MS,
   IN_FLIGHT_WAIT_MS,
+  PREWARM_GENERIC_JOIN_MS,
+  PREWARM_YOUTUBE_JOIN_MS,
+  prewarmJoinMs,
   LOCK_STALE_MS,
   DEFAULT_YTDLP_FORMAT,
   DEFAULT_YTDL_EXTRACTOR_ARGS,

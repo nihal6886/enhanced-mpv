@@ -1472,6 +1472,121 @@ describe("launchPlanned ladder", () => {
       "joining never invents a cache entry");
   });
 
+  it("joins a five-second YouTube extraction within the 8500 ms budget", { timeout: 15000 }, async () => {
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const media = "https://video.googlevideo.com/videoplayback";
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    let starts = 0;
+    const pending = launchPlanned({
+      action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+      intent: { pageUrl, candidates: [page] }, ladder: [page],
+    }, (event) => events.push(event), {
+      config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+      appendLaunchLog: () => {},
+      readPrewarm: () => null,
+      startPrewarm: async () => { starts += 1; return { started: true }; },
+      // Faithful join semantics: the extraction lands at 5 s, so only a
+      // budget that covers 5 s can deliver it to the click.
+      waitPrewarm: async (_url, options) => {
+        assert.equal(options.inFlightWaitMs, 8500, "eligible YouTube launches join for 8500 ms");
+        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, options.inFlightWaitMs)));
+        return options.inFlightWaitMs >= 5000 ? { videoUrl: media, headers: {} } : null;
+      },
+    });
+    await until(() => events.some((event) => event.event === "started"), 10000);
+    const planned = events.find((event) => event.event === "planned");
+    assert.equal(planned.primary.url, media, "the joined extraction opens first");
+    assert.equal(planned.primary.kind, "youtube-extracted");
+    assert.equal(starts, 0, "an in-flight worker is joined, not restarted");
+    child.emit("exit", 0);
+    await pending;
+  });
+
+  it("starts one deduplicated extraction on a genuine YouTube cold miss", async () => {
+    const resolveCache = require("../resolve-cache");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-prewarm-cold-"));
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const media = "https://video.googlevideo.com/videoplayback";
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    let starts = 0;
+    let entry = null;
+    const budgets = [];
+    try {
+      const pending = launchPlanned({
+        action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+        intent: { pageUrl, candidates: [page] }, ladder: [page],
+      }, (event) => events.push(event), {
+        config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+        appendLaunchLog: () => {},
+        cacheOptions: { cacheDir },
+        readPrewarm: () => entry,
+        waitPrewarm: async (_url, options) => { budgets.push(options.inFlightWaitMs); return entry; },
+        startPrewarm: async () => {
+          starts += 1;
+          entry = { videoUrl: media, headers: {} };
+          return { started: true };
+        },
+      });
+      await until(() => events.some((event) => event.event === "started"));
+      const planned = events.find((event) => event.event === "planned");
+      assert.equal(planned.primary.url, media, "the cold-started extraction is joined");
+      assert.equal(planned.primary.kind, "youtube-extracted");
+      assert.equal(starts, 1, "a genuine cold miss starts exactly one worker");
+      assert.equal(budgets[0], 8500, "the cold join uses the YouTube budget");
+      assert.equal(
+        resolveCache.hasActiveLock(resolveCache.prewarmKey(pageUrl), { cacheDir }), false,
+        "no real worker lock was created by the injected starter");
+      child.emit("exit", 0);
+      await pending;
+    } finally {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it("stays bounded after the YouTube join deadline without starting a duplicate extraction", async () => {
+    const resolveCache = require("../resolve-cache");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "empv-prewarm-expired-"));
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const page = { url: pageUrl, kind: "page", frameId: 0 };
+    const child = new FakeChild();
+    const events = [];
+    const logged = [];
+    let starts = 0;
+    const key = resolveCache.prewarmKey(pageUrl);
+    resolveCache.acquireLock(key, { state: "running", pid: process.pid, startedAt: Date.now() }, { cacheDir });
+    try {
+      const pending = launchPlanned({
+        action: "launchHandoff", handoffSource: pageUrl, usePrewarm: true,
+        intent: { pageUrl, candidates: [page] }, ladder: [page],
+      }, (event) => events.push(event), {
+        config: {}, findMpv: () => "mpv", spawn: () => child, sendIpc: async () => ({ error: "success" }),
+        appendLaunchLog: (line) => logged.push(line),
+        cacheOptions: { cacheDir },
+        readPrewarm: () => null,
+        // The deadline expired with the worker still running: bounded miss.
+        waitPrewarm: async (_url, options) => {
+          assert.equal(options.inFlightWaitMs, 8500);
+          return null;
+        },
+        startPrewarm: async () => { starts += 1; return { started: true }; },
+      });
+      await until(() => events.some((event) => event.event === "started"));
+      const planned = events.find((event) => event.event === "planned");
+      assert.equal(planned.primary.kind, "page", "an expired join falls back to the page rung");
+      assert.equal(starts, 0, "a still-running worker is never duplicated");
+      assert.ok(logged.some((line) => line.includes("prewarm miss reason=cold")));
+      child.emit("exit", 0);
+      await pending;
+    } finally {
+      resolveCache.releaseLock(key, { cacheDir });
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
   it("routes a cancelPrewarm action to the resolver without trusting its options", async () => {
     const out = await handle({ action: "cancelPrewarm", url: "https://vimeo.com/555000",
       killPid: () => assert.fail("the message must not supply a kill helper"),
@@ -2470,6 +2585,112 @@ describe("launchPlanned ladder", () => {
     assert.deepEqual(emitted.map((event) => event.event), ["planned", "started", "failover", "failed"]);
   });
 
+  it("keeps an idle page fallback alive past the generic grace until it renders", async () => {
+    const child = new FakeChild();
+    const quits = [];
+    const events = [];
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => {
+        if (command[0] === "quit") quits.push(command);
+        return {
+          error: "success",
+          data: command[0] === "get_property" && command[1] === "idle-active" ? true : 0,
+        };
+      },
+      allowLoopback: true,
+      pollMs: 20,
+      idleQuitGraceMs: 50,
+      noFrameTimeoutMs: 5000,
+      pageFallbackTimeoutMs: 5000,
+      appendLaunchLog: () => {},
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { pageUrl, candidates: [{ url: pageUrl, kind: "page" }] },
+      ladder: [
+        entry("http://127.0.0.1:9000/first.mp4"),
+        entry("http://127.0.0.1:9000/page", { kind: "page", url: pageUrl }),
+      ],
+    }, (event) => events.push(event), deps);
+    await until(() => events.some((event) => event.event === "started"));
+    // A pre-load stall advances the ladder to the page rung, whose own
+    // extractor keeps mpv idle well past the generic 50 ms grace.
+    child.stdout.emit("data", Buffer.from(
+      'ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"pre-load-stall"}\n'));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(events.find((event) => event.event === "failover")?.pageFallback, true);
+    assert.equal(quits.length, 0, "generic idle cleanup must not quit a loading page fallback");
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":400}\n'));
+    child.stdout.emit("data", Buffer.from('ENHANCED_EVENT {"event":"first-frame","ms":410}\n'));
+    child.emit("exit", 0);
+    const result = await pending;
+    assert.equal(result.ok, true);
+    assert.equal(events.filter((event) => event.event === "first-frame").length, 1,
+      "the rendered page fallback reports exactly one first frame");
+    assert.equal(quits.length, 0);
+    const ended = events.find((event) => event.event === "ended");
+    assert.equal(ended.termination?.initiator, "mpv");
+    assert.equal(ended.termination?.exitCode, 0);
+  });
+
+  it("retires a page fallback that never renders after its own startup deadline", async () => {
+    const child = new FakeChild();
+    const quits = [];
+    const events = [];
+    const pageUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    const deps = {
+      findMpv: () => "C:/mpv/mpv.exe",
+      spawn: () => child,
+      sendIpc: async (command) => {
+        if (command[0] === "quit") {
+          quits.push(command);
+          queueMicrotask(() => child.emit("exit", 0));
+        }
+        return {
+          error: "success",
+          data: command[0] === "get_property" && command[1] === "idle-active" ? true : 0,
+        };
+      },
+      allowLoopback: true,
+      pollMs: 20,
+      idleQuitGraceMs: 50,
+      noFrameTimeoutMs: 5000,
+      pageFallbackTimeoutMs: 300,
+      appendLaunchLog: () => {},
+      launchThin: async () => ({ ok: false, error: "unused", code: "NOPE" }),
+    };
+    const pending = launchPlanned({
+      allowLoopback: true,
+      intent: { pageUrl, candidates: [{ url: pageUrl, kind: "page" }] },
+      ladder: [
+        entry("http://127.0.0.1:9000/first.mp4"),
+        entry("http://127.0.0.1:9000/page", { kind: "page", url: pageUrl }),
+      ],
+    }, (event) => events.push(event), deps);
+    await until(() => events.some((event) => event.event === "started"));
+    child.stdout.emit("data", Buffer.from(
+      'ENHANCED_EVENT {"event":"failover","from":0,"to":1,"reason":"pre-load-stall"}\n'));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(quits.length, 0, "the page fallback owns its startup window");
+    await until(() => quits.length > 0, 3000);
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PLAN_NO_FRAME");
+    assert.equal(events.filter((event) => event.event === "first-frame").length, 0);
+    assert.equal(events.some((event) => event.event === "ended"), false,
+      "a permanently failed page fallback reports failed, not a clean end");
+    const failed = events.find((event) => event.event === "failed");
+    assert.equal(failed?.code, "PLAN_NO_FRAME");
+    assert.deepEqual(failed.rungs.map((rung) => [rung.index, rung.failed]), [[0, true], [1, true]]);
+    assert.equal(failed.termination?.initiator, "host-idle-quit");
+    assert.equal(failed.termination?.rungReason, "pre-load-stall");
+    assert.equal(result.termination?.initiator, "host-idle-quit");
+  });
+
   it("waits through a failover before quitting an idle mpv", async () => {
     const child = new FakeChild();
     const quits = [];
@@ -2980,7 +3201,8 @@ test("holdFallbackPlayer keeps its poll injected and uses a ref'd wait", async (
 
 test("the no-frame stall deadline keeps the loop alive (not unref'd)", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
-  assert.match(source, /stallTimer = setTimeout\(\(\) => resolve\(STALL\), stallMs\);/);
+  assert.match(source, /stallTimer = setTimeout\(armStallTimer, waitMs\);/);
+  assert.match(source, /resolve\(STALL\)/);
   assert.ok(!/stallTimer\.unref/.test(source),
     "the awaited stall deadline must not be unref'd");
 });
